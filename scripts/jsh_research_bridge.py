@@ -82,24 +82,7 @@ class Bridge:
         r.require(state["best_id"] is None or
                   (best is not None and best["status"] in ("baseline", "kept")),
                   "invalid best-candidate pointer")
-        reservation = sum(len(manifest[stage]["seeds"]) for stage in ("screen", "confirm")) * budget["timeout_seconds"]
-        enough_time = state["charged_seconds"] + reservation <= budget["max_seconds"]
-        if store.stopped():
-            action = "stopped"
-        elif any(trial["status"] == "running" for trial in trials):
-            action = "needs_recovery"
-            # Running is intentionally not permission to launch another worker.
-            # A host should inspect status; recover itself fails while locked.
-        elif not enough_time:
-            action = "budget_exhausted"
-        elif any(trial["status"] == "queued" for trial in trials):
-            action = "evaluate_queued"
-        elif len(trials) >= budget["max_trials"]:
-            action = "budget_exhausted"
-        elif best is None:
-            action = "needs_baseline_retry"
-        else:
-            action = "needs_proposal"
+        action, reservation = r.campaign_readiness(state, stopped=store.stopped())
         recent = []
         ids = set()
         selected = trials[-RECENT_TRIALS:]
@@ -133,8 +116,44 @@ class Bridge:
                               "trials_used": len(trials), "charged_seconds": state["charged_seconds"],
                               "trial_reservation_seconds": reservation},
                    "recent_trials": recent, "omitted_trials": len(trials) - len(recent)}
-        r.require(len(r.canonical(context)) + 1 <= MAX_CONTEXT, "bridge context exceeds 256 KiB")
-        return context
+        fitted = self.fit_context(context, MAX_CONTEXT - 1)
+        r.require(fitted is not None, "bridge context exceeds 256 KiB")
+        return fitted
+
+    def fit_context(self, context, limit, *, ensure_ascii=True):
+        """Fit optional trial evidence into an encoded JSON budget, excluding its newline."""
+        def size(value):
+            return len(self.r.canonical(value, ensure_ascii=ensure_ascii))
+
+        encoded = size(context)
+        if encoded <= limit:
+            return context
+
+        recent = [dict(trial) for trial in context["recent_trials"]]
+        fitted = {**context, "recent_trials": recent}
+        required_ids = {(context["best"] or {}).get("id")}
+        pending = {"needs_recovery": "running", "evaluate_queued": "queued"}.get(context["next_action"])
+        required_ids.add(next((trial["id"] for trial in reversed(recent) if trial["status"] == pending), None))
+        optional = [trial for trial in recent if trial["id"] not in required_ids]
+        required = [trial for trial in recent if trial["id"] in required_ids]
+
+        # Reduce hypothesis text before dropping records with scores and lineage.
+        marker = "(hypothesis omitted for byte limit)"
+        marker_size = size(marker)
+        for trial in optional + required:
+            saved = size(trial["hypothesis"]) - marker_size
+            if saved > 0:
+                trial["hypothesis"] = marker
+                encoded -= saved
+                if encoded <= limit:
+                    return fitted
+
+        for trial in optional:
+            recent.remove(trial)
+            fitted["omitted_trials"] += 1
+            if size(fitted) <= limit:
+                return fitted
+        return None
 
     def validate_shape(self, proposal):
         r = self.r
@@ -160,6 +179,14 @@ class Bridge:
                   all(isinstance(parent, str) and re.fullmatch(r"baseline|e[0-9]{6,15}", parent)
                       for parent in parents), "invalid parent IDs")
         r.require(len(set(parents)) == len(parents), "duplicate parent IDs")
+
+    def queued_trial(self, state, proposal, request_digest):
+        return {"id": f"e{len(state['trials']):06d}", "request_id": proposal["request_id"],
+                "request_digest": request_digest, "proposal_schema": 2,
+                "bridge_binding": {key: proposal[key] for key in
+                                   ("campaign_id", "manifest_digest", "expected_revision", "expected_best_commit")},
+                "commit": proposal["commit"], "hypothesis": proposal["hypothesis"], "parents": proposal["parents"],
+                "kind": "candidate", "status": "queued", "results": {}, "charged_seconds": 0.0}
 
     def submit(self, proposal, deadline=None):
         r, store = self.r, self.store
@@ -190,14 +217,10 @@ class Bridge:
             r.require(sha == proposal["commit"], "commit must be an exact full object ID")
             r.check_candidate(state["manifest"], sha, deadline=deadline)
             r.remaining_timeout(30, deadline)
-            trial = {"id": f"e{len(state['trials']):06d}", "request_id": proposal["request_id"],
-                     "request_digest": request_digest, "proposal_schema": 2,
-                     "bridge_binding": {key: proposal[key] for key in
-                         ("campaign_id", "manifest_digest", "expected_revision", "expected_best_commit")},
-                     "commit": sha, "hypothesis": proposal["hypothesis"], "parents": proposal["parents"],
-                     "kind": "candidate", "status": "queued", "results": {}, "charged_seconds": 0.0}
+            trial = self.queued_trial(state, proposal, request_digest)
+            r.require(not store.stopped(), "controller is not requesting a proposal")
             state["trials"].append(trial)
-            store.save(state)
+            store.save(state, headroom=r.QUEUED_STATE_HEADROOM)
             return trial
 
     def resume(self):
@@ -205,8 +228,9 @@ class Bridge:
         # not reopen the campaign with its old, still-valid proposal bindings.
         with self.store.lock():
             state = self.store.load()
-            self.store.save(state)
-            (self.store.root / "STOP").unlink(missing_ok=True)
+            if self.store.stopped():
+                self.store.save(state)
+                (self.store.root / "STOP").unlink(missing_ok=True)
         return {"protocol": self.r.VERSION, "stopped": False, "revision": state["revision"]}
 
 
@@ -226,7 +250,7 @@ def main(argv=None, engine=None):
         if args.command == "bridge":
             result = bridge.snapshot()
         elif args.command == "submit":
-            result = bridge.submit(r.read_json(args.proposal, MAX_PROPOSAL))
+            result = bridge.submit(r.read_json(args.proposal, MAX_PROPOSAL, allow_trailing_lf=True))
         else:
             result = bridge.resume()
         # Compact encoding makes the emitted byte bound match the parser bound.

@@ -70,6 +70,15 @@ fn read_json_file(path: &Path, limit: usize) -> Result<Vec<u8>, &'static str> {
     Ok(bytes)
 }
 
+fn validate_hypothesis(value: &serde_json::Value) -> Result<(), &'static str> {
+    let nonblank = value["hypothesis"].as_str().is_some_and(|text| {
+        // Match the Python controller's treatment of ASCII separators.
+        text.chars()
+            .any(|ch| !ch.is_whitespace() && !matches!(ch, '\u{001c}'..='\u{001f}'))
+    });
+    nonblank.then_some(()).ok_or("invalid hypothesis text")
+}
+
 fn native(args: &[OsString]) -> Result<serde_json::Value, String> {
     if args[0] == "author-prepare" || args[0] == "author-decode" {
         let input = read_json_file(Path::new(&args[1]), MAX_EDIT_REQUEST_BYTES)?;
@@ -78,19 +87,25 @@ fn native(args: &[OsString]) -> Result<serde_json::Value, String> {
             return request.prepare().map_err(|error| error.to_string());
         }
         let response = read_json_file(Path::new(&args[2]), MAX_EDIT_RESPONSE_BYTES)?;
-        return request
+        let plan = request
             .parse_response(&response)
-            .map(|plan| plan.as_json().clone())
-            .map_err(|error| error.to_string());
+            .map_err(|error| error.to_string())?;
+        validate_hypothesis(plan.as_json())?;
+        return Ok(plan.as_json().clone());
     }
     let context_bytes = read_json_file(Path::new(&args[1]), MAX_RESEARCH_CONTEXT_BYTES)?;
     let context = ResearchContext::from_json(&context_bytes).map_err(|error| error.to_string())?;
     if args[0] == "prepare-request" {
         context.prepare_request().map_err(|error| error.to_string())
     } else {
-        let proposal_bytes = read_json_file(Path::new(&args[2]), MAX_RESEARCH_PROPOSAL_BYTES)?;
-        let proposal = ResearchProposal::from_json(&proposal_bytes, &context)
+        let proposal_bytes = read_json_file(Path::new(&args[2]), MAX_RESEARCH_PROPOSAL_BYTES + 1)?;
+        // Saved proposals add one line feed outside the JSON byte budget.
+        let proposal_bytes = proposal_bytes
+            .strip_suffix(b"\n")
+            .unwrap_or(&proposal_bytes);
+        let proposal = ResearchProposal::from_json(proposal_bytes, &context)
             .map_err(|error| error.to_string())?;
+        validate_hypothesis(proposal.as_json())?;
         Ok(proposal.as_json().clone())
     }
 }

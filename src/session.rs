@@ -53,6 +53,7 @@ const SKIP_ENV_VARS: &[&str] = &[
     // TERM_PROGRAM saw the wrong emulator.
     "TERM_PROGRAM",
     "TERM_PROGRAM_VERSION",
+    "JSH_TERMINAL_ENTER",
     "VTE_VERSION",
     "WINDOWID",
     "DISPLAY",
@@ -194,9 +195,10 @@ pub struct SessionSnapshot {
     /// Global indexed arrays, values in subscript order.
     pub arrays: HashMap<String, Vec<String>>,
     pub assoc_arrays: HashMap<String, HashMap<String, String>>,
-    /// `declare`-style attribute letters (`"x"`, `"irx"`, `"a"`) of the
-    /// variables above. Snapshots written before jsh modelled attributes have
-    /// none; every `env_vars` entry was exported then, and restores so.
+    /// `declare`-style attribute letters (`"x"`, `"irx"`, `"a"`). An entry
+    /// without a recorded value represents a declared-but-unset variable,
+    /// with empty letters for a plain declaration. Snapshots without this map
+    /// predate attributes and restore every scalar as exported.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub var_attrs: Option<HashMap<String, String>>,
     /// The subscripts of the `arrays` entries that are sparse (one decimal
@@ -1160,6 +1162,30 @@ impl Write for BoundedJsonWriter {
 }
 
 impl SessionSnapshot {
+    fn filter_persisted_variables(&mut self) {
+        let keep_name = |name: &str| !SKIP_ENV_VARS.contains(&name);
+        self.arrays.retain(|name, _| keep_name(name));
+        self.array_indices.retain(|name, _| keep_name(name));
+        self.assoc_arrays.retain(|name, _| keep_name(name));
+        let var_attrs = &mut self.var_attrs;
+        self.env_vars.retain(|name, value| {
+            let keep = should_persist_env(name, value);
+            if let Some(attrs) = var_attrs.as_mut().filter(|_| !keep) {
+                // An excluded value must not become an unset declaration.
+                attrs.remove(name);
+            }
+            keep
+        });
+        if let Some(attrs) = var_attrs {
+            attrs.retain(|name, _| {
+                self.env_vars.contains_key(name)
+                    || self.arrays.contains_key(name)
+                    || self.assoc_arrays.contains_key(name)
+                    || (is_valid_identifier(name) && should_persist_env(name, ""))
+            });
+        }
+    }
+
     /// Capture the current shell state into a serializable snapshot.
     pub fn capture(state: &ShellState, session_id: &str) -> Self {
         let cwd = std::env::current_dir()
@@ -1174,7 +1200,9 @@ impl SessionSnapshot {
         let mut var_attrs = HashMap::new();
         let mut array_indices = HashMap::new();
         for (name, var) in &state.globals {
-            if matches!(name.as_str(), "UID" | "EUID" | "PPID") {
+            if matches!(name.as_str(), "UID" | "EUID" | "PPID")
+                || SKIP_ENV_VARS.contains(&name.as_str())
+            {
                 continue;
             }
             match &var.value {
@@ -1201,12 +1229,13 @@ impl SessionSnapshot {
                             .collect(),
                     );
                 }
-                // A declaration without a value (`export X`) is only kept
-                // for its attributes.
+                // A declaration without a value (`declare X`) is kept in the
+                // attribute map when its name is eligible for persistence.
+                VarValue::Unset if !should_persist_env(name, "") => continue,
                 VarValue::Unset => {}
             }
             let letters = var.attr_letters();
-            if !letters.is_empty() {
+            if !letters.is_empty() || matches!(var.value, VarValue::Unset) {
                 var_attrs.insert(name.clone(), letters);
             }
         }
@@ -1252,6 +1281,27 @@ impl SessionSnapshot {
             None => default,
         };
         let mut restored: Vec<(String, Variable)> = Vec::new();
+        if let Some(var_attrs) = &self.var_attrs {
+            for (name, letters) in var_attrs {
+                if !is_valid_identifier(name)
+                    || !should_persist_env(name, "")
+                    || self.env_vars.contains_key(name)
+                    || self.arrays.contains_key(name)
+                    || self.assoc_arrays.contains_key(name)
+                {
+                    continue;
+                }
+                if let Some(attrs) = VarAttrs::from_letters(letters) {
+                    restored.push((
+                        name.clone(),
+                        Variable {
+                            value: VarValue::Unset,
+                            attrs,
+                        },
+                    ));
+                }
+            }
+        }
         for (k, v) in &self.env_vars {
             if should_persist_env(k, v) {
                 // Before attributes were recorded, every variable was exported.
@@ -1305,10 +1355,11 @@ impl SessionSnapshot {
         for (name, var) in restored {
             // The shell's own readonly variables (UID, ...) describe this
             // process, not the one the snapshot came from.
-            if state
-                .globals
-                .get(&name)
-                .is_some_and(|v| v.attrs.contains(VarAttrs::READONLY))
+            if SKIP_ENV_VARS.contains(&name.as_str())
+                || state
+                    .globals
+                    .get(&name)
+                    .is_some_and(|v| v.attrs.contains(VarAttrs::READONLY))
             {
                 continue;
             }
@@ -1364,9 +1415,7 @@ impl SessionSnapshot {
         // Keep the write boundary defensive too: SessionSnapshot fields are
         // public, so callers can construct or mutate one without `capture`.
         let mut persisted = self.clone();
-        persisted
-            .env_vars
-            .retain(|name, value| should_persist_env(name, value));
+        persisted.filter_persisted_variables();
         validate_snapshot_logical(&persisted)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let mut writer = BoundedJsonWriter { bytes: Vec::new() };
@@ -1458,9 +1507,7 @@ impl SessionSnapshot {
         validate_snapshot_logical(&snapshot)?;
         // Old version-1 snapshots may predate secret filtering. Never return
         // those stale credentials to the restore path.
-        snapshot
-            .env_vars
-            .retain(|name, value| should_persist_env(name, value));
+        snapshot.filter_persisted_variables();
         Ok(snapshot)
     }
 
@@ -1629,6 +1676,7 @@ mod tests {
             "COLORTERM",
             "TERM_PROGRAM",
             "TERM_PROGRAM_VERSION",
+            "JSH_TERMINAL_ENTER",
             "VTE_VERSION",
         ] {
             assert!(
@@ -1637,6 +1685,42 @@ mod tests {
             );
         }
         assert!(should_persist_env("EDITOR", "vim"));
+    }
+
+    #[test]
+    fn terminal_enter_framing_cannot_be_restored_from_array_state() {
+        let name = "JSH_TERMINAL_ENTER";
+        let mut state = ShellState::new(false);
+        state.set_array(name, vec!["cr".to_string()]);
+        let mut snapshot = SessionSnapshot::capture(&state, "terminal-framing-test");
+        assert!(!snapshot.arrays.contains_key(name));
+
+        let mut fresh = ShellState::new(false);
+        fresh.set_var(name, "crlf");
+        snapshot
+            .arrays
+            .insert(name.to_string(), vec!["cr".to_string()]);
+        snapshot
+            .array_indices
+            .insert(name.to_string(), vec!["0".to_string()]);
+        snapshot.clone().apply(&mut fresh);
+        assert_eq!(fresh.get_var(name), Some("crlf"));
+        let mut filtered = snapshot.clone();
+        filtered.filter_persisted_variables();
+        assert!(!filtered.arrays.contains_key(name));
+        assert!(!filtered.array_indices.contains_key(name));
+
+        snapshot.arrays.remove(name);
+        snapshot.array_indices.remove(name);
+        snapshot.assoc_arrays.insert(
+            name.to_string(),
+            HashMap::from([("0".to_string(), "cr".to_string())]),
+        );
+        snapshot.clone().apply(&mut fresh);
+        assert_eq!(fresh.get_var(name), Some("crlf"));
+
+        snapshot.filter_persisted_variables();
+        assert!(!snapshot.assoc_arrays.contains_key(name));
     }
 
     /// A minimal but complete snapshot document, for tests that mutate one
@@ -1921,6 +2005,7 @@ mod tests {
             "GITHUB_TOKEN".to_string(),
             crate::variables::Variable::exported("token".to_string()),
         );
+        state.set_attrs("UNSET_FIXTURE_TOKEN", VarAttrs::EXPORT, VarAttrs::NONE);
         state.globals.insert(
             "DB_PASSWORD".to_string(),
             crate::variables::Variable::exported("password".to_string()),
@@ -1995,6 +2080,11 @@ mod tests {
         assert!(!snapshot.env_vars.contains_key("LINES"));
         assert!(!snapshot.env_vars.contains_key("OPENAI_API_KEY"));
         assert!(!snapshot.env_vars.contains_key("GITHUB_TOKEN"));
+        assert!(!snapshot
+            .var_attrs
+            .as_ref()
+            .unwrap()
+            .contains_key("UNSET_FIXTURE_TOKEN"));
         assert!(!snapshot.env_vars.contains_key("DB_PASSWORD"));
         assert!(!snapshot.env_vars.contains_key("AWS_SECRET_ACCESS_KEY"));
         assert!(!snapshot.env_vars.contains_key("GITHUB_PAT"));
@@ -2034,6 +2124,11 @@ mod tests {
         snapshot
             .env_vars
             .insert("MANUALLY_ADDED_TOKEN".into(), "never-write-me".into());
+        snapshot
+            .var_attrs
+            .as_mut()
+            .unwrap()
+            .insert("MANUALLY_ADDED_TOKEN".into(), "x".into());
         snapshot.save_to_dir(&dir).expect("first save");
 
         let dir_mode = fs::metadata(&dir)
@@ -2057,9 +2152,9 @@ mod tests {
         let loaded = SessionSnapshot::load_from_dir("private-session", &dir).expect("load");
         assert_eq!(loaded.aliases.get("gs"), Some(&"git status".to_string()));
         assert!(!loaded.env_vars.contains_key("MANUALLY_ADDED_TOKEN"));
-        assert!(!fs::read_to_string(&path)
-            .expect("snapshot contents")
-            .contains("never-write-me"));
+        let contents = fs::read_to_string(&path).expect("snapshot contents");
+        assert!(!contents.contains("never-write-me"));
+        assert!(!contents.contains("MANUALLY_ADDED_TOKEN"));
         let names: Vec<String> = fs::read_dir(&dir)
             .expect("read sessions")
             .flatten()
@@ -2145,6 +2240,15 @@ mod tests {
         snapshot
             .env_vars
             .insert("LEGACY_TOKEN".into(), "stale-token".into());
+        snapshot.env_vars.insert(
+            "LEGACY_FIXTURE_SERVICE_URL".into(),
+            "https://dummy:dummy@example.invalid".into(),
+        );
+        let attrs = snapshot.var_attrs.as_mut().unwrap();
+        attrs.insert("LEGACY_FIXTURE_SERVICE_URL".into(), "rx".into());
+        attrs.insert("LEGACY_FIXTURE_UNSET_TOKEN".into(), "x".into());
+        attrs.insert("TERM".into(), "x".into());
+        attrs.insert("legacy_pending_integer".into(), "i".into());
         let path = session_file_in(&dir, "legacy-secret").expect("session path");
         let json = serde_json::to_vec(&snapshot).expect("serialize fixture");
         let mut file = OpenOptions::new()
@@ -2157,6 +2261,15 @@ mod tests {
 
         let loaded = SessionSnapshot::load_from_dir("legacy-secret", &dir).expect("load");
         assert!(!loaded.env_vars.contains_key("LEGACY_TOKEN"));
+        assert!(!loaded.env_vars.contains_key("LEGACY_FIXTURE_SERVICE_URL"));
+        let attrs = loaded.var_attrs.as_ref().unwrap();
+        assert!(!attrs.contains_key("LEGACY_FIXTURE_SERVICE_URL"));
+        assert!(!attrs.contains_key("LEGACY_FIXTURE_UNSET_TOKEN"));
+        assert!(!attrs.contains_key("TERM"));
+        assert_eq!(
+            attrs.get("legacy_pending_integer").map(String::as_str),
+            Some("i")
+        );
     }
 
     #[test]

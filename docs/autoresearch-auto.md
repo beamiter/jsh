@@ -15,7 +15,9 @@ server is deterministic; it is not a real language model.
 Run the normal research `init` and baseline `run --execute` first. The campaign
 must have a valid baseline and no queued/running trials before `auto-init`.
 Select 1..8 small tracked UTF-8 files that are already allowed by the frozen
-manifest. Copy `examples/research/auto.json` and edit it for your model server.
+manifest. Selected paths must be nonblank and free of Unicode control
+characters. The author checks those path constraints before reserving an
+attempt. Copy `examples/research/auto.json` and edit it for your model server.
 
 ```sh
 jsh research --root ~/research/pilot auto-init auto.json
@@ -103,6 +105,11 @@ at most 64 KiB after editing so the next round can read it again. The shared
 protocol separately supports up to 128 KiB replacement text.
 
 Candidates are committed in private detached worktrees with hooks disabled.
+When Git attributes specify a CRLF checkout, the loop accepts the exact CRLF
+projection of the frozen source on disk.
+Before committing, the loop checks that Git staged the exact validated
+replacement bytes. A staging transformation such as line-ending normalization
+rejects the candidate and leaves the validated plan in attempt evidence.
 Original HEAD, working files and branches are not reset or merged. The ordinary
 bridge admission rechecks campaign/revision/incumbent binding and protected
 paths. The evaluator then checks the expected queue ID under its writer lock,
@@ -124,8 +131,10 @@ consecutive-failure limit persist in `autoloop/auto.json`. A worst-case time and
 full per-call output-token reservation is charged **before** a model call. Failed
 or truncated calls still consume tokens/attempts. Token reservations are a local
 cap on requested output, not measured usage, input-token accounting or billing.
-On normal completion time is reconciled to elapsed time; crashes retain the full
-reservation. Timeouts are cooperative/polled, not OS resource guarantees.
+On normal completion the controller replaces the completed record's time
+reservation with measured elapsed time and sums the recorded charges. Crash
+recovery retains the full reservation for an interrupted operation. Timeouts
+are cooperative and polled.
 
 Each running attempt has one monotonic deadline spanning preparation, model IO,
 candidate creation, admission and evaluation. Its window is bounded by both the
@@ -139,11 +148,19 @@ for explicit inspection/execution. Stop requests take priority over a concurrent
 budget timeout. Blocking filesystem operations and cleanup can still overshoot a
 cooperative deadline; their measured elapsed time is charged rather than hidden.
 
+An `auto-run` that starts no attempt because the campaign was already stopped
+or an ordinary budget limit was already reached exits with code 0. The JSON
+report still includes the complete attempt history. An active stop still
+interrupts the current run.
+
 An attempt's identity and reservation are persisted before its evidence directory
 is created. A failed reservation write leaves no directory blocking a retry.
 Directory-allocation failures become recorded preparation failures, and a crash
 after reservation is handled by `auto-recover` without replaying the model call.
 Existing evidence directories are never overwritten or deleted on admission.
+An evidence path already present at the next index returns
+`attempt_evidence_conflict` before the loop reserves an attempt. Inspect any
+orphaned evidence and preserve it outside the next attempt's path before retrying.
 An attempt that cannot allocate its directory has a ledger record only; later
 attempts use their own indices subject to the existing failure and budget limits.
 
@@ -151,8 +168,21 @@ Completed stages retain source/context, model-request body (no key), response,
 parsed plan and candidate commit/proposal alongside the ledger outcome. These
 files can contain proprietary code or model text; keep the directory private.
 Full source/worktree evidence is retained, not automatically garbage-collected.
-The next request receives bounded research scores and recent outcome categories,
-not unlimited logs or a claim of long-term semantic research memory.
+The authoring input uses compact UTF-8 JSON and fits the native validator's
+512 KiB limit, including its trailing newline. If the context and files alone
+exceed the limit, the loop uses the bridge's trial compaction policy. It then
+keeps up to four recent feedback records and removes the oldest as needed.
+Retained records keep their original attempt numbers. The required context and
+complete source files must fit within the limit. `auto-init` checks this before
+freezing the configuration. For existing loops, `auto-preflight` and `auto-run`
+report `author_input_too_large` when even the compacted handoff exceeds the
+limit. This result spends zero attempts and output-token reservations. Preflight
+reports `validator_check_failed` when a bounded handoff reaches the validator and
+fails there. The loop also checks proposal size before creating a candidate commit.
+
+Offline preflight and reporting read the auto ledger before the campaign
+snapshot so that saved trial IDs resolve even when a run completes during
+inspection. Preflight rechecks both ledgers before reporting readiness.
 
 After an unclean shutdown, inspect processes and both state files first:
 
@@ -166,9 +196,11 @@ jsh research --root ~/research/pilot resume
 ```
 
 Recovery never sends another HTTP request or kills an arbitrary persisted PID.
-It can reconcile a completed trial back to the interrupted author attempt, but
-unknown attempts retain their reservation and become interrupted. Live recorded
-process groups block recovery. A queued admitted candidate is not automatically
+Reconciling a trial with an author attempt requires a matching request ID and
+the candidate commit saved by the attempt before admission. If the attempt also
+saved a trial ID, it must match. Unknown attempts retain their reservation and
+become interrupted. Live recorded process groups block recovery. A queued
+admitted candidate is not automatically
 executed by recovery; inspect it and explicitly use `run --execute` when appropriate.
 There is a small process-spawn/record crash window; inspect the host after SIGKILL.
 Successful outcome reconciliation does not incorrectly consume a failure streak.

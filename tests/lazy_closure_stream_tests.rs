@@ -61,7 +61,7 @@ fn install_closure(state: &mut ShellState, body: &str) {
     );
 }
 
-fn run(script: &str, stdin: &str) -> (String, String, i32) {
+fn run(script: &str, stdin: impl AsRef<[u8]>) -> (String, String, i32) {
     use std::io::Write;
     let mut child = Command::new(env!("CARGO_BIN_EXE_jsh"))
         .args(["--norc", "-c", script])
@@ -74,7 +74,7 @@ fn run(script: &str, stdin: &str) -> (String, String, i32) {
         .stdin
         .take()
         .unwrap()
-        .write_all(stdin.as_bytes())
+        .write_all(stdin.as_ref())
         .unwrap();
     let out = child.wait_with_output().expect("wait jsh");
     (
@@ -148,6 +148,58 @@ fn cli_lazy_where_over_a_huge_range_returns_promptly() {
     assert_eq!(code, 0, "{err}");
     let parsed: JsonValue = serde_json::from_str(&out).unwrap();
     assert_eq!(parsed, json!([0, 7, 14]));
+}
+
+#[test]
+fn cli_zip_defers_until_the_following_prefix_consumer_requests_rows() {
+    let source = "range 1..3 | each {|n| 1 / ($n - 2)} | zip '[7,8]'";
+    for (suffix, expected) in [
+        ("take 1", json!([[-1, 7]])),
+        (r#"take "$(printf '%s' 1)""#, json!([[-1, 7]])),
+        ("first 0", json!([])),
+        ("zip '[9,10]' | first 1", json!([[[-1, 7], 9]])),
+    ] {
+        let (out, err, code) = run(&format!("{source} | {suffix} | to-json"), "");
+        assert_eq!(code, 0, "{suffix}: {err}");
+        assert_eq!(err, "");
+        assert_eq!(serde_json::from_str::<JsonValue>(&out).unwrap(), expected);
+    }
+
+    for suffix in ["", " | first 2 | to-json", " | skip 1"] {
+        let (out, err, code) = run(&format!("{source}{suffix}"), "");
+        assert_eq!(code, 1, "{suffix}: {err}");
+        assert!(out.is_empty(), "{suffix}: {out}");
+        assert!(err.contains("division by zero"), "{suffix}: {err}");
+    }
+}
+
+#[test]
+fn cli_zip_preserves_materialized_native_output() {
+    for (script, expected) in [
+        ("range 1..2 | zip '[]'", ""),
+        ("range 1..2 | zip '[7]'", "1\n7\n"),
+        ("range 1..2 | zip '[7,8]'", "[1, 7]\n[2, 8]\n"),
+        ("range 1..2 | zip '[7,8]' | skip 1", "2\n8\n"),
+    ] {
+        let (out, err, code) = run(script, "");
+        assert_eq!(code, 0, "{script}: {err}");
+        assert_eq!(err, "");
+        assert_eq!(out, expected, "{script}");
+    }
+}
+
+#[test]
+fn cli_zip_materializes_borrowed_stdin_before_a_command_substitution_reads() {
+    let (out, err, code) = run(
+        r#"from-ndjson --strict | zip '[7,8]' | take "$(IFS= read -r rest; printf '%s' "$rest")" | to-json"#,
+        "1\n2\n1\n4\n",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(err, "");
+    assert_eq!(
+        serde_json::from_str::<JsonValue>(&out).unwrap(),
+        json!([[1, 7]])
+    );
 }
 
 #[test]
@@ -228,6 +280,98 @@ fn cli_from_ndjson_strict_stays_lazy_before_the_bad_line() {
     assert_eq!(code, 0, "{err}");
     let parsed: JsonValue = serde_json::from_str(&out).unwrap();
     assert_eq!(parsed, json!([{"a": 1}]));
+}
+
+#[test]
+fn cli_bound_closures_finish_ndjson_prefixes_before_eof() {
+    use std::io::{Read, Write};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    for (pipeline, input, expected) in [
+        ("where predicate", "0\n2\nleftover\n", json!([2])),
+        ("each mapper", "0\n2\nleftover\n", json!([3])),
+        (
+            "each -k mapper ignored --keep-empty",
+            "0\nleftover\n",
+            json!([null]),
+        ),
+    ] {
+        let script = format!(
+            r#"
+            let threshold = 1
+            let predicate = {{|n| $n > $threshold}}
+            let mapper = {{|n| if $n == 0 {{ null }} else {{ $n + $threshold }} }}
+            let threshold = 99
+            from-ndjson --strict | {pipeline} | take 1 | to-json
+            IFS= read -r tail
+            printf '<%s>\n' "$tail"
+            "#
+        );
+        let mut child = Command::new(env!("CARGO_BIN_EXE_jsh"))
+            .args(["--norc", "-c", &script])
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut output = String::new();
+            let _ = sender.send(stdout.read_to_string(&mut output).map(|_| output));
+        });
+
+        stdin.write_all(input.as_bytes()).unwrap();
+        let output = receiver.recv_timeout(Duration::from_secs(10));
+        drop(stdin);
+        if output.is_err() {
+            let _ = child.kill();
+        }
+        let status = child.wait_with_output().unwrap();
+        reader.join().unwrap();
+        let output = output
+            .unwrap_or_else(|error| panic!("{pipeline} did not finish before EOF: {error}"))
+            .unwrap();
+
+        assert!(status.status.success(), "{pipeline}: {status:?}");
+        assert!(status.stderr.is_empty(), "{pipeline}: {status:?}");
+        assert_eq!(
+            output,
+            format!(
+                "{}\n<leftover>\n",
+                serde_json::to_string_pretty(&expected).unwrap()
+            ),
+            "{pipeline}"
+        );
+    }
+}
+
+#[test]
+fn cli_from_ndjson_checks_utf8_only_when_it_reads_each_row() {
+    let input = b"\"caf\xc3\xa9\"\r\n\r\n\"a\xc3\xa9\xffb\"\r\n\"literal \xef\xbf\xbd\"\n";
+
+    let (out, err, code) = run("from-ndjson --strict | to-json", input);
+    assert_eq!(code, 1, "{err}");
+    assert!(out.is_empty(), "{out}");
+    assert!(
+        err.contains("from-ndjson: line 3, column 5: invalid UTF-8"),
+        "{err}"
+    );
+
+    for (script, expected) in [
+        ("from-ndjson | to-json", json!(["café", "literal �"])),
+        ("from-ndjson --strict | take 1 | to-json", json!(["café"])),
+    ] {
+        let (out, err, code) = run(script, input);
+        assert_eq!(code, 0, "{err}");
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(serde_json::from_str::<JsonValue>(&out).unwrap(), expected);
+    }
 }
 
 #[test]

@@ -1,8 +1,10 @@
 /// Variable, tilde, glob, command substitution, arithmetic, array, and process
 /// substitution expansion.
-use crate::environment::{AbortKind, ShellState};
+use crate::environment::{is_valid_identifier, AbortKind, ShellState};
 use crate::parser::ast::{InterpPart, PathSeg, ProcessSubKind, Word, WordPart};
+use crate::parser::lexer::matching_subscript_end;
 use crate::value::Value;
+use crate::variables::{VarAttrs, VarValue};
 
 mod param;
 pub(crate) use param::nocasematch;
@@ -51,24 +53,86 @@ pub fn expand_word(word: &Word, state: &mut ShellState) -> Vec<String> {
     // unquoted expansions (candidates for IFS word splitting) and which may
     // act as glob metacharacters; `"$@"`-style lists already separate fields.
     let mut builder = FieldBuilder::default();
-    builder.push_parts(word, state, false);
-
-    let mut fields = Vec::new();
-    for pending in builder.finish() {
-        let split = ifs_split(&pending.field, &pending.splittable, state);
-        if split.is_empty() {
-            // `echo ""` and `echo "$empty"` keep one empty field; `echo
-            // $empty` keeps none.
-            if pending.keep {
-                fields.push(Field::new());
-            }
-        } else {
-            fields.extend(split);
-        }
-    }
+    builder.push_parts(word, state, FieldContext::Unquoted);
 
     // Globbing applies per resulting field, after word splitting.
-    glob_fields(fields, state)
+    glob_fields(split_fields(builder, state), state)
+}
+
+fn split_fields(builder: FieldBuilder, state: &ShellState) -> Vec<Field> {
+    let mut fields = Vec::new();
+    for pending in builder.finish() {
+        fields.extend(ifs_split(
+            &pending.field,
+            &pending.splittable,
+            &pending.quoted_empty,
+            state,
+        ));
+    }
+
+    fields
+}
+
+/// Preview words whose argv is determined by stored scalars, quoting and IFS.
+/// Decline computed parameters and filesystem-dependent expansion.
+pub(crate) fn preview_word(word: &Word, state: &ShellState) -> Option<Vec<String>> {
+    fn push_parts(
+        builder: &mut FieldBuilder,
+        parts: &[WordPart],
+        state: &ShellState,
+        context: FieldContext,
+    ) -> Option<()> {
+        let quoted = context == FieldContext::Quoted;
+        for part in parts {
+            match part {
+                WordPart::Literal(text) => builder.push_literal(text, state, context),
+                WordPart::SingleQuoted(text) => builder.push(text, false, false, true),
+                WordPart::Escaped(ch) => {
+                    builder.push(ch.encode_utf8(&mut [0; 4]), false, false, true)
+                }
+                WordPart::Glob(pattern) => builder.push(pattern, !quoted, false, true),
+                WordPart::DoubleQuoted(parts) => {
+                    if parts.is_empty() {
+                        builder.push("", false, false, true);
+                    } else {
+                        push_parts(builder, parts, state, FieldContext::Quoted)?;
+                    }
+                }
+                WordPart::Variable(name) => {
+                    if !is_valid_identifier(name)
+                        || state.is_dynamic_var(name)
+                        || state.call_stack.dynamic_var(name).is_some()
+                        || state.let_vars.contains_key(name)
+                    {
+                        return None;
+                    }
+                    let variable = state.find_variable(name)?;
+                    let VarValue::Scalar(value) = &variable.value else {
+                        return None;
+                    };
+                    if variable.attrs.contains(VarAttrs::NAMEREF) {
+                        return None;
+                    }
+                    builder.push(value, !quoted, !quoted, quoted);
+                }
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+
+    let mut builder = FieldBuilder::default();
+    push_parts(&mut builder, word, state, FieldContext::Unquoted)?;
+    let fields = split_fields(builder, state);
+    if !state.shell_opts.noglob
+        && fields.iter().any(|field| {
+            field_contains_glob(field)
+                || (state.shell_opts.extglob && extglob_file_start(field).is_some())
+        })
+    {
+        return None;
+    }
+    Some(fields.into_iter().map(|field| field.text).collect())
 }
 
 /// One field of an expanded word, carrying per-byte glob eligibility alongside
@@ -114,10 +178,19 @@ impl Field {
 /// leading/trailing IFS whitespace is trimmed, runs of IFS whitespace delimit a
 /// single field boundary, and each IFS non-whitespace character (with any
 /// adjacent IFS whitespace) is one delimiter that can produce empty fields.
-fn ifs_split(input: &Field, mask: &[bool], state: &ShellState) -> Vec<Field> {
+fn ifs_split(
+    input: &Field,
+    mask: &[bool],
+    quoted_empty: &[usize],
+    state: &ShellState,
+) -> Vec<Field> {
     let s = input.text.as_str();
     if s.is_empty() {
-        return Vec::new();
+        return if quoted_empty.is_empty() {
+            Vec::new()
+        } else {
+            vec![Field::new()]
+        };
     }
     let ifs = state
         .get_var("IFS")
@@ -127,14 +200,25 @@ fn ifs_split(input: &Field, mask: &[bool], state: &ShellState) -> Vec<Field> {
         // IFS empty → no word splitting at all.
         return vec![input.clone()];
     }
-    let is_ws = |c: char| (c == ' ' || c == '\t' || c == '\n') && ifs.contains(c);
+    let is_ws =
+        |c: Option<char>| c.is_some_and(|c| matches!(c, ' ' | '\t' | '\n') && ifs.contains(c));
     let is_ifs = |c: char| ifs.contains(c);
 
-    let chars: Vec<(usize, char)> = s.char_indices().collect();
+    // Treat an explicit quoted empty as a zero-width field character. Its
+    // position matters when it follows a splittable IFS delimiter.
+    let mut chars = Vec::new();
+    let mut quote_offsets = quoted_empty.iter().copied().peekable();
+    for (offset, c) in s.char_indices() {
+        if quote_offsets.next_if_eq(&offset).is_some() {
+            chars.push((offset, None));
+        }
+        chars.push((offset, Some(c)));
+    }
+    chars.extend(quote_offsets.map(|offset| (offset, None)));
     let n = chars.len();
     let split_at = |i: usize| -> bool {
         let bp = chars[i].0;
-        mask.get(bp).copied().unwrap_or(false) && is_ifs(chars[i].1)
+        mask.get(bp).copied().unwrap_or(false) && chars[i].1.is_some_and(is_ifs)
     };
 
     let mut fields: Vec<Field> = Vec::new();
@@ -182,8 +266,10 @@ fn ifs_split(input: &Field, mask: &[bool], state: &ShellState) -> Vec<Field> {
             }
         } else {
             let (byte_pos, c) = chars[i];
-            let globbable = input.globbable.get(byte_pos).copied().unwrap_or(false);
-            field.push_char(c, globbable);
+            if let Some(c) = c {
+                let globbable = input.globbable.get(byte_pos).copied().unwrap_or(false);
+                field.push_char(c, globbable);
+            }
             field_pending = true;
             i += 1;
         }
@@ -210,63 +296,505 @@ fn glob_fields(fields: Vec<Field>, state: &mut ShellState) -> Vec<String> {
 /// Escaping is delegated to the `glob` crate so it always agrees with the
 /// matcher that consumes the result (it wraps a metacharacter in a one-element
 /// character class: `*` → `[*]`).
-fn glob_pattern_for(field: &Field) -> String {
-    let mut pattern = String::with_capacity(field.text.len());
-    for (byte_pos, c) in field.text.char_indices() {
-        if field.globbable.get(byte_pos).copied().unwrap_or(false) {
-            pattern.push(c);
-        } else {
-            pattern.push_str(&glob::Pattern::escape(&c.to_string()));
+fn glob_pattern_for(text: &str, globbable: &[bool], globstar: bool) -> Option<String> {
+    if !text
+        .char_indices()
+        .any(|(i, c)| matches!(c, '*' | '?' | '[') && globbable[i])
+    {
+        return None;
+    }
+    let mut pattern = String::with_capacity(text.len());
+    let mut offset = 0;
+    let mut has_glob = false;
+    for (index, component) in text.split('/').enumerate() {
+        if index != 0 {
+            pattern.push('/');
+        }
+        let active = &globbable[offset..offset + component.len()];
+        offset += component.len() + 1;
+        // Bound the search so runs of unmatched `[` only scan the component
+        // once. A completed class consumes its internal opening brackets.
+        let last_close = component
+            .as_bytes()
+            .iter()
+            .enumerate()
+            .rposition(|(i, &b)| b == b']' && active[i]);
+        let mut class = None;
+        for (i, c) in component.char_indices() {
+            if !active[i] {
+                pattern.push_str(&glob::Pattern::escape(&c.to_string()));
+                continue;
+            }
+            if let Some((open, _)) = class.filter(|&(_, end)| i <= end) {
+                // Bash accepts either negator at the start of a bracket
+                // class. The pathname matcher recognizes only `!`.
+                pattern.push(if i == open + 1 && c == '^' { '!' } else { c });
+            } else if c == '[' {
+                class = last_close
+                    .and_then(|last| glob_class_end(component, active, i, last))
+                    .map(|end| (i, end));
+                if class.is_some() {
+                    has_glob = true;
+                    pattern.push(c);
+                } else {
+                    // A missing `]` leaves the opener literal. Bash still
+                    // searches for a literal degenerate class such as `[]`.
+                    has_glob |= last_close.is_some_and(|end| end > i);
+                    pattern.push_str("[[]");
+                }
+            } else {
+                has_glob |= matches!(c, '*' | '?');
+                pattern.push(c);
+            }
         }
     }
-    pattern
+    has_glob.then(|| normalize_glob_stars(pattern, globstar))
+}
+
+fn glob_class_end(component: &str, active: &[bool], open: usize, last: usize) -> Option<usize> {
+    let mut first = open + 1;
+    if active.get(first) == Some(&true) && matches!(component.as_bytes()[first], b'!' | b'^') {
+        first += 1;
+    }
+    // A closing bracket in the first member position is itself a member.
+    let after_first = first + component[first..].chars().next()?.len_utf8();
+    if after_first > last {
+        return None;
+    }
+    (after_first..=last).find(|&i| component.as_bytes()[i] == b']' && active[i])
+}
+
+/// Adjacent stars form one wildcard unless they are the recursive `**`
+/// component. The glob crate rejects other runs, so normalize them before
+/// passing it the pattern. Quoted stars have already become bracket members.
+fn normalize_glob_stars(pattern: String, globstar: bool) -> String {
+    if !pattern.contains("**") {
+        return pattern;
+    }
+    let mut normalized = String::with_capacity(pattern.len());
+    let mut rest = pattern.as_str();
+    while let Some(offset) = rest.find(['[', '*']) {
+        normalized.push_str(&rest[..offset]);
+        rest = &rest[offset..];
+        if let Some(members) = rest.strip_prefix('[') {
+            let members = members.strip_prefix('!').unwrap_or(members);
+            // The first member can be a literal `]`, as in the crate's
+            // escape for a quoted closing bracket.
+            let Some((close, _)) = members.char_indices().skip(1).find(|(_, c)| *c == ']') else {
+                return pattern;
+            };
+            let end = rest.len() - members.len() + close + 1;
+            normalized.push_str(&rest[..end]);
+            rest = &rest[end..];
+        } else {
+            let count = rest.bytes().take_while(|&byte| byte == b'*').count();
+            rest = &rest[count..];
+            let recursive = globstar
+                && count == 2
+                && (normalized.is_empty() || normalized.ends_with('/'))
+                && (rest.is_empty() || rest.starts_with('/'));
+            normalized.push_str(if recursive { "**" } else { "*" });
+        }
+    }
+    normalized.push_str(rest);
+    normalized
+}
+
+fn without_current_dir_prefix(mut path: &str) -> &str {
+    while let Some(rest) = path.strip_prefix("./") {
+        path = rest.trim_start_matches('/');
+    }
+    path
+}
+
+fn glob_path_components(path: &str) -> impl Iterator<Item = &str> + Clone {
+    without_current_dir_prefix(path)
+        .split('/')
+        .filter(|component| !component.is_empty())
+}
+
+/// The filesystem walker may traverse hidden directories. Apply the shell's
+/// leading-dot rule to every matched path component before returning it.
+struct GlobDotFilter<'a> {
+    components: Vec<&'a str>,
+    recursive_patterns: Option<Vec<glob::Pattern>>,
+    dotglob: bool,
+    globskipdots: bool,
+}
+
+impl<'a> GlobDotFilter<'a> {
+    fn new(pattern: &'a str, state: &ShellState) -> Self {
+        let components: Vec<_> = glob_path_components(pattern).collect();
+        let recursive_patterns = if components.contains(&"**") {
+            components
+                .iter()
+                .map(|part| glob::Pattern::new(part))
+                .collect::<Result<_, _>>()
+                .ok()
+        } else {
+            None
+        };
+        Self {
+            components,
+            recursive_patterns,
+            dotglob: state.shell_opts.dotglob,
+            globskipdots: state
+                .shell_opts
+                .shopt_opts
+                .get("globskipdots")
+                .copied()
+                .unwrap_or(true),
+        }
+    }
+
+    fn allows_component(&self, pattern: &str, name: &str) -> bool {
+        match name {
+            "." | ".." => pattern == name || (!self.globskipdots && pattern.starts_with('.')),
+            _ => self.dotglob || !name.starts_with('.') || pattern.starts_with('.'),
+        }
+    }
+
+    fn allows(&self, path: &str, options: glob::MatchOptions) -> bool {
+        let mut names = glob_path_components(path);
+        let Some(patterns) = &self.recursive_patterns else {
+            // A synthetic match for `.` can disappear from the filesystem
+            // walker's returned path. Require a name for every component.
+            return self.components.iter().all(|part| {
+                names
+                    .next()
+                    .is_some_and(|name| self.allows_component(part, name))
+            }) && names.next().is_none();
+        };
+
+        if !names.clone().any(|part| part.starts_with('.'))
+            && !self.components.iter().any(|part| part.starts_with('.'))
+        {
+            return true;
+        }
+        let names: Vec<_> = names.collect();
+
+        // A `**` can consume several path components. Track which prefixes
+        // still match after each pattern component, without backtracking.
+        let mut matches = vec![false; names.len() + 1];
+        matches[0] = true;
+        for (part, pattern) in self.components.iter().zip(patterns) {
+            if *part == "**" {
+                for (i, name) in names.iter().enumerate() {
+                    matches[i + 1] |= matches[i] && self.allows_component(part, name);
+                }
+            } else {
+                for (i, name) in names.iter().enumerate().rev() {
+                    matches[i + 1] = matches[i]
+                        && self.allows_component(part, name)
+                        && pattern.matches_with(name, options);
+                }
+                matches[0] = false;
+            }
+        }
+        matches[names.len()]
+    }
+}
+
+enum PathnameComponentKind {
+    Literal,
+    Wildcard(glob::Pattern),
+    Extended(crate::glob_match::CompiledPattern),
+    Recursive,
+}
+
+struct PathnamePrefixComponent<'a> {
+    text: &'a str,
+    separator: &'a str,
+    kind: PathnameComponentKind,
+}
+
+enum GlobstarOrigin {
+    KeepSeparator,
+    WildcardPrefix,
+    CollapsedGlobstar,
+}
+
+fn pathname_entries(path: &str) -> impl Iterator<Item = std::fs::DirEntry> {
+    std::fs::read_dir(if path.is_empty() { "." } else { path })
+        .into_iter()
+        .flatten()
+        .flatten()
+}
+
+fn pathname_component_kind(
+    text: &str,
+    globbable: &[bool],
+    extended: bool,
+    state: &ShellState,
+) -> Option<PathnameComponentKind> {
+    Some(
+        if state.shell_opts.globstar && text == "**" && globbable == [true, true] {
+            PathnameComponentKind::Recursive
+        } else if extended {
+            PathnameComponentKind::Extended(extglob_pattern_for(text, globbable, state))
+        } else if let Some(pattern) = glob_pattern_for(text, globbable, state.shell_opts.globstar) {
+            PathnameComponentKind::Wildcard(glob::Pattern::new(&pattern).ok()?)
+        } else {
+            PathnameComponentKind::Literal
+        },
+    )
+}
+
+fn matched_path_names<'a>(
+    prefix: &str,
+    kind: &'a PathnameComponentKind,
+    dot_filter: &'a GlobDotFilter<'_>,
+    options: glob::MatchOptions,
+    directories_only: bool,
+) -> impl Iterator<Item = String> + 'a {
+    pathname_entries(prefix)
+        .filter(move |entry| !directories_only || entry.path().is_dir())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .chain([".", ".."].into_iter().map(str::to_owned))
+        .filter(move |name| match kind {
+            PathnameComponentKind::Wildcard(pattern) => {
+                dot_filter.allows_component(pattern.as_str(), name)
+                    && pattern.matches_with(name, options)
+            }
+            PathnameComponentKind::Extended(pattern) => {
+                let special = matches!(name.as_str(), "." | "..");
+                (!special || !dot_filter.globskipdots)
+                    && pattern
+                        .matches_filename(&pattern.prepare(name), !special && dot_filter.dotglob)
+            }
+            _ => false,
+        })
+}
+
+/// Resolve the directory components before the final pathname component. Literal and
+/// wildcard components may select a symlink as a root. Recursive components
+/// only walk real directories.
+fn pathname_prefixes(
+    field: &Field,
+    written: &str,
+    state: &ShellState,
+    options: glob::MatchOptions,
+    terminal_globstar: bool,
+) -> Option<(Vec<String>, GlobstarOrigin)> {
+    let start = written.bytes().take_while(|&byte| byte == b'/').count();
+    let mut offset = start;
+    let mut components: Vec<PathnamePrefixComponent<'_>> = Vec::new();
+    while offset < written.len() {
+        let (end, extended) = if state.shell_opts.extglob {
+            extglob_component_end(field, offset)
+        } else {
+            (offset + written[offset..].find('/')?, false)
+        };
+        if end >= written.len() {
+            // An open extended group can own the slash that looks like the
+            // separator before the last `**`.
+            return None;
+        }
+        let separator_len = written[end..]
+            .bytes()
+            .take_while(|&byte| byte == b'/')
+            .count();
+        let text = &written[offset..end];
+        let kind = pathname_component_kind(text, &field.globbable[offset..end], extended, state)?;
+        if matches!(&kind, PathnameComponentKind::Recursive)
+            && components.last().is_some_and(|part| {
+                matches!(&part.kind, PathnameComponentKind::Recursive) && part.separator == "/"
+            })
+        {
+            components.pop();
+        }
+        components.push(PathnamePrefixComponent {
+            text,
+            separator: &written[end..end + separator_len],
+            kind,
+        });
+        offset = end + separator_len;
+    }
+    let origin = if terminal_globstar
+        && components.last().is_some_and(|part| {
+            matches!(&part.kind, PathnameComponentKind::Recursive) && part.separator == "/"
+        }) {
+        components.pop();
+        if components.last().is_some_and(|part| {
+            matches!(&part.kind, PathnameComponentKind::Extended(_)) && part.separator.len() > 1
+        }) {
+            GlobstarOrigin::KeepSeparator
+        } else {
+            GlobstarOrigin::CollapsedGlobstar
+        }
+    } else if components
+        .iter()
+        .any(|part| !matches!(&part.kind, PathnameComponentKind::Literal))
+    {
+        GlobstarOrigin::WildcardPrefix
+    } else {
+        GlobstarOrigin::KeepSeparator
+    };
+
+    let dot_filter = GlobDotFilter::new("", state);
+    let first_pattern = components
+        .iter()
+        .position(|part| !matches!(&part.kind, PathnameComponentKind::Literal));
+    let mut pending = vec![(0, written[..start].to_owned())];
+    let mut roots = Vec::new();
+    while let Some((index, prefix)) = pending.pop() {
+        let Some(component) = components.get(index) else {
+            roots.push(prefix);
+            continue;
+        };
+        let separator = if matches!(&component.kind, PathnameComponentKind::Extended(_))
+            || (!terminal_globstar && first_pattern.is_some_and(|first| index >= first))
+        {
+            "/"
+        } else {
+            component.separator
+        };
+        match &component.kind {
+            PathnameComponentKind::Literal => {
+                let path = format!("{prefix}{}{separator}", component.text);
+                if std::path::Path::new(&path).is_dir() {
+                    pending.push((index + 1, path));
+                }
+            }
+            PathnameComponentKind::Wildcard(_) | PathnameComponentKind::Extended(_) => {
+                for name in matched_path_names(&prefix, &component.kind, &dot_filter, options, true)
+                {
+                    pending.push((index + 1, format!("{prefix}{name}{separator}")));
+                }
+            }
+            PathnameComponentKind::Recursive => {
+                for name in pathname_entries(&prefix)
+                    .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                    .filter_map(|entry| entry.file_name().into_string().ok())
+                    .filter(|name| dot_filter.allows_component("**", name))
+                {
+                    pending.push((index, format!("{prefix}{name}/")));
+                }
+                pending.push((index + 1, prefix));
+            }
+        }
+    }
+    Some((roots, origin))
+}
+
+fn terminal_globstar_paths(
+    field: &Field,
+    state: &ShellState,
+    options: glob::MatchOptions,
+) -> Option<Vec<String>> {
+    if !state.shell_opts.globstar {
+        return None;
+    }
+    let trimmed = field.text.trim_end_matches('/');
+    let written = trimmed.strip_suffix("**")?;
+    if (!written.is_empty() && !written.ends_with('/'))
+        || field.globbable[written.len()..trimmed.len()] != [true, true]
+    {
+        return None;
+    }
+    let directories_only = trimmed.len() != field.text.len();
+    let (mut pending, origin) = pathname_prefixes(field, written, state, options, true)?;
+    let mut paths = Vec::new();
+    for root in &mut pending {
+        if root.is_empty() {
+            continue;
+        }
+        let display = match origin {
+            GlobstarOrigin::CollapsedGlobstar if !directories_only => root
+                .strip_suffix('/')
+                .filter(|bare| !bare.is_empty())
+                .unwrap_or(root.as_str()),
+            GlobstarOrigin::WildcardPrefix if !directories_only && !written.ends_with("//") => {
+                let bare = root.trim_end_matches('/');
+                if bare.is_empty() {
+                    root.as_str()
+                } else {
+                    bare
+                }
+            }
+            _ => root.as_str(),
+        };
+        paths.push(display.to_owned());
+        if matches!(origin, GlobstarOrigin::CollapsedGlobstar) && display.ends_with('/') {
+            let len = display.len();
+            root.truncate(len);
+        }
+    }
+    // Separate prefix matches can overlap. Their walks must each
+    // contribute results, even when the same pathname occurs twice.
+    while let Some(parent) = pending.pop() {
+        for entry in pathname_entries(&parent) {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !state.shell_opts.dotglob && name.starts_with('.') {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = format!("{parent}{name}");
+            if kind.is_dir() {
+                pending.push(format!("{path}/"));
+            }
+            if !directories_only {
+                paths.push(path);
+            } else if kind.is_dir() || (kind.is_symlink() && entry.path().is_dir()) {
+                paths.push(format!("{path}/"));
+            }
+        }
+    }
+    Some(paths)
 }
 
 /// Apply glob/extglob expansion to a single already-split field.
 fn glob_field(field: &Field, state: &mut ShellState) -> Vec<String> {
     let expanded = field.text.as_str();
-    let has_extglob = state.shell_opts.extglob && crate::glob_match::contains_extglob(expanded);
+    if state.shell_opts.noglob {
+        return vec![expanded.to_string()];
+    }
+    let options = glob::MatchOptions {
+        case_sensitive: !state.shell_opts.nocaseglob,
+        ..glob::MatchOptions::new()
+    };
+    let terminal = terminal_globstar_paths(field, state, options);
+    if terminal.is_none() && state.shell_opts.extglob {
+        if let Some(file_start) = extglob_file_start(field) {
+            let matches = extglob_paths(field, file_start, state, options).unwrap_or_default();
+            return finish_pathname_matches(matches, state, expanded);
+        }
+    }
 
-    if has_extglob {
-        expand_with_extglob(expanded, state)
-    } else if field_contains_glob(field) && !state.shell_opts.noglob {
-        let pattern = glob_pattern_for(field);
-        let options = glob::MatchOptions {
-            case_sensitive: !state.shell_opts.nocaseglob,
-            ..glob::MatchOptions::new()
-        };
-        match glob::glob_with(&pattern, options) {
-            Ok(paths) => {
-                let mut results: Vec<String> = paths
+    if field_contains_glob(field) {
+        let matches = terminal.map(Ok).unwrap_or_else(|| {
+            let Some(pattern) =
+                glob_pattern_for(expanded, &field.globbable, state.shell_opts.globstar)
+            else {
+                return Ok(vec![expanded.to_owned()]);
+            };
+            // glob_with can normalize or miss leading `./` components. Traverse
+            // from the current directory, then restore the explicit prefix.
+            let traversal = without_current_dir_prefix(&pattern);
+            let prefix = &pattern[..pattern.len() - traversal.len()];
+            glob::glob_with(traversal, options).map(|paths| {
+                let dot_filter = GlobDotFilter::new(traversal, state);
+                paths
                     .filter_map(|p| p.ok())
-                    .map(|p| p.to_string_lossy().to_string())
-                    .collect();
-
-                // Apply dotglob filtering: remove hidden files if dotglob is off and pattern doesn't explicitly match them
-                if !state.shell_opts.dotglob && !pattern_explicitly_includes_dot(expanded) {
-                    results.retain(|path| {
-                        let filename = std::path::Path::new(path)
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("");
-                        !filename.starts_with('.')
-                    });
-                }
-
-                if results.is_empty() {
-                    if state.shell_opts.failglob {
-                        state.expansion_error = Some(format!("no match: {}", expanded));
-                        vec![]
-                    } else if state.shell_opts.nullglob {
-                        vec![]
-                    } else {
-                        vec![expanded.to_string()]
-                    }
-                } else {
-                    results.sort();
-                    results
-                }
-            }
+                    .filter_map(|p| {
+                        let path = p.to_string_lossy();
+                        if !dot_filter.allows(&path, options) {
+                            None
+                        } else if prefix.is_empty() && !matches!(path.as_ref(), "./." | "./..") {
+                            Some(path.into_owned())
+                        } else {
+                            Some(format!("{prefix}{}", without_current_dir_prefix(&path)))
+                        }
+                    })
+                    .collect()
+            })
+        });
+        match matches {
+            Ok(results) => finish_pathname_matches(results, state, expanded),
             Err(_) if state.shell_opts.failglob => {
                 state.expansion_error = Some(format!("no match: {}", expanded));
                 vec![]
@@ -275,6 +803,24 @@ fn glob_field(field: &Field, state: &mut ShellState) -> Vec<String> {
         }
     } else {
         vec![expanded.to_string()]
+    }
+}
+
+fn finish_pathname_matches(
+    mut matches: Vec<String>,
+    state: &mut ShellState,
+    written: &str,
+) -> Vec<String> {
+    if !matches.is_empty() {
+        matches.sort();
+        matches
+    } else if state.shell_opts.failglob {
+        state.expansion_error = Some(format!("no match: {written}"));
+        vec![]
+    } else if state.shell_opts.nullglob {
+        vec![]
+    } else {
+        vec![written.to_string()]
     }
 }
 
@@ -331,23 +877,7 @@ fn subscript_is_malformed(body: &str) -> bool {
     if b.get(i) != Some(&b'[') {
         return false;
     }
-    let subscript_start = i + 1;
-    let mut depth = 0usize;
-    while i < b.len() {
-        match b[i] {
-            b'[' => depth += 1,
-            b']' => {
-                depth -= 1;
-                if depth == 0 {
-                    // `${a[]}`: the brackets close, but with nothing between.
-                    return i == subscript_start;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    true // ran off the end of the body with the `[` still open
+    matches!(matching_subscript_end(&body[i..]), None | Some(1))
 }
 
 /// First character of IFS (used to join "$*"). Default is a space; an empty IFS
@@ -366,9 +896,16 @@ struct PendingField {
     /// `splittable[i]` is true when byte `i` came from an unquoted expansion
     /// and so is subject to IFS word splitting.
     splittable: Vec<bool>,
-    /// The field survives being empty: it holds quoted or literal text
-    /// (`""`, `"$empty"`), not just unquoted expansions that came to nothing.
-    keep: bool,
+    /// Byte offsets where explicit quoted empties keep a field alive.
+    quoted_empty: Vec<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FieldContext {
+    Unquoted,
+    Quoted,
+    /// Unquoted text selected by a `${parameter:-word}`-style expansion.
+    ParameterOperand,
 }
 
 /// Builds the fields of one word. Most parts append to the current field;
@@ -381,13 +918,16 @@ struct FieldBuilder {
 }
 
 impl FieldBuilder {
-    fn push(&mut self, text: &str, globbable: bool, splittable: bool, keep: bool) {
+    fn push(&mut self, text: &str, globbable: bool, splittable: bool, keep_empty: bool) {
         let current = self.current.get_or_insert_with(PendingField::default);
+        let offset = current.field.text.len();
+        if keep_empty && text.is_empty() && current.quoted_empty.last() != Some(&offset) {
+            current.quoted_empty.push(offset);
+        }
         current.field.push_str(text, globbable);
         current
             .splittable
             .resize(current.field.text.len(), splittable);
-        current.keep |= keep;
     }
 
     fn break_field(&mut self) {
@@ -396,8 +936,25 @@ impl FieldBuilder {
         }
     }
 
-    fn mark_keep(&mut self) {
-        self.current.get_or_insert_with(PendingField::default).keep = true;
+    fn push_literal(&mut self, text: &str, state: &ShellState, context: FieldContext) {
+        // An empty unquoted literal, such as the operand of `${u-}`, does
+        // not keep an empty field alive. Quoted empties do.
+        let quoted = context == FieldContext::Quoted;
+        if text.is_empty() && !quoted {
+            return;
+        }
+        let split = context == FieldContext::ParameterOperand;
+        self.push(text, false, split, !split);
+        if !quoted && state.shell_opts.extglob {
+            // Older ASTs use Literal for extglob punctuation.
+            let field = &mut self.current.as_mut().unwrap().field;
+            let start = field.text.len() - text.len();
+            for (offset, c) in text.char_indices() {
+                if matches!(c, '@' | '!' | '+' | '(' | ')' | '|') {
+                    field.globbable[start + offset] = true;
+                }
+            }
+        }
     }
 
     fn push_list(&mut self, items: Vec<String>, star: bool, quoted: bool, state: &ShellState) {
@@ -419,37 +976,46 @@ impl FieldBuilder {
     /// Expand `parts` into the fields. Returns whether they contributed
     /// anything that makes an enclosing pair of double quotes produce a
     /// field: everything but a list that expanded to no elements.
-    fn push_parts(&mut self, parts: &[WordPart], state: &mut ShellState, quoted: bool) -> bool {
+    fn push_parts(
+        &mut self,
+        parts: &[WordPart],
+        state: &mut ShellState,
+        context: FieldContext,
+    ) -> bool {
         let mut content = false;
         for part in parts {
-            content |= self.push_part(part, state, quoted);
+            content |= self.push_part(part, state, context);
         }
         content
     }
 
     /// Expand one part. Which bytes may glob follows POSIX: metacharacters
-    /// the *parser* saw unquoted (`WordPart::Glob`, the only place unquoted
-    /// `*?[` land) and the results of unquoted expansions (`x='*'; echo $x`
-    /// does glob). Everything else is protected — quoted text, backslash
-    /// escapes (which the parser folds into `Literal`), tilde expansion and
-    /// process substitution paths. Only unquoted expansions are split.
-    fn push_part(&mut self, part: &WordPart, state: &mut ShellState, quoted: bool) -> bool {
+    /// the parser saw unquoted (in `WordPart::Glob` and extglob punctuation
+    /// in `WordPart::Literal`) and the results of unquoted expansions
+    /// (`x='*'; echo $x` does glob). Quoted text, backslash escapes, tilde
+    /// expansion and process substitution paths are protected. Only unquoted
+    /// expansions are split.
+    fn push_part(
+        &mut self,
+        part: &WordPart,
+        state: &mut ShellState,
+        context: FieldContext,
+    ) -> bool {
+        let quoted = context == FieldContext::Quoted;
         match part {
-            // An empty unquoted literal, such as the operand of `${u-}`, adds
-            // nothing: only quoting (`${u-""}`, `''`) keeps an empty field.
-            WordPart::Literal(s) if s.is_empty() && !quoted => {}
-            WordPart::Literal(s) | WordPart::SingleQuoted(s) => {
-                self.push(s, false, false, true);
-            }
+            WordPart::Literal(s) => self.push_literal(s, state, context),
+            WordPart::SingleQuoted(s) => self.push(s, false, false, true),
+            WordPart::Escaped(c) => self.push(c.encode_utf8(&mut [0; 4]), false, false, true),
             WordPart::Glob(pattern) => {
-                self.push(pattern, !quoted, false, true);
+                let split = context == FieldContext::ParameterOperand;
+                self.push(pattern, !quoted, split, !split);
             }
             WordPart::DoubleQuoted(inner) => {
-                if self.push_parts(inner, state, true) || inner.is_empty() {
-                    self.mark_keep();
-                    return true;
+                if inner.is_empty() {
+                    self.push("", false, false, true);
+                } else {
+                    return self.push_parts(inner, state, FieldContext::Quoted);
                 }
-                return false;
             }
             WordPart::Variable(body) if param::is_simple_parameter(body) => {
                 let value = expand_variable(body, state);
@@ -472,8 +1038,19 @@ impl FieldBuilder {
                         self.push_list(items, star, quoted, state);
                         return produced;
                     }
-                    ParamResult::Word(word) => {
-                        let produced = self.push_parts(&word, state, quoted);
+                    ParamResult::Word(operand) => {
+                        let (word, operand_context) = if quoted {
+                            (
+                                crate::parser::parse_word_parts(&operand),
+                                FieldContext::Quoted,
+                            )
+                        } else {
+                            (
+                                crate::parser::parse::parse_parameter_operand(&operand),
+                                FieldContext::ParameterOperand,
+                            )
+                        };
+                        let produced = self.push_parts(&word, state, operand_context);
                         if quoted && word.is_empty() {
                             self.push("", false, false, true);
                             return true;
@@ -518,6 +1095,7 @@ pub fn expand_word_to_string(word: &[WordPart], state: &mut ShellState) -> Strin
 fn expand_part(part: &WordPart, state: &mut ShellState) -> String {
     match part {
         WordPart::Literal(s) => s.clone(),
+        WordPart::Escaped(c) => c.to_string(),
         WordPart::SingleQuoted(s) => s.clone(),
         WordPart::DoubleQuoted(parts) => {
             let mut s = String::new();
@@ -709,7 +1287,7 @@ pub(crate) fn expand_subscript_text(raw: &str, state: &mut ShellState) -> String
 /// Expand the elements of a compound assignment `name=(...)`. A `[key]=value`
 /// element is expanded like an assignment (no splitting or globbing); any
 /// other element is an ordinary word and may become several elements.
-pub(crate) fn expand_compound_elements(
+fn expand_indexed_compound_elements(
     words: &[Word],
     state: &mut ShellState,
 ) -> Vec<crate::variables::CompoundElement> {
@@ -718,6 +1296,9 @@ pub(crate) fn expand_compound_elements(
     for word in words {
         if let Some((key, append, value)) = param::keyed_element(word) {
             let key = expand_subscript_text(&key, state);
+            if state.expansion_error.is_some() {
+                break;
+            }
             let value = expand_word_to_string(&value, state);
             elements.push(CompoundElement {
                 key: Some(key),
@@ -733,8 +1314,83 @@ pub(crate) fn expand_compound_elements(
                 });
             }
         }
+        if state.expansion_error.is_some() {
+            break;
+        }
     }
     elements
+}
+
+/// The first word chooses keyed syntax or alternating key/value words.
+pub(crate) fn compound_has_keys(words: &[Word]) -> bool {
+    words.first().and_then(param::keyed_element).is_some()
+}
+
+pub(crate) fn expand_compound_before_binding(
+    name: &str,
+    words: &[Word],
+    assoc: bool,
+    state: &mut ShellState,
+) -> Result<Vec<crate::variables::CompoundElement>, (String, AbortKind)> {
+    if !assoc {
+        let elements = expand_indexed_compound_elements(words, state);
+        return state.take_expansion_failure().map_or(Ok(elements), Err);
+    }
+    let keyed = compound_has_keys(words);
+    let mut elements = Vec::new();
+    for words in words.chunks(if keyed { 1 } else { 2 }) {
+        elements.extend(expand_assoc_compound_element(
+            name, words, keyed, true, state,
+        )?);
+    }
+    Ok(elements)
+}
+
+pub(crate) fn expand_assoc_compound_element(
+    name: &str,
+    words: &[Word],
+    keyed: bool,
+    declaration: bool,
+    state: &mut ShellState,
+) -> Result<Option<crate::variables::CompoundElement>, (String, AbortKind)> {
+    use crate::variables::CompoundElement;
+    let (key, value, append) = if keyed {
+        let Some((key, append, value)) = param::keyed_element(&words[0]) else {
+            let word = crate::parser::unparse::unquoted_word(&words[0], false);
+            eprintln!("jsh: {name}: {word}: must use subscript when assigning associative array");
+            return Ok(None);
+        };
+        (
+            expand_subscript_text(&key, state),
+            Some(std::borrow::Cow::Owned(value)),
+            append,
+        )
+    } else {
+        (
+            expand_word_to_string(&words[0], state),
+            words.get(1).map(std::borrow::Cow::Borrowed),
+            false,
+        )
+    };
+    if let Some(failure) = state.take_expansion_failure() {
+        return Err(failure);
+    }
+    if key.is_empty() && !declaration {
+        eprintln!("jsh: {name}[]: bad array subscript");
+        return Ok(None);
+    }
+    let value = value
+        .as_deref()
+        .map(|word| expand_word_to_string(word, state))
+        .unwrap_or_default();
+    if let Some(failure) = state.take_expansion_failure() {
+        return Err(failure);
+    }
+    Ok(Some(CompoundElement {
+        key: Some(key),
+        value,
+        append,
+    }))
 }
 
 /// Expand the words of a declaration builtin (`declare`, `local`, ...).
@@ -778,7 +1434,7 @@ fn assignment_prefix(word: &Word) -> Option<usize> {
     let Some(WordPart::Literal(text)) = word.first() else {
         return None;
     };
-    let (lhs, append, _) = crate::parser::parse::split_assignment_word(text)?;
+    let (lhs, append, _) = crate::parser::parse::split_expanded_assignment_word(text)?;
     Some(lhs.len() + if append { 2 } else { 1 })
 }
 
@@ -2168,149 +2824,108 @@ fn field_contains_glob(field: &Field) -> bool {
     })
 }
 
-/// Check if a glob pattern explicitly includes a dot (meaning it will match hidden files).
-/// Examples:
-/// - "*" -> false (doesn't explicitly match hidden files)
-/// - ".*" -> true (explicitly matches hidden files)
-/// - "./*" -> true (explicitly includes hidden files)
-/// - "*.txt" -> false
-/// - ".*.txt" -> true
-fn pattern_explicitly_includes_dot(pattern: &str) -> bool {
-    let mut escaped = false;
-    let mut in_single = false;
-    let mut in_double = false;
+fn extglob_pattern_for(
+    text: &str,
+    globbable: &[bool],
+    state: &ShellState,
+) -> crate::glob_match::CompiledPattern {
+    use crate::glob_match::{push_pattern_literal, CompiledPattern, MatchOptions};
 
-    for c in pattern.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match c {
-            '\\' => escaped = true,
-            '\'' if !in_double => {
-                in_single = !in_single;
-                continue;
-            }
-            '"' if !in_single => {
-                in_double = !in_double;
-                continue;
-            }
-            _ => {}
-        }
-
-        if !in_single && !in_double && c == '.' {
-            // Found an explicit dot not in quotes
-            return true;
-        }
-    }
-    false
-}
-
-/// Handle extglob pattern expansion by directory traversal
-fn expand_with_extglob(pattern: &str, state: &mut ShellState) -> Vec<String> {
-    use std::fs;
-
-    // Split pattern into directory and file pattern parts
-    let (dir_path, file_pattern) = split_pattern_dir(pattern);
-
-    // Get the directory to search
-    let search_dir = if dir_path.is_empty() || dir_path == "." {
-        std::env::current_dir().unwrap_or_default()
-    } else if let Some(home_relative) = dir_path.strip_prefix('~') {
-        dirs::home_dir().unwrap_or_default().join(home_relative)
-    } else {
-        std::path::PathBuf::from(&dir_path)
-    };
-
-    // A match keeps the directory part the pattern was written with, `./`
-    // included. Reporting the canonical path instead turned `echo !(*.txt)`
-    // into a list of absolute paths — and resolved symlinks on the way.
-    let literal_prefix = &pattern[..pattern.len() - file_pattern.len()];
-    let prefix = if literal_prefix.starts_with('~') {
-        format!("{}/", search_dir.to_string_lossy())
-    } else {
-        literal_prefix.to_string()
-    };
-
-    let mut results = Vec::new();
-
-    if let Ok(entries) = fs::read_dir(&search_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let filename = match name.to_str() {
-                Some(f) => f,
-                None => continue,
-            };
-            // Apply dotglob filtering
-            if !state.shell_opts.dotglob && filename.starts_with('.') {
-                continue;
-            }
-
-            // Apply extglob matching
-            let matched = if state.shell_opts.nocaseglob {
-                crate::glob_match::extglob_match(
-                    &file_pattern.to_lowercase(),
-                    &filename.to_lowercase(),
-                )
-            } else {
-                crate::glob_match::extglob_match(&file_pattern, filename)
-            };
-            if matched {
-                results.push(format!("{}{}", prefix, filename));
-            }
-        }
-    }
-
-    if results.is_empty() {
-        if state.shell_opts.failglob {
-            state.expansion_error = Some(format!("no match: {}", pattern));
-            vec![]
-        } else if state.shell_opts.nullglob {
-            vec![]
+    let mut pattern = String::with_capacity(text.len());
+    for (offset, c) in text.char_indices() {
+        if globbable[offset] {
+            pattern.push(c);
         } else {
-            vec![pattern.to_string()]
+            push_pattern_literal(&mut pattern, c);
         }
-    } else {
-        results.sort();
-        results
+    }
+    CompiledPattern::new(
+        &pattern,
+        MatchOptions {
+            extglob: true,
+            nocase: state.shell_opts.nocaseglob,
+        },
+    )
+}
+
+/// Resolve an extended pathname pattern, then match its final component.
+fn extglob_paths(
+    field: &Field,
+    file_start: usize,
+    state: &ShellState,
+    options: glob::MatchOptions,
+) -> Option<Vec<String>> {
+    let (end, extended) = extglob_component_end(field, file_start);
+    let text = &field.text[file_start..end];
+    let kind = pathname_component_kind(text, &field.globbable[file_start..end], extended, state)?;
+    let (prefixes, _) = pathname_prefixes(field, &field.text[..file_start], state, options, false)?;
+    let directories_only = end != field.text.len();
+    let separator = if directories_only { "/" } else { "" };
+    let dot_filter = GlobDotFilter::new("", state);
+    let mut results = Vec::new();
+    for prefix in prefixes {
+        if matches!(kind, PathnameComponentKind::Literal) {
+            let path = format!("{prefix}{text}{separator}");
+            let exists = if directories_only {
+                std::path::Path::new(&path).is_dir()
+            } else {
+                std::fs::symlink_metadata(&path).is_ok()
+            };
+            if exists {
+                results.push(path);
+            }
+        } else {
+            results.extend(
+                matched_path_names(&prefix, &kind, &dot_filter, options, directories_only)
+                    .map(|name| format!("{prefix}{name}{separator}")),
+            );
+        }
+    }
+    Some(results)
+}
+
+/// Find the last nonempty pathname component of an extended glob.
+fn extglob_file_start(field: &Field) -> Option<usize> {
+    let mut found_group = false;
+    let mut start = 0;
+    let mut file_start = 0;
+    loop {
+        let (end, component_group) = extglob_component_end(field, start);
+        found_group |= component_group;
+        if end != start {
+            file_start = start;
+        }
+        if end == field.text.len() {
+            return found_group.then_some(file_start);
+        }
+        start = end + 1;
     }
 }
 
-/// Split a glob pattern into directory and filename pattern
-fn split_pattern_dir(pattern: &str) -> (String, String) {
-    // Find the last '/' that is part of the literal path (not in glob syntax)
-    let mut last_slash = None;
-    let mut in_extglob = false;
-    let mut paren_depth = 0;
-
+/// Scan one pathname component, skipping separators inside an active group.
+fn extglob_component_end(field: &Field, start: usize) -> (usize, bool) {
+    let mut found_group = false;
+    let mut depth = 0;
     let mut previous = None;
-    for (i, c) in pattern.char_indices() {
-        match c {
-            '(' if matches!(previous, Some('!' | '?' | '*' | '+' | '@')) => {
-                in_extglob = true;
-                paren_depth += 1;
-            }
-            ')' if in_extglob => {
-                paren_depth -= 1;
-                if paren_depth == 0 {
-                    in_extglob = false;
-                }
-            }
-            '/' if !in_extglob && paren_depth == 0 => {
-                last_slash = Some(i);
-            }
-            _ => {}
+    for (offset, c) in field.text[start..].char_indices() {
+        let offset = start + offset;
+        if c == '/' && depth == 0 {
+            return (offset, found_group);
         }
-        previous = Some(c);
+        let active = field.globbable[offset] && previous != Some('\\');
+        if active {
+            match c {
+                '(' if depth > 0 || matches!(previous, Some('!' | '?' | '*' | '+' | '@')) => {
+                    found_group = true;
+                    depth += 1;
+                }
+                ')' if depth > 0 => depth -= 1,
+                _ => {}
+            }
+        }
+        previous = active.then_some(c);
     }
-
-    if let Some(pos) = last_slash {
-        let dir = pattern[..pos].to_string();
-        let file = pattern[pos + 1..].to_string();
-        (if dir.is_empty() { ".".to_string() } else { dir }, file)
-    } else {
-        (".".to_string(), pattern.to_string())
-    }
+    (field.text.len(), found_group)
 }
 
 /// Expand all words in a command, performing word splitting on the results.
@@ -2418,7 +3033,10 @@ fn expand_conditional_pattern(
             // only real quoting makes text literal.
             ConditionalPattern::Regex => !matches!(
                 part,
-                WordPart::SingleQuoted(_) | WordPart::DoubleQuoted(_) | WordPart::Interpolated(_)
+                WordPart::Escaped(_)
+                    | WordPart::SingleQuoted(_)
+                    | WordPart::DoubleQuoted(_)
+                    | WordPart::Interpolated(_)
             ),
         };
         // Unquoted text is a literal part too (only `*?[` get parts of their
@@ -2453,18 +3071,12 @@ mod tests {
 
     #[test]
     fn extglob_directory_offsets_follow_utf8_boundaries() {
-        assert_eq!(
-            split_pattern_dir("中文/@(a|b)"),
-            ("中文".into(), "@(a|b)".into())
-        );
-        assert_eq!(
-            split_pattern_dir("中文/子目录/@(a|b)"),
-            ("中文/子目录".into(), "@(a|b)".into())
-        );
-        assert_eq!(
-            split_pattern_dir("中文/@(a/b|c)"),
-            ("中文".into(), "@(a/b|c)".into())
-        );
+        for (prefix, pattern) in [("中文/", "@(a|b)"), ("中文/子目录/", "@(a/b|c)")] {
+            let mut field = Field::new();
+            field.push_str(prefix, false);
+            field.push_str(pattern, true);
+            assert_eq!(extglob_file_start(&field), Some(prefix.len()));
+        }
     }
 
     /// `${a[}` reaches `split_subscript` as the name `a[`, where the old

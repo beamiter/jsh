@@ -12,11 +12,13 @@ use crate::signal::{SIGHUP_RECEIVED, SIGINT_RECEIVED, SIGWINCH_RECEIVED};
 use crate::suggest;
 use crate::workflows;
 
-use nix::libc;
+mod input;
+
+use input::{InputEvent, InputPoll, TerminalInput};
 
 use crossterm::{
     cursor::{self, MoveDown, MoveToColumn, MoveUp},
-    event::{self, Event, KeyCode, KeyEvent, KeyModifiers},
+    event::{self, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     style::{
         Attribute, Color, Print, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor,
     },
@@ -25,7 +27,6 @@ use crossterm::{
 };
 use std::io::{self, stdout, Write};
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 use unicode_width::UnicodeWidthChar;
 
@@ -71,10 +72,7 @@ pub struct Editor {
     last_menu_snapshot: Option<usize>,
     last_ai_explanation_snapshot: Option<String>,
     last_ai_error_snapshot: Option<String>,
-    /// Byte stolen from the kernel input queue by `swallow_enter_tail` that
-    /// turned out not to be part of a CR+LF Enter; replayed as typed input at
-    /// the next `read_line`.
-    pushback_byte: Option<u8>,
+    input: TerminalInput,
 }
 
 #[derive(Clone)]
@@ -168,7 +166,7 @@ impl Editor {
             last_menu_snapshot: None,
             last_ai_explanation_snapshot: None,
             last_ai_error_snapshot: None,
-            pushback_byte: None,
+            input: TerminalInput::default(),
         }
     }
 
@@ -194,16 +192,6 @@ impl Editor {
         history.reset_position();
 
         self.take_editor_prefill(state);
-
-        // Replay a byte stolen by swallow_enter_tail as if it had just been
-        // typed. Non-printable stolen bytes are dropped: they cannot be
-        // rendered into the line buffer meaningfully.
-        if let Some(b) = self.pushback_byte.take() {
-            if (0x20..0x7f).contains(&b) {
-                self.buffer.push(b as char);
-                self.cursor = self.buffer.len();
-            }
-        }
 
         // OSC 133;A — prompt start marker (semantic shell integration)
         if state.interactive {
@@ -254,36 +242,10 @@ impl Editor {
         // Submit, Ctrl-C, EOF and terminal hangup all leave through this seam.
         // Invalidate before the next prompt can observe a late worker reply.
         self.invalidate_ai_request(false);
-        if let Ok(Some(line)) = &result {
-            self.swallow_enter_tail(!line.is_empty());
-        }
         stdout().execute(event::DisableBracketedPaste).ok();
         terminal::disable_raw_mode()?;
 
         result
-    }
-
-    /// A terminal in newline mode (DECSET 20 LNM — set and abandoned by an
-    /// interrupted full-screen app) or an IME Enter commit delivers Enter as
-    /// CR+LF, sometimes split across two writes. The edit loop submits on the
-    /// CR alone; a trailing LF still in the kernel input queue would then be
-    /// read by the next process to touch stdin — enough for a script's
-    /// `read -p "Proceed? [Y/n]"` to silently auto-accept. Consume exactly one
-    /// immediately-following LF/CR here, while the terminal is still in raw
-    /// mode. A stolen byte that is not a line terminator cannot be pushed back
-    /// into the kernel queue, so it is stashed and replayed at the next prompt.
-    /// `wait` extends the probe by a few milliseconds to catch a split write;
-    /// empty submissions use a zero-timeout probe so Enter-spam stays instant.
-    fn swallow_enter_tail(&mut self, wait: bool) {
-        let window_ms = if wait { 20 } else { 0 };
-        if !matches!(Self::poll_stdin(window_ms), StdinPoll::Ready) {
-            return;
-        }
-        let mut b = [0u8; 1];
-        let n = unsafe { libc::read(libc::STDIN_FILENO, b.as_mut_ptr() as *mut libc::c_void, 1) };
-        if n == 1 && b[0] != b'\n' && b[0] != b'\r' {
-            self.pushback_byte = Some(b[0]);
-        }
     }
 
     fn edit_loop(
@@ -291,6 +253,11 @@ impl Editor {
         state: &mut ShellState,
         history: &mut History,
     ) -> io::Result<Option<String>> {
+        if !nix::unistd::isatty(io::stdin()).unwrap_or(false) {
+            return Ok(None);
+        }
+        self.input
+            .set_enter_framing(state.get_var("JSH_TERMINAL_ENTER"));
         // Compute initial suggestion for proactive recommendations on empty buffer
         // (e.g., suggest "git push" right after "git commit")
         self.update_suggestion(history, state);
@@ -301,47 +268,27 @@ impl Editor {
             self.repaint(state)?;
         }
 
-        let mut consecutive_timeouts: u32 = 0;
-
         loop {
             if SIGHUP_RECEIVED.load(Ordering::SeqCst) {
                 return Ok(None);
             }
             if SIGINT_RECEIVED.swap(false, Ordering::SeqCst) {
+                self.input.reset();
                 self.buffer.clear();
                 self.cursor = 0;
                 print!("^C\r\n");
                 return Ok(Some(String::new()));
             }
-            // A stale width mis-counts soft wraps, and every repaint then
-            // leaves stale prompt rows behind. SIGWINCH delivery is not to
-            // be trusted for this — the shell and crossterm each install a
-            // handler and whichever registers last wins — so the size is
-            // re-read at every wakeup rather than only when a flag fires.
+            // The terminal may resize without delivering SIGWINCH. A stale
+            // width miscounts soft wraps and leaves stale prompt rows behind.
             self.repaint_on_resize(state)?;
 
-            // Check if terminal is dead more frequently to avoid CPU spin on deleted ptys
-            if Self::is_terminal_dead() {
-                return Ok(None);
-            }
-
-            // Drain every event crossterm has already parsed. crossterm reads ahead:
-            // one read() pulls all pending bytes into its own buffer, so we must empty
-            // that buffer here instead of assuming the kernel fd still has data. Each
-            // crossterm call is guarded by an explicit hangup check, because crossterm's
-            // event::poll/read uses an edge-triggered epoll and spins at 100% CPU on a
-            // closed pty (read() returns EOF forever, never EAGAIN). We must never let it
-            // touch the fd once the master is gone.
-            loop {
-                if matches!(Self::poll_stdin(0), StdinPoll::Hangup) {
-                    return Ok(None);
-                }
-                if !event::poll(Duration::from_millis(0))? {
-                    break;
-                }
-                consecutive_timeouts = 0;
-                match event::read()? {
-                    Event::Key(key) => {
+            match self.input.poll()? {
+                InputPoll::Event(event) => match event {
+                    InputEvent::Key(key) | InputEvent::CarriageReturn(key) => {
+                        if key.kind == KeyEventKind::Release {
+                            continue;
+                        }
                         // Input is also cancellation. Generate/fix temporarily
                         // replace the line with a progress marker; restore the
                         // request snapshot before applying this key so a reply
@@ -410,16 +357,17 @@ impl Editor {
                             KeyAction::Continue => {}
                             KeyAction::Submit => {
                                 self.suggestion = None;
-                                self.repaint_for_submit(state)?;
-                                print!("\r\n");
+                                self.repaint_for_submit(state, stdout())?;
                                 let line = self.buffer.clone();
+                                if matches!(event, InputEvent::CarriageReturn(_)) {
+                                    self.input.swallow_enter_tail(!line.is_empty());
+                                }
                                 return Ok(Some(line));
                             }
                             KeyAction::Eof => {
                                 if self.buffer.is_empty() {
                                     self.suggestion = None;
-                                    self.repaint_for_submit(state)?;
-                                    print!("\r\n");
+                                    self.repaint_for_submit(state, stdout())?;
                                     return Ok(None);
                                 } else {
                                     self.delete_char();
@@ -439,7 +387,7 @@ impl Editor {
                         }
                         self.repaint(state)?;
                     }
-                    Event::Paste(text) => {
+                    InputEvent::Paste(text) => {
                         self.cancel_ai_for_user_input();
                         self.ai_error = None;
                         self.ai_explanation = None;
@@ -458,19 +406,9 @@ impl Editor {
                         self.update_suggestion(history, state);
                         self.repaint(state)?;
                     }
-                    Event::Resize(..) => self.repaint_on_resize(state)?,
-                    _ => {}
-                }
-            }
-
-            // Nothing buffered. Wait for new input (or a hangup) on the raw fd. Doing
-            // the wait ourselves means a pty hangup that happens mid-wait is reported
-            // as POLLHUP and we exit cleanly, instead of crossterm's poll spinning.
-            match Self::poll_stdin(100) {
-                StdinPoll::Hangup => return Ok(None),
-                StdinPoll::Ready => {} // loop; the drain above will read it
-                StdinPoll::Timeout => {
-                    consecutive_timeouts = consecutive_timeouts.saturating_add(1);
+                },
+                InputPoll::Hangup => return Ok(None),
+                InputPoll::Idle => {
                     // Drain even when no request is active: cancelled requests
                     // can finish late, and leaving one queued would block the
                     // single-flight worker from delivering the current reply.
@@ -480,31 +418,6 @@ impl Editor {
                 }
             }
         }
-    }
-
-    /// Wait up to `timeout_ms` for stdin to become readable, distinguishing a real
-    /// hangup (pty master closed) from ordinary input. isatty() keeps returning true
-    /// after the master closes (the slave fd is still a tty), so POLLHUP is the only
-    /// reliable signal that the terminal went away.
-    fn poll_stdin(timeout_ms: i32) -> StdinPoll {
-        let mut pfd = libc::pollfd {
-            fd: libc::STDIN_FILENO,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let r = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-        if r <= 0 {
-            // r < 0: interrupted (EINTR) or error; r == 0: timed out. Either way the
-            // caller re-checks its flags and waits again.
-            return StdinPoll::Timeout;
-        }
-        if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
-            return StdinPoll::Hangup;
-        }
-        if pfd.revents & libc::POLLIN != 0 {
-            return StdinPoll::Ready;
-        }
-        StdinPoll::Timeout
     }
 
     fn handle_key(
@@ -1935,17 +1848,17 @@ impl Editor {
     }
 
     fn repaint(&mut self, state: &mut ShellState) -> io::Result<()> {
-        self.repaint_with_options(state, true, false)
+        self.repaint_with_options(state, false, false, stdout())
     }
 
-    fn repaint_for_submit(&mut self, state: &mut ShellState) -> io::Result<()> {
-        self.repaint_with_options(state, false, false)
+    fn repaint_for_submit(&mut self, state: &mut ShellState, out: impl Write) -> io::Result<()> {
+        self.repaint_with_options(state, true, false, out)
     }
 
     fn repaint_on_resize(&mut self, state: &mut ShellState) -> io::Result<()> {
         let old_width = self.terminal_width;
         if self.refresh_terminal_size() {
-            self.repaint_with_options(state, true, self.terminal_width != old_width)?;
+            self.repaint_with_options(state, false, self.terminal_width != old_width, stdout())?;
         }
         Ok(())
     }
@@ -1953,8 +1866,9 @@ impl Editor {
     fn repaint_with_options(
         &mut self,
         state: &mut ShellState,
-        show_signature_hint: bool,
+        submitting: bool,
         width_changed: bool,
+        mut out: impl Write,
     ) -> io::Result<()> {
         let menu_sel = self.completion_menu.as_ref().map(|m| m.selected);
         let cursor_only = self.search_mode.is_none()
@@ -1972,8 +1886,6 @@ impl Editor {
         self.last_ai_explanation_snapshot = self.ai_explanation.clone();
         self.last_ai_error_snapshot = self.ai_error.clone();
 
-        let mut out = stdout();
-
         if state.editing_mode == crate::environment::EditingMode::Vi {
             match self.vi_mode {
                 ViMode::Normal => {
@@ -1988,7 +1900,7 @@ impl Editor {
         // Fast path: only cursor moved, skip full redraw. A wrapped input
         // line changes the caret's row, so this only fires while the whole
         // line still fits on the prompt's own row.
-        if !width_changed && cursor_only && !self.buffer.contains('\n') {
+        if !submitting && !width_changed && cursor_only && !self.buffer.contains('\n') {
             let prompt_last = self
                 .cached_prompt
                 .rsplit('\n')
@@ -2213,6 +2125,14 @@ impl Editor {
                 }
             }
 
+            if submitting {
+                // The cursor is at the end of the painted input. Start output
+                // below it before any editing caret movement or auxiliary UI.
+                // This also takes a pending wrap directly to the output row.
+                out.queue(Print("\r\n"))?;
+                return out.flush();
+            }
+
             // Render suggestion (ghost text)
             if let Some(ref suggestion) = self.suggestion {
                 if self.cursor == self.buffer.len() {
@@ -2265,8 +2185,7 @@ impl Editor {
             // Phase 16d — signature hint line below the input. Only when nothing
             // else owns this slot: no completion menu, widget mode, AI explanation,
             // or AI error.
-            } else if show_signature_hint
-                && self.completion_menu.is_none()
+            } else if self.completion_menu.is_none()
                 && self.workflow_mode.is_none()
                 && self.search_mode.is_none()
             {
@@ -3108,10 +3027,6 @@ impl Editor {
             .expect("complete editor buffer at a UTF-8 boundary")
             .unwrap_or(0)
     }
-
-    fn is_terminal_dead() -> bool {
-        unsafe { libc::isatty(libc::STDIN_FILENO) != 1 }
-    }
 }
 
 enum KeyAction {
@@ -3206,13 +3121,6 @@ fn format_ai_error(error: &str) -> String {
     } else {
         format!("AI error: {}", detail)
     }
-}
-
-/// Outcome of waiting on stdin: input ready, timed out, or the terminal hung up.
-enum StdinPoll {
-    Ready,
-    Timeout,
-    Hangup,
 }
 
 /// Compute indentation depth for auto-indent in multiline editing.
@@ -5019,6 +4927,31 @@ mod tests {
         bytes.clear();
         assert_eq!(position_repaint_cursor(&mut bytes, 5, 2, 3).unwrap(), 5);
         assert_eq!(bytes, b"\x1b[3A\x1b[4G");
+    }
+
+    #[test]
+    fn submission_starts_output_on_the_row_after_the_painted_input() {
+        let wrapped = ": 123456789012345TAIL";
+        let exact_width = (wrapped.len() + 2) as u16;
+        for (buffer, caret, columns) in [
+            (wrapped, 0, 12),
+            (": first\n: TAIL", 0, 80),
+            (wrapped, wrapped.len(), exact_width),
+        ] {
+            let mut editor = Editor::new();
+            editor.cached_prompt = "> ".into();
+            editor.buffer = buffer.into();
+            editor.cursor = caret;
+            editor.terminal_width = columns;
+            let mut state = ShellState::new(false);
+            let mut bytes = Vec::new();
+            editor.repaint_for_submit(&mut state, &mut bytes).unwrap();
+            let rendered = String::from_utf8(bytes).unwrap();
+            let (_, tail) = rendered.rsplit_once("TAIL").unwrap();
+            // Style resets can follow the input, but only one CRLF should
+            // follow it, with no movement toward the editing caret.
+            assert_eq!(tail.replace("\x1b[0m", ""), "\r\n", "{rendered:?}");
+        }
     }
 
     #[test]

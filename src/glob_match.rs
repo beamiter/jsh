@@ -104,9 +104,21 @@ impl CompiledPattern {
     /// Does the pattern match all of `value` (from [`Self::prepare`])?
     pub fn matches(&self, value: &[char]) -> bool {
         if self.extglob {
-            match_from(&self.chars, 0, value, 0)
+            match_from(&self.chars, 0, value, 0, false)
         } else {
             glob_match_iter(&self.chars, value, true)
+        }
+    }
+
+    /// Match one pathname component, applying the leading-dot rule only
+    /// when dotglob is disabled.
+    pub(crate) fn matches_filename(&self, value: &[char], dotglob: bool) -> bool {
+        if dotglob || value.first() != Some(&'.') {
+            self.matches(value)
+        } else if self.extglob {
+            match_from(&self.chars, 0, value, 0, true)
+        } else {
+            self.first_literal() == Some('.') && self.matches(value)
         }
     }
 }
@@ -140,15 +152,19 @@ fn fixed_match_len(pattern: &[char]) -> Option<usize> {
 pub fn escape_pattern(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        if matches!(
-            c,
-            '*' | '?' | '[' | ']' | '\\' | '(' | ')' | '|' | '!' | '@' | '+'
-        ) {
-            out.push('\\');
-        }
-        out.push(c);
+        push_pattern_literal(&mut out, c);
     }
     out
+}
+
+pub(crate) fn push_pattern_literal(out: &mut String, c: char) {
+    if matches!(
+        c,
+        '*' | '?' | '[' | ']' | '\\' | '(' | ')' | '|' | '!' | '@' | '+'
+    ) {
+        out.push('\\');
+    }
+    out.push(c);
 }
 
 /// Parse a `[...]` character class starting at `pattern[pi]` (which must be `[`).
@@ -354,45 +370,55 @@ pub fn extglob_match(pattern: &str, value: &str) -> bool {
     }
     let p: Vec<char> = pattern.chars().collect();
     let v: Vec<char> = value.chars().collect();
-    match_from(&p, 0, &v, 0)
+    match_from(&p, 0, &v, 0, false)
 }
 
-/// True when `p[pi..]` matches all of `v[vi..]`.
-fn match_from(p: &[char], pi: usize, v: &[char], vi: usize) -> bool {
+/// True when `p[pi..]` matches all of `v[vi..]`. A hidden filename may
+/// require the first dot to come from a literal rather than a wildcard.
+fn match_from(p: &[char], pi: usize, v: &[char], vi: usize, literal_dot: bool) -> bool {
     if pi >= p.len() {
-        return vi >= v.len();
+        return !literal_dot && vi >= v.len();
     }
 
     if let Some((kind, alts, end)) = parse_extglob_group(p, pi) {
-        return match_group(kind, &alts, p, end, v, vi);
+        return match_group(kind, &alts, p, end, v, vi, literal_dot);
+    }
+
+    if literal_dot {
+        let length = match &p[pi..] {
+            ['.', ..] => 1,
+            ['\\', '.', ..] => 2,
+            _ => return false,
+        };
+        return v.get(vi) == Some(&'.') && match_from(p, pi + length, v, vi + 1, false);
     }
 
     match p[pi] {
         '\\' if pi + 1 < p.len() => {
             if vi < v.len() && v[vi] == p[pi + 1] {
-                match_from(p, pi + 2, v, vi + 1)
+                match_from(p, pi + 2, v, vi + 1, false)
             } else {
                 false
             }
         }
         '*' => {
             // Every split point, shortest first.
-            (vi..=v.len()).any(|k| match_from(p, pi + 1, v, k))
+            (vi..=v.len()).any(|k| match_from(p, pi + 1, v, k, false))
         }
-        '?' => vi < v.len() && match_from(p, pi + 1, v, vi + 1),
+        '?' => vi < v.len() && match_from(p, pi + 1, v, vi + 1, false),
         '[' => {
             let mut after = pi;
             match match_char_class(p, &mut after) {
                 Some((negated, ranges)) => {
                     vi < v.len()
                         && char_in_class(v[vi], negated, &ranges)
-                        && match_from(p, after, v, vi + 1)
+                        && match_from(p, after, v, vi + 1, false)
                 }
                 // An unclosed `[` is a literal, as in a plain glob.
-                None => vi < v.len() && v[vi] == '[' && match_from(p, pi + 1, v, vi + 1),
+                None => vi < v.len() && v[vi] == '[' && match_from(p, pi + 1, v, vi + 1, false),
             }
         }
-        c => vi < v.len() && v[vi] == c && match_from(p, pi + 1, v, vi + 1),
+        c => vi < v.len() && v[vi] == c && match_from(p, pi + 1, v, vi + 1, false),
     }
 }
 
@@ -414,21 +440,22 @@ fn match_group(
     end: usize,
     v: &[char],
     vi: usize,
+    literal_dot: bool,
 ) -> bool {
+    let once = || {
+        (vi..=v.len())
+            .any(|k| alts_match(alts, &v[vi..k], literal_dot) && match_from(p, end, v, k, false))
+    };
     match kind {
         GroupKind::Not => {
-            // Anything the alternatives do NOT match, of any length.
-            (vi..=v.len()).any(|k| !alts_match(alts, &v[vi..k]) && match_from(p, end, v, k))
+            !literal_dot
+                && (vi..=v.len())
+                    .any(|k| !alts_match(alts, &v[vi..k], false) && match_from(p, end, v, k, false))
         }
-        GroupKind::ExactlyOne => {
-            (vi..=v.len()).any(|k| alts_match(alts, &v[vi..k]) && match_from(p, end, v, k))
-        }
-        GroupKind::ZeroOrOne => {
-            match_from(p, end, v, vi)
-                || (vi..=v.len()).any(|k| alts_match(alts, &v[vi..k]) && match_from(p, end, v, k))
-        }
-        GroupKind::ZeroOrMore => match_repeat(alts, p, end, v, vi, true),
-        GroupKind::OneOrMore => match_repeat(alts, p, end, v, vi, false),
+        GroupKind::ExactlyOne => once(),
+        GroupKind::ZeroOrOne => match_from(p, end, v, vi, literal_dot) || once(),
+        GroupKind::ZeroOrMore => match_repeat(alts, p, end, v, vi, true, literal_dot),
+        GroupKind::OneOrMore => match_repeat(alts, p, end, v, vi, false, literal_dot),
     }
 }
 
@@ -442,17 +469,20 @@ fn match_repeat(
     v: &[char],
     vi: usize,
     allow_empty: bool,
+    literal_dot: bool,
 ) -> bool {
-    if allow_empty && match_from(p, end, v, vi) {
+    if allow_empty && match_from(p, end, v, vi, literal_dot) {
         return true;
     }
-    (vi + 1..=v.len())
-        .any(|k| alts_match(alts, &v[vi..k]) && match_repeat(alts, p, end, v, k, true))
+    (vi + 1..=v.len()).any(|k| {
+        alts_match(alts, &v[vi..k], literal_dot) && match_repeat(alts, p, end, v, k, true, false)
+    })
 }
 
 /// True when one alternative matches the whole of `value`.
-fn alts_match(alts: &[Vec<char>], value: &[char]) -> bool {
-    alts.iter().any(|alt| match_from(alt, 0, value, 0))
+fn alts_match(alts: &[Vec<char>], value: &[char], literal_dot: bool) -> bool {
+    alts.iter()
+        .any(|alt| match_from(alt, 0, value, 0, literal_dot))
 }
 
 /// Parse the extended-glob group starting at `pattern[start]`, if there is one.

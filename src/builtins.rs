@@ -1,6 +1,7 @@
 /// Built-in shell commands.
 use crate::environment::ShellState;
 use crate::parser;
+use crate::pipeline_data::{ValuePipeOutput, ValuePipeStage};
 use std::env;
 use std::io::IsTerminal;
 use std::path::Path;
@@ -189,6 +190,134 @@ pub fn is_enabled_builtin(name: &str, state: &ShellState) -> bool {
 }
 
 pub fn run_builtin(name: &str, args: &[String], state: &mut ShellState) -> i32 {
+    run_builtin_in_pipeline(name, args, state, ValuePipeStage::default())
+}
+
+pub(crate) fn runs_value_adapter(name: &str) -> bool {
+    // The classic help dispatcher handles both help modes by itself.
+    name != "help" && crate::value_builtins::is_value_aware_in_pipeline(name)
+}
+
+struct CommandOptions<'a> {
+    describe: Option<char>,
+    default_path: bool,
+    operands: &'a [String],
+}
+
+fn command_options(mut operands: &[String]) -> Result<CommandOptions<'_>, &str> {
+    let mut describe = None;
+    let mut default_path = false;
+    while let Some(first) = operands.first() {
+        let Some(flags) = first.strip_prefix('-').filter(|flags| !flags.is_empty()) else {
+            break;
+        };
+        operands = &operands[1..];
+        if flags == "-" {
+            break;
+        }
+        for flag in flags.chars() {
+            match flag {
+                'p' => default_path = true,
+                'v' | 'V' => describe = Some(flag),
+                _ => return Err(first),
+            }
+        }
+    }
+    Ok(CommandOptions {
+        describe,
+        default_path,
+        operands,
+    })
+}
+
+/// Whether an already-selected builtin will enter the value adapter if its
+/// setup succeeds. Used to mark redirected producers before opening files.
+pub(crate) fn resolves_value_adapter<'a>(
+    name: &'a str,
+    args: &'a [String],
+    state: &ShellState,
+) -> bool {
+    resolved_value_adapter(name, args, state, false).is_some()
+}
+
+pub(crate) fn resolved_value_adapter<'a>(
+    name: &'a str,
+    args: &'a [String],
+    state: &ShellState,
+    path_may_change: bool,
+) -> Option<(&'a str, &'a [String])> {
+    match predict_value_adapter(name, args, state, path_may_change) {
+        AdapterPrediction::Value(name, args) => Some((name, args)),
+        _ => None,
+    }
+}
+
+pub(crate) enum AdapterPrediction<'a> {
+    Bytes,
+    Unresolved,
+    Value(&'a str, &'a [String]),
+}
+
+pub(crate) fn predict_value_adapter<'a>(
+    mut name: &'a str,
+    mut args: &'a [String],
+    state: &ShellState,
+    path_may_change: bool,
+) -> AdapterPrediction<'a> {
+    loop {
+        let command = match name {
+            "command" => {
+                let Ok(options) = command_options(args) else {
+                    return AdapterPrediction::Bytes;
+                };
+                if options.describe.is_some() {
+                    return AdapterPrediction::Bytes;
+                }
+                args = options.operands;
+                Some(options.default_path)
+            }
+            "builtin" => None,
+            _ if runs_value_adapter(name) => return AdapterPrediction::Value(name, args),
+            _ => return AdapterPrediction::Bytes,
+        };
+
+        let Some((target, tail)) = args.split_first() else {
+            return AdapterPrediction::Bytes;
+        };
+        if target == crate::shadowing::UNEXPANDED {
+            return AdapterPrediction::Unresolved;
+        }
+        if !is_enabled_builtin(target, state) {
+            return AdapterPrediction::Bytes;
+        }
+        if let Some(default_path) = command {
+            if !default_path && path_may_change && crate::shadowing::get(target).is_some() {
+                return AdapterPrediction::Unresolved;
+            }
+            if command_system_program(target, default_path).is_some() {
+                return AdapterPrediction::Bytes;
+            }
+        }
+        name = target;
+        args = tail;
+    }
+}
+
+fn command_system_program(name: &str, default_path: bool) -> Option<String> {
+    if default_path {
+        crate::shadowing::get(name)?;
+        executable_paths(name, Some(&default_command_path())).next()
+    } else {
+        crate::shadowing::system_program(name)
+    }
+}
+
+pub(crate) fn run_builtin_in_pipeline(
+    name: &str,
+    args: &[String],
+    state: &mut ShellState,
+    stage: ValuePipeStage<'_>,
+) -> i32 {
     match name {
         "agent" => builtin_agent(args, state),
         "cd" => builtin_cd(args, state),
@@ -225,6 +354,7 @@ pub fn run_builtin(name: &str, args: &[String], state: &mut ShellState) -> i32 {
         "dirs" => builtin_dirs(args, state),
         "trap" => crate::traps::builtin_trap(args, state),
         "jobs" => {
+            state.jobs.check_background();
             let mut print_pids = false;
             let mut running_only = false;
             let mut stopped_only = false;
@@ -277,89 +407,78 @@ pub fn run_builtin(name: &str, args: &[String], state: &mut ShellState) -> i32 {
         }
         "fg" => match args.first() {
             Some(spec) => match state.jobs.resolve_spec(spec) {
-                Some(id) => state.jobs.continue_fg(id),
+                Some(id) => state.jobs.continue_fg_on_terminal(id, state.interactive),
                 None => {
                     eprintln!("jsh: fg: {}: no such job", spec);
                     1
                 }
             },
-            None => match state.jobs.get_last() {
-                Some(job) => {
-                    let id = job.id;
-                    state.jobs.continue_fg(id)
-                }
+            None => match state.jobs.resolve_spec("%+") {
+                Some(id) => state.jobs.continue_fg_on_terminal(id, state.interactive),
                 None => {
                     eprintln!("jsh: fg: no current job");
                     1
                 }
             },
         },
-        "bg" => match args.first() {
-            Some(spec) => match state.jobs.resolve_spec(spec) {
-                Some(id) => state.jobs.continue_bg(id),
-                None => {
-                    eprintln!("jsh: bg: {}: no such job", spec);
-                    1
-                }
-            },
-            None => match state.jobs.get_last_stopped() {
-                Some(job) => {
-                    let id = job.id;
-                    state.jobs.continue_bg(id)
-                }
-                None => {
+        "bg" => {
+            state.jobs.check_background();
+            let id = if let Some(spec) = args.first() {
+                let Some(id) = state.jobs.resolve_spec(spec) else {
+                    eprintln!("jsh: bg: {spec}: no such job");
+                    return 1;
+                };
+                id
+            } else {
+                let Some(job) = state.jobs.get_last_stopped() else {
                     eprintln!("jsh: bg: no current job");
-                    1
-                }
-            },
-        },
+                    return 1;
+                };
+                job.id
+            };
+            let status = state.jobs.continue_bg(id);
+            if status == 0 {
+                state.last_bg_pid = state
+                    .jobs
+                    .get_by_id(id)
+                    .map(|job| job.last_pid().as_raw() as u32);
+            }
+            status
+        }
         "[[" => builtin_double_bracket(args, state),
         "command" => {
-            // Strip the option prefix: -v/-V describe the command instead of
-            // running it, -p searches the system default path.
-            let mut describe: Option<char> = None;
-            let mut default_path = false;
-            let mut rest = args;
-            while let Some(first) = rest.first() {
-                let Some(flags) = first.strip_prefix('-').filter(|f| !f.is_empty()) else {
-                    break;
-                };
-                if flags == "-" {
-                    rest = &rest[1..];
-                    break;
-                }
-                if !flags.chars().all(|c| matches!(c, 'v' | 'V' | 'p')) {
+            let CommandOptions {
+                describe,
+                default_path,
+                operands: args,
+            } = match command_options(args) {
+                Ok(options) => options,
+                Err(first) => {
                     eprintln!("jsh: command: {first}: invalid option");
                     eprintln!("command: usage: command [-pVv] command [arg ...]");
                     return 2;
                 }
-                for flag in flags.chars() {
-                    match flag {
-                        'p' => default_path = true,
-                        // Of -v and -V, the last one given wins.
-                        other => describe = Some(other),
-                    }
-                }
-                rest = &rest[1..];
-            }
+            };
             if let Some(mode) = describe {
-                return command_describe(rest, mode == 'V', default_path, state);
+                return command_describe(args, mode == 'V', default_path, state);
             }
-            let args = rest;
             if args.is_empty() {
                 return 0;
             }
             let cmd_name = &args[0];
             // `command sort` is how a user asks for the system program that a
             // structured builtin shadows; genuine shell builtins stay builtins.
-            if is_enabled_builtin(cmd_name, state)
-                && crate::shadowing::system_program(cmd_name).is_none()
-            {
-                run_builtin(cmd_name, &args[1..], state)
-            } else if default_path && !cmd_name.contains('/') {
-                match path_matches(cmd_name, &default_command_path())
-                    .into_iter()
-                    .next()
+            let program = command_system_program(cmd_name, default_path);
+            if is_enabled_builtin(cmd_name, state) && program.is_none() {
+                return run_builtin_in_pipeline(cmd_name, &args[1..], state, stage);
+            }
+            // A prefix assignment can change PATH after early pipeline
+            // preparation classified `command NAME` as a builtin.
+            stage.byte_output();
+            stage.discard_files();
+            if default_path && !cmd_name.contains('/') {
+                match program
+                    .or_else(|| executable_paths(cmd_name, Some(&default_command_path())).next())
                 {
                     Some(program) => {
                         let mut argv = args.to_vec();
@@ -384,7 +503,7 @@ pub fn run_builtin(name: &str, args: &[String], state: &mut ShellState) -> i32 {
             }
             let cmd_name = &args[0];
             if is_enabled_builtin(cmd_name, state) {
-                run_builtin(cmd_name, &args[1..], state)
+                run_builtin_in_pipeline(cmd_name, &args[1..], state, stage)
             } else {
                 eprintln!("jsh: builtin: {}: not a shell builtin", cmd_name);
                 1
@@ -422,27 +541,27 @@ pub fn run_builtin(name: &str, args: &[String], state: &mut ShellState) -> i32 {
         "stats" => crate::stream::builtin_stats(args),
         "trim" => crate::stream::builtin_trim(args),
         // `reverse` is value-aware (Phase 5a); fall through to adapter.
-        "upper" => crate::stream::builtin_upper(args),
-        "lower" => crate::stream::builtin_lower(args),
+        "upper" => crate::stream::upper(args, stage.disposable_stdin_pipe()),
+        "lower" => crate::stream::lower(args, stage.disposable_stdin_pipe()),
         // Debug commands
         "debug-completion" => crate::debug::builtin_debug_completion(args, state),
         "debug-trace" => crate::debug::builtin_debug_trace(args),
         "debug-timing" => crate::debug::builtin_debug_timing(args),
         "debug-profile" => crate::debug::builtin_debug_profile(args),
         // Data processing commands
-        "filter" => crate::data::builtin_filter(args),
-        "map" => crate::data::builtin_map(args),
+        "filter" => crate::data::filter(args, stage.disposable_stdin_pipe()),
+        "map" => crate::data::map(args, stage.disposable_stdin_pipe()),
         // `group-by` and `select` are value-aware in Phase 5a ; fall through.
-        "uniq" => crate::data::builtin_uniq(args),
+        "uniq" => crate::data::uniq(args, stage.disposable_stdin_pipe()),
         // `shuffle` is value-aware (Phase 10c) ; fall through to adapter.
-        "dedupe" => crate::data::builtin_dedupe(args),
+        "dedupe" => crate::data::dedupe(stage.disposable_stdin_pipe()),
         _ => {
-            // Phase 5a: fork-path adapter for value-aware builtins.
-            // Reads stdin as bytes, runs the value-aware fn, writes JSON bytes
-            // to stdout. Used when a value-aware builtin runs inside a forked
-            // pipeline child (mixed with non-value-aware commands).
+            // File descriptors carry public bytes. Adjacent value adapters
+            // in a forked pipeline can also pass a private typed payload.
             if let Some(vfn) = crate::value_builtins::VALUE_BUILTINS.get(name) {
-                return run_value_builtin_in_fork(name, *vfn, args, state);
+                stage.expect_output();
+                stage.publish_output_origin(crate::shadowing::adapter_output_origin(name, args));
+                return run_value_builtin_in_fork(name, *vfn, args, state, stage);
             }
             eprintln!("jsh: {}: builtin not yet implemented", name);
             1
@@ -455,55 +574,62 @@ fn run_value_builtin_in_fork(
     vfn: crate::value_builtins::ValueBuiltin,
     args: &[String],
     state: &mut ShellState,
+    stage: ValuePipeStage<'_>,
 ) -> i32 {
-    use crate::pipeline_data::PipelineData;
-    use std::io::Write;
-    const MAX_VALUE_PIPE_INPUT_BYTES: usize = 64 * 1024 * 1024;
+    use crate::pipeline_data::{PipelineData, MAX_VALUE_PIPE_INPUT_BYTES};
     crate::pipeline_data::clear_stream_failure();
-    let mut buf = Vec::new();
-    // A source such as `range` must leave the shell's stdin to whatever
-    // reads it next (see value_builtins::ignores_input).
-    if !crate::value_builtins::ignores_input(name) && !std::io::stdin().is_terminal() {
-        buf = match crate::io_guard::read_to_end_bounded(
-            std::io::stdin().lock(),
-            MAX_VALUE_PIPE_INPUT_BYTES,
-        ) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                eprintln!("jsh: value pipeline stdin: {error}");
-                return 1;
-            }
-        };
-    }
-    let input = if buf.is_empty() {
-        PipelineData::Empty
-    } else {
-        // If stdin is a JSON array (i.e. previous fork-boundary stage was also
-        // value-aware), surface it as Values so per-element builtins work
-        // across the fork boundary the same as they do in-process.
-        let try_parse = std::str::from_utf8(&buf).ok().and_then(|s| {
-            let t = s.trim();
-            if t.starts_with('[') {
-                serde_json::from_str::<serde_json::Value>(t).ok()
-            } else {
-                None
-            }
-        });
-        match try_parse {
-            Some(serde_json::Value::Array(arr)) => PipelineData::Values(
-                arr.into_iter()
-                    .map(crate::value::Value::from_json)
-                    .collect(),
-            ),
-            _ => PipelineData::Bytes(buf),
+    if name == "range" {
+        let demand = stage.prefix_demand();
+        if demand.is_none_or(|demand| demand.transforms.is_empty()) {
+            return run_forked_range(args, stage, demand.map(|demand| demand.count));
         }
+    }
+    let output = if name == "from-ndjson" && stage.reads_raw_prefix() {
+        crate::value_builtins::ndjson_from_stdin(args, true)
+    } else {
+        // A source such as `range` must leave the shell's stdin to whatever
+        // reads it next (see value_builtins::ignores_input).
+        let input =
+            if !crate::value_builtins::ignores_input(name) && !std::io::stdin().is_terminal() {
+                let row_limit = crate::value_builtins::input_row_limit(name, args).map(|count| {
+                    if name == "zip" {
+                        if let Some(demand) = stage
+                            .prefix_demand()
+                            .filter(|demand| demand.transforms.is_empty())
+                        {
+                            return count.min(demand.count);
+                        }
+                    }
+                    count
+                });
+                let input = if stage.stdin_switched() {
+                    stage.read_input(StdinFd, MAX_VALUE_PIPE_INPUT_BYTES, row_limit)
+                } else {
+                    stage.read_input(
+                        std::io::stdin().lock(),
+                        MAX_VALUE_PIPE_INPUT_BYTES,
+                        row_limit,
+                    )
+                };
+                match input {
+                    Ok(data) => data,
+                    Err(status) => return status,
+                }
+            } else {
+                PipelineData::Empty
+            };
+        vfn(input, args, state)
     };
-    match vfn(input, args, state) {
+    match output {
         Ok(out) => {
-            let mut sink: Vec<u8> = Vec::new();
-            // Normalize Stream to Values for the legacy render path.
+            // Materialize values before writing the public and private output.
             let out = match out.interruptible() {
-                PipelineData::Stream(it) => PipelineData::Values(it.collect()),
+                PipelineData::Stream(it) | PipelineData::DeferredValues(it) => {
+                    PipelineData::Values(match stage.prefix_demand() {
+                        Some(demand) => demand.collect(it, &state.let_vars),
+                        None => it.collect(),
+                    })
+                }
                 other => other,
             };
             if let Some(message) = crate::pipeline_data::take_stream_failure() {
@@ -515,20 +641,23 @@ fn run_value_builtin_in_fork(
             if let Some(status) = crate::signal::pending_status() {
                 return status;
             }
-            match out {
-                PipelineData::Empty => {}
-                PipelineData::Bytes(b) => sink.extend_from_slice(&b),
-                PipelineData::Values(ref vs) => {
-                    if vs.len() == 1 && !vs[0].is_record() {
-                        let _ = writeln!(sink, "{}", vs[0].to_display_string());
-                    } else {
-                        sink.extend_from_slice(&PipelineData::Values(vs.clone()).into_bytes());
+            match write_value_builtin_output(
+                stage,
+                matches!(&out, PipelineData::Values(_)),
+                |output| out.write_fork_output(output),
+            ) {
+                Ok(output) => {
+                    if let Some(status) = crate::signal::pending_status() {
+                        return status;
                     }
+                    stage.complete_output(&out, output);
+                    0
                 }
-                PipelineData::Stream(_) => unreachable!("normalized above"),
+                Err(error) => {
+                    eprintln!("jsh: {name}: {error}");
+                    1
+                }
             }
-            let _ = std::io::stdout().lock().write_all(&sink);
-            0
         }
         Err(c) => {
             if let Some(message) = crate::pipeline_data::take_stream_failure() {
@@ -537,6 +666,76 @@ fn run_value_builtin_in_fork(
             c
         }
     }
+}
+
+fn run_forked_range(args: &[String], stage: ValuePipeStage<'_>, row_limit: Option<usize>) -> i32 {
+    let mut range = match crate::value_builtins::range_bounds(args) {
+        Ok(range) => range,
+        Err(status) => return status,
+    };
+    match row_limit {
+        Some(0) => range = std::ops::RangeInclusive::new(1, 0),
+        Some(limit) => {
+            let last = i128::from(*range.start()) + limit as i128 - 1;
+            let end = last.min(i128::from(*range.end())) as i64;
+            range = *range.start()..=end;
+        }
+        None => {}
+    }
+    let result = write_value_builtin_output(stage, true, |output| {
+        crate::pipeline_data::write_fork_range(output, range.clone())
+    });
+    if let Some(status) = crate::signal::pending_status() {
+        return status;
+    }
+    match result {
+        Ok(output) => {
+            // The range is deterministic, so its private payload can be
+            // replayed from the bounds without retaining the public rows.
+            stage.complete_range_output(range, output);
+            crate::signal::pending_status().unwrap_or(0)
+        }
+        Err(error) => {
+            eprintln!("jsh: range: {error}");
+            1
+        }
+    }
+}
+
+/// Reads the current descriptor 0 without reusing Rust's process-wide stdin
+/// buffer, which can hold unread bytes from before a pipeline or redirection.
+struct StdinFd;
+
+impl std::io::Read for StdinFd {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        // SAFETY: the slice is writable for this call, even if fd 0 is closed.
+        let read = unsafe { nix::libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
+        if read < 0 {
+            let error = std::io::Error::last_os_error();
+            // Match Rust's stdin handle when no readable descriptor is open.
+            return if error.raw_os_error() == Some(nix::libc::EBADF) {
+                Ok(0)
+            } else {
+                Err(error)
+            };
+        }
+        Ok(read as usize)
+    }
+}
+
+fn write_value_builtin_output(
+    stage: ValuePipeStage<'_>,
+    writes_values: bool,
+    write: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()>,
+) -> std::io::Result<ValuePipeOutput> {
+    use std::io::{self, Write};
+    let mut stdout = io::stdout().lock();
+    stdout.flush()?;
+    let mut output = io::BufWriter::new(stage.output_writer(StdoutFd, writes_values));
+    let result = write(&mut output).and_then(|()| output.flush());
+    // Discard any unwritten bytes after an error, without a second flush.
+    let (writer, _) = output.into_parts();
+    result.map(|()| writer.finish())
 }
 
 // ============================================================
@@ -981,10 +1180,13 @@ struct StdoutFd;
 
 impl std::io::Write for StdoutFd {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        // SAFETY: descriptor 1 is only borrowed for this call; an invalid
-        // descriptor is reported as EBADF.
-        let fd = unsafe { std::os::unix::io::BorrowedFd::borrow_raw(1) };
-        nix::unistd::write(fd, buf).map_err(std::io::Error::from)
+        // SAFETY: the slice is valid for this call. A closed descriptor is
+        // reported as EBADF without constructing a borrowed descriptor.
+        let written = unsafe { nix::libc::write(1, buf.as_ptr().cast(), buf.len()) };
+        if written < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(written as usize)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -1166,25 +1368,22 @@ fn builtin_type(args: &[String], state: &mut ShellState) -> i32 {
     status
 }
 
-/// Every executable file named `name` along `path`, in search order. A name
-/// with a slash is not searched for; it is reported if it is executable.
-fn path_matches(name: &str, path: &str) -> Vec<String> {
-    if name.contains('/') {
-        return if is_executable_file(Path::new(name)) {
-            vec![name.to_string()]
-        } else {
-            Vec::new()
-        };
-    }
-    let mut found: Vec<String> = Vec::new();
-    for dir in path.split(':') {
-        let dir = if dir.is_empty() { "." } else { dir };
-        let full = format!("{dir}/{name}");
-        if is_executable_file(Path::new(&full)) && !found.contains(&full) {
-            found.push(full);
-        }
-    }
-    found
+/// Executable files in search order. A name with a slash is checked directly.
+fn executable_paths<'a>(name: &'a str, path: Option<&'a str>) -> impl Iterator<Item = String> + 'a {
+    let direct = name.contains('/');
+    let explicit_path = direct.then(|| name.to_owned());
+    let search_path = if direct { None } else { path };
+    let searched_paths = search_path
+        .into_iter()
+        .flat_map(|path| path.split(':'))
+        .map(move |dir| {
+            let dir = if dir.is_empty() { "." } else { dir };
+            format!("{dir}/{name}")
+        });
+    explicit_path
+        .into_iter()
+        .chain(searched_paths)
+        .filter(|path| is_executable_file(Path::new(path)))
 }
 
 /// The system's default command path, used by `command -p`.
@@ -1211,6 +1410,7 @@ fn default_command_path() -> String {
 fn describe_command(name: &str, options: DescribeOptions, state: &ShellState) -> bool {
     let style = options.style;
     let mut found = false;
+    let mut program = None;
     if !options.force_path {
         if let Some(value) = state.aliases.get(name) {
             match style {
@@ -1239,13 +1439,17 @@ fn describe_command(name: &str, options: DescribeOptions, state: &ShellState) ->
             found = true;
         }
         if !options.skip_functions {
-            if let Some(body) = state.functions.get(name) {
+            let body = state.functions.get(name);
+            if body.is_some() || state.user_typed_fns.contains_key(name) {
                 match style {
                     Describe::Terse => println!("{name}"),
-                    Describe::Verbose => println!(
-                        "{name} is a function\n{}",
-                        parser::unparse::format_function(name, body)
-                    ),
+                    Describe::Verbose => match body {
+                        Some(body) => println!(
+                            "{name} is a function\n{}",
+                            parser::unparse::format_function(name, body)
+                        ),
+                        None => println!("{name} is a typed function"),
+                    },
                     Describe::Kind => println!("function"),
                     Describe::PathOnly => {}
                 }
@@ -1258,9 +1462,11 @@ fn describe_command(name: &str, options: DescribeOptions, state: &ShellState) ->
         // A builtin that shadows an installed program (`sort`, `date`, ...)
         // yields to it for ordinary use, so report the program first; `-a`
         // still lists the builtin, and `help NAME` says when it runs.
-        if is_enabled_builtin(name, state)
-            && (options.all || crate::shadowing::system_program(name).is_none())
-        {
+        let builtin = is_enabled_builtin(name, state);
+        if builtin && !options.all {
+            program = command_system_program(name, options.default_path);
+        }
+        if builtin && program.is_none() {
             match style {
                 Describe::Terse => println!("{name}"),
                 Describe::Verbose => println!("{name} is a shell builtin"),
@@ -1273,45 +1479,40 @@ fn describe_command(name: &str, options: DescribeOptions, state: &ShellState) ->
             found = true;
         }
     }
+    let report_path = |path: &str| match style {
+        Describe::Terse | Describe::PathOnly => println!("{path}"),
+        Describe::Verbose => println!("{name} is {path}"),
+        Describe::Kind => println!("file"),
+    };
+    if let Some(path) = program {
+        report_path(&path);
+        return true;
+    }
+
     let search_path = if options.default_path {
         default_command_path()
     } else {
         state.get_var("PATH").unwrap_or_default().to_string()
     };
-    let mut paths = path_matches(name, &search_path);
-    if !options.all {
-        paths.truncate(1);
-    }
-    for path in paths {
-        match style {
-            Describe::Terse | Describe::PathOnly => println!("{path}"),
-            Describe::Verbose => println!("{name} is {path}"),
-            Describe::Kind => println!("file"),
+    let mut seen = std::collections::HashSet::new();
+    for path in executable_paths(name, Some(&search_path)) {
+        if seen.contains(&path) {
+            continue;
         }
+        report_path(&path);
+        if !options.all {
+            return true;
+        }
+        seen.insert(path);
         found = true;
     }
     found
 }
 
 pub(crate) fn find_in_path(cmd: &str) -> Option<String> {
-    // A name containing a slash is used as-is, never searched for in PATH.
-    if cmd.contains('/') {
-        return if is_executable_file(Path::new(cmd)) {
-            Some(cmd.to_string())
-        } else {
-            None
-        };
-    }
-    if let Ok(path) = env::var("PATH") {
-        for dir in path.split(':') {
-            let dir = if dir.is_empty() { "." } else { dir };
-            let full = format!("{}/{}", dir, cmd);
-            if is_executable_file(Path::new(&full)) {
-                return Some(full);
-            }
-        }
-    }
-    None
+    let path = env::var("PATH").ok();
+    let mut found = executable_paths(cmd, path.as_deref());
+    found.next()
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -1577,21 +1778,23 @@ fn builtin_hash(args: &[String], state: &mut ShellState) -> i32 {
                 .builtin_state
                 .hashed
                 .insert(name.clone(), (path.clone(), 0));
-        } else if name.contains('/')
-            || is_enabled_builtin(name, state)
-            || state.functions.contains_key(name)
+        } else if !name.contains('/')
+            && !state.functions.contains_key(name)
+            && !state.user_typed_fns.contains_key(name)
         {
-            // Bash hashes only commands it would look up on PATH.
-        } else {
-            let path = state.get_var("PATH").unwrap_or_default().to_string();
-            match path_matches(name, &path).into_iter().next() {
-                Some(found) => {
-                    state.builtin_state.hashed.insert(name.clone(), (found, 0));
-                }
-                None => {
-                    eprintln!("jsh: hash: {name}: not found");
-                    status = 1;
-                }
+            // Record the ordinary program a shadowing builtin gives way to.
+            let builtin = is_enabled_builtin(name, state);
+            let found = if builtin {
+                command_system_program(name, false)
+            } else {
+                let path = state.get_var("PATH").unwrap_or_default();
+                executable_paths(name, Some(path)).next()
+            };
+            if let Some(found) = found {
+                state.builtin_state.hashed.insert(name.clone(), (found, 0));
+            } else if !builtin {
+                eprintln!("jsh: hash: {name}: not found");
+                status = 1;
             }
         }
     }
@@ -2834,7 +3037,7 @@ fn apply_shell_option(state: &mut ShellState, name: &str, enable: bool) {
     }
 }
 
-fn shell_option_enabled(state: &ShellState, name: &str) -> bool {
+pub(crate) fn shell_option_enabled(state: &ShellState, name: &str) -> bool {
     match name {
         "errexit" => state.shell_opts.errexit,
         "nounset" => state.shell_opts.nounset,
@@ -4296,13 +4499,30 @@ fn builtin_disown(args: &[String], state: &mut ShellState) -> i32 {
 /// a similar bounded list).
 const MAX_REMEMBERED_STATUSES: usize = 1024;
 
-fn remember_status(state: &mut ShellState, pid: i32, status: i32) {
-    let remembered = &mut state.builtin_state.reaped;
+fn remember_status(remembered: &mut std::collections::VecDeque<(i32, i32)>, pid: i32, status: i32) {
     remembered.retain(|(known, _)| *known != pid);
     if remembered.len() == MAX_REMEMBERED_STATUSES {
         remembered.pop_front();
     }
     remembered.push_back((pid, status));
+}
+
+pub(crate) fn remember_finished_jobs(state: &mut ShellState) {
+    for job in &state.jobs.jobs {
+        if let crate::job::JobStatus::Done(code) = job.status {
+            for pid in job.member_pids() {
+                remember_status(&mut state.builtin_state.reaped, pid.as_raw(), code);
+            }
+        }
+    }
+}
+
+fn complete_job(index: usize, code: i32, state: &mut ShellState) -> (i32, i32) {
+    let job = state.jobs.jobs.remove(index);
+    for pid in job.member_pids() {
+        remember_status(&mut state.builtin_state.reaped, pid.as_raw(), code);
+    }
+    (job.last_pid().as_raw(), code)
 }
 
 /// Shell-style status of a finished child, or `None` if it has not finished.
@@ -4318,21 +4538,53 @@ fn exit_status(status: nix::sys::wait::WaitStatus) -> Option<(i32, i32)> {
 /// Block until `pid` finishes and return its status. A job the shell already
 /// reaped (an interactive shell polls its background jobs) answers from the
 /// job table or from the remembered statuses.
-fn wait_for_pid(pid: i32, state: &mut ShellState) -> Result<i32, i32> {
-    if let Some(job) = state.jobs.jobs.iter().find(|job| job.pid.as_raw() == pid) {
-        if let crate::job::JobStatus::Done(code) = job.status {
-            state.jobs.jobs.retain(|job| job.pid.as_raw() != pid);
-            remember_status(state, pid, code);
-            return Ok(code);
+fn wait_for_pid(pid: i32, observe_stop: bool, state: &mut ShellState) -> Result<(i32, i32), i32> {
+    use crate::job::JobStatus;
+    use nix::sys::wait::WaitPidFlag;
+    use nix::unistd::Pid;
+
+    let events = if observe_stop {
+        crate::job::JOB_EVENTS
+    } else {
+        WaitPidFlag::empty()
+    };
+    if let Some(index) = state
+        .jobs
+        .jobs
+        .iter()
+        .position(|job| job.contains_pid(Pid::from_raw(pid)))
+    {
+        state.jobs.jobs[index].poll();
+        loop {
+            let job = &mut state.jobs.jobs[index];
+            if observe_stop && job.status == JobStatus::Stopped {
+                job.poll();
+            }
+            if let JobStatus::Done(code) = job.status {
+                return Ok(complete_job(index, code, state));
+            }
+            if let Some(code) = job.stop_status().filter(|_| observe_stop) {
+                return Ok((job.last_pid().as_raw(), code));
+            }
+            let Some(child) = job.next_wait_pid(observe_stop) else {
+                return Err(127);
+            };
+            match interruptible_wait(child.as_raw(), events)? {
+                Ok(event) => job.record(event),
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(_) => return Err(127),
+            }
         }
     }
     loop {
-        match interruptible_wait(pid)? {
+        match interruptible_wait(pid, events)? {
             Ok(status) => {
                 if let Some((_, code)) = exit_status(status) {
-                    state.jobs.jobs.retain(|job| job.pid.as_raw() != pid);
-                    remember_status(state, pid, code);
-                    return Ok(code);
+                    remember_status(&mut state.builtin_state.reaped, pid, code);
+                    return Ok((pid, code));
+                }
+                if let nix::sys::wait::WaitStatus::Stopped(_, signal) = status {
+                    return Ok((pid, 128 + signal as i32));
                 }
             }
             Err(nix::errno::Errno::EINTR) => {
@@ -4347,7 +4599,7 @@ fn wait_for_pid(pid: i32, state: &mut ShellState) -> Result<i32, i32> {
                     .iter()
                     .find(|(known, _)| *known == pid)
                 {
-                    Some(&(_, code)) => Ok(code),
+                    Some(&(_, code)) => Ok((pid, code)),
                     None => Err(127),
                 };
             }
@@ -4358,8 +4610,11 @@ fn wait_for_pid(pid: i32, state: &mut ShellState) -> Result<i32, i32> {
 /// One blocking waitpid that a trapped signal interrupts, as bash's `wait`
 /// is: the builtin then returns 128+N and the trap runs at the next safe
 /// point. A latched termination unwinds with its own status.
-fn interruptible_wait(pid: i32) -> Result<nix::Result<nix::sys::wait::WaitStatus>, i32> {
-    match crate::signal::wait_interruptibly(nix::unistd::Pid::from_raw(pid)) {
+fn interruptible_wait(
+    pid: i32,
+    events: nix::sys::wait::WaitPidFlag,
+) -> Result<nix::Result<nix::sys::wait::WaitStatus>, i32> {
+    match crate::signal::wait_interruptibly_with_events(nix::unistd::Pid::from_raw(pid), events) {
         crate::signal::WaitOutcome::Done(waited) => Ok(waited),
         crate::signal::WaitOutcome::Trapped(signal) => Err(128 + signal),
         crate::signal::WaitOutcome::Terminating(status) => Err(status),
@@ -4368,36 +4623,93 @@ fn interruptible_wait(pid: i32) -> Result<nix::Result<nix::sys::wait::WaitStatus
 
 /// `wait -n`: the status of the next job (among `pids`, or any job) to finish.
 fn wait_for_next(pids: Option<Vec<i32>>, state: &mut ShellState) -> Result<(i32, i32), i32> {
-    let candidates: Vec<i32> = match pids {
-        Some(pids) => pids,
-        None => state.jobs.jobs.iter().map(|job| job.pid.as_raw()).collect(),
-    };
+    use crate::job::JobStatus;
+    use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+    use nix::unistd::Pid;
+
+    state.jobs.check_background();
+    let mut candidates = Vec::new();
+    if let Some(pids) = pids {
+        for number in pids {
+            let pid = Pid::from_raw(number);
+            if state.jobs.jobs.iter().any(|job| job.contains_pid(pid)) {
+                candidates.push(number);
+                continue;
+            }
+            // An invalid numeric operand must not make wait -n block while
+            // the remaining selected jobs are stopped.
+            match waitpid(pid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::WUNTRACED)) {
+                Ok(WaitStatus::StillAlive) => candidates.push(number),
+                Ok(event) => {
+                    if let Some((pid, code)) = exit_status(event) {
+                        remember_status(&mut state.builtin_state.reaped, pid, code);
+                        return Ok((pid, code));
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    } else {
+        candidates.extend(state.jobs.jobs.iter().map(|job| job.pid.as_raw()));
+    }
     if candidates.is_empty() {
         return Err(127);
     }
-    // A job that an interactive shell already reaped counts as finished.
-    if let Some(job) = state.jobs.jobs.iter().find(|job| {
-        candidates.contains(&job.pid.as_raw())
-            && matches!(job.status, crate::job::JobStatus::Done(_))
-    }) {
-        let pid = job.pid.as_raw();
-        let crate::job::JobStatus::Done(code) = job.status else {
-            unreachable!()
-        };
-        state.jobs.jobs.retain(|job| job.pid.as_raw() != pid);
-        remember_status(state, pid, code);
-        return Ok((pid, code));
-    }
+    let matches = |job: &crate::job::Job| {
+        candidates
+            .iter()
+            .any(|&pid| job.contains_pid(Pid::from_raw(pid)))
+    };
     loop {
-        match interruptible_wait(-1)? {
+        // A job whose stages were already reaped is still a complete job.
+        if let Some((index, code)) =
+            state
+                .jobs
+                .jobs
+                .iter()
+                .enumerate()
+                .find_map(|(index, job)| match job.status {
+                    JobStatus::Done(code) if matches(job) => Some((index, code)),
+                    _ => None,
+                })
+        {
+            return Ok(complete_job(index, code, state));
+        }
+        // `wait -n` has no eligible child when all selected jobs are stopped.
+        if candidates.iter().all(|&pid| {
+            state
+                .jobs
+                .jobs
+                .iter()
+                .any(|job| job.status == JobStatus::Stopped && job.contains_pid(Pid::from_raw(pid)))
+        }) {
+            return Err(127);
+        }
+        match interruptible_wait(-1, crate::job::JOB_EVENTS)? {
             Ok(status) => {
-                let Some((pid, code)) = exit_status(status) else {
+                let Some(child) = status.pid() else {
                     continue;
                 };
-                state.jobs.jobs.retain(|job| job.pid.as_raw() != pid);
-                remember_status(state, pid, code);
-                if candidates.contains(&pid) {
-                    return Ok((pid, code));
+                if let Some((index, job)) = state
+                    .jobs
+                    .jobs
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(_, job)| job.contains_pid(child))
+                {
+                    job.record(status);
+                    if let JobStatus::Done(code) = job.status {
+                        let wanted = matches(job);
+                        let result = complete_job(index, code, state);
+                        if wanted {
+                            return Ok(result);
+                        }
+                    }
+                } else if let Some((pid, code)) = exit_status(status) {
+                    remember_status(&mut state.builtin_state.reaped, pid, code);
+                    if candidates.contains(&pid) {
+                        return Ok((pid, code));
+                    }
                 }
             }
             Err(nix::errno::Errno::EINTR) => {
@@ -4412,6 +4724,7 @@ fn wait_for_next(pids: Option<Vec<i32>>, state: &mut ShellState) -> Result<(i32,
 
 fn builtin_wait(args: &[String], state: &mut ShellState) -> i32 {
     let mut next = false;
+    let mut force = false;
     let mut pid_variable: Option<String> = None;
     let mut index = 0;
     while let Some(arg) = args.get(index) {
@@ -4430,8 +4743,7 @@ fn builtin_wait(args: &[String], state: &mut ShellState) -> i32 {
         for flag in flags.chars() {
             match flag {
                 'n' => next = true,
-                // Waiting until termination is what jsh always does.
-                'f' => {}
+                'f' => force = true,
                 'p' => match args.get(index) {
                     Some(name) => {
                         pid_variable = Some(name.clone());
@@ -4501,11 +4813,12 @@ fn builtin_wait(args: &[String], state: &mut ShellState) -> i32 {
         };
     }
 
+    let observe_stop = !force && shell_option_enabled(state, "monitor");
     if index == args.len() {
         // `wait` alone waits for every job and returns 0.
         let jobs: Vec<i32> = state.jobs.jobs.iter().map(|job| job.pid.as_raw()).collect();
         for pid in jobs {
-            if let Err(code) = wait_for_pid(pid, state) {
+            if let Err(code) = wait_for_pid(pid, observe_stop, state) {
                 if code != 127 {
                     return code;
                 }
@@ -4515,17 +4828,19 @@ fn builtin_wait(args: &[String], state: &mut ShellState) -> i32 {
     }
 
     for pid in pids {
-        status = match wait_for_pid(pid, state) {
-            Ok(code) => code,
+        status = match wait_for_pid(pid, observe_stop, state) {
+            Ok((waited, code)) => {
+                if let Some(name) = &pid_variable {
+                    state.set_var(name, &waited.to_string());
+                }
+                code
+            }
             Err(127) => {
                 eprintln!("jsh: wait: pid {pid} is not a child of this shell");
                 127
             }
             Err(code) => return code,
         };
-        if let Some(name) = &pid_variable {
-            state.set_var(name, &pid.to_string());
-        }
     }
     status
 }

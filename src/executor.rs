@@ -2,20 +2,24 @@
 use crate::builtins;
 use crate::environment::{AbortKind, ShellState};
 use crate::expand::{expand_word, expand_word_to_string, expand_words};
+use crate::job::{capture_terminal_modes, restore_terminal_modes, ForegroundJob, Job};
 use crate::parser::ast::*;
+use crate::pipeline_data::{pipe_identity, ValuePipeCompletions, ValuePipeFile, ValuePipeStage};
 use crate::signal;
 use crate::traps;
 
 use nix::errno::Errno;
-use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
-use nix::unistd::{close, execvp, pipe, setpgid, tcsetpgrp, ForkResult, Pid};
+use nix::sys::wait::{waitpid, WaitStatus};
+use nix::unistd::{close, execvp, pipe, setpgid, ForkResult, Pid};
+use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::io::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::path::Path;
 use std::rc::{Rc, Weak};
 
 fn shell_error(msg: &str) {
@@ -115,27 +119,76 @@ fn edit_distance(a: &str, b: &str) -> usize {
 
 /// Give terminal foreground to `pgrp`, then wait for the process, then reclaim
 /// the terminal for the shell's own process group.
-fn wait_for_fg(pid: Pid, state: &mut ShellState) -> i32 {
-    let shell_pgid = nix::unistd::getpgrp();
-    tcsetpgrp(std::io::stdin(), pid).ok();
-
-    let status = match waitpid(pid, Some(WaitPidFlag::WUNTRACED)) {
-        Ok(WaitStatus::Exited(_, code)) => code,
-        Ok(WaitStatus::Signaled(_, sig, _)) => 128 + sig as i32,
-        Ok(WaitStatus::Stopped(_, sig)) => {
-            let cmd_str = format!("(pid {})", pid);
-            let jid = state.jobs.add(pid, cmd_str.clone());
-            if let Some(job) = state.jobs.get_by_id(jid) {
-                job.status = crate::job::JobStatus::Stopped;
-                eprintln!("\n[{}]+  Stopped                    {}", jid, cmd_str);
-            }
-            128 + sig as i32
+fn wait_for_fg(pid: Pid, state: &mut ShellState, launch: Option<TerminalLaunch>) -> i32 {
+    let foreground = ForegroundJob::claim(pid, state.interactive);
+    if let Some(launch) = launch {
+        if let Err(error) = launch.release(1) {
+            abort_pipeline_launch(&[pid], Some(pid));
+            shell_error(&format!("terminal launch: {error}"));
+            return 1;
         }
-        _ => 1,
-    };
-
-    tcsetpgrp(std::io::stdin(), shell_pgid).ok();
+    }
+    let mut job = Job::new(pid, vec![pid], String::new(), false);
+    let status = job.wait_foreground();
+    foreground.finish(&job);
+    if job.stop_status().is_some() {
+        job.command = format!("(pid {pid})");
+        state.jobs.save_stopped(job);
+    }
     status
+}
+
+fn join_job(pid: Pid, group: Option<Pid>) -> Pid {
+    let group = group.unwrap_or(pid);
+    let _ = setpgid(pid, group);
+    group
+}
+
+fn fork_foreground(state: &ShellState) -> io::Result<(ForkResult, Option<TerminalLaunch>)> {
+    let launch = if state.interactive && state.job_pgid.is_none() {
+        Some(TerminalLaunch::single()?)
+    } else {
+        None
+    };
+    // SAFETY: callers reset the signal handlers in the child before running code.
+    let forked = unsafe { signal::fork_for_reset() }.map_err(io::Error::from)?;
+    Ok((forked, launch))
+}
+
+fn start_foreground_child(state: &mut ShellState, launch: Option<TerminalLaunch>) {
+    signal::reset_child_signals();
+    state.job_pgid = Some(join_job(nix::unistd::getpid(), state.job_pgid));
+    if let Some(launch) = launch {
+        if let Err(error) = launch.await_terminal() {
+            shell_error(&format!("terminal launch: {error}"));
+            child_exit(1);
+        }
+    }
+}
+
+fn wait_for_child(pid: Pid, state: &mut ShellState, launch: Option<TerminalLaunch>) -> i32 {
+    join_job(pid, state.job_pgid);
+    if state.job_pgid.is_none()
+        && (state.interactive || builtins::shell_option_enabled(state, "monitor"))
+    {
+        return wait_for_fg(pid, state, launch);
+    }
+    let _foreground = state
+        .job_pgid
+        .is_none()
+        .then(|| ForegroundJob::claim(pid, false));
+    wait_for_exit(pid).0
+}
+
+fn wait_for_exit(pid: Pid) -> (i32, bool) {
+    loop {
+        match waitpid(pid, None) {
+            Ok(WaitStatus::Exited(_, code)) => return (code, false),
+            Ok(WaitStatus::Signaled(_, sig, _)) => return (128 + sig as i32, true),
+            Err(Errno::EINTR) if signal::pending_status().is_none() => continue,
+            _ => return (1, false),
+        }
+    }
 }
 
 fn child_exit(code: i32) -> ! {
@@ -154,11 +207,19 @@ fn exec_error_info(_cmd_name: &str) -> (&'static str, i32) {
 }
 
 pub fn execute_program(commands: &[CompleteCommand], state: &mut ShellState) -> i32 {
+    state.program_depth += 1;
+    let status = execute_program_body(commands, state);
+    state.program_depth -= 1;
+    status
+}
+
+fn execute_program_body(commands: &[CompleteCommand], state: &mut ShellState) -> i32 {
     // An error that stops a command (a failed expansion, a refused
     // assignment) unwinds nested compound lists and function calls back to
     // here, where bash carries on with the next line; see `AbortKind`.
     state.abort_current_program = false;
     state.abort_fatal = false;
+    state.abort_to_outer_line = false;
     state.errexit_status = None;
     state.last_failure_exempt = false;
     if exit_requested() {
@@ -183,7 +244,7 @@ pub fn execute_program(commands: &[CompleteCommand], state: &mut ShellState) -> 
             state.last_exit_code = status;
             break;
         }
-        let outcome = execute_complete_command_outcome(cmd, state);
+        let outcome = execute_complete_command_outcome(cmd, state, ValuePipeStage::default());
         last = outcome.status;
 
         if let Some(signal_status) = signal::take_pending_status() {
@@ -199,7 +260,7 @@ pub fn execute_program(commands: &[CompleteCommand], state: &mut ShellState) -> 
         }
 
         if state.abort_current_program {
-            if recover_from_abort(state, &mut last) {
+            if recover_from_abort(state, &mut last, state.program_depth == 1) {
                 skip_line = !cmd.ends_line;
                 continue;
             }
@@ -341,11 +402,12 @@ fn exit_requested() -> bool {
 /// Bash skips the rest of the line, leaves `$?` non-zero and reads the next
 /// line, without running the ERR trap. A subshell exits instead, and a fatal
 /// error ends the program. True when the caller should skip to the next line.
-fn recover_from_abort(state: &mut ShellState, last: &mut i32) -> bool {
-    if state.abort_fatal || state.in_subshell {
+fn recover_from_abort(state: &mut ShellState, last: &mut i32, outer_program: bool) -> bool {
+    if state.abort_fatal || state.in_subshell || (state.abort_to_outer_line && !outer_program) {
         return false;
     }
     state.abort_current_program = false;
+    state.abort_to_outer_line = false;
     if *last == 0 {
         *last = 1;
     }
@@ -383,11 +445,14 @@ fn execute_pipeline_in_context(
     pipeline: &Pipeline,
     state: &mut ShellState,
     conditional: bool,
+    value_stage: ValuePipeStage<'_>,
 ) -> i32 {
     if conditional {
-        with_errexit_suppressed(state, |state| execute_pipeline(pipeline, state))
+        with_errexit_suppressed(state, |state| {
+            execute_pipeline(pipeline, state, value_stage)
+        })
     } else {
-        execute_pipeline(pipeline, state)
+        execute_pipeline(pipeline, state, value_stage)
     }
 }
 
@@ -514,11 +579,12 @@ fn run_arith_clause(expr: &str, state: &mut ShellState) -> Result<i64, i32> {
     })
 }
 
-fn report_expansion_error(state: &mut ShellState) -> Option<i32> {
+pub(crate) fn report_expansion_error(state: &mut ShellState) -> Option<i32> {
     state.take_expansion_failure().map(|(message, kind)| {
         eprintln!("jsh: {}", message);
         let status = match kind {
             AbortKind::Unbound => state.unbound_status(),
+            AbortKind::AssignmentExpansion => state.assignment_expansion_status(),
             _ => 1,
         };
         state.set_error(message, status);
@@ -529,12 +595,13 @@ fn report_expansion_error(state: &mut ShellState) -> Option<i32> {
 }
 
 pub fn execute_complete_command(cmd: &CompleteCommand, state: &mut ShellState) -> i32 {
-    execute_complete_command_outcome(cmd, state).status
+    execute_complete_command_outcome(cmd, state, ValuePipeStage::default()).status
 }
 
 fn execute_complete_command_outcome(
     cmd: &CompleteCommand,
     state: &mut ShellState,
+    value_stage: ValuePipeStage<'_>,
 ) -> CommandOutcome {
     // Sweep up any finished process-substitution children (non-blocking).
     state.reap_procsubs();
@@ -547,22 +614,38 @@ fn execute_complete_command_outcome(
                 traps::enter_subshell(state);
                 signal::reset_child_signals();
                 let pid = nix::unistd::getpid();
-                setpgid(pid, pid).ok();
+                state.job_pgid = Some(join_job(pid, state.job_pgid));
+                // With job control off, asynchronous lists read from /dev/null
+                // unless an explicit redirection or pipeline supplies their input.
+                if !builtins::shell_option_enabled(state, "monitor") {
+                    if let Err(error) =
+                        File::open("/dev/null").and_then(|file| redirect_file(file, &[0]))
+                    {
+                        shell_error(&format!("/dev/null: {error}"));
+                        child_exit(1);
+                    }
+                }
+                state.interactive = false;
                 // Like bash, a lone simple command replaces the forked shell
                 // instead of running as its grandchild, so `$!` is the
                 // command's own PID and `kill $!` reaches it.
                 let code = match lone_simple_command(&cmd.list) {
-                    Some(simple) => execute_simple_with_mode(simple, state, false),
-                    None => execute_and_or(&cmd.list, state).status,
+                    Some(simple) => {
+                        execute_simple_with_mode(simple, state, false, ValuePipeStage::default())
+                    }
+                    None => execute_and_or(&cmd.list, state, ValuePipeStage::default()).status,
                 };
                 exit_subshell(state, code);
             }
             Ok(ForkResult::Parent { child }) => {
-                setpgid(child, child).ok();
+                join_job(child, state.job_pgid);
                 state.last_bg_pid = Some(child.as_raw() as u32);
                 if !cmd.disown {
-                    let cmd_str = "(background)";
-                    let jid = state.jobs.add(child, cmd_str.to_string());
+                    let jid = state.jobs.add_background(
+                        child,
+                        crate::parser::unparse::format_job(cmd),
+                        state.job_pgid.is_none(),
+                    );
                     // Like bash, only an interactive shell announces the job.
                     if state.interactive {
                         eprintln!("[{}] {}", jid, child);
@@ -585,7 +668,7 @@ fn execute_complete_command_outcome(
         }
     }
 
-    let outcome = execute_and_or(&cmd.list, state);
+    let outcome = execute_and_or(&cmd.list, state, value_stage);
     state.last_exit_code = outcome.status;
     state.last_failure_exempt = outcome.failure_exempt;
     outcome
@@ -603,9 +686,14 @@ fn lone_simple_command(list: &AndOrList) -> Option<&SimpleCommand> {
     }
 }
 
-fn execute_and_or(list: &AndOrList, state: &mut ShellState) -> CommandOutcome {
+fn execute_and_or(
+    list: &AndOrList,
+    state: &mut ShellState,
+    value_stage: ValuePipeStage<'_>,
+) -> CommandOutcome {
     let first_is_conditional = list.first.negated || !list.rest.is_empty();
-    let mut code = execute_pipeline_in_context(&list.first, state, first_is_conditional);
+    let mut code =
+        execute_pipeline_in_context(&list.first, state, first_is_conditional, value_stage);
     let mut inherited_exemption = state.last_failure_exempt;
     // `$?` is observable while expanding the next pipeline in the same
     // AND-OR list, not only after the complete command finishes.
@@ -628,7 +716,12 @@ fn execute_and_or(list: &AndOrList, state: &mut ShellState) -> CommandOutcome {
         if execute {
             let has_following_connector = index + 1 < list.rest.len();
             let conditional = pipeline.negated || has_following_connector;
-            code = execute_pipeline_in_context(pipeline, state, conditional);
+            code = execute_pipeline_in_context(
+                pipeline,
+                state,
+                conditional,
+                ValuePipeStage::default(),
+            );
             inherited_exemption = state.last_failure_exempt;
             state.last_exit_code = code;
             last_executed = index + 1;
@@ -674,30 +767,76 @@ fn is_value_aware_command(cmd: &Command) -> bool {
     crate::value_builtins::is_value_aware_in_pipeline(name)
 }
 
+fn could_run_value_adapter(cmd: &Command, state: &ShellState) -> bool {
+    let Command::Simple(simple) = cmd else {
+        return false;
+    };
+    match simple.words.first().map(Vec::as_slice) {
+        Some([WordPart::Literal(name)]) => {
+            matches!(name.as_str(), "builtin" | "command")
+                || builtins::runs_value_adapter(name)
+                || state.aliases.contains_key(name)
+                // Stage setup happens before DEBUG can bind this name to a
+                // value adapter. Reserve completion metadata in that case.
+                || (state.trap_runtime.running == 0 && state.traps.contains_key("DEBUG"))
+        }
+        Some(_) => true, // an expanded command name can still select a builtin
+        None => false,
+    }
+}
+
+fn prepare_deferred_for_next_stage(
+    output: crate::pipeline_data::PipelineData,
+    next: Option<&Command>,
+    state: &ShellState,
+    borrowed_stdin: bool,
+) -> Result<crate::pipeline_data::PipelineData, i32> {
+    use crate::pipeline_data::PipelineData;
+
+    if !matches!(&output, PipelineData::DeferredValues(_)) {
+        return Ok(output);
+    }
+    if let Some(Command::Simple(next)) = next {
+        let prefix_consumer = matches!(
+            next.words.first().map(Vec::as_slice),
+            Some([WordPart::Literal(name)]) if matches!(name.as_str(), "take" | "first" | "zip")
+        );
+        // The inherited NDJSON iterator owns stdin until it is drained or
+        // dropped. Materialize before a command substitution can read it.
+        if prefix_consumer
+            && (!borrowed_stdin
+                || next.words[1..]
+                    .iter()
+                    .all(|word| crate::expand::preview_word(word, state).is_some()))
+        {
+            return Ok(output);
+        }
+    }
+    output.materialize_deferred_values()
+}
+
 /// Run a pipeline composed entirely of value-aware builtins in-process.
 fn execute_value_pipeline(cmds: &[Command], state: &mut ShellState) -> i32 {
-    use crate::pipeline_data::PipelineData;
-    const MAX_VALUE_PIPE_INPUT_BYTES: usize = 64 * 1024 * 1024;
+    use crate::pipeline_data::{PipelineData, MAX_VALUE_PIPE_INPUT_BYTES};
     crate::pipeline_data::clear_stream_failure();
 
-    // If our own stdin is a pipe (not a tty), the user is feeding bytes into
-    // the first value-aware stage. Read them eagerly. (Phase 5a is non-streaming.)
-    // Skip when the first command is a source that ignores stdin (see
-    // value_builtins::ignores_input).
-    let first_is_source = matches!(
-        cmds.first()
-            .and_then(|c| match c {
-                Command::Simple(s) => s.words.first(),
-                _ => None,
-            })
-            .and_then(|w| w.first())
-            .and_then(|p| match p {
-                WordPart::Literal(s) => Some(s.as_str()),
-                _ => None,
-            }),
-        Some(name) if crate::value_builtins::ignores_input(name)
-    );
-    let mut data = if first_is_source || std::io::stdin().is_terminal() {
+    let Command::Simple(first) = &cmds[0] else {
+        unreachable!("is_value_aware_command gate");
+    };
+    let [WordPart::Literal(first_name)] = first.words[0].as_slice() else {
+        unreachable!("is_value_aware_command gate");
+    };
+    let skip_stdin =
+        crate::value_builtins::ignores_input(first_name) || std::io::stdin().is_terminal();
+    // The proven prefix ends at a materializing take/first. Its intervening
+    // stages cannot run shell commands while the source borrows descriptor 0.
+    let read_ndjson_prefix = !skip_stdin
+        && first_name == "from-ndjson"
+        && first.words[1..]
+            .iter()
+            .all(|word| crate::expand::preview_word(word, state).is_some())
+        && crate::shadowing::in_process_prefix_has_limit(&cmds[1..], state);
+    let mut data = if skip_stdin || read_ndjson_prefix {
         PipelineData::Empty
     } else {
         let buf = match crate::io_guard::read_to_end_bounded(
@@ -746,8 +885,21 @@ fn execute_value_pipeline(cmds: &[Command], state: &mut ShellState) -> i32 {
                 return 2;
             }
         }
-        match f(data, args, state) {
-            Ok(out) => data = out.interruptible(),
+        let result = if i == 0 && read_ndjson_prefix {
+            crate::value_builtins::ndjson_from_stdin(args, false)
+        } else {
+            f(data, args, state)
+        }
+        .and_then(|out| {
+            prepare_deferred_for_next_stage(
+                out.interruptible(),
+                cmds.get(i + 1),
+                state,
+                read_ndjson_prefix,
+            )
+        });
+        match result {
+            Ok(out) => data = out,
             Err(code) => {
                 // A lazy upstream stage that failed explains why this stage
                 // saw a truncated input; nothing else has reported it.
@@ -775,24 +927,16 @@ fn execute_value_pipeline(cmds: &[Command], state: &mut ShellState) -> i32 {
     0
 }
 
-/// Job control is active when the shell is interactive and `monitor` (`-m`) is
-/// on. Absent `monitor` tracks the interactive default (on for interactive).
-fn job_control_active(state: &ShellState) -> bool {
-    state.interactive
-        && state
-            .shell_opts
-            .tracked_opts
-            .get("monitor")
-            .copied()
-            .unwrap_or(state.interactive)
-}
-
-fn execute_pipeline(pipeline: &Pipeline, state: &mut ShellState) -> i32 {
+fn execute_pipeline(
+    pipeline: &Pipeline,
+    state: &mut ShellState,
+    value_stage: ValuePipeStage<'_>,
+) -> i32 {
     let Some(format) = pipeline.timed else {
-        return execute_untimed_pipeline(pipeline, state);
+        return execute_untimed_pipeline(pipeline, state, value_stage);
     };
     let start = TimeSample::now();
-    let code = execute_untimed_pipeline(pipeline, state);
+    let code = execute_untimed_pipeline(pipeline, state, value_stage);
     report_time(format, &start, state);
     code
 }
@@ -940,7 +1084,11 @@ fn render_time_format(
     Ok(out)
 }
 
-fn execute_untimed_pipeline(pipeline: &Pipeline, state: &mut ShellState) -> i32 {
+fn execute_untimed_pipeline(
+    pipeline: &Pipeline,
+    state: &mut ShellState,
+    value_stage: ValuePipeStage<'_>,
+) -> i32 {
     state.last_failure_exempt = false;
     let cmds = &pipeline.commands;
 
@@ -950,7 +1098,7 @@ fn execute_untimed_pipeline(pipeline: &Pipeline, state: &mut ShellState) -> i32 
     }
 
     if cmds.len() == 1 {
-        let code = execute_command(&cmds[0], state);
+        let code = execute_command_with_pipe(&cmds[0], state, true, value_stage);
         state.pipestatus = vec![code];
         state.set_shell_array("PIPESTATUS", vec![code.to_string()]);
         return if pipeline.negated {
@@ -985,13 +1133,48 @@ fn execute_untimed_pipeline(pipeline: &Pipeline, state: &mut ShellState) -> i32 
         };
     }
 
+    let value_completions = if cmds
+        .windows(2)
+        .any(|pair| pair.iter().all(|cmd| could_run_value_adapter(cmd, state)))
+    {
+        match ValuePipeCompletions::new(cmds.len() - 1) {
+            Ok(completions) => Some(completions),
+            Err(error) => {
+                shell_error(&format!("value pipeline: {error}"));
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+
     // Bash `shopt -s lastpipe`: run the last stage in the current shell when
     // job control is not active (so side effects like `read` persist).
-    let use_lastpipe = state.shell_opts.lastpipe && !job_control_active(state);
+    let use_lastpipe =
+        state.shell_opts.lastpipe && !builtins::shell_option_enabled(state, "monitor");
+    // The shell keeps the terminal while the last stage runs in-process.
+    let lastpipe_modes = (use_lastpipe && state.interactive)
+        .then(capture_terminal_modes)
+        .flatten();
+    let own_group = !use_lastpipe && state.job_pgid.is_none();
+    let monitor =
+        own_group && (state.interactive || builtins::shell_option_enabled(state, "monitor"));
+    let launch = if monitor && state.interactive {
+        match TerminalLaunch::pipeline() {
+            Ok(launch) => Some(launch),
+            Err(error) => {
+                shell_error(&format!("pipeline launch: {error}"));
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
 
-    let mut prev_read_fd: Option<RawFd> = None;
+    let mut prev_read_fd: Option<PrivateFd> = None;
+    let mut prev_value_file = None;
     let mut child_pids: Vec<Pid> = Vec::new();
-    let mut pgid = Pid::from_raw(0);
+    let mut pgid = state.job_pgid;
     let mut last_in_shell: Option<i32> = None;
     // What each stage's stdin carries; shadowing builtins such as `sort` only
     // take typed values from an upstream value stage (see shadowing.rs).
@@ -1000,44 +1183,109 @@ fn execute_untimed_pipeline(pipeline: &Pipeline, state: &mut ShellState) -> i32 
     for (i, cmd) in cmds.iter().enumerate() {
         let is_last = i == cmds.len() - 1;
 
-        let (read_fd, write_fd): (Option<RawFd>, Option<RawFd>) = if !is_last {
-            match pipe() {
-                Ok((r, w)) => (Some(r.into_raw_fd()), Some(w.into_raw_fd())),
+        let (read_fd, write_fd) = if !is_last {
+            let pipe = prepare_pipeline_fd(&mut prev_value_file, pipe_for_stdio);
+            match pipe {
+                // A DEBUG trap can use the same descriptor numbers while
+                // assembling the pipeline. Keep the endpoints private.
+                Ok((r, w)) => (Some(PrivateFd::register(r)), Some(PrivateFd::register(w))),
                 Err(e) => {
                     eprintln!("jsh: pipe failed: {}", e);
-                    if let Some(fd) = prev_read_fd {
-                        close(fd).ok();
-                    }
+                    drop(prev_read_fd);
+                    abort_pipeline_launch(&child_pids, pgid.filter(|_| own_group));
                     return 1;
                 }
             }
         } else {
             (None, None)
         };
+        // The parent keeps just the file for the next stage's input. Each
+        // edge has its own file so a later stage can write from offset zero
+        // even when the caller has imposed a small file size limit.
+        let value_file = if value_completions.is_some()
+            && could_run_value_adapter(cmd, state)
+            && cmds
+                .get(i + 1)
+                .is_some_and(|next| could_run_value_adapter(next, state))
+        {
+            open_value_pipe_file().ok().map(ValuePipeFile::new)
+        } else {
+            None
+        };
+        let stage_completions = value_completions
+            .as_ref()
+            .filter(|_| could_run_value_adapter(cmd, state));
 
         if use_lastpipe && is_last {
-            // Parent keeps prev_read_fd as the last stage's stdin.
-            let saved_stdin = prev_read_fd
-                .and_then(|_| unsafe { nix::unistd::dup(BorrowedFd::borrow_raw(0)) }.ok());
-            if let Some(fd) = prev_read_fd.take() {
-                dup2_raw(fd, 0).ok();
-                close(fd).ok();
-            }
+            // Restore the original stdin, including a closed descriptor, after
+            // running the final stage in the parent.
+            let mut stdin = RedirectGuard::default();
+            let input_fd = if let Some(fd) = prev_read_fd.take() {
+                let reserved = HashSet::new();
+                let saved = prepare_pipeline_fd(&mut prev_value_file, || stdin.save(0, &reserved));
+                let result = saved.and_then(|()| dup2_raw(fd.raw_fd(), 0).map_err(io::Error::from));
+                if let Err(error) = result {
+                    shell_error(&format!("pipe stdin: {error}"));
+                    last_in_shell = Some(1);
+                    break;
+                }
+                Some(0)
+            } else {
+                None
+            };
+            let value_stage = stage_completions
+                .map_or_else(ValuePipeStage::default, |completions| {
+                    completions.stage(i, input_fd, None, prev_value_file.as_ref(), None)
+                })
+                .with_pipeline_stdin(input_fd.is_some(), state.traps.is_empty());
             let origin = crate::shadowing::stage_input_origin(cmd, stage_origin, state);
             let saved_origin = crate::shadowing::set_stdin_origin(origin);
-            let code = execute_command(cmd, state);
+            let code = execute_command_with_pipe(cmd, state, true, value_stage);
             crate::shadowing::set_stdin_origin(saved_origin);
-            if let Some(sfd) = saved_stdin {
-                dup2_raw(sfd.as_raw_fd(), 0).ok();
-            }
             last_in_shell = Some(code);
             break;
         }
+
+        let value_stage = stage_completions
+            .map_or_else(ValuePipeStage::default, |completions| {
+                completions.stage(
+                    i,
+                    prev_read_fd.as_ref().map(PrivateFd::raw_fd),
+                    write_fd.as_ref().map(PrivateFd::raw_fd),
+                    prev_value_file.as_ref(),
+                    value_file.as_ref(),
+                )
+            })
+            .with_pipeline_stdin(prev_read_fd.is_some(), state.traps.is_empty());
 
         // Bash runs the DEBUG trap for each stage in the shell itself, before
         // the stage's process starts.
         if let Command::Simple(simple) = cmd {
             begin_command(state, simple.line, &simple.text);
+        }
+        let demand = if value_stage.has_output() {
+            crate::shadowing::stage_prefix_demand(cmd, &cmds[i + 1..], state)
+        } else {
+            None
+        };
+        let value_stage = if let Some(demand) = &demand {
+            let raw_input = i > 0 && crate::shadowing::stage_writes_only_bytes(&cmds[i - 1], state);
+            value_stage
+                .with_prefix_demand(demand, raw_input)
+                .with_payload_row_limit(demand.transforms.is_empty().then_some(demand.count))
+        } else if value_stage.has_output() {
+            let limit = cmds
+                .get(i + 1)
+                .and_then(|next| crate::shadowing::stage_payload_row_limit(next, state));
+            value_stage.with_payload_row_limit(limit)
+        } else {
+            value_stage
+        };
+        // Expansion or a signal can stop a producer before it reaches the
+        // adapter. Its downstream save must then see an incomplete stream.
+        let output = crate::shadowing::stage_output(cmd, stage_origin, state);
+        if matches!(output, crate::shadowing::StageOutput::Adapter(_)) {
+            value_stage.expect_output();
         }
 
         state
@@ -1045,106 +1293,107 @@ fn execute_untimed_pipeline(pipeline: &Pipeline, state: &mut ShellState) -> i32 
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match unsafe { signal::fork_for_reset() } {
             Ok(ForkResult::Child) => {
+                let outer_pipeline_stage = !state.in_subshell;
                 traps::enter_subshell(state);
+                state.outer_pipeline_stage = outer_pipeline_stage;
                 signal::reset_child_signals();
                 state.interactive = false;
                 // The parent already ran this stage's DEBUG trap.
                 state.trap_runtime.skip_next_debug = matches!(cmd, Command::Simple(_));
                 if !use_lastpipe {
-                    let my_pid = nix::unistd::getpid();
-                    let target_pgid = if pgid.as_raw() == 0 { my_pid } else { pgid };
-                    setpgid(my_pid, target_pgid).ok();
+                    state.job_pgid = Some(join_job(nix::unistd::getpid(), pgid));
+                }
+                if let Some(launch) = launch {
+                    if let Err(error) = launch.await_terminal() {
+                        shell_error(&format!("pipeline launch: {error}"));
+                        child_exit(1);
+                    }
                 }
 
-                if let Some(fd) = prev_read_fd {
-                    dup2_raw(fd, 0).ok();
-                    close(fd).ok();
+                for (source, target) in [(prev_read_fd, 0), (write_fd, 1)] {
+                    if let Some(fd) = source {
+                        let source = fd.raw_fd();
+                        if let Err(error) = dup2_raw(source, target) {
+                            shell_error(&format!("pipe fd {source} to {target}: {error}"));
+                            child_exit(1);
+                        }
+                    }
                 }
-                if let Some(fd) = write_fd {
-                    dup2_raw(fd, 1).ok();
-                    close(fd).ok();
-                }
-                if let Some(fd) = read_fd {
-                    close(fd).ok();
-                }
+                drop(read_fd);
 
                 let origin = crate::shadowing::stage_input_origin(cmd, stage_origin, state);
                 crate::shadowing::set_stdin_origin(origin);
-                let code = execute_command_in_pipeline_child(cmd, state);
+                let code = execute_command_with_pipe(cmd, state, false, value_stage);
                 exit_subshell(state, code);
             }
             Ok(ForkResult::Parent { child }) => {
                 if !use_lastpipe {
-                    let first_child = pgid.as_raw() == 0;
-                    if first_child {
-                        pgid = child;
+                    if own_group && pgid.is_none() && launch.is_none() {
+                        signal::set_foreground_pgid(Some(child.as_raw()));
                     }
-                    setpgid(child, pgid).ok();
-                    if first_child {
-                        signal::set_foreground_pgid(Some(pgid.as_raw()));
-                    }
+                    pgid = Some(join_job(child, pgid));
                 }
                 child_pids.push(child);
-                if let Some(fd) = write_fd {
-                    close(fd).ok();
-                }
-                if let Some(fd) = prev_read_fd {
-                    close(fd).ok();
-                }
+                drop(write_fd);
                 prev_read_fd = read_fd;
-                stage_origin = crate::shadowing::stage_output_origin(cmd, stage_origin, state);
+                prev_value_file = value_file;
+                stage_origin = output.origin();
             }
             Err(e) => {
-                if !use_lastpipe {
-                    signal::set_foreground_pgid(None);
-                }
+                drop((prev_read_fd, read_fd, write_fd));
+                abort_pipeline_launch(&child_pids, pgid.filter(|_| own_group));
                 eprintln!("jsh: fork failed: {}", e);
                 return 1;
             }
         }
     }
 
-    let shell_pgid = nix::unistd::getpgrp();
-    let give_terminal = !use_lastpipe && state.interactive && pgid.as_raw() != 0;
-    if give_terminal {
-        tcsetpgrp(std::io::stdin(), pgid).ok();
-    }
-
-    let mut last_status = 0;
-    let mut pipestatus = Vec::new();
-    for pid in child_pids {
-        match waitpid(pid, None) {
-            Ok(WaitStatus::Exited(_, code)) => {
-                pipestatus.push(code);
-                last_status = code;
-            }
-            Ok(WaitStatus::Signaled(_, sig, _)) => {
-                let c = 128 + sig as i32;
-                pipestatus.push(c);
-                last_status = c;
-            }
-            _ => {
-                pipestatus.push(1);
-                last_status = 1;
+    let (last_status, pipestatus) = if let Some(group) = pgid.filter(|_| monitor) {
+        let foreground = ForegroundJob::claim(group, state.interactive);
+        if let Some(launch) = launch {
+            if let Err(error) = launch.release(child_pids.len()) {
+                abort_pipeline_launch(&child_pids, Some(group));
+                shell_error(&format!("pipeline launch: {error}"));
+                return 1;
             }
         }
-    }
-    if let Some(code) = last_in_shell {
-        pipestatus.push(code);
-        last_status = code;
-    }
-    if !use_lastpipe {
-        signal::set_foreground_pgid(None);
-    }
-
-    if give_terminal {
-        tcsetpgrp(std::io::stdin(), shell_pgid).ok();
-    }
-    if state.shell_opts.pipefail {
-        if let Some(&code) = pipestatus.iter().rev().find(|&&c| c != 0) {
-            last_status = code;
+        let mut job = Job::new(group, child_pids, String::new(), state.shell_opts.pipefail);
+        let status = job.wait_foreground();
+        foreground.finish(&job);
+        if job.stop_status().is_some() {
+            job.command = crate::parser::unparse::format_pipeline(pipeline);
+            state.jobs.save_stopped(job);
+            (status, Vec::new())
+        } else {
+            (status, job.pipeline_statuses())
         }
-    }
+    } else {
+        let mut signaled_stage = false;
+        let pipestatus: Vec<_> = child_pids
+            .into_iter()
+            .map(|pid| {
+                let (code, signaled) = wait_for_exit(pid);
+                signaled_stage |= signaled;
+                code
+            })
+            .chain(last_in_shell)
+            .collect();
+        if signaled_stage || signal::pending_status().is_some() {
+            if let Some(modes) = lastpipe_modes {
+                restore_terminal_modes(&modes);
+            }
+        }
+        if own_group {
+            signal::set_foreground_pgid(None);
+        }
+        let status = pipestatus
+            .iter()
+            .rev()
+            .copied()
+            .find(|&code| !state.shell_opts.pipefail || code != 0)
+            .unwrap_or(0);
+        (status, pipestatus)
+    };
     state.pipestatus = pipestatus.clone();
     state.set_shell_array(
         "PIPESTATUS",
@@ -1164,13 +1413,110 @@ fn execute_untimed_pipeline(pipeline: &Pipeline, state: &mut ShellState) -> i32 
     }
 }
 
+/// Foreground children must start after the parent has captured modes and
+/// handed off the terminal. Otherwise a terminal reader can stop with SIGTTIN.
+struct TerminalLaunch {
+    read: PrivateFd,
+    write: PrivateFd,
+}
+
+impl TerminalLaunch {
+    fn single() -> io::Result<Self> {
+        let (read, write) = pipe_for_stdio()?;
+        Ok(Self {
+            read: PrivateFd::register(read),
+            write: PrivateFd::register(write),
+        })
+    }
+
+    fn pipeline() -> io::Result<Self> {
+        let (read, write) = pipe().map_err(io::Error::from)?;
+        Ok(Self {
+            read: PrivateFd::register(move_fd_at_least(read, 10)?),
+            write: PrivateFd::register(move_fd_at_least(write, 10)?),
+        })
+    }
+
+    fn await_terminal(self) -> io::Result<()> {
+        drop(self.write);
+        let fd = self.read.raw_fd();
+        let mut ready = 0u8;
+        loop {
+            // SAFETY: ready is a writeable one-byte buffer.
+            match unsafe { nix::libc::read(fd, (&mut ready as *mut u8).cast(), 1) } {
+                1 => return Ok(()),
+                0 => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+                _ => {
+                    let error = io::Error::last_os_error();
+                    if error.kind() != io::ErrorKind::Interrupted {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+    }
+
+    fn release(self, mut children: usize) -> io::Result<()> {
+        drop(self.read);
+        let fd = self.write.raw_fd();
+        // Wake one stage per byte. A DEBUG trap can fork while assembling
+        // the job, so relying on EOF would also wait for those descendants.
+        let ready = [1u8; 256];
+        while children > 0 {
+            let count = children.min(ready.len());
+            // SAFETY: ready contains at least count initialized bytes.
+            let written = unsafe { nix::libc::write(fd, ready.as_ptr().cast(), count) };
+            if written < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if error.kind() == io::ErrorKind::BrokenPipe {
+                    // All stage readers may have received a terminal signal
+                    // just after the handoff. Their wait statuses still count.
+                    return Ok(());
+                }
+                return Err(error);
+            }
+            if written == 0 {
+                return Err(io::Error::from(io::ErrorKind::WriteZero));
+            }
+            children -= written as usize;
+        }
+        Ok(())
+    }
+}
+
+fn abort_pipeline_launch(children: &[Pid], group: Option<Pid>) {
+    use nix::sys::signal::{kill, killpg, Signal};
+    if let Some(group) = group {
+        let _ = killpg(group, Signal::SIGKILL);
+        signal::set_foreground_pgid(None);
+    }
+    for &pid in children {
+        let _ = kill(pid, Signal::SIGKILL);
+        let _ = wait_for_exit(pid);
+    }
+}
+
 fn execute_command(cmd: &Command, state: &mut ShellState) -> i32 {
+    execute_command_with_pipe(cmd, state, true, ValuePipeStage::default())
+}
+
+fn execute_command_with_pipe(
+    cmd: &Command,
+    state: &mut ShellState,
+    fork_external: bool,
+    value_stage: ValuePipeStage<'_>,
+) -> i32 {
     match cmd {
         Command::Simple(simple) => {
-            let code = execute_simple(simple, state);
+            let code = execute_simple_with_mode(simple, state, fork_external, value_stage);
             // Function/eval/source return statuses are new command statuses;
             // they do not inherit the body's final AND/OR exemption.
-            state.last_failure_exempt = false;
+            if fork_external {
+                state.last_failure_exempt = false;
+            }
             code
         }
         Command::Compound(compound) => execute_compound(compound, state),
@@ -1182,13 +1528,6 @@ fn execute_command(cmd: &Command, state: &mut ShellState) -> i32 {
     }
 }
 
-fn execute_command_in_pipeline_child(cmd: &Command, state: &mut ShellState) -> i32 {
-    match cmd {
-        Command::Simple(simple) => execute_simple_with_mode(simple, state, false),
-        _ => execute_command(cmd, state),
-    }
-}
-
 /// Perform one assignment and return how xtrace should render it. The rendering
 /// is built from the value that was actually assigned, because expanding the
 /// word a second time just to trace it would run its command substitutions
@@ -1196,12 +1535,14 @@ fn execute_command_in_pipeline_child(cmd: &Command, state: &mut ShellState) -> i
 fn execute_assignment(assign: &Assignment, state: &mut ShellState) -> String {
     let op = if assign.append { "+=" } else { "=" };
     if let Some(ref array_words) = assign.array_value {
-        // Array assignment: arr=(a b [5]=c). An unsubscripted element is a
-        // normal word, so an unquoted expansion inside one can split into
-        // several elements and globs expand against the filesystem; a
-        // `[key]=value` element is expanded like a scalar assignment.
-        let elements = crate::expand::expand_compound_elements(array_words, state);
-        let trace = format!(
+        let elements = match state.assign_array_words(&assign.name, array_words, assign.append) {
+            Ok(elements) => elements,
+            Err((message, kind)) => {
+                state.raise_expansion_error(message, kind);
+                return String::new();
+            }
+        };
+        return format!(
             "{}{}({})",
             assign.name,
             op,
@@ -1214,20 +1555,33 @@ fn execute_assignment(assign: &Assignment, state: &mut ShellState) -> String {
                 .collect::<Vec<_>>()
                 .join(" ")
         );
-        state.assign_array_literal(&assign.name, elements, assign.append);
-        trace
-    } else if let Some(ref index) = assign.index {
-        // Element assignment: arr[idx]=value. The subscript is expanded here;
-        // an indexed array then evaluates it arithmetically.
-        let key = crate::expand::expand_subscript_text(index, state);
-        let value = expand_assignment_value(&assign.value, state);
-        state.assign_element(&assign.name, &key, &value, assign.append);
-        format!("{}[{}]{}{}", assign.name, key, op, xtrace_quote(&value))
-    } else {
-        let value = expand_assignment_value(&assign.value, state);
-        state.assign_scalar(&assign.name, &value, assign.append);
-        format!("{}{}{}", assign.name, op, xtrace_quote(&value))
     }
+
+    let value = expand_assignment_value(&assign.value, state);
+    if state.expansion_error.is_some() {
+        return String::new();
+    }
+    let (trace, result) = if let Some(ref index) = assign.index {
+        // Bash expands the value before the subscript. An indexed array then
+        // evaluates the expanded subscript as arithmetic.
+        let key = crate::expand::expand_subscript_text(index, state);
+        if state.expansion_error.is_some() {
+            return String::new();
+        }
+        (
+            format!("{}[{}]{}{}", assign.name, key, op, xtrace_quote(&value)),
+            state.try_assign_element(&assign.name, index, &key, &value, assign.append),
+        )
+    } else {
+        (
+            format!("{}{}{}", assign.name, op, xtrace_quote(&value)),
+            state.try_assign_scalar(&assign.name, &value, assign.append),
+        )
+    };
+    if let Err((message, kind)) = result {
+        state.raise_expansion_error(message, kind);
+    }
+    trace
 }
 
 /// Expand an assignment's value: no splitting or globbing, and a `~` after
@@ -1429,7 +1783,7 @@ pub fn apply_closure(
                     Some(v) => PipelineData::Values(vec![v.clone()]),
                     None => PipelineData::Empty,
                 };
-                for cmd in &pipeline.commands {
+                for (index, cmd) in pipeline.commands.iter().enumerate() {
                     let simple = match cmd {
                         crate::parser::ast::Command::Simple(s) => s,
                         _ => unreachable!(),
@@ -1453,7 +1807,15 @@ pub fn apply_closure(
                             return Err(2);
                         }
                     }
-                    data = match f(data, extra_args, state) {
+                    let result = f(data, extra_args, state).and_then(|out| {
+                        prepare_deferred_for_next_stage(
+                            out,
+                            pipeline.commands.get(index + 1),
+                            state,
+                            false,
+                        )
+                    });
+                    data = match result {
                         Ok(data) => data,
                         Err(code) => {
                             // Surface a lazy stage's failure as this closure's
@@ -1481,7 +1843,9 @@ pub fn apply_closure(
                         Value::String(String::from_utf8_lossy(&b).to_string())
                     }
                     PipelineData::Empty => Value::Null,
-                    PipelineData::Stream(_) => unreachable!("normalized above"),
+                    PipelineData::Stream(_) | PipelineData::DeferredValues(_) => {
+                        unreachable!("normalized above")
+                    }
                 };
             } else {
                 // Fall back: run as a normal command (e.g. `test ...` style).
@@ -1494,10 +1858,6 @@ pub fn apply_closure(
 
     state.let_vars = saved;
     result
-}
-
-fn execute_simple(cmd: &SimpleCommand, state: &mut ShellState) -> i32 {
-    execute_simple_with_mode(cmd, state, true)
 }
 
 thread_local! {
@@ -1633,7 +1993,41 @@ fn expand_trailing_alias(words: &mut Vec<Word>, mut idx: usize, state: &ShellSta
 /// string and re-parsing it (what jsh used to do) ran a second expansion pass,
 /// so `e '$(echo INJECTED)'` executed the substitution that single quotes were
 /// supposed to protect, and the early return skipped redirection setup entirely.
-fn try_alias(cmd: &SimpleCommand, state: &mut ShellState) -> Option<i32> {
+fn try_alias(
+    cmd: &SimpleCommand,
+    state: &mut ShellState,
+    value_stage: ValuePipeStage<'_>,
+) -> Option<i32> {
+    let (program, _guard) = expand_command_alias(cmd, state)?;
+
+    // The body was parsed on its own, from line 1; it runs on the line of
+    // the command that named the alias.
+    let nested_offset = state.call_stack.nested_line_offset();
+    let saved_offset = std::mem::replace(&mut state.call_stack.line_offset, nested_offset);
+    // A transparent alias can rename the pipeline's command. A list,
+    // compound body, or nested pipeline runs with its own data flow.
+    let value_stage = match program.as_slice() {
+        [only] if !only.background && lone_simple_command(&only.list).is_some() => value_stage,
+        _ => {
+            value_stage.byte_output();
+            ValuePipeStage::default()
+        }
+    };
+    let mut last = 0;
+    for c in &program {
+        last = execute_complete_command_outcome(c, state, value_stage).status;
+        if control_flow_requested(state) {
+            break;
+        }
+    }
+    state.call_stack.line_offset = saved_offset;
+    Some(last)
+}
+
+fn expand_command_alias(
+    cmd: &SimpleCommand,
+    state: &ShellState,
+) -> Option<(Vec<CompleteCommand>, AliasGuard)> {
     let name = alias_head(cmd)?.to_string();
     let body = state.aliases.get(&name)?.clone();
     let guard = AliasGuard::enter(&name)?;
@@ -1666,31 +2060,43 @@ fn try_alias(cmd: &SimpleCommand, state: &mut ShellState) -> Option<i32> {
         }
     }
 
-    // The body was parsed on its own, from line 1; it runs on the line of
-    // the command that named the alias.
-    let nested_offset = state.call_stack.nested_line_offset();
-    let saved_offset = std::mem::replace(&mut state.call_stack.line_offset, nested_offset);
-    let mut last = 0;
-    for c in &program {
-        last = execute_complete_command(c, state);
-        if control_flow_requested(state) {
-            break;
+    Some((program, guard))
+}
+
+/// Inspect aliases without evaluating shell words or running the alias body.
+/// A compound or asynchronous alias is a separate shell-code boundary.
+pub(crate) fn resolve_simple_aliases<'a>(
+    cmd: &'a SimpleCommand,
+    state: &ShellState,
+) -> Option<Cow<'a, SimpleCommand>> {
+    let mut command = Cow::Borrowed(cmd);
+    let mut guards = Vec::new();
+    for _ in 0..64 {
+        let Some((program, guard)) = expand_command_alias(&command, state) else {
+            return Some(command);
+        };
+        let [only] = program.as_slice() else {
+            return None;
+        };
+        if only.background {
+            return None;
         }
+        command = Cow::Owned(lone_simple_command(&only.list)?.clone());
+        guards.push(guard);
     }
-    state.call_stack.line_offset = saved_offset;
-    drop(guard);
-    Some(last)
+    None
 }
 
 fn execute_simple_with_mode(
     cmd: &SimpleCommand,
     state: &mut ShellState,
     fork_external: bool,
+    value_stage: ValuePipeStage<'_>,
 ) -> i32 {
     state.call_stack.enter_line(cmd.line);
     // Aliases are substituted for the command word before anything is expanded,
     // like bash does at parse time.
-    if let Some(code) = try_alias(cmd, state) {
+    if let Some(code) = try_alias(cmd, state, value_stage) {
         return code;
     }
     begin_command(state, cmd.line, &cmd.text);
@@ -1699,7 +2105,7 @@ fn execute_simple_with_mode(
     // command itself (a function body, an `eval` string) still sees the
     // previous command's.
     let mut last_argument = None;
-    let code = execute_simple_body(cmd, state, fork_external, &mut last_argument);
+    let code = execute_simple_body(cmd, state, fork_external, value_stage, &mut last_argument);
     if let Some(argument) = last_argument {
         state.call_stack.set_last_argument(&argument);
     }
@@ -1710,6 +2116,7 @@ fn execute_simple_body(
     cmd: &SimpleCommand,
     state: &mut ShellState,
     fork_external: bool,
+    value_stage: ValuePipeStage<'_>,
     last_argument: &mut Option<String>,
 ) -> i32 {
     // `set -u` has to look at the words BEFORE expansion: expansion turns an
@@ -1804,6 +2211,7 @@ fn execute_simple_body(
         return code;
     }
     if expanded.is_empty() {
+        value_stage.byte_output();
         return with_redirects(&cmd.redirects, state, |_| 0);
     }
     // `[[ ]]` is a compound command in bash and leaves `$_` alone.
@@ -1820,6 +2228,8 @@ fn execute_simple_body(
 
     // Check for function
     if let Some(func_body) = state.functions.get(cmd_name).cloned() {
+        value_stage.byte_output();
+        value_stage.discard_files();
         // A function call carries its redirections and its assignment prefix
         // exactly like a builtin does: `f 2>/dev/null` must silence everything
         // the body writes, and `V=x f` must expose V for the call only.
@@ -1841,6 +2251,8 @@ fn execute_simple_body(
     // via RuntimeSignature, coerce each arg to a Value (best effort), run the
     // captured closure, then print the resulting value.
     if state.user_typed_fns.contains_key(cmd_name) {
+        value_stage.byte_output();
+        value_stage.discard_files();
         let _redirects = match setup_redirects(&cmd.redirects, state) {
             Ok(guard) => guard,
             Err(code) => return code,
@@ -1878,7 +2290,10 @@ fn execute_simple_body(
             }
             call_args.push(v);
         }
-        match crate::executor::apply_closure(&closure, &call_args, state) {
+        let origin = crate::shadowing::set_stdin_origin(crate::shadowing::InputOrigin::Inherited);
+        let result = crate::executor::apply_closure(&closure, &call_args, state);
+        crate::shadowing::set_stdin_origin(origin);
+        match result {
             Ok(v) => {
                 let pd = match v {
                     crate::value::Value::Null => crate::pipeline_data::PipelineData::Empty,
@@ -1894,17 +2309,132 @@ fn execute_simple_body(
         }
     }
 
-    // Check for builtin. A builtin disabled with `enable -n` resolves through
-    // PATH instead, and one that shadows a system program (`sort`, `date`,
-    // ...) yields to it unless this invocation is jsh's own form; either way
-    // the command continues below as an ordinary external command.
-    if builtins::is_enabled_builtin(cmd_name, state)
-        && !crate::shadowing::runs_system_program(cmd_name, args, &cmd.redirects)
-    {
-        let mut redirects = match setup_redirects(&cmd.redirects, state) {
-            Ok(guard) => guard,
-            Err(code) => return code,
+    execute_expanded_simple(
+        cmd,
+        &expanded,
+        &compound_args,
+        state,
+        fork_external,
+        value_stage,
+    )
+}
+
+fn execute_expanded_simple(
+    cmd: &SimpleCommand,
+    expanded: &[String],
+    compound_args: &[usize],
+    state: &mut ShellState,
+    fork_external: bool,
+    value_stage: ValuePipeStage<'_>,
+) -> i32 {
+    use crate::shadowing::{CommandRoute, InputOrigin};
+
+    let (cmd_name, args) = (&expanded[0], &expanded[1..]);
+    let stdin_origin = match crate::shadowing::stdin_origin() {
+        InputOrigin::Values | InputOrigin::Deferred if value_stage.input_pipe_replaced() => {
+            InputOrigin::Text
+        }
+        origin => origin,
+    };
+    let mut route = if builtins::is_enabled_builtin(cmd_name, state) {
+        crate::shadowing::command_route(cmd_name, args, &cmd.redirects, stdin_origin, Some(state))
+    } else {
+        CommandRoute::System
+    };
+    // The producer may need one of this stage's FIFO redirects to open
+    // before it can resolve its own output type.
+    let redirects_first = route == CommandRoute::DependsOnRedirects
+        || (route == CommandRoute::DependsOnInput && !cmd.redirects.is_empty());
+    if redirects_first && fork_external {
+        // Even under lastpipe, an unresolved shadow may run an external
+        // program. Keep its redirect expansions in the execution process.
+        return match fork_foreground(state) {
+            Ok((ForkResult::Child, launch)) => {
+                start_foreground_child(state, launch);
+                child_exit(execute_expanded_simple(
+                    cmd,
+                    expanded,
+                    compound_args,
+                    state,
+                    false,
+                    value_stage,
+                ));
+            }
+            Ok((ForkResult::Parent { child }, launch)) => wait_for_child(child, state, launch),
+            Err(error) => {
+                shell_error(&format!("fork failed: {error}"));
+                1
+            }
         };
+    }
+    if redirects_first {
+        let input = pipe_identity(0);
+        if let Err(code) = apply_redirects_in_child(&cmd.redirects, state, value_stage) {
+            return code;
+        }
+        let origin = if input.is_some() && input == pipe_identity(0) {
+            stdin_origin
+        } else {
+            InputOrigin::Text
+        };
+        route = crate::shadowing::command_route(cmd_name, args, &[], origin, Some(state));
+    }
+    if route == CommandRoute::DependsOnInput {
+        let origin = match value_stage.resolve_input_origin() {
+            Ok(origin) => origin,
+            Err(status) => return status,
+        };
+        route = crate::shadowing::command_route(cmd_name, args, &[], origin, Some(state));
+    }
+    if route == CommandRoute::Builtin {
+        let publish_output = |value_stage: ValuePipeStage<'_>, state: &ShellState| {
+            let path_may_change = !cmd.assignments.is_empty() || !cmd.redirects.is_empty();
+            match builtins::predict_value_adapter(cmd_name, args, state, path_may_change) {
+                builtins::AdapterPrediction::Value(adapter, args) => {
+                    value_stage.expect_output();
+                    value_stage.publish_output_origin(crate::shadowing::adapter_output_origin(
+                        adapter, args,
+                    ));
+                }
+                builtins::AdapterPrediction::Bytes => value_stage.byte_output(),
+                builtins::AdapterPrediction::Unresolved => {}
+            }
+        };
+        // A redirect can block before execution. Tell the next stage as soon
+        // as it is known whether its connection carries values or bytes.
+        let publish_early = !redirects_first
+            && value_stage.output_pipe_connected()
+            && keeps_pipeline_fd(&cmd.redirects, 1, Some(state));
+        if publish_early {
+            publish_output(value_stage, state);
+        }
+        // A substitution can pass fd 0 to a process that outlives this stage.
+        let preserves_private_stdin = !redirects_first
+            && value_stage.disposable_stdin_pipe()
+            && cmd.assignments.is_empty()
+            && cmd
+                .words
+                .iter()
+                .all(|word| crate::expand::preview_word(word, state).is_some())
+            && redirects_preserve_private_stdin(&cmd.redirects, state);
+        let mut redirects = if redirects_first {
+            RedirectGuard::default()
+        } else {
+            match setup_redirects_for_stage(&cmd.redirects, state, value_stage) {
+                Ok(guard) => guard,
+                Err(code) => return code,
+            }
+        };
+        let connected_stage = value_stage.connected(
+            owns_redirected_stdin(&cmd.redirects),
+            preserves_private_stdin,
+        );
+        if !connected_stage.has_output() {
+            value_stage.byte_output();
+        } else if !publish_early {
+            publish_output(connected_stage, state);
+        }
+        let value_stage = connected_stage;
         // Prefix assignments are visible (and exported) for the builtin only.
         let temp_scope = !cmd.assignments.is_empty();
         if temp_scope {
@@ -1915,9 +2445,16 @@ fn execute_simple_body(
         let mut code = match report_expansion_error(state) {
             Some(code) => code,
             None if !compound_args.is_empty() => {
-                crate::var_builtins::run_declaration(cmd_name, args, &compound_args, state)
+                crate::var_builtins::run_declaration(cmd_name, args, compound_args, state)
             }
-            None => builtins::run_builtin(cmd_name, args, state),
+            None => {
+                if value_stage.has_output()
+                    && !builtins::resolves_value_adapter(cmd_name, args, state)
+                {
+                    value_stage.byte_output();
+                }
+                builtins::run_builtin_in_pipeline(cmd_name, args, state, value_stage)
+            }
         };
         // A builtin that assigns (`read`, `printf -v`, `getopts`, ...) fails
         // when one of its assignments was refused.
@@ -1934,19 +2471,26 @@ fn execute_simple_body(
         return code;
     }
 
+    value_stage.byte_output();
+    value_stage.discard_files();
+
     // A command that enters a container has its shell replaced first. This
     // sits on the final argv, so it sees exactly what would have run, and it
     // is deliberately not on the `spawn_external` path: `command docker …` is
     // how a person says "run the one I typed".
-    let upgraded = crate::container::upgrade_entry(&expanded, state)
-        .or_else(|| crate::ssh_entry::upgrade_entry(&expanded, state));
-    let expanded: &[String] = upgraded.as_deref().unwrap_or(&expanded);
+    let upgraded = crate::container::upgrade_entry(expanded, state)
+        .or_else(|| crate::ssh_entry::upgrade_entry(expanded, state));
+    let expanded = upgraded.as_deref().unwrap_or(expanded);
     let cmd_name = &expanded[0];
 
     // External command - fork and exec
     if !fork_external {
-        if let Err(code) = apply_redirects_in_child(&cmd.redirects, state) {
-            return code;
+        if !redirects_first {
+            if let Err(code) =
+                apply_redirects_in_child(&cmd.redirects, state, ValuePipeStage::default())
+            {
+                return code;
+            }
         }
 
         for assign in &cmd.assignments {
@@ -1974,13 +2518,13 @@ fn execute_simple_body(
         return code;
     }
 
-    match unsafe { signal::fork_for_reset() } {
-        Ok(ForkResult::Child) => {
-            signal::reset_child_signals();
-            let pid = nix::unistd::getpid();
-            setpgid(pid, pid).ok();
+    match fork_foreground(state) {
+        Ok((ForkResult::Child, launch)) => {
+            start_foreground_child(state, launch);
 
-            if let Err(code) = apply_redirects_in_child(&cmd.redirects, state) {
+            if let Err(code) =
+                apply_redirects_in_child(&cmd.redirects, state, ValuePipeStage::default())
+            {
                 child_exit(code);
             }
 
@@ -2003,19 +2547,8 @@ fn execute_simple_body(
             shell_error(&format!("{}: {}", cmd_name, msg));
             child_exit(code);
         }
-        Ok(ForkResult::Parent { child }) => {
-            setpgid(child, child).ok();
-            signal::set_foreground_pgid(Some(child.as_raw()));
-            let exit_code = if state.interactive {
-                wait_for_fg(child, state)
-            } else {
-                match waitpid(child, None) {
-                    Ok(WaitStatus::Exited(_, code)) => code,
-                    Ok(WaitStatus::Signaled(_, sig, _)) => 128 + sig as i32,
-                    _ => 1,
-                }
-            };
-            signal::set_foreground_pgid(None);
+        Ok((ForkResult::Parent { child }, launch)) => {
+            let exit_code = wait_for_child(child, state, launch);
             // A command_not_found_handle owns the not-found report.
             if exit_code == 127 && !state.functions.contains_key(COMMAND_NOT_FOUND_HANDLE) {
                 if let Some(suggestion) = suggest_command(cmd_name, state) {
@@ -2040,6 +2573,9 @@ pub(crate) fn call_function(
     args: &[String],
     state: &mut ShellState,
 ) -> i32 {
+    // A function is shell code, even when an expanded word resolved to its
+    // name. Commands in its body must make their own stdin decisions.
+    let origin = crate::shadowing::set_stdin_origin(crate::shadowing::InputOrigin::Inherited);
     state.push_local_scope();
     state.push_positional_params(args.to_vec());
     let caller_loop_depth = std::mem::replace(&mut state.loop_depth, 0);
@@ -2068,6 +2604,7 @@ pub(crate) fn call_function(
     state.loop_depth = caller_loop_depth;
     state.pop_positional_params();
     state.pop_local_scope();
+    crate::shadowing::set_stdin_origin(origin);
     status
 }
 
@@ -2128,11 +2665,9 @@ pub fn spawn_external(argv: &[String], state: &mut ShellState) -> i32 {
     let Some(cmd_name) = argv.first() else {
         return 0;
     };
-    match unsafe { signal::fork_for_reset() } {
-        Ok(ForkResult::Child) => {
-            signal::reset_child_signals();
-            let pid = nix::unistd::getpid();
-            setpgid(pid, pid).ok();
+    match fork_foreground(state) {
+        Ok((ForkResult::Child, launch)) => {
+            start_foreground_child(state, launch);
 
             let c_cmd = CString::new(cmd_name.as_str()).unwrap_or_default();
             let c_args: Vec<CString> = argv
@@ -2145,21 +2680,7 @@ pub fn spawn_external(argv: &[String], state: &mut ShellState) -> i32 {
             shell_error(&format!("{}: {}", cmd_name, msg));
             child_exit(code);
         }
-        Ok(ForkResult::Parent { child }) => {
-            setpgid(child, child).ok();
-            signal::set_foreground_pgid(Some(child.as_raw()));
-            let exit_code = if state.interactive {
-                wait_for_fg(child, state)
-            } else {
-                match waitpid(child, None) {
-                    Ok(WaitStatus::Exited(_, code)) => code,
-                    Ok(WaitStatus::Signaled(_, sig, _)) => 128 + sig as i32,
-                    _ => 1,
-                }
-            };
-            signal::set_foreground_pgid(None);
-            exit_code
-        }
+        Ok((ForkResult::Parent { child }, launch)) => wait_for_child(child, state, launch),
         Err(e) => {
             shell_error(&format!("fork failed: {}", e));
             1
@@ -2185,38 +2706,23 @@ pub fn execute_compound(cmd: &CompoundCommand, state: &mut ShellState) -> i32 {
         CompoundCommand::BraceGroup { body, redirects } => {
             with_redirects(redirects, state, |state| execute_command_list(body, state))
         }
-        CompoundCommand::Subshell { body, redirects } => {
-            match unsafe { signal::fork_for_reset() } {
-                Ok(ForkResult::Child) => {
-                    traps::enter_subshell(state);
-                    signal::reset_child_signals();
-                    let pid = nix::unistd::getpid();
-                    setpgid(pid, pid).ok();
-                    state.loop_depth = 0;
-                    if let Err(code) = apply_redirects_in_child(redirects, state) {
-                        child_exit(code);
-                    }
-                    let code = execute_command_list(body, state);
-                    exit_subshell(state, code);
+        CompoundCommand::Subshell { body, redirects } => match fork_foreground(state) {
+            Ok((ForkResult::Child, launch)) => {
+                traps::enter_subshell(state);
+                start_foreground_child(state, launch);
+                state.interactive = false;
+                state.loop_depth = 0;
+                if let Err(code) =
+                    apply_redirects_in_child(redirects, state, ValuePipeStage::default())
+                {
+                    child_exit(code);
                 }
-                Ok(ForkResult::Parent { child }) => {
-                    setpgid(child, child).ok();
-                    signal::set_foreground_pgid(Some(child.as_raw()));
-                    let code = if state.interactive {
-                        wait_for_fg(child, state)
-                    } else {
-                        match waitpid(child, None) {
-                            Ok(WaitStatus::Exited(_, code)) => code,
-                            Ok(WaitStatus::Signaled(_, sig, _)) => 128 + sig as i32,
-                            _ => 1,
-                        }
-                    };
-                    signal::set_foreground_pgid(None);
-                    code
-                }
-                Err(_) => 1,
+                let code = execute_command_list(body, state);
+                exit_subshell(state, code);
             }
-        }
+            Ok((ForkResult::Parent { child }, launch)) => wait_for_child(child, state, launch),
+            Err(_) => 1,
+        },
         CompoundCommand::If {
             conditions,
             else_branch,
@@ -2661,11 +3167,10 @@ fn print_select_menu(items: &[String], state: &ShellState) {
     let _ = io::stderr().lock().write_all(out.as_bytes());
 }
 
-/// Move a descriptor the shell keeps for itself to 10 or above, close-on-exec,
-/// out of the way of the 0-9 range scripts redirect explicitly.
-fn move_to_private_fd(fd: OwnedFd) -> io::Result<OwnedFd> {
+/// Relocate an owned descriptor and make the new descriptor close-on-exec.
+fn move_fd_at_least(fd: OwnedFd, minimum: RawFd) -> io::Result<OwnedFd> {
     // SAFETY: duplicating a descriptor this function owns.
-    let raw = unsafe { nix::libc::fcntl(fd.as_raw_fd(), nix::libc::F_DUPFD_CLOEXEC, 10) };
+    let raw = unsafe { nix::libc::fcntl(fd.as_raw_fd(), nix::libc::F_DUPFD_CLOEXEC, minimum) };
     if raw < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -2673,18 +3178,69 @@ fn move_to_private_fd(fd: OwnedFd) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
+fn open_value_pipe_file() -> io::Result<PrivateFd> {
+    #[cfg(target_os = "linux")]
+    let file = {
+        // SAFETY: the name is a static C string and the returned fd is owned.
+        let fd =
+            unsafe { nix::libc::memfd_create(c"jsh-value-pipe".as_ptr(), nix::libc::MFD_CLOEXEC) };
+        if fd >= 0 {
+            unsafe { File::from_raw_fd(fd) }
+        } else {
+            tempfile::tempfile()?
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let file = tempfile::tempfile()?;
+    let fd = OwnedFd::from(file);
+    if fd.as_raw_fd() <= 2 {
+        return move_fd_at_least(fd, 3).map(PrivateFd::register);
+    }
+    Ok(PrivateFd::register(fd))
+}
+
+fn prepare_pipeline_fd<T>(
+    value_file: &mut Option<ValuePipeFile>,
+    mut prepare: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    let result = prepare();
+    if result.as_ref().err().and_then(io::Error::raw_os_error) == Some(nix::libc::EMFILE) {
+        if let Some(file) = value_file.take() {
+            // Give the ordinary byte pipe and stdin backup priority over the
+            // optional carrier. A typed reader can report its absence.
+            drop(file);
+            return prepare();
+        }
+    }
+    result
+}
+
+/// A pipe may claim closed standard descriptors. Keep its endpoints out of
+/// those slots until the child or last pipeline stage connects them.
+fn pipe_for_stdio() -> io::Result<(OwnedFd, OwnedFd)> {
+    let (read, write) = pipe().map_err(io::Error::from)?;
+    let relocate = |fd: OwnedFd| {
+        if fd.as_raw_fd() <= 2 {
+            move_fd_at_least(fd, 3)
+        } else {
+            Ok(fd)
+        }
+    };
+    Ok((relocate(read)?, relocate(write)?))
+}
+
 /// `coproc [NAME] command`: run `command` asynchronously with its stdin and
 /// stdout connected to the shell through pipes. `NAME[0]` reads its output,
 /// `NAME[1]` writes its input, and `NAME_PID` is its process ID.
 fn start_coprocess(name: &str, command: &Command, state: &mut ShellState) -> i32 {
-    let (to_child_read, to_child_write) = match pipe() {
+    let (to_child_read, to_child_write) = match pipe_for_stdio() {
         Ok(fds) => fds,
         Err(e) => {
             eprintln!("jsh: coproc: pipe failed: {e}");
             return 1;
         }
     };
-    let (from_child_read, from_child_write) = match pipe() {
+    let (from_child_read, from_child_write) = match pipe_for_stdio() {
         Ok(fds) => fds,
         Err(e) => {
             eprintln!("jsh: coproc: pipe failed: {e}");
@@ -2716,8 +3272,9 @@ fn start_coprocess(name: &str, command: &Command, state: &mut ShellState) -> i32
         }
         Ok(ForkResult::Parent { child }) => {
             drop((to_child_read, from_child_write));
-            let fds = move_to_private_fd(from_child_read)
-                .and_then(|read| Ok((read, move_to_private_fd(to_child_write)?)));
+            // Leave the standard user redirection range (0–9) available.
+            let fds = move_fd_at_least(from_child_read, 10)
+                .and_then(|read| Ok((read, move_fd_at_least(to_child_write, 10)?)));
             let (read, write) = match fds {
                 Ok(fds) => fds,
                 Err(e) => {
@@ -2755,9 +3312,9 @@ pub(crate) fn execute_trap_commands(cmds: &[CompleteCommand], state: &mut ShellS
             skip_line = !cmd.ends_line;
             continue;
         }
-        let outcome = execute_complete_command_outcome(cmd, state);
+        let outcome = execute_complete_command_outcome(cmd, state, ValuePipeStage::default());
         code = outcome.status;
-        if state.abort_current_program && recover_from_abort(state, &mut code) {
+        if state.abort_current_program && recover_from_abort(state, &mut code, false) {
             skip_line = !cmd.ends_line;
             continue;
         }
@@ -2777,7 +3334,7 @@ fn execute_command_list(cmds: &[CompleteCommand], state: &mut ShellState) -> i32
     }
     let mut code = 0;
     for cmd in cmds {
-        let outcome = execute_complete_command_outcome(cmd, state);
+        let outcome = execute_complete_command_outcome(cmd, state, ValuePipeStage::default());
         code = outcome.status;
         if control_flow_requested(state) {
             return code;
@@ -2809,8 +3366,26 @@ fn is_conditional_command(words: &[Word]) -> bool {
 struct SavedFd {
     original_fd: RawFd,
     // None records an originally closed descriptor, which must be closed again.
-    saved_fd: Option<OwnedFd>,
+    saved_fd: Option<PrivateFd>,
     original_flags: i32,
+}
+
+pub(crate) struct PrivateFd(Rc<RefCell<OwnedFd>>);
+
+impl PrivateFd {
+    fn register(fd: OwnedFd) -> Self {
+        let fd = Rc::new(RefCell::new(fd));
+        PRIVATE_FDS.with(|registry| {
+            let mut registry = registry.borrow_mut();
+            registry.retain(|entry| entry.strong_count() > 0);
+            registry.push(Rc::downgrade(&fd));
+        });
+        Self(fd)
+    }
+
+    pub(crate) fn raw_fd(&self) -> RawFd {
+        self.0.borrow().as_raw_fd()
+    }
 }
 
 #[derive(Default)]
@@ -2823,6 +3398,9 @@ thread_local! {
     // frames. Weak slots let nested functions move any ancestor's backup
     // before a user redirect closes, replaces, or references that fd number.
     static REDIRECT_BACKUPS: RefCell<Vec<Weak<RefCell<SavedFd>>>> = const { RefCell::new(Vec::new()) };
+    // Internal descriptors are relocated if a user command references their
+    // current number, even when a DEBUG trap runs during pipeline assembly.
+    static PRIVATE_FDS: RefCell<Vec<Weak<RefCell<OwnedFd>>>> = const { RefCell::new(Vec::new()) };
 }
 
 fn protected_fd_reservations(reserved: &HashSet<RawFd>) -> HashSet<RawFd> {
@@ -2843,16 +3421,14 @@ fn protected_fd_reservations(reserved: &HashSet<RawFd>) -> HashSet<RawFd> {
 fn reserve_user_fd(fd: RawFd, reserved: &HashSet<RawFd>) -> io::Result<()> {
     let mut all = protected_fd_reservations(reserved);
     all.insert(fd);
-    REDIRECT_BACKUPS.with(|registry| {
-        for entry in registry.borrow().iter() {
+    PRIVATE_FDS.with(|registry| {
+        let mut registry = registry.borrow_mut();
+        registry.retain(|entry| entry.strong_count() > 0);
+        for entry in registry.iter() {
             if let Some(slot) = entry.upgrade() {
-                let mut saved = slot.borrow_mut();
-                if saved
-                    .saved_fd
-                    .as_ref()
-                    .is_some_and(|backup| backup.as_raw_fd() == fd)
-                {
-                    saved.saved_fd = Some(duplicate_private_fd(fd, &all)?);
+                let mut owned = slot.borrow_mut();
+                if owned.as_raw_fd() == fd {
+                    *owned = duplicate_private_fd(fd, &all)?;
                 }
             }
         }
@@ -2880,10 +3456,10 @@ impl RedirectGuard {
             }
             None
         } else {
-            Some(duplicate_private_fd(
+            Some(PrivateFd::register(duplicate_private_fd(
                 fd,
                 &protected_fd_reservations(reserved),
-            )?)
+            )?))
         };
         let slot = Rc::new(RefCell::new(SavedFd {
             original_fd: fd,
@@ -2912,7 +3488,7 @@ impl Drop for RedirectGuard {
         for slot in self.saved.drain(..).rev() {
             let mut saved = slot.borrow_mut();
             if let Some(backup) = saved.saved_fd.take() {
-                if dup2_raw(backup.as_raw_fd(), saved.original_fd).is_ok() {
+                if dup2_raw(backup.raw_fd(), saved.original_fd).is_ok() {
                     unsafe {
                         nix::libc::fcntl(
                             saved.original_fd,
@@ -3155,6 +3731,282 @@ fn redirect_targets(redir: &Redirect) -> Vec<RawFd> {
     }
 }
 
+fn append_literal_redirect_text(parts: &[WordPart], text: &mut String) -> Option<()> {
+    for part in parts {
+        match part {
+            WordPart::Literal(part) | WordPart::SingleQuoted(part) => text.push_str(part),
+            WordPart::DoubleQuoted(parts) => append_literal_redirect_text(parts, text)?,
+            WordPart::Escaped(ch) => text.push(*ch),
+            _ => return None,
+        }
+    }
+    Some(())
+}
+
+fn preview_redirect_target(redir: &Redirect, state: Option<&ShellState>) -> Option<String> {
+    if let Some(state) = state {
+        let mut fields = crate::expand::preview_word(&redir.target, state)?;
+        return if fields.len() == 1 {
+            fields.pop()
+        } else {
+            None
+        };
+    }
+    let mut text = String::new();
+    append_literal_redirect_text(&redir.target, &mut text)?;
+    Some(text)
+}
+
+fn preview_dup_target(redir: &Redirect, state: Option<&ShellState>) -> Option<DupTarget> {
+    duplicate_target(&preview_redirect_target(redir, state)?).ok()
+}
+
+fn descriptor_path(path: &Path) -> Option<RawFd> {
+    let number = path.file_name()?.to_str()?;
+    let fd = number.parse::<RawFd>().ok()?;
+    if fd < 0 || fd.to_string() != number {
+        return None;
+    }
+    let parent = path.parent()?;
+    if cfg!(any(target_os = "linux", target_os = "android")) {
+        if parent == Path::new("/proc/self/fd") || parent == Path::new("/proc/thread-self/fd") {
+            return Some(fd);
+        }
+        // Resolve directory aliases without following proc's final magic link.
+        let parent = std::fs::canonicalize(parent).ok()?;
+        ["/proc/self/fd", "/proc/thread-self/fd"]
+            .iter()
+            .any(|directory| std::fs::canonicalize(directory).is_ok_and(|dir| dir == parent))
+            .then_some(fd)
+    } else {
+        (parent == Path::new("/dev/fd")).then_some(fd)
+    }
+}
+
+/// An open creates its usual file description. This only models whether the
+/// pathname can refer to a pipe already available through an fd.
+fn redirect_path_source(path: &Path) -> Option<RawFd> {
+    let mut path = Cow::Borrowed(path);
+    for _ in 0..40 {
+        if let Some(source) = descriptor_path(&path) {
+            return Some(source);
+        }
+        let link = std::fs::read_link(&path).ok()?;
+        path = Cow::Owned(path.parent()?.join(link));
+    }
+    None
+}
+
+fn standard_descriptor_path(path: &Path) -> bool {
+    ["/dev/stdin", "/dev/stdout", "/dev/stderr"]
+        .iter()
+        .any(|name| path == Path::new(name))
+        || path.parent().is_some_and(|directory| {
+            ["/dev/fd", "/proc/self/fd", "/proc/thread-self/fd"]
+                .iter()
+                .any(|name| directory == Path::new(name))
+        })
+}
+
+fn redirects_output_to_path(kind: &RedirectKind) -> bool {
+    matches!(
+        kind,
+        RedirectKind::Output
+            | RedirectKind::Clobber
+            | RedirectKind::Append
+            | RedirectKind::OutputAll
+            | RedirectKind::AppendAll
+    )
+}
+
+fn preview_fd_variable(name: &str, state: &ShellState) -> Option<RawFd> {
+    let word = vec![WordPart::DoubleQuoted(vec![WordPart::Variable(
+        name.to_owned(),
+    )])];
+    let fields = crate::expand::preview_word(&word, state)?;
+    let [text] = fields.as_slice() else {
+        return None;
+    };
+    text.trim().parse::<RawFd>().ok().filter(|fd| *fd >= 0)
+}
+
+fn owns_redirected_stdin(redirects: &[Redirect]) -> bool {
+    let Some(index) = redirects.iter().rposition(|redir| {
+        redir.fd_var.is_none()
+            && redirect_fd(redir) == 0
+            && matches!(
+                redir.kind,
+                RedirectKind::Input | RedirectKind::HereString | RedirectKind::HereDoc
+            )
+    }) else {
+        return false;
+    };
+    // An owned input can be dropped after a prefix. A dup from elsewhere
+    // might share an open descriptor that the shell will read again.
+    keeps_pipeline_fd(&redirects[index + 1..], 0, None)
+}
+
+fn redirects_preserve_private_stdin(redirects: &[Redirect], state: &ShellState) -> bool {
+    redirects.iter().all(|redir| {
+        if redir.fd_var.is_some() || redirect_fd(redir) == 0 {
+            return false;
+        }
+        match redir.kind {
+            RedirectKind::Output
+            | RedirectKind::Clobber
+            | RedirectKind::Append
+            | RedirectKind::OutputAll
+            | RedirectKind::AppendAll => crate::expand::preview_word(&redir.target, state)
+                .is_some_and(|fields| fields.len() == 1),
+            RedirectKind::DupInput | RedirectKind::DupOutput => {
+                preview_dup_target(redir, Some(state))
+                    .is_some_and(|target| target.source() != Some(0))
+            }
+            _ => false,
+        }
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PipelineFd {
+    Connected,
+    Replaced,
+    Unresolved,
+}
+
+pub(crate) fn keeps_pipeline_fd(
+    redirects: &[Redirect],
+    fd: RawFd,
+    state: Option<&ShellState>,
+) -> bool {
+    pipeline_fd(redirects, fd, state) == PipelineFd::Connected
+}
+
+/// Follow ordered descriptor copies and path-based reopens without expanding
+/// effectful words.
+pub(crate) fn pipeline_fd(
+    redirects: &[Redirect],
+    fd: RawFd,
+    mut state: Option<&ShellState>,
+) -> PipelineFd {
+    use PipelineFd::{Connected, Replaced, Unresolved};
+
+    if redirects.is_empty() {
+        return Connected;
+    }
+    let mut connections = HashMap::from([(fd, Connected)]);
+    let mut named_copy = false;
+    let connection = |source, connections: &HashMap<_, _>, named_copy| {
+        connections.get(&source).copied().unwrap_or({
+            if named_copy && source >= FIRST_NAMED_FD {
+                Unresolved
+            } else {
+                Replaced
+            }
+        })
+    };
+
+    for redir in redirects {
+        let duplicates = matches!(redir.kind, RedirectKind::DupOutput | RedirectKind::DupInput);
+        let may_copy = || named_copy || connections.values().any(|fd| *fd != Replaced);
+        let dup = if duplicates {
+            preview_dup_target(redir, state)
+        } else {
+            None
+        };
+        let source;
+        if duplicates {
+            source = if let Some(dup) = dup {
+                dup.source().map_or(Replaced, |source| {
+                    connection(source, &connections, named_copy)
+                })
+            } else {
+                // An unknown target may also move and close its source.
+                let may_copy = may_copy();
+                for fd in connections.values_mut().filter(|fd| **fd == Connected) {
+                    *fd = Unresolved;
+                }
+                state = None;
+                if may_copy {
+                    Unresolved
+                } else {
+                    Replaced
+                }
+            };
+        } else {
+            let word = preview_redirect_target(redir, state);
+            let writes = redirects_output_to_path(&redir.kind);
+            let reads = redir.kind == RedirectKind::Input;
+            source = if (reads || writes) && may_copy() {
+                match word.as_deref() {
+                    Some(word) => {
+                        let path = Path::new(word);
+                        let same_direction = (fd == 0 && reads) || (fd == 1 && writes);
+                        match redirect_path_source(path) {
+                            Some(source) => match connection(source, &connections, named_copy) {
+                                Connected if same_direction && standard_descriptor_path(path) => {
+                                    Connected
+                                }
+                                Replaced if standard_descriptor_path(path) => Replaced,
+                                _ => Unresolved,
+                            },
+                            None if state.is_none()
+                                && std::fs::symlink_metadata(path)
+                                    .ok()
+                                    .is_none_or(|metadata| metadata.file_type().is_symlink()) =>
+                            {
+                                // An earlier expansion can create or retarget the link.
+                                Unresolved
+                            }
+                            None => Replaced,
+                        }
+                    }
+                    None => Unresolved,
+                }
+            } else {
+                Replaced
+            };
+            // Later targets may see assignments from this redirect's expansion.
+            if redir.here_doc.as_ref().is_some_and(|doc| doc.expand_vars) || word.is_none() {
+                state = None;
+            }
+        }
+        if let Some(name) = &redir.fd_var {
+            if dup == Some(DupTarget::Close) {
+                if let Some(source) = state.and_then(|state| preview_fd_variable(name, state)) {
+                    connections.insert(source, Replaced);
+                } else {
+                    for fd in connections.values_mut().filter(|fd| **fd == Connected) {
+                        *fd = Unresolved;
+                    }
+                }
+                continue;
+            }
+            // A fresh descriptor can reuse a previously closed fd.
+            if source != Replaced {
+                named_copy = true;
+                for (_, fd) in connections
+                    .iter_mut()
+                    .filter(|(number, fd)| **number >= FIRST_NAMED_FD && **fd == Replaced)
+                {
+                    *fd = Unresolved;
+                }
+            }
+            state = None;
+        } else {
+            for target in redirect_targets(redir) {
+                connections.insert(target, source);
+            }
+        }
+        if let Some(DupTarget::Move(source)) = dup {
+            if redir.fd_var.is_some() || source != redirect_fd(redir) {
+                connections.insert(source, Replaced);
+            }
+        }
+    }
+    connection(fd, &connections, named_copy)
+}
+
 fn redirect_error(data: &str, error: io::Error, state: &mut ShellState) -> i32 {
     let message = format!("{data}: {error}");
     // Respect earlier stderr redirects without panicking when stderr is closed.
@@ -3230,10 +4082,13 @@ fn assign_fd_variable(name: &str, fd: RawFd, state: &mut ShellState) {
 /// closes the descriptor `name` holds. Bash leaves these descriptors open
 /// after the command (and to its children) for the script to manage, so
 /// nothing is saved for restoration.
+const FIRST_NAMED_FD: RawFd = 10;
+
 fn apply_fd_variable_redirect(
     redir: &Redirect,
     name: &str,
     state: &mut ShellState,
+    reserved: &mut HashSet<RawFd>,
 ) -> Result<(), i32> {
     let data = expand_redirect(redir, state)?;
     let is_dup = matches!(redir.kind, RedirectKind::DupOutput | RedirectKind::DupInput);
@@ -3242,6 +4097,8 @@ fn apply_fd_variable_redirect(
             let error = io::Error::new(io::ErrorKind::InvalidInput, "ambiguous redirect");
             return Err(redirect_error(name, error, state));
         };
+        reserved.insert(fd);
+        reserve_user_fd(fd, reserved).map_err(|error| redirect_error(name, error, state))?;
         // Closing a descriptor that is already closed is not an error.
         let _ = close(fd);
         return Ok(());
@@ -3261,11 +4118,18 @@ fn apply_fd_variable_redirect(
                 let file = File::open(&data)?;
                 (file.as_raw_fd(), Some(file), None)
             }
-            RedirectKind::DupOutput | RedirectKind::DupInput => match duplicate_target(&data)? {
-                DupTarget::Copy(fd) => (fd, None, None),
-                DupTarget::Move(fd) => (fd, None, Some(fd)),
-                DupTarget::Close => unreachable!("handled above"),
-            },
+            RedirectKind::DupOutput | RedirectKind::DupInput => {
+                let target = duplicate_target(&data)?;
+                if let Some(source) = target.source() {
+                    reserved.insert(source);
+                    reserve_user_fd(source, reserved)?;
+                }
+                match target {
+                    DupTarget::Copy(fd) => (fd, None, None),
+                    DupTarget::Move(fd) => (fd, None, Some(fd)),
+                    DupTarget::Close => unreachable!("handled above"),
+                }
+            }
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -3274,7 +4138,7 @@ fn apply_fd_variable_redirect(
             }
         };
         // SAFETY: duplicating a descriptor that is open (or failing with EBADF).
-        let fd = unsafe { nix::libc::fcntl(source, nix::libc::F_DUPFD, 10) };
+        let fd = unsafe { nix::libc::fcntl(source, nix::libc::F_DUPFD, FIRST_NAMED_FD) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -3294,62 +4158,72 @@ fn apply_fd_variable_redirect(
 }
 
 fn setup_redirects(redirects: &[Redirect], state: &mut ShellState) -> Result<RedirectGuard, i32> {
+    setup_redirects_for_stage(redirects, state, ValuePipeStage::default())
+}
+
+fn setup_redirects_for_stage(
+    redirects: &[Redirect],
+    state: &mut ShellState,
+    value_stage: ValuePipeStage<'_>,
+) -> Result<RedirectGuard, i32> {
     let mut guard = RedirectGuard::default();
-    let mut reserved = reserved_targets(redirects);
     if !redirects.is_empty() {
         let _ = io::stdout().flush();
         let _ = io::stderr().flush();
     }
-    for redir in redirects {
-        if let Some(name) = &redir.fd_var {
-            apply_fd_variable_redirect(redir, name, state)?;
-            continue;
-        }
-        let data = expand_redirect(redir, state)?;
-        let result = (|| -> io::Result<()> {
-            if matches!(redir.kind, RedirectKind::DupOutput | RedirectKind::DupInput) {
-                // A move's source is deliberately not saved: bash leaves the
-                // moved-from descriptor closed once the command finishes.
-                if let Some(source) = duplicate_target(&data)?.source() {
-                    reserved.insert(source);
-                    reserve_user_fd(source, &reserved)?;
-                }
-            }
-            for fd in redirect_targets(redir) {
-                reserve_user_fd(fd, &reserved)?;
-                guard.save(fd, &reserved)?;
-            }
-            apply_one_redirect(
-                &redir.kind,
-                redirect_fd(redir),
-                &data,
-                state.shell_opts.noclobber,
-            )
-        })();
-        if let Err(error) = result {
-            return Err(redirect_error(&data, error, state));
-        }
-    }
+    apply_redirects(redirects, state, value_stage, Some(&mut guard))?;
     Ok(guard)
 }
 
-fn apply_redirects_in_child(redirects: &[Redirect], state: &mut ShellState) -> Result<(), i32> {
+fn apply_redirects_in_child(
+    redirects: &[Redirect],
+    state: &mut ShellState,
+    value_stage: ValuePipeStage<'_>,
+) -> Result<(), i32> {
+    apply_redirects(redirects, state, value_stage, None)
+}
+
+fn apply_redirects(
+    redirects: &[Redirect],
+    state: &mut ShellState,
+    value_stage: ValuePipeStage<'_>,
+    mut guard: Option<&mut RedirectGuard>,
+) -> Result<(), i32> {
     let mut reserved = reserved_targets(redirects);
-    for redir in redirects {
+    let last_stdout = if value_stage.has_output() {
+        redirects
+            .iter()
+            .rposition(|redir| redir.fd_var.is_none() && redirect_targets(redir).contains(&1))
+    } else {
+        None
+    };
+    for (index, redir) in redirects.iter().enumerate() {
         if let Some(name) = &redir.fd_var {
-            apply_fd_variable_redirect(redir, name, state)?;
+            apply_fd_variable_redirect(redir, name, state, &mut reserved)?;
             continue;
         }
         let data = expand_redirect(redir, state)?;
+        if last_stdout == Some(index)
+            && redirects_output_to_path(&redir.kind)
+            && redirect_path_source(Path::new(&data)).is_none()
+        {
+            // A dynamically named FIFO can need the system consumer to
+            // start before the open finishes.
+            value_stage.byte_output();
+        }
         let result = (|| -> io::Result<()> {
             if matches!(redir.kind, RedirectKind::DupOutput | RedirectKind::DupInput) {
+                // Bash leaves a move's source closed after the command.
                 if let Some(source) = duplicate_target(&data)?.source() {
                     reserved.insert(source);
-                    reserve_user_fd(source, &reserved)?;
+                    value_stage.prepare_fd(|| reserve_user_fd(source, &reserved))?;
                 }
             }
             for fd in redirect_targets(redir) {
-                reserve_user_fd(fd, &reserved)?;
+                value_stage.prepare_fd(|| reserve_user_fd(fd, &reserved))?;
+                if let Some(guard) = guard.as_deref_mut() {
+                    value_stage.prepare_fd(|| guard.save(fd, &reserved))?;
+                }
             }
             apply_one_redirect(
                 &redir.kind,
@@ -3370,6 +4244,118 @@ mod output_tests {
     use super::*;
 
     #[test]
+    fn forked_value_input_can_exceed_the_public_byte_limit() {
+        use crate::pipeline_data::PipelineData;
+        use crate::value::Value;
+
+        let completions = ValuePipeCompletions::new(1).unwrap();
+        let carrier = ValuePipeFile::new(open_value_pipe_file().unwrap());
+        let (read_end, write_end) = pipe_for_stdio().unwrap();
+        let producer =
+            completions.stage(0, None, Some(write_end.as_raw_fd()), None, Some(&carrier));
+        let consumer = completions.stage(1, Some(read_end.as_raw_fd()), None, Some(&carrier), None);
+        let values = vec![Value::String("typed value".into())];
+        let output = PipelineData::Values(values.clone());
+        let public = b"public bytes\n";
+        let limit = 4;
+
+        let mut writer = producer.output_writer(io::sink(), true);
+        writer.write_all(public).unwrap();
+        assert!(consumer.read_input(public.as_slice(), limit, None).is_err());
+
+        struct ChunkedRead<F>(F);
+        impl<F: FnMut(&mut [u8]) -> io::Result<usize>> io::Read for ChunkedRead<F> {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                self.0(buffer)
+            }
+        }
+        let mut sent = 0;
+        let mut writer = Some(producer.output_writer(io::sink(), true));
+        let reader = ChunkedRead(|buffer: &mut [u8]| {
+            // Each read wakes the producer to publish just the next chunk.
+            let length = buffer.len().min(2).min(public.len() - sent);
+            if length == 0 {
+                producer.complete_output(&output, writer.take().unwrap().finish());
+                return Ok(0);
+            }
+            let bytes = &public[sent..sent + length];
+            writer.as_mut().unwrap().write_all(bytes)?;
+            buffer[..length].copy_from_slice(bytes);
+            sent += length;
+            Ok(length)
+        });
+        let input = consumer.read_input(reader, limit, None).unwrap();
+        assert!(matches!(input, PipelineData::Values(actual) if actual == values));
+
+        // Extra bytes invalidate the private payload, even with a carrier.
+        let extra = [public.as_slice(), b"diagnostic\n"].concat();
+        assert!(consumer.read_input(extra.as_slice(), limit, None).is_err());
+        let buffered = consumer
+            .read_input(extra.as_slice(), extra.len(), None)
+            .unwrap();
+        assert!(matches!(buffered, PipelineData::Bytes(actual) if actual == extra));
+
+        // An ordinary producer gets only one extra byte to detect overflow.
+        producer.byte_output();
+        let mut ordinary = io::Cursor::new(public);
+        assert!(consumer.read_input(&mut ordinary, limit, None).is_err());
+        assert_eq!(ordinary.position(), (limit + 1) as u64);
+    }
+
+    #[test]
+    fn a_partial_value_payload_requires_a_matching_row_request_and_byte_stream() {
+        use crate::pipeline_data::PipelineData;
+        use crate::value::Value;
+
+        let completions = ValuePipeCompletions::new(1).unwrap();
+        let carrier = ValuePipeFile::new(open_value_pipe_file().unwrap());
+        let (read_end, write_end) = pipe_for_stdio().unwrap();
+        let producer = completions
+            .stage(0, None, Some(write_end.as_raw_fd()), None, Some(&carrier))
+            .with_payload_row_limit(Some(1));
+        let consumer = completions.stage(1, Some(read_end.as_raw_fd()), None, Some(&carrier), None);
+        let first = Value::Binary(vec![0, 255]);
+        let mut deep = Value::Null;
+        for _ in 0..66 {
+            deep = Value::List(vec![deep]);
+        }
+        let output = PipelineData::Values(vec![first.clone(), deep]);
+        let public = b"complete public output\n";
+        struct ShortWriter;
+        impl io::Write for ShortWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                Ok(bytes.len().min(3))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer = producer.output_writer(ShortWriter, true);
+        writer.write_all(public).unwrap();
+        producer.complete_output(&output, writer.finish());
+
+        let input = consumer.read_input(public.as_slice(), 4, Some(1)).unwrap();
+        assert!(matches!(input, PipelineData::Values(rows) if rows == vec![first]));
+        assert!(consumer.read_input(public.as_slice(), 4, Some(2)).is_err());
+        assert!(consumer.read_input(public.as_slice(), 4, None).is_err());
+        let remainder = &public[1..];
+        let input = consumer
+            .read_input(remainder, remainder.len(), Some(1))
+            .unwrap();
+        assert!(matches!(input, PipelineData::Bytes(bytes) if bytes == remainder));
+        let replaced = b"Complete public output\n";
+        assert_eq!(replaced.len(), public.len());
+        let input = consumer
+            .read_input(replaced.as_slice(), replaced.len(), Some(1))
+            .unwrap();
+        assert!(matches!(input, PipelineData::Bytes(bytes) if bytes == replaced));
+        assert!(consumer
+            .read_input(replaced.as_slice(), 4, Some(1))
+            .is_err());
+    }
+
+    #[test]
     fn initial_foreground_stop_status_preserves_the_actual_signal() {
         let mut child = std::process::Command::new("/bin/sh")
             .args(["-c", "kill -STOP $$"])
@@ -3377,7 +4363,7 @@ mod output_tests {
             .expect("spawn stopping child");
         let pid = Pid::from_raw(child.id() as i32);
         let mut state = ShellState::new(false);
-        let status = wait_for_fg(pid, &mut state);
+        let status = wait_for_fg(pid, &mut state, None);
         let stopped = state.jobs.jobs.first().map(|job| job.status.clone());
         let _ = child.kill();
         let _ = child.wait();

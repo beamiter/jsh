@@ -2,6 +2,7 @@
 //! file descriptor into an indexed array.
 
 use crate::environment::ShellState;
+use crate::stream::{RecordReadError, RecordReader};
 use nix::libc;
 use std::os::fd::RawFd;
 
@@ -14,111 +15,26 @@ const DEFAULT_CALLBACK_QUANTUM: usize = 5000;
 
 const USAGE: &str = "mapfile: usage: mapfile [-d delim] [-n count] [-O origin] [-s count] [-t] [-u fd] [-C callback] [-c quantum] [array]";
 
-/// Reads delimited records from a descriptor without consuming input that
-/// belongs to the next reader. A seekable descriptor is read in blocks and
-/// rewound past whatever was not used; anything else (a pipe, a terminal) is
-/// read one byte at a time when the caller stops early, exactly as bash does.
-struct RecordReader {
-    fd: RawFd,
-    buffer: Vec<u8>,
-    start: usize,
-    seekable: bool,
-    /// Block reads are safe: the caller reads to end of input.
-    whole_input: bool,
-}
-
-impl RecordReader {
-    fn new(fd: RawFd, whole_input: bool) -> Self {
-        // SAFETY: lseek only inspects the descriptor; failure means "not
-        // seekable" (ESPIPE) or a bad descriptor, which read reports later.
-        let seekable = unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) } >= 0;
-        Self {
-            fd,
-            buffer: Vec::new(),
-            start: 0,
-            seekable,
-            whole_input,
-        }
-    }
-
-    /// Fill the buffer with more input; `Ok(false)` at end of input.
-    fn fill(&mut self) -> Result<bool, i32> {
-        if self.start > 0 {
-            self.buffer.drain(..self.start);
-            self.start = 0;
-        }
-        let chunk = if self.seekable || self.whole_input {
-            64 * 1024
-        } else {
-            1
-        };
-        let old_len = self.buffer.len();
-        self.buffer.resize(old_len + chunk, 0);
-        loop {
-            if let Some(status) = crate::signal::pending_status() {
-                self.buffer.truncate(old_len);
-                return Err(status);
-            }
-            // SAFETY: the destination is the freshly resized tail of `buffer`.
-            let read =
-                unsafe { libc::read(self.fd, self.buffer[old_len..].as_mut_ptr().cast(), chunk) };
-            if read >= 0 {
-                self.buffer.truncate(old_len + read as usize);
-                return Ok(read > 0);
-            }
-            let error = std::io::Error::last_os_error();
-            if error.kind() != std::io::ErrorKind::Interrupted {
-                self.buffer.truncate(old_len);
-                eprintln!("jsh: mapfile: read error: {}", super::os_error_text(&error));
-                return Err(1);
-            }
-        }
-    }
-
-    /// The next record including its delimiter (absent at end of input), or
-    /// `None` once the input is exhausted.
-    fn next_record(&mut self, delimiter: u8) -> Result<Option<Vec<u8>>, i32> {
-        let mut scanned = self.start;
-        loop {
-            if let Some(offset) = self.buffer[scanned..].iter().position(|&b| b == delimiter) {
-                let end = scanned + offset + 1;
-                let record = self.buffer[self.start..end].to_vec();
-                self.start = end;
-                return Ok(Some(record));
-            }
-            if self.buffer.len() - self.start > MAX_MAPFILE_BYTES {
-                eprintln!("jsh: mapfile: input exceeds {MAX_MAPFILE_BYTES} bytes");
-                return Err(1);
-            }
-            scanned = self.buffer.len();
-            let consumed = self.start;
-            if !self.fill()? {
-                if self.start == self.buffer.len() {
-                    return Ok(None);
-                }
-                let record = self.buffer[self.start..].to_vec();
-                self.start = self.buffer.len();
-                return Ok(Some(record));
-            }
-            // `fill` moved the unread bytes to the front of the buffer.
-            scanned -= consumed;
-        }
-    }
-
-    /// Give back buffered input nobody consumed, so the next reader of a
-    /// seekable descriptor (a redirected file) starts where we stopped.
-    fn finish(self) {
-        let unread = self.buffer.len() - self.start;
-        if self.seekable && unread > 0 {
-            // SAFETY: rewinds the shared file offset by bytes we read but
-            // did not use; no memory is involved.
-            unsafe { libc::lseek(self.fd, -(unread as libc::off_t), libc::SEEK_CUR) };
-        }
-    }
-}
-
 fn parse_count(value: &str) -> Option<usize> {
     value.trim().parse::<usize>().ok()
+}
+
+fn read_record(reader: &mut RecordReader, delimiter: u8) -> Result<Option<Vec<u8>>, i32> {
+    match reader.next_record(delimiter) {
+        Ok(record) => Ok(record),
+        Err(RecordReadError::Signal(status)) => Err(status),
+        // The initial fd is validated separately. Bash treats a descriptor
+        // that cannot be read here, including one closed by a callback, as EOF.
+        Err(RecordReadError::Io(error)) if error.raw_os_error() == Some(libc::EBADF) => Ok(None),
+        Err(RecordReadError::Io(error)) => {
+            eprintln!("jsh: mapfile: read error: {}", super::os_error_text(&error));
+            Err(1)
+        }
+        Err(RecordReadError::Limit) => {
+            eprintln!("jsh: mapfile: input exceeds {MAX_MAPFILE_BYTES} bytes");
+            Err(1)
+        }
+    }
 }
 
 pub(super) fn builtin_mapfile(name: &str, args: &[String], state: &mut ShellState) -> i32 {
@@ -228,10 +144,11 @@ pub(super) fn builtin_mapfile(name: &str, args: &[String], state: &mut ShellStat
         state.set_array(array, Vec::new());
     }
     let mut next_index = origin.unwrap_or(0);
-    let mut reader = RecordReader::new(fd, max_records.is_none());
+    let read_ahead = callback.is_none() && max_records.is_none();
+    let mut reader = RecordReader::new(fd, read_ahead, MAX_MAPFILE_BYTES);
     let mut status = 0;
     for _ in 0..skip {
-        match reader.next_record(delimiter) {
+        match read_record(&mut reader, delimiter) {
             Ok(Some(_)) => {}
             Ok(None) => break,
             Err(code) => {
@@ -243,7 +160,7 @@ pub(super) fn builtin_mapfile(name: &str, args: &[String], state: &mut ShellStat
     let mut stored = 0usize;
     let mut stored_bytes = 0usize;
     while status == 0 && max_records.is_none_or(|max| stored < max) {
-        let mut record = match reader.next_record(delimiter) {
+        let mut record = match read_record(&mut reader, delimiter) {
             Ok(Some(record)) => record,
             Ok(None) => break,
             Err(code) => {
@@ -271,14 +188,18 @@ pub(super) fn builtin_mapfile(name: &str, args: &[String], state: &mut ShellStat
                     crate::parser::unparse::single_quote(&line)
                 );
                 if let Ok(program) = crate::parser::parse(&command) {
+                    // Return unread file data so the callback can read or
+                    // replace the descriptor. Pipes with callbacks use no
+                    // read-ahead, so unread data is already in the pipe.
+                    drop(reader);
                     crate::executor::execute_program(&program, state);
+                    reader = RecordReader::new(fd, read_ahead, MAX_MAPFILE_BYTES);
                 }
             }
         }
         state.set_array_element(array, &next_index.to_string(), &line);
         next_index += 1;
     }
-    reader.finish();
     status
 }
 
@@ -293,7 +214,7 @@ mod tests {
         use std::io::Seek;
         file.rewind().unwrap();
         use std::os::fd::AsRawFd;
-        let mut reader = RecordReader::new(file.as_raw_fd(), true);
+        let mut reader = RecordReader::new(file.as_raw_fd(), true, MAX_MAPFILE_BYTES);
         let mut out = Vec::new();
         while let Some(record) = reader.next_record(delimiter).unwrap() {
             out.push(record);
@@ -329,9 +250,9 @@ mod tests {
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(b"one\ntwo\nthree\n").unwrap();
         file.rewind().unwrap();
-        let mut reader = RecordReader::new(file.as_raw_fd(), false);
+        let mut reader = RecordReader::new(file.as_raw_fd(), false, MAX_MAPFILE_BYTES);
         assert_eq!(reader.next_record(b'\n').unwrap().unwrap(), b"one\n");
-        reader.finish();
+        drop(reader);
         let mut rest = String::new();
         file.read_to_string(&mut rest).unwrap();
         assert_eq!(rest, "two\nthree\n");

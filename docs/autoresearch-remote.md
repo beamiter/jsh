@@ -48,9 +48,12 @@ jsh research --root CAMPAIGN remote-ledger
 The equivalent source-checkout CLI is `python3 scripts/jsh_research_remote.py`.
 The installed binary embeds the controller and its engine/bridge dependencies.
 `remote-init` performs no network call. Configuration is immutable after init.
+An explicit gateway port must be in the range 1–65535. Configuration validation
+checks the port before any new reservation is written.
 For tests only, `--allow-loopback-test` permits HTTP on numeric loopback addresses;
 production origins require HTTPS, certificate verification and no redirects.
 A bearer credential and a separate HMAC key of at least 32 UTF-8 bytes are required.
+New submissions check for both credentials before recording a reservation.
 Use strong randomly generated keys provisioned to the trusted host and gateway,
 never to an evaluated candidate or model prompt.
 
@@ -73,14 +76,23 @@ it never calls submit again. A crash before delivery may therefore strand a
 reservation. This fail-closed tradeoff avoids duplicate expensive jobs when
 provider idempotency cannot be proven. A new task is an explicit new paid attempt.
 
+An acknowledged provider job ID belongs to one immutable request. A signed
+reply that reuses it for another request is recorded as unverified, with the
+last verified observation and reservation retained.
+
 Cancellation intent is persisted before sending. Recovery repeats cancellation,
 not submission. Stop/lease expiry encountered during a remote operation also
-requests cancellation. A stop marker alone is not a remote daemon: if the host
+requests cancellation, including when detected as an in-flight result returns.
+The next recovery can send the recorded cancellation after a local resume.
+A stop marker alone is not a remote daemon: if the host
 is offline, only the gateway's watchdog/provider runtime cap stops the GPU.
-Cancel ACK must reflect verified terminal provider state, not merely successful
-acceptance of a StopJob HTTP request. Unknown cancellation retains its reservation.
+Cancel ACK requires a verified terminal provider state. A signed nonterminal
+reply keeps cancellation pending and preserves the last verified observation
+and reservation until recovery can verify the result.
 Late success after cancellation or expiry is rejected and requires reconciliation.
 Terminal observations are cached; they never authorize job resurrection.
+The ledger, cached terminal observations, and exact submission replays can be
+read from atomic snapshots while another operation holds the campaign writer lock.
 
 ## Wire protocol
 
@@ -98,21 +110,28 @@ content for an existing identity, and check workspace/pool allowlists before IO.
 Do not rely on an untrusted DisplayName to identify a job.
 
 Response status must be 200, with `X-Jsh-Signature` equal to the lowercase
-HMAC-SHA256 hex digest of the **exact raw response bytes**. The signed JSON has
+HMAC-SHA256 hex digest of the **exact raw response bytes**. The response is
+UTF-8 JSON with an optional leading BOM included in the signature. It has
 exactly protocol, nonce, request_digest, job_id, status, result. Status is pending,
 running, succeeded, failed, cancelled or expired. Result is null except for success.
 All status responses are authenticated, not just metrics. A fresh exchange nonce
 prevents replay; a bound digest and stable job ID prevent cross-job substitution.
 Unknown fields, duplicate JSON members, nonfinite values and oversized responses
-are rejected. Requests have a 10-second socket timeout and response-read deadline;
-DNS/platform resolver delays are still subject to operating-system behavior.
+are rejected. A response ending before its declared HTTP body length or a
+JSON decoder failure records `unverified_response` and preserves the previous
+observation and reservation. Requests have a 10-second socket
+timeout and response-read deadline. DNS and platform resolver delays still
+depend on the operating system.
 
 Success result contains exactly request_digest, job_id, finished_at (Unix integer),
 metrics, metrics_sha256. The latter is SHA-256 of canonical
 `{"valid":true,"metrics":METRICS}`. The client verifies the hash, lease, identity
-and frozen metric/guardrail rules. Verified raw response bytes (base64), signature,
-request and metrics are archived in the ledger. HMAC attests the configured
-trusted gateway, not independent scientific correctness. The digest covers the
+and frozen metric/guardrail rules. Before admitting a result, the client
+compares integer metrics at full precision against the ±1e100 wire limit
+and the frozen guardrails. Metric names use Unicode scalar text so signed
+results can be decoded by both the Python host and jagent. The ledger archives
+verified raw response bytes (base64), signature, request and metrics. HMAC attests the
+configured trusted gateway. The digest covers the
 metrics payload; large artifact download/verification is not implemented.
 
 ## Actual Alibaba Cloud DLC integration requirements

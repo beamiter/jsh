@@ -1,25 +1,16 @@
 /// Data processing and transformation commands
 /// Provides CSV, JSON, filtering, aggregation, and transformation utilities
 use crate::environment::ShellState;
+use crate::stream::for_each_stdin_line;
 use std::collections::HashMap;
-use std::io::{BufRead, IsTerminal};
-
-fn for_each_stdin_line(command: &str, mut consume: impl FnMut(String)) -> i32 {
-    let stdin = std::io::stdin();
-    for result in stdin.lock().lines() {
-        match result {
-            Ok(line) => consume(line),
-            Err(error) => {
-                eprintln!("jsh: {command}: stdin: {error}");
-                return 1;
-            }
-        }
-    }
-    0
-}
+use std::io::IsTerminal;
 
 /// filter - Keep only lines matching a pattern
 pub fn builtin_filter(args: &[String]) -> i32 {
+    filter(args, false)
+}
+
+pub(crate) fn filter(args: &[String], disposable_stdin_pipe: bool) -> i32 {
     if args.is_empty() {
         eprintln!("Usage: filter <pattern>");
         return 1;
@@ -30,7 +21,7 @@ pub fn builtin_filter(args: &[String]) -> i32 {
     }
 
     let pattern = &args[0];
-    for_each_stdin_line("filter", |line| {
+    for_each_stdin_line("filter", disposable_stdin_pipe, |line| {
         if line.contains(pattern) {
             println!("{}", line);
         }
@@ -39,6 +30,10 @@ pub fn builtin_filter(args: &[String]) -> i32 {
 
 /// map - Transform each line using a pattern
 pub fn builtin_map(args: &[String]) -> i32 {
+    map(args, false)
+}
+
+pub(crate) fn map(args: &[String], disposable_stdin_pipe: bool) -> i32 {
     if args.is_empty() {
         eprintln!("Usage: map <transform_pattern>");
         return 1;
@@ -50,7 +45,7 @@ pub fn builtin_map(args: &[String]) -> i32 {
 
     let pattern = &args[0];
     let placeholders = regex::Regex::new(r"\{([0-9]+)\}").expect("valid field placeholder pattern");
-    for_each_stdin_line("map", |line| {
+    for_each_stdin_line("map", disposable_stdin_pipe, |line| {
         // Zero-based whitespace-delimited fields are substituted into the
         // template once. Inserted field text is never treated as a template.
         let fields: Vec<&str> = line.split_whitespace().collect();
@@ -87,7 +82,7 @@ pub fn builtin_group_by(args: &[String], _state: &mut ShellState) -> i32 {
 
     let mut groups: HashMap<String, Vec<String>> = HashMap::new();
 
-    let status = for_each_stdin_line("group-by", |line| {
+    let status = for_each_stdin_line("group-by", false, |line| {
         let fields: Vec<&str> = line.split_whitespace().collect();
         let key = if field_idx < fields.len() {
             fields[field_idx].to_string()
@@ -129,7 +124,7 @@ pub fn builtin_select(args: &[String]) -> i32 {
         return 1;
     }
 
-    for_each_stdin_line("select", |line| {
+    for_each_stdin_line("select", false, |line| {
         let fields: Vec<&str> = line.split_whitespace().collect();
         let selected: Vec<&str> = indices
             .iter()
@@ -142,6 +137,10 @@ pub fn builtin_select(args: &[String]) -> i32 {
 
 /// uniq - Remove duplicate consecutive lines
 pub fn builtin_uniq(args: &[String]) -> i32 {
+    uniq(args, false)
+}
+
+pub(crate) fn uniq(args: &[String], disposable_stdin_pipe: bool) -> i32 {
     if std::io::stdin().is_terminal() {
         eprintln!("uniq: requires piped input, e.g.: cat file | uniq");
         return 1;
@@ -151,7 +150,7 @@ pub fn builtin_uniq(args: &[String]) -> i32 {
     let mut prev: Option<String> = None;
     let mut count_val = 0;
 
-    let status = for_each_stdin_line("uniq", |line| {
+    let status = for_each_stdin_line("uniq", disposable_stdin_pipe, |line| {
         if prev.as_ref() == Some(&line) {
             count_val += 1;
         } else {
@@ -188,7 +187,7 @@ pub fn builtin_shuffle(_args: &[String]) -> i32 {
         return 1;
     }
     let mut lines = Vec::new();
-    let status = for_each_stdin_line("shuffle", |line| lines.push(line));
+    let status = for_each_stdin_line("shuffle", false, |line| lines.push(line));
     if status != 0 {
         return status;
     }
@@ -215,6 +214,10 @@ pub fn builtin_shuffle(_args: &[String]) -> i32 {
 
 /// dedupe - Remove all duplicates (unordered)
 pub fn builtin_dedupe(_args: &[String]) -> i32 {
+    dedupe(false)
+}
+
+pub(crate) fn dedupe(disposable_stdin_pipe: bool) -> i32 {
     if std::io::stdin().is_terminal() {
         eprintln!("dedupe: requires piped input, e.g.: cat file | dedupe");
         return 1;
@@ -222,7 +225,7 @@ pub fn builtin_dedupe(_args: &[String]) -> i32 {
     use std::collections::HashSet;
     let mut seen = HashSet::new();
 
-    for_each_stdin_line("dedupe", |line| {
+    for_each_stdin_line("dedupe", disposable_stdin_pipe, |line| {
         if seen.insert(line.clone()) {
             println!("{}", line);
         }

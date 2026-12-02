@@ -101,6 +101,39 @@ class BridgeTests(BridgeFixture):
             self.bridge.submit(proposal)
         self.assertEqual(len(self.store.load()["trials"]), 1)
 
+    def test_repeated_resume_preserves_fresh_proposals(self):
+        self.baseline()
+        self.store.stop()
+        resumed = self.bridge_cli("resume")
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        proposal = self.bound(self.candidate())
+        before = self.store.state_path.read_bytes()
+
+        repeated = self.bridge_cli("resume")
+
+        self.assertEqual(repeated.returncode, 0, repeated.stderr)
+        self.assertEqual(json.loads(repeated.stdout), json.loads(resumed.stdout))
+        self.assertEqual(self.store.state_path.read_bytes(), before)
+        self.assertEqual(self.bridge.submit(proposal)["status"], "queued")
+
+    def test_submit_rechecks_stop_after_candidate_validation(self):
+        self.baseline()
+        proposal = self.bound(self.candidate())
+        before = self.store.state_path.read_bytes()
+        check_candidate = r.check_candidate
+
+        def validate_and_stop(*args, **kwargs):
+            check_candidate(*args, **kwargs)
+            self.store.stop()
+
+        with patch.object(r, "check_candidate", side_effect=validate_and_stop), \
+                self.assertRaisesRegex(r.ResearchError, "controller is not requesting a proposal"):
+            self.bridge.submit(proposal)
+
+        self.assertTrue(self.store.stopped())
+        self.assertEqual(self.store.state_path.read_bytes(), before)
+        self.assertEqual(self.bridge.snapshot()["budget"]["trials_used"], 1)
+
     def test_parent_visibility_and_exact_commit_required(self):
         self.baseline()
         proposal = self.bound(self.candidate())
@@ -166,6 +199,42 @@ class BridgeTests(BridgeFixture):
         with self.assertRaises(r.ResearchError):
             self.bridge.snapshot()
 
+    def test_context_compacts_old_hypotheses_before_omitting_trials(self):
+        self.baseline()
+        state = self.store.load()
+        for index in range(1, 3):
+            trial = copy.deepcopy(state["trials"][0])
+            trial.update(id=f"e{index:06d}", request_id=f"fixture-{index}", kind="candidate",
+                         status="archived", hypothesis="🙂" * 512, parents=["baseline"],
+                         charged_seconds=0)
+            state["trials"].append(trial)
+        self.store.save(state)
+        original = self.bridge.snapshot()
+        ledger = self.store.state_path.read_bytes()
+
+        cap = len(r.canonical(original)) + 1 - 1024
+        with patch.object(b, "MAX_CONTEXT", cap):
+            compacted = self.bridge.snapshot()
+        self.assertLessEqual(len(r.canonical(compacted)) + 1, cap)
+        self.assertEqual(compacted["omitted_trials"], 0)
+        self.assertEqual(compacted["recent_trials"][::2], original["recent_trials"][::2])
+        old, short = original["recent_trials"][1], compacted["recent_trials"][1]
+        self.assertLess(len(short["hypothesis"]), len(old["hypothesis"]))
+        self.assertEqual(short, {**old, "hypothesis": short["hypothesis"]})
+
+        best_only = {**original, "recent_trials": original["recent_trials"][:1], "omitted_trials": 2}
+        with patch.object(b, "MAX_CONTEXT", len(r.canonical(best_only)) + 1):
+            self.assertEqual(self.bridge.snapshot(), best_only)
+        self.assertEqual(self.store.state_path.read_bytes(), ledger)
+
+        state["trials"][-1].update(status="queued", results={}, hypothesis="Pending fixture")
+        self.store.save(state)
+        queued = self.bridge.snapshot()
+        self.assertEqual(queued["next_action"], "evaluate_queued")
+        required = {**queued, "recent_trials": queued["recent_trials"][::2], "omitted_trials": 1}
+        with patch.object(b, "MAX_CONTEXT", len(r.canonical(required)) + 1):
+            self.assertEqual(self.bridge.snapshot(), required)
+
     def test_duplicate_encoded_proposal_members_rejected(self):
         self.baseline()
         proposal = self.bound(self.candidate())
@@ -230,7 +299,7 @@ class BridgeTests(BridgeFixture):
 class NativeIntegrationTests(BridgeFixture):
     def native(self, *args):
         return subprocess.run([os.environ["JSH_RESEARCH_BINARY"], "research", *args],
-                              cwd=self.base, capture_output=True, text=True, timeout=20)
+                              cwd=self.base, capture_output=True, text=True, timeout=30)
 
     def files(self, context, proposal):
         cpath, ppath = self.base / "context.json", self.base / "bound.json"

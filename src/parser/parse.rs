@@ -8,7 +8,10 @@
 ///   command         = simple_command | compound_command | function_def
 ///   simple_command  = (assignment)* word+ (redirect)*
 use super::ast::*;
-use super::lexer::{Lexer, RedirectOp, SpannedToken, Token};
+use super::lexer::{
+    matching_expanded_subscript_end, matching_subscript_end, starts_word_after, Lexer, RedirectOp,
+    SpannedToken, Token,
+};
 
 #[derive(Debug)]
 pub enum ParseError {
@@ -188,14 +191,13 @@ fn scan_double_paren(src: &str) -> DoubleParenEnd {
 
 /// Split the body of an array literal (`arr=(...)`) into element words. Quoting
 /// is honored, so `("a b" c)` is two elements and not three, and `#` starting a
-/// word begins a comment as it does in bash.
-fn split_array_elements(s: &str) -> Vec<String> {
+/// word begins a comment as it does in bash. Return `None` for unclosed syntax
+/// when the body came from an expanded declaration operand.
+fn split_array_elements(s: &str) -> Option<Vec<String>> {
     let mut elems = Vec::new();
     let mut cur = String::new();
-    // Constructs still open, inside which whitespace does not separate
-    // elements: `"` for double quotes, `` ` `` for backquotes, `)` for `$(`
-    // (and parentheses nested in it), `}` for `${`. Each may contain the
-    // others, so `"$(echo "1 2")"` is one element.
+    // Whitespace does not separate elements inside quotes or substitutions.
+    // Constructs may nest, so `"$(echo "1 2")"` is one element.
     let mut open: Vec<char> = Vec::new();
     let mut chars = s.chars().peekable();
 
@@ -204,19 +206,17 @@ fn split_array_elements(s: &str) -> Vec<String> {
         match c {
             '\\' => {
                 cur.push(c);
-                if let Some(c2) = chars.next() {
-                    cur.push(c2);
-                }
+                cur.push(chars.next()?);
             }
-            // Single quotes are literal text inside double quotes.
-            '\'' if top != Some('"') => {
+            // In $'...' a backslash can protect the closing quote. Both forms
+            // are literal text inside double quotes.
+            '\'' | '$' if top != Some('"') && (c == '\'' || chars.peek() == Some(&'\'')) => {
+                let ansi_c = c == '$';
                 cur.push(c);
-                for c2 in chars.by_ref() {
-                    cur.push(c2);
-                    if c2 == '\'' {
-                        break;
-                    }
+                if ansi_c {
+                    cur.push(chars.next()?);
                 }
+                copy_single_quote_body(&mut chars, &mut cur, ansi_c)?;
             }
             '"' | '`' => {
                 cur.push(c);
@@ -226,17 +226,20 @@ fn split_array_elements(s: &str) -> Vec<String> {
                     open.push(c);
                 }
             }
-            '$' if matches!(chars.peek(), Some(&'(') | Some(&'{')) => {
+            '$' | '<' | '>' if (c == '$' || top != Some('"')) && chars.peek() == Some(&'(') => {
                 cur.push(c);
-                let opener = chars.next().expect("peeked");
-                cur.push(opener);
-                open.push(if opener == '(' { ')' } else { '}' });
+                cur.push(chars.next().expect("peeked"));
+                if !read_parenthesized_substitution(&mut chars, &mut cur) {
+                    return None;
+                }
+                cur.push(')');
             }
-            '(' if top == Some(')') => {
-                open.push(')');
+            '$' if chars.peek() == Some(&'{') => {
                 cur.push(c);
+                cur.push(chars.next().expect("peeked"));
+                open.push('}');
             }
-            ')' | '}' if top == Some(c) => {
+            '}' if top == Some(c) => {
                 open.pop();
                 cur.push(c);
             }
@@ -260,7 +263,24 @@ fn split_array_elements(s: &str) -> Vec<String> {
     if !cur.is_empty() {
         elems.push(cur);
     }
-    elems
+    open.is_empty().then_some(elems)
+}
+
+/// Copy a single-quoted body and its closing quote without decoding escapes.
+fn copy_single_quote_body(
+    chars: &mut impl Iterator<Item = char>,
+    word: &mut String,
+    ansi_c: bool,
+) -> Option<()> {
+    loop {
+        let c = chars.next()?;
+        word.push(c);
+        match c {
+            '\'' => return Some(()),
+            '\\' if ansi_c => word.push(chars.next()?),
+            _ => {}
+        }
+    }
 }
 
 pub struct Parser<'a> {
@@ -283,10 +303,23 @@ pub struct Parser<'a> {
     recording: Option<Vec<((usize, usize), bool)>>,
 }
 
+/// Unlike parentheses, braces are reserved words only in certain grammar
+/// positions. Preserve their lexer tokens for highlighting and editor callers.
+fn next_parser_token(lexer: &mut Lexer<'_>) -> SpannedToken {
+    let mut next = lexer.next_token();
+    let brace = match next.token {
+        Token::LBrace => "{",
+        Token::RBrace => "}",
+        _ => return next,
+    };
+    next.token = Token::Word(brace.to_string());
+    next
+}
+
 impl<'a> Parser<'a> {
     pub fn new(input: &'a str) -> Self {
         let mut lexer = Lexer::new(input);
-        let current = lexer.next_token();
+        let current = next_parser_token(&mut lexer);
         Parser {
             lexer,
             current,
@@ -374,7 +407,7 @@ impl<'a> Parser<'a> {
         if let Some(t) = self.peeked.take() {
             self.current = t;
         } else {
-            self.current = self.lexer.next_token();
+            self.current = next_parser_token(&mut self.lexer);
         }
         self.apply_heredoc_skip();
     }
@@ -399,7 +432,7 @@ impl<'a> Parser<'a> {
 
     fn peek(&mut self) -> &Token {
         if self.peeked.is_none() {
-            self.peeked = Some(self.lexer.next_token());
+            self.peeked = Some(next_parser_token(&mut self.lexer));
         }
         &self.peeked.as_ref().unwrap().token
     }
@@ -627,7 +660,7 @@ impl<'a> Parser<'a> {
         }
         match &self.current.token {
             Token::Word(w) => !is_list_terminator(w),
-            Token::LParen | Token::LBrace => true,
+            Token::LParen => true,
             _ => self.is_redirect(),
         }
     }
@@ -838,9 +871,9 @@ impl<'a> Parser<'a> {
                     self.parse_subshell()
                 }
             }
-            Token::LBrace => self.parse_brace_group(),
             Token::Word(w) => {
                 match w.as_str() {
+                    "{" => self.parse_brace_group(),
                     "if" => self.parse_if(),
                     "for" => self.parse_for(),
                     "while" => self.parse_while(),
@@ -888,14 +921,7 @@ impl<'a> Parser<'a> {
         self.advance(); // consume {
         self.skip_newlines();
         let body = self.parse_nonempty_list()?;
-        if self.current.token != Token::RBrace {
-            return Err(if self.current.token == Token::Eof {
-                ParseError::Incomplete
-            } else {
-                ParseError::Unexpected(format!("expected '}}', got {:?}", self.current.token))
-            });
-        }
-        self.advance();
+        self.expect_keyword("}")?;
         let redirects = self.parse_optional_redirects()?;
         Ok(Command::Compound(CompoundCommand::BraceGroup {
             body,
@@ -979,6 +1005,11 @@ impl<'a> Parser<'a> {
     /// afterwards.
     fn parse_loop_header(&mut self) -> Result<(String, Option<Vec<Word>>), ParseError> {
         let var = self.expect_word()?;
+        if matches!(var.as_str(), "{" | "}") {
+            return Err(ParseError::Unexpected(format!(
+                "invalid loop variable {var}"
+            )));
+        }
         self.skip_newlines();
 
         let words = if self.is_keyword("in") {
@@ -1295,8 +1326,9 @@ impl<'a> Parser<'a> {
 
         // Check for compound commands
         match &self.current.token {
-            Token::LParen | Token::LBrace => self.parse_compound_command(),
+            Token::LParen => self.parse_compound_command(),
             Token::Word(w) if is_compound_keyword(w) => self.parse_compound_command(),
+            Token::Word(w) if w == "}" => Err(ParseError::Unexpected("unexpected '}'".into())),
             Token::Word(w) if w == "coproc" => {
                 self.advance(); // consume "coproc"
                                 // `coproc NAME compound` names the coprocess; a simple command
@@ -1306,7 +1338,7 @@ impl<'a> Parser<'a> {
                     if let Token::Word(word) = &self.current.token {
                         let word = word.clone();
                         let next_is_compound = match self.peek() {
-                            Token::LParen | Token::LBrace => true,
+                            Token::LParen => true,
                             Token::Word(next) => is_compound_keyword(next),
                             _ => false,
                         };
@@ -1357,7 +1389,7 @@ impl<'a> Parser<'a> {
     /// True when the current token opens a compound command.
     fn at_compound_start(&self) -> bool {
         match &self.current.token {
-            Token::LParen | Token::LBrace => true,
+            Token::LParen => true,
             Token::Word(w) => is_compound_keyword(w),
             _ => false,
         }
@@ -1588,7 +1620,10 @@ fn is_reserved_word(w: &str) -> bool {
 }
 
 fn is_compound_keyword(w: &str) -> bool {
-    matches!(w, "if" | "for" | "while" | "until" | "case" | "select")
+    matches!(
+        w,
+        "{" | "if" | "for" | "while" | "until" | "case" | "select"
+    )
 }
 
 /// Keywords that terminate a command list (not valid as the start of a new command).
@@ -1600,49 +1635,7 @@ fn is_list_terminator(w: &str) -> bool {
 }
 
 fn is_assignment(w: &str) -> bool {
-    // Support: VAR=value, VAR+=value, arr[idx]=value, arr=(...)
-    let w_bytes = w.as_bytes();
-
-    // Find the = sign (or += pattern)
-    let mut i = 0;
-    while i < w_bytes.len() {
-        let c = w_bytes[i] as char;
-        if c == '=' {
-            // Everything before = must be a valid name (possibly with [idx])
-            let before = &w[..i];
-            return is_valid_assign_lhs(before);
-        }
-        if c == '+' && i + 1 < w_bytes.len() && w_bytes[i + 1] == b'=' {
-            let before = &w[..i];
-            return is_valid_assign_lhs(before);
-        }
-        if c == '[' {
-            // skip to ] for array index
-            while i < w_bytes.len() && w_bytes[i] != b']' {
-                i += 1;
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-fn is_valid_assign_lhs(s: &str) -> bool {
-    if s.is_empty() {
-        return false;
-    }
-    // Could be "name" or "name[idx]"
-    let name = if let Some(bracket) = s.find('[') {
-        if !s.ends_with(']') {
-            return false;
-        }
-        &s[..bracket]
-    } else {
-        s
-    };
-    !name.is_empty()
-        && name.chars().all(|c| c.is_alphanumeric() || c == '_')
-        && !name.starts_with(|c: char| c.is_ascii_digit())
+    split_assignment_word(w).is_some()
 }
 
 /// Split an assignment word at its operator: the first `=` or `+=` after the
@@ -1652,6 +1645,19 @@ fn is_valid_assign_lhs(s: &str) -> bool {
 /// whole word for `+=` misread `x=a+=b` (whose value is `a+=b`) and every
 /// compound assignment with a `[k]+=v` element.
 pub fn split_assignment_word(w: &str) -> Option<(&str, bool, &str)> {
+    split_assignment(w, matching_subscript_end)
+}
+
+/// Split a declaration operand after word expansion. Its quotes and escapes
+/// are argument data and cannot affect where the subscript ends.
+pub(crate) fn split_expanded_assignment_word(w: &str) -> Option<(&str, bool, &str)> {
+    split_assignment(w, matching_expanded_subscript_end)
+}
+
+fn split_assignment(
+    w: &str,
+    subscript_end: impl FnOnce(&str) -> Option<usize>,
+) -> Option<(&str, bool, &str)> {
     let bytes = w.as_bytes();
     let mut i = 0;
     while i < bytes.len() && (bytes[i] == b'_' || bytes[i].is_ascii_alphanumeric()) {
@@ -1661,21 +1667,7 @@ pub fn split_assignment_word(w: &str) -> Option<(&str, bool, &str)> {
         return None;
     }
     if bytes.get(i) == Some(&b'[') {
-        let mut depth = 0usize;
-        loop {
-            match bytes.get(i)? {
-                b'[' => depth += 1,
-                b']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        i += 1;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-            i += 1;
-        }
+        i += subscript_end(&w[i..])? + 1;
     }
     match (bytes.get(i), bytes.get(i + 1)) {
         (Some(b'='), _) => Some((&w[..i], false, &w[i + 1..])),
@@ -1702,38 +1694,28 @@ pub fn split_compound_assignment(text: &str) -> Option<CompoundAssignmentText<'_
         return None;
     }
     let inner = value.strip_prefix('(')?.strip_suffix(')')?;
-    if !quotes_are_closed(inner) {
-        return None;
-    }
     Some(CompoundAssignmentText {
         name: lhs,
         append,
-        elements: split_array_elements(inner)
+        elements: split_array_elements(inner)?
             .iter()
-            .map(|element| parse_word_parts(element))
+            .map(|element| parse_array_element(element))
             .collect(),
     })
 }
 
-/// Does every quote in `text` close? A compound assignment that arrives as a
-/// string (`declare -A 'm=([k]="v)'`) is re-parsed, and an unterminated
-/// quote there must be an error rather than swallow the rest of the list.
-fn quotes_are_closed(text: &str) -> bool {
-    let mut quote: Option<char> = None;
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        match (quote, c) {
-            (Some('\''), '\'') => quote = None,
-            (Some('\''), _) => {}
-            (_, '\\') => {
-                chars.next();
-            }
-            (None, '\'' | '"') => quote = Some(c),
-            (Some('"'), '"') => quote = None,
-            _ => {}
+fn parse_array_element(element: &str) -> Word {
+    if let Some(close) = matching_subscript_end(element) {
+        let suffix = &element[close + 1..];
+        if suffix.starts_with('=') || suffix.starts_with("+=") {
+            // Preserve the raw key for expansion as one subscript. The usual
+            // glob parser stops at the first `]`, including a quoted one.
+            let mut word = parse_word_parts(suffix);
+            word.insert(0, WordPart::Glob(element[..=close].to_string()));
+            return word;
         }
     }
-    quote.is_none()
+    parse_word_parts(element)
 }
 
 /// Is this the command word of a declaration builtin, whose arguments bash
@@ -1772,8 +1754,8 @@ fn parse_assignment(w: &str, parser: &mut Parser) -> Result<Assignment, ParseErr
 
         // Parse any words already in the token
         if !inner.is_empty() {
-            for part in split_array_elements(&inner) {
-                array_words.push(parse_word_parts(&part));
+            for part in split_array_elements(&inner).ok_or(ParseError::Incomplete)? {
+                array_words.push(parse_array_element(&part));
             }
         }
 
@@ -1792,12 +1774,12 @@ fn parse_assignment(w: &str, parser: &mut Parser) -> Result<Assignment, ParseErr
                     if w.ends_with(')') {
                         let inner = &w[..w.len() - 1];
                         if !inner.is_empty() {
-                            array_words.push(parse_word_parts(inner));
+                            array_words.push(parse_array_element(inner));
                         }
                         parser.advance();
                         break;
                     }
-                    array_words.push(parse_word_parts(&w));
+                    array_words.push(parse_array_element(&w));
                     parser.advance();
                 }
                 Token::Eof => return Err(ParseError::Incomplete),
@@ -1821,8 +1803,9 @@ fn parse_assignment(w: &str, parser: &mut Parser) -> Result<Assignment, ParseErr
     if value_str.starts_with('(') && value_str.ends_with(')') {
         let inner = &value_str[1..value_str.len() - 1];
         let array_words: Vec<Word> = split_array_elements(inner)
+            .ok_or(ParseError::Incomplete)?
             .iter()
-            .map(|s| parse_word_parts(s))
+            .map(|s| parse_array_element(s))
             .collect();
         parser.advance();
         return Ok(Assignment {
@@ -2027,26 +2010,26 @@ fn try_parse_closure(raw: &str) -> Option<WordPart> {
     Some(WordPart::Closure { params, body_src })
 }
 
-/// Consume a backtick command substitution body, stopping at the first
-/// unescaped backtick (which is consumed). Backslash escapes are preserved
-/// verbatim for the later word-part stage. Inside backticks nothing else
-/// nests, so a `"` here must not be read as opening a quote in the enclosing
-/// scan — that is exactly what `"`dirname "$f"`"` relies on.
-fn read_backtick_body(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
-    let mut body = String::new();
+/// Copy a backtick substitution through its first unescaped closing backtick.
+/// Its escapes and quotes are source text for the later word-part stage.
+fn copy_backtick_substitution(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    body: &mut String,
+) -> bool {
+    body.push('`');
     while let Some(c) = chars.next() {
+        body.push(c);
         match c {
-            '`' => break,
+            '`' => return true,
             '\\' => {
-                body.push('\\');
                 if let Some(next) = chars.next() {
                     body.push(next);
                 }
             }
-            _ => body.push(c),
+            _ => {}
         }
     }
-    body
+    false
 }
 
 /// Read `$((...))` after its two opening parentheses. Ordinary nested
@@ -2073,67 +2056,75 @@ fn read_arithmetic_sub(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> 
 
 fn read_command_sub(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
     let mut cmd = String::new();
-    let mut depth = 1;
+    read_parenthesized_substitution(chars, &mut cmd);
+    cmd
+}
 
+/// Copy a substitution body, consuming its closing parenthesis if present.
+fn read_parenthesized_substitution(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    cmd: &mut String,
+) -> bool {
+    let mut depth = 1;
+    let mut at_word_start = true;
     while let Some(c) = chars.next() {
         match c {
+            '#' if at_word_start => {
+                cmd.push(c);
+                for comment in chars.by_ref() {
+                    cmd.push(comment);
+                    if comment == '\n' {
+                        break;
+                    }
+                }
+                continue;
+            }
             '\\' => {
                 cmd.push(c);
                 if let Some(next) = chars.next() {
                     cmd.push(next);
+                    if next == '\n' {
+                        continue;
+                    }
                 }
             }
-            '\'' => {
+            '\'' | '$' if c == '\'' || chars.peek() == Some(&'\'') => {
+                let ansi_c = c == '$';
                 cmd.push(c);
-                while let Some(next) = chars.next() {
-                    cmd.push(next);
-                    if next == '\'' {
-                        break;
-                    }
-                    if next == '\\' {
-                        if let Some(escaped) = chars.next() {
-                            cmd.push(escaped);
-                        }
-                    }
+                if ansi_c {
+                    cmd.push(chars.next().expect("peeked"));
+                }
+                if copy_single_quote_body(chars, cmd, ansi_c).is_none() {
+                    return false;
                 }
             }
             '"' => {
                 cmd.push(c);
-                while let Some(next) = chars.next() {
-                    cmd.push(next);
-                    if next == '\\' {
-                        if let Some(escaped) = chars.next() {
-                            cmd.push(escaped);
-                        }
-                        continue;
-                    }
-                    if next == '"' {
-                        break;
-                    }
-                    if next == '`' {
-                        cmd.push_str(&read_backtick_body(chars));
-                        cmd.push('`');
-                        continue;
-                    }
-                    if next == '$' && chars.peek() == Some(&'(') {
-                        cmd.push(chars.next().unwrap());
-                        let nested = read_command_sub(chars);
-                        cmd.push_str(&nested);
-                        cmd.push(')');
-                    }
+                if !read_double_quote_body(chars, cmd) {
+                    return false;
                 }
+                cmd.push(c);
             }
             '`' => {
-                cmd.push(c);
-                cmd.push_str(&read_backtick_body(chars));
-                cmd.push('`');
+                if !copy_backtick_substitution(chars, cmd) {
+                    return false;
+                }
             }
             '$' if chars.peek() == Some(&'(') => {
                 cmd.push('$');
                 cmd.push(chars.next().unwrap());
-                let nested = read_command_sub(chars);
-                cmd.push_str(&nested);
+                if !read_parenthesized_substitution(chars, cmd) {
+                    return false;
+                }
                 cmd.push(')');
+            }
+            '$' if chars.peek() == Some(&'{') => {
+                cmd.push(c);
+                cmd.push(chars.next().expect("peeked"));
+                if !read_parameter_expansion_body(chars, cmd) {
+                    return false;
+                }
+                cmd.push('}');
             }
             '(' => {
                 depth += 1;
@@ -2142,46 +2133,30 @@ fn read_command_sub(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Str
             ')' => {
                 depth -= 1;
                 if depth == 0 {
-                    break;
+                    return true;
                 }
                 cmd.push(c);
             }
             _ => cmd.push(c),
         }
+        at_word_start = starts_word_after(c);
     }
 
-    cmd
+    false
 }
 
 fn read_parameter_expansion(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
     let mut inner = String::new();
+    read_parameter_expansion_body(chars, &mut inner);
+    inner
+}
+
+fn read_parameter_expansion_body(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    inner: &mut String,
+) -> bool {
     let mut depth = 1;
-    let mut in_single = false;
-    let mut in_double = false;
-
     while let Some(c) = chars.next() {
-        if in_single {
-            inner.push(c);
-            if c == '\'' {
-                in_single = false;
-            }
-            continue;
-        }
-
-        if in_double {
-            inner.push(c);
-            match c {
-                '\\' => {
-                    if let Some(next) = chars.next() {
-                        inner.push(next);
-                    }
-                }
-                '"' => in_double = false,
-                _ => {}
-            }
-            continue;
-        }
-
         match c {
             '\\' => {
                 inner.push(c);
@@ -2189,13 +2164,27 @@ fn read_parameter_expansion(chars: &mut std::iter::Peekable<std::str::Chars<'_>>
                     inner.push(next);
                 }
             }
-            '\'' => {
-                in_single = true;
+            '\'' | '$' if c == '\'' || chars.peek() == Some(&'\'') => {
+                let ansi_c = c == '$';
                 inner.push(c);
+                if ansi_c {
+                    inner.push(chars.next().expect("peeked"));
+                }
+                if copy_single_quote_body(chars, inner, ansi_c).is_none() {
+                    return false;
+                }
             }
             '"' => {
-                in_double = true;
                 inner.push(c);
+                if !read_double_quote_body(chars, inner) {
+                    return false;
+                }
+                inner.push(c);
+            }
+            '`' => {
+                if !copy_backtick_substitution(chars, inner) {
+                    return false;
+                }
             }
             // Only `${` opens a nested expansion. A bare `{` is an ordinary
             // pattern character, and counting it as an opener stole the closing
@@ -2209,13 +2198,15 @@ fn read_parameter_expansion(chars: &mut std::iter::Peekable<std::str::Chars<'_>>
             '$' if chars.peek() == Some(&'(') => {
                 inner.push(c);
                 inner.push(chars.next().unwrap());
-                inner.push_str(&read_command_sub(chars));
+                if !read_parenthesized_substitution(chars, inner) {
+                    return false;
+                }
                 inner.push(')');
             }
             '}' => {
                 depth -= 1;
                 if depth == 0 {
-                    break;
+                    return true;
                 }
                 inner.push(c);
             }
@@ -2223,15 +2214,22 @@ fn read_parameter_expansion(chars: &mut std::iter::Peekable<std::str::Chars<'_>>
         }
     }
 
-    inner
+    false
 }
 
 fn read_double_quoted(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
     let mut inner = String::new();
+    read_double_quote_body(chars, &mut inner);
+    inner
+}
 
+fn read_double_quote_body(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    inner: &mut String,
+) -> bool {
     while let Some(c) = chars.next() {
         match c {
-            '"' => break,
+            '"' => return true,
             '\\' => {
                 inner.push('\\');
                 if let Some(next) = chars.next() {
@@ -2241,27 +2239,29 @@ fn read_double_quoted(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> S
             '$' if chars.peek() == Some(&'(') => {
                 inner.push('$');
                 inner.push(chars.next().unwrap());
-                let nested = read_command_sub(chars);
-                inner.push_str(&nested);
+                if !read_parenthesized_substitution(chars, inner) {
+                    return false;
+                }
                 inner.push(')');
             }
             '$' if chars.peek() == Some(&'{') => {
                 inner.push('$');
                 inner.push(chars.next().unwrap());
-                let nested = read_parameter_expansion(chars);
-                inner.push_str(&nested);
+                if !read_parameter_expansion_body(chars, inner) {
+                    return false;
+                }
                 inner.push('}');
             }
             '`' => {
-                inner.push('`');
-                inner.push_str(&read_backtick_body(chars));
-                inner.push('`');
+                if !copy_backtick_substitution(chars, inner) {
+                    return false;
+                }
             }
             _ => inner.push(c),
         }
     }
 
-    inner
+    false
 }
 
 /// After a `$name`, try to consume a chain of `.field` / `[N]` segments
@@ -2403,6 +2403,16 @@ fn read_interpolated(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Ve
 }
 
 pub fn parse_word_parts(raw: &str) -> Word {
+    parse_word_parts_with_escapes(raw, false)
+}
+
+/// Parse a parameter operand whose unquoted text may undergo IFS splitting.
+/// Escaped characters must stay distinguishable from that literal text.
+pub(crate) fn parse_parameter_operand(raw: &str) -> Word {
+    parse_word_parts_with_escapes(raw, true)
+}
+
+fn parse_word_parts_with_escapes(raw: &str, preserve_escapes: bool) -> Word {
     // Closure literal `{|p1 p2| body}` — lexer hands us the entire thing as one
     // word. Decompose into params + body_src.
     if let Some(closure) = try_parse_closure(raw) {
@@ -2578,32 +2588,18 @@ pub fn parse_word_parts(raw: &str) -> Word {
                 };
                 chars.next(); // consume < or >
                 chars.next(); // consume (
-                let mut cmd = String::new();
-                let mut depth = 1;
-                while let Some(&c2) = chars.peek() {
-                    if c2 == '(' {
-                        depth += 1;
-                    }
-                    if c2 == ')' {
-                        depth -= 1;
-                        if depth == 0 {
-                            chars.next();
-                            break;
-                        }
-                    }
-                    cmd.push(c2);
-                    chars.next();
-                }
-                parts.push(WordPart::ProcessSub(cmd, kind));
+                parts.push(WordPart::ProcessSub(read_command_sub(&mut chars), kind));
             }
-            '*' | '?' | '[' => {
+            '*' | '?' | '[' | ']' if c != ']' || preserve_escapes => {
                 if !literal.is_empty() {
                     parts.push(WordPart::Literal(std::mem::take(&mut literal)));
                 }
                 let mut glob = String::new();
                 glob.push(c);
                 chars.next();
-                if c == '[' {
+                // A parameter operand still needs quote removal and field
+                // splitting inside bracket expressions.
+                if c == '[' && !preserve_escapes {
                     while let Some(&c2) = chars.peek() {
                         glob.push(c2);
                         chars.next();
@@ -2616,9 +2612,20 @@ pub fn parse_word_parts(raw: &str) -> Word {
             }
             '\\' => {
                 chars.next();
-                if let Some(&c2) = chars.peek() {
-                    literal.push(c2);
-                    chars.next();
+                if let Some(c2) = chars.next() {
+                    if preserve_escapes && c2 == '\n' {
+                        continue;
+                    }
+                    if preserve_escapes || matches!(c2, '@' | '!' | '+' | '(' | ')' | '|') {
+                        // Earlier saved functions store active extglob punctuation
+                        // in Literal parts. Keep the escaped form distinguishable.
+                        if !literal.is_empty() {
+                            parts.push(WordPart::Literal(std::mem::take(&mut literal)));
+                        }
+                        parts.push(WordPart::Escaped(c2));
+                    } else {
+                        literal.push(c2);
+                    }
                 }
             }
             '{' => {
@@ -3119,6 +3126,7 @@ mod tests {
         assert!(!parsed.append);
         assert_eq!(parsed.elements.len(), 3);
         assert!(split_compound_assignment(r#"a=("unterminated)"#).is_none());
+        assert!(split_compound_assignment(r"a=($'escaped\' but unterminated)").is_none());
         assert!(split_compound_assignment("a=scalar").is_none());
     }
 

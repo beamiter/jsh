@@ -6,13 +6,12 @@
 //! `name=value`, `name+=value`, `name[sub]=value` or a compound assignment
 //! `name=(...)`. A compound assignment the parser saw unquoted arrives as its
 //! source text together with its index (see `SimpleCommand::compound_args`)
-//! and is expanded element by element here, exactly like `name=(...)` on its
-//! own; a quoted one (`declare -a 'xs=(1 2)'`) is only treated as compound for
-//! an array, as in bash.
+//! and is expanded here before binding the elements. A quoted operand
+//! (`declare -a 'xs=(1 2)'`) is only treated as compound for an array.
 
-use crate::environment::{is_valid_identifier, ShellState};
+use crate::environment::{is_valid_identifier, AbortKind, ShellState};
 use crate::variables::{
-    declare_line, split_subscripted, ArrayKind, CompoundElement, Slot, VarAttrs, VarValue, Variable,
+    declare_line, split_subscripted, CompoundElement, Slot, VarAttrs, VarValue, Variable,
 };
 
 /// Which builtin is running; they differ in scope and defaults.
@@ -207,6 +206,9 @@ fn declaration(kind: DeclKind, args: &[String], compound: &[usize], state: &mut 
     for (offset, operand) in operands.iter().enumerate() {
         let is_compound = compound.contains(&(first + offset));
         if declare_one(kind, &opts, operand, is_compound, state).is_err() {
+            if let Some(code) = crate::executor::report_expansion_error(state) {
+                return code;
+            }
             status = 1;
         }
     }
@@ -365,7 +367,7 @@ struct Operand<'a> {
 }
 
 fn split_operand(text: &str) -> Operand<'_> {
-    match crate::parser::parse::split_assignment_word(text) {
+    match crate::parser::parse::split_expanded_assignment_word(text) {
         Some((lhs, append, value)) => {
             let (name, subscript) = match split_subscripted(lhs) {
                 Some((name, sub)) => (name, Some(sub)),
@@ -403,11 +405,8 @@ fn declaration_slot(
     if opts.global {
         return Ok(state.declare_global(name));
     }
-    let make_local = matches!(kind, DeclKind::Declare | DeclKind::Local) && state.in_function();
-    if make_local {
-        let existed = state
-            .function_scope()
-            .is_some_and(|scope| state.local_vars_stack[scope].vars.contains_key(name));
+    if let Some(scope) = declaration_function_scope(kind, state) {
+        let existed = state.var_at(Slot::Local(scope), name).is_some();
         let inherited = if opts.inherit && !existed {
             state.find_variable(name).cloned()
         } else {
@@ -430,6 +429,34 @@ fn declaration_slot(
     })
 }
 
+fn declaration_function_scope(kind: DeclKind, state: &ShellState) -> Option<usize> {
+    if matches!(kind, DeclKind::Declare | DeclKind::Local) {
+        return state.function_scope();
+    }
+    None
+}
+
+fn declaration_prior_variable<'a>(
+    kind: DeclKind,
+    opts: &DeclOptions,
+    name: &str,
+    state: &'a ShellState,
+) -> Option<&'a Variable> {
+    if opts.global {
+        state.var_at(Slot::Global, name)
+    } else if let Some(scope) = declaration_function_scope(kind, state) {
+        state.var_at(Slot::Local(scope), name).or_else(|| {
+            if opts.inherit {
+                state.find_variable(name)
+            } else {
+                None
+            }
+        })
+    } else {
+        state.find_variable(name)
+    }
+}
+
 fn declare_one(
     kind: DeclKind,
     opts: &DeclOptions,
@@ -442,20 +469,60 @@ fn declare_one(
         return fail(kind, format!("`{text}': not a valid identifier"));
     }
     let mut name = operand.name.to_string();
+    let mut element_target = None;
 
     // A declaration of an existing nameref acts on the variable it names,
     // unless the nameref attribute itself is being changed.
     let changes_nameref = opts.on.union(opts.off).contains(VarAttrs::NAMEREF);
     if !changes_nameref {
-        let current = state.find_variable(&name);
+        let current = if is_compound && !opts.global {
+            match declaration_function_scope(kind, state) {
+                Some(scope) => state.var_at(Slot::Local(scope), &name),
+                None => state.find_variable(&name),
+            }
+        } else {
+            state.find_variable(&name)
+        };
         let in_reach = current.is_some_and(|v| v.attrs.contains(VarAttrs::NAMEREF));
         if in_reach {
             match state.resolve_nameref(&name) {
                 Ok(target) if target.subscript.is_none() => name = target.name,
+                Ok(target) if is_compound => element_target = Some(target),
                 Ok(_) => {}
                 Err(message) => return fail(kind, message),
             }
         }
+    }
+
+    // Syntactic compound operands are expanded before a declaration installs
+    // a local or changes the target's attributes.
+    let expanded_elements = if is_compound {
+        let Some(parsed) = crate::parser::parse::split_compound_assignment(text) else {
+            return fail(kind, format!("{name}: bad compound assignment"));
+        };
+        let assoc = opts.on.contains(VarAttrs::ASSOC)
+            || (!opts.on.contains(VarAttrs::ARRAY)
+                && declaration_prior_variable(kind, opts, &name, state)
+                    .is_some_and(Variable::is_assoc));
+        match expand_compound_operand(&name, &parsed.elements, assoc, state) {
+            Ok(elements) => Some(elements),
+            Err(()) => return Err(()),
+        }
+    } else {
+        None
+    };
+    if let Some(target) = element_target {
+        if declaration_function_scope(kind, state).is_some()
+            && matches!(state.slot_of(operand.name), Some(Slot::Local(_)))
+        {
+            return Ok(());
+        }
+        let index = target.subscript.expect("nameref element");
+        state.raise_expansion_error(
+            format!("`{}[{index}]': not a valid identifier", target.name),
+            AbortKind::Arithmetic,
+        );
+        return Err(());
     }
 
     let slot = match declaration_slot(kind, opts, &name, state) {
@@ -466,29 +533,40 @@ fn declare_one(
             return fail(kind, message);
         }
     };
-    let current = state.var_at(slot, &name).cloned().unwrap_or_default();
+    let current = state
+        .var_at(slot, &name)
+        .expect("declaration_slot created it");
+
+    let readonly_conflict = current.attrs.contains(VarAttrs::READONLY)
+        && (operand.value.is_some() || opts.off.contains(VarAttrs::READONLY));
+    let array_conflict = if opts.on.contains(VarAttrs::ARRAY) && current.is_assoc() {
+        Some("cannot convert associative to indexed array")
+    } else if opts.on.contains(VarAttrs::ASSOC) && current.is_indexed() {
+        Some("cannot convert indexed to associative array")
+    } else {
+        None
+    };
+    // Bash checks the compound initializer's kind before binding it. Ordinary
+    // declarations of readonly names report the readonly error first.
+    if let Some(reason) = array_conflict.filter(|_| is_compound || !readonly_conflict) {
+        let message = format!("{name}: {reason}");
+        if is_compound && declaration_function_scope(kind, state).is_none() {
+            state.raise_expansion_error(message, AbortKind::Arithmetic);
+            return Err(());
+        }
+        return fail(kind, message);
+    }
 
     // A readonly variable keeps its value and its readonly attribute; bash
     // still lets `declare -x` or a repeated `readonly` through.
-    if current.attrs.contains(VarAttrs::READONLY)
-        && (operand.value.is_some() || opts.off.contains(VarAttrs::READONLY))
-    {
+    if readonly_conflict {
+        if is_compound {
+            state.raise_expansion_error(format!("{name}: readonly variable"), AbortKind::Line);
+            return Err(());
+        }
         return fail(kind, format!("{name}: readonly variable"));
     }
 
-    // Array kind changes bash refuses.
-    if opts.on.contains(VarAttrs::ARRAY) && current.is_assoc() {
-        return fail(
-            kind,
-            format!("{name}: cannot convert associative to indexed array"),
-        );
-    }
-    if opts.on.contains(VarAttrs::ASSOC) && current.is_indexed() {
-        return fail(
-            kind,
-            format!("{name}: cannot convert indexed to associative array"),
-        );
-    }
     if opts.off.intersects(VarAttrs::ARRAY.union(VarAttrs::ASSOC)) && current.is_array() {
         return fail(
             kind,
@@ -531,32 +609,52 @@ fn declare_one(
         var.attrs.remove(off);
         // `declare -a x` on a scalar makes it element 0; `-A` makes it key "0".
         match (
-            &var.value,
+            &mut var.value,
             on.contains(VarAttrs::ARRAY),
             on.contains(VarAttrs::ASSOC),
         ) {
-            (VarValue::Scalar(s), true, _) => {
-                var.value =
-                    VarValue::Indexed(crate::variables::IndexedArray::from_values(vec![s.clone()]));
+            (VarValue::Scalar(value), true, _) => {
+                var.value = VarValue::Indexed(crate::variables::IndexedArray::from_values(vec![
+                    std::mem::take(value),
+                ]));
             }
-            (VarValue::Scalar(s), _, true) => {
+            (VarValue::Scalar(value), _, true) => {
                 let mut m = crate::variables::AssocArray::new();
-                m.insert("0".to_string(), s.clone());
+                m.insert("0".to_string(), std::mem::take(value));
                 var.value = VarValue::Assoc(m);
             }
             _ => {}
         }
     }
 
-    let assigned = assign_operand(kind, opts, &name, slot, &operand, text, is_compound, state);
+    let assigned = assign_operand(
+        kind,
+        opts,
+        &name,
+        slot,
+        &operand,
+        text,
+        expanded_elements,
+        state,
+    );
 
-    if opts.on.contains(VarAttrs::READONLY) {
+    if opts.on.contains(VarAttrs::READONLY) && state.expansion_error.is_none() {
         if let Some(var) = state.var_at_mut(slot, &name) {
             var.attrs.insert(VarAttrs::READONLY);
         }
     }
     state.sync_env(&name);
     assigned
+}
+
+fn expand_compound_operand(
+    name: &str,
+    words: &[crate::parser::ast::Word],
+    assoc: bool,
+    state: &mut ShellState,
+) -> Result<Vec<CompoundElement>, ()> {
+    crate::expand::expand_compound_before_binding(name, words, assoc, state)
+        .map_err(|(message, kind)| state.raise_expansion_error(message, kind))
 }
 
 /// Assign the operand's value (if any) to the declared variable.
@@ -568,13 +666,13 @@ fn assign_operand(
     slot: Slot,
     operand: &Operand<'_>,
     text: &str,
-    is_compound: bool,
+    expanded_elements: Option<Vec<CompoundElement>>,
     state: &mut ShellState,
 ) -> Result<(), ()> {
     let Some(value) = operand.value else {
         return Ok(());
     };
-    let var = state.var_at(slot, name).cloned().unwrap_or_default();
+    let var = state.var_at(slot, name).expect("declaration slot exists");
 
     // A nameref's own value is the name it refers to.
     if var.attrs.contains(VarAttrs::NAMEREF) && operand.subscript.is_none() {
@@ -586,48 +684,70 @@ fn assign_operand(
 
     let compound_syntax = value.starts_with('(') && value.ends_with(')');
     let as_compound = operand.subscript.is_none()
-        && (is_compound
+        && (expanded_elements.is_some()
             || (compound_syntax
                 && (var.is_array() || opts.on.intersects(VarAttrs::ARRAY.union(VarAttrs::ASSOC)))));
 
     if as_compound {
-        let Some(parsed) = crate::parser::parse::split_compound_assignment(text) else {
-            return fail(kind, format!("{name}: bad compound assignment"));
+        let elements = match expanded_elements {
+            Some(elements) => elements,
+            None => {
+                let Some(parsed) = crate::parser::parse::split_compound_assignment(text) else {
+                    return fail(kind, format!("{name}: bad compound assignment"));
+                };
+                expand_compound_operand(name, &parsed.elements, var.is_assoc(), state)?
+            }
         };
-        let elements: Vec<CompoundElement> =
-            crate::expand::expand_compound_elements(&parsed.elements, state);
-        let array_kind = if var.is_assoc() {
-            ArrayKind::Assoc
-        } else {
-            ArrayKind::Indexed
-        };
-        state.assignment_failed = false;
-        return match state.assign_compound(
-            name,
-            Some(slot),
-            elements,
-            operand.append,
-            Some(array_kind),
-        ) {
+        return match state.assign_declared_array_elements(name, slot, elements, operand.append) {
             Ok(()) => Ok(()),
-            Err(_) => Err(()),
+            Err((message, kind)) => {
+                state.raise_expansion_error(message, kind);
+                Err(())
+            }
         };
     }
 
-    if let Some(subscript) = operand.subscript {
+    let separate_attributes = matches!(kind, DeclKind::Export | DeclKind::Readonly);
+    let assigned = if let Some(subscript) = operand.subscript {
         let key = crate::expand::expand_subscript_text(subscript, state);
-        return if state.assign_element(name, &key, value, operand.append) {
-            Ok(())
-        } else {
-            Err(())
-        };
-    }
-
-    if state.assign_scalar_at(slot, name, value, operand.append) {
-        Ok(())
+        if separate_attributes || opts.on.contains(VarAttrs::READONLY) {
+            return state
+                .assign_element(name, &key, value, operand.append)
+                .then_some(())
+                .ok_or(());
+        }
+        if state.expansion_error.is_some() {
+            return Err(());
+        }
+        if subscript.is_empty() || (!state.is_assoc(name) && matches!(subscript, "@" | "*")) {
+            state.report_assignment_error(&format!("{name}[{subscript}]: bad array subscript"));
+            return Err(());
+        }
+        state.try_assign_element(name, subscript, &key, value, operand.append)
     } else {
-        Err(())
-    }
+        if separate_attributes {
+            return state
+                .assign_scalar_at(slot, name, value, operand.append)
+                .then_some(())
+                .ok_or(());
+        }
+        state.try_assign_scalar_at(slot, name, value, operand.append)
+    };
+
+    assigned.map_err(|(message, error_kind)| {
+        if error_kind == AbortKind::Line {
+            state.report_assignment_error(&message);
+            return;
+        }
+        // Explicit `declare -r` retains the scalar attribute after a failed
+        // integer evaluation, even though the previous value remains.
+        if opts.on.contains(VarAttrs::READONLY) {
+            if let Some(var) = state.var_at_mut(slot, name) {
+                var.attrs.insert(VarAttrs::READONLY);
+            }
+        }
+        state.raise_expansion_error(message, error_kind);
+    })
 }
 
 /// `unset [-fvn] name...`.

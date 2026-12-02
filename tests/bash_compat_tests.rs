@@ -613,6 +613,9 @@ fn interactive_rc_session(rc_body: &str) -> (String, tempfile::TempDir) {
     let command = format!("{} --rcfile {}", jsh_bin(), rc.display());
     let mut child = Command::new("script")
         .args(["-qfec", &command, "/dev/null"])
+        .env("HOME", dir.path())
+        .env_remove("JSH_REAL_HOME")
+        .env_remove("JSH_SESSION_ID")
         .env("JSH_TEST_MARKERS", dir.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -58,6 +58,7 @@ enum LexicalIssue {
     UnclosedParameterExpansion,
     UnclosedProcessSubstitution,
     UnclosedExtendedGlob,
+    UnclosedCompoundAssignment,
     TrailingEscape,
 }
 
@@ -69,6 +70,71 @@ pub struct Lexer<'a> {
     /// The token emitted before the one being read. Only `!(` needs it: at the
     /// start of a command `!` negates, anywhere else it opens an extended glob.
     prev_token: Option<Token>,
+}
+
+pub(super) fn starts_word_after(c: char) -> bool {
+    matches!(
+        c,
+        ' ' | '\t' | '\r' | '\n' | '(' | ';' | '|' | '&' | '<' | '>'
+    )
+}
+
+/// Return the byte offset of the `]` closing a leading array subscript.
+/// Brackets inside quotes and substitutions are part of the key or expression.
+pub(crate) fn matching_subscript_end(text: &str) -> Option<usize> {
+    subscript_end(text, true)
+}
+
+pub(super) fn matching_expanded_subscript_end(text: &str) -> Option<usize> {
+    subscript_end(text, false)
+}
+
+fn subscript_end(text: &str, shell_syntax: bool) -> Option<usize> {
+    let mut lexer = Lexer::new(text.strip_prefix('[')?);
+    let mut depth = 1;
+    let mut ignored = String::new();
+    while let Some(c) = lexer.next_char() {
+        match c {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(lexer.pos);
+                }
+            }
+            _ if !shell_syntax => {}
+            '\\' => {
+                lexer.next_char()?;
+            }
+            '\'' => {
+                lexer.read_single_quoted();
+            }
+            '"' => {
+                lexer.read_double_quoted();
+            }
+            '`' => {
+                lexer.read_backtick_substitution();
+            }
+            '$' if lexer.peek_char() == Some('\'') => {
+                lexer.next_char();
+                lexer.read_ansi_c_quoted();
+            }
+            '$' if lexer.peek_char() == Some('{') => {
+                lexer.next_char();
+                lexer.read_brace_body(&mut ignored);
+            }
+            '$' | '<' | '>' if lexer.peek_char() == Some('(') => {
+                lexer.next_char();
+                lexer.read_paren_body(&mut ignored, LexicalIssue::UnclosedCommandSubstitution);
+            }
+            _ => {}
+        }
+        if lexer.has_incomplete_construct() {
+            return None;
+        }
+        ignored.clear();
+    }
+    None
 }
 
 impl<'a> Lexer<'a> {
@@ -192,11 +258,11 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Read through a command/process substitution body. Recursive descent keeps
-    /// delimiters inside quotes and nested substitutions from closing the outer
-    /// construct. Comments are skipped lexically, so punctuation inside them is
-    /// never treated as shell syntax.
+    /// Read through a parenthesized substitution or compound assignment. Quotes,
+    /// nested substitutions and comments can contain literal parentheses.
     fn read_paren_body(&mut self, word: &mut String, issue: LexicalIssue) -> bool {
+        let compound_assignment = issue == LexicalIssue::UnclosedCompoundAssignment;
+        let mut depth = 1usize;
         let mut at_word_start = true;
 
         loop {
@@ -229,12 +295,21 @@ impl<'a> Lexer<'a> {
                 }
                 ')' => {
                     word.push(c);
-                    return true;
+                    depth -= 1;
+                    if depth == 0 {
+                        return true;
+                    }
+                    at_word_start = false;
                 }
                 '\\' => {
                     word.push(c);
                     match self.next_char() {
-                        Some(next) => word.push(next),
+                        Some(next) => {
+                            word.push(next);
+                            if next == '\n' {
+                                continue;
+                            }
+                        }
                         None => {
                             self.record_issue(issue);
                             return false;
@@ -311,24 +386,27 @@ impl<'a> Lexer<'a> {
                     word.push('`');
                     at_word_start = false;
                 }
-                '(' => {
+                // Inside an array element, `#` in an extglob remains pattern text.
+                '(' if compound_assignment && self.opens_extglob(word) => {
                     word.push(c);
-                    if !self.read_paren_body(word, issue) {
+                    if !self.read_extglob_body(word) {
                         return false;
                     }
                     at_word_start = false;
                 }
-                c if c.is_whitespace() => {
+                '(' => {
                     word.push(c);
-                    at_word_start = true;
-                }
-                ';' | '|' | '&' | '<' | '>' => {
-                    word.push(c);
-                    at_word_start = true;
+                    depth += 1;
+                    at_word_start = !compound_assignment;
                 }
                 _ => {
                     word.push(c);
-                    at_word_start = false;
+                    at_word_start = if compound_assignment {
+                        // Shell operators can be data inside an array subscript.
+                        matches!(c, ' ' | '\t' | '\n' | '\r')
+                    } else {
+                        starts_word_after(c)
+                    };
                 }
             }
         }
@@ -695,28 +773,13 @@ impl<'a> Lexer<'a> {
                             self.next_char();
                             word.push('(');
                             self.read_extglob_body(&mut word);
-                        }
-                        // Check for array assignment: name=(...)
-                        // If word contains '=' and we see '(', continue reading the array
-                        else if c == '(' && word.contains('=') {
-                            // This is array assignment, read until matching )
+                        } else if c == '(' && word.contains('=') {
                             self.next_char();
                             word.push('(');
-                            let mut paren_depth = 1;
-                            while let Some(c2) = self.peek_char() {
-                                if c2 == '(' {
-                                    paren_depth += 1;
-                                } else if c2 == ')' {
-                                    paren_depth -= 1;
-                                    if paren_depth == 0 {
-                                        self.next_char();
-                                        word.push(')');
-                                        break;
-                                    }
-                                }
-                                self.next_char();
-                                word.push(c2);
-                            }
+                            self.read_paren_body(
+                                &mut word,
+                                LexicalIssue::UnclosedCompoundAssignment,
+                            );
                         } else {
                             break;
                         }

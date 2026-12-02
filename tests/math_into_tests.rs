@@ -34,6 +34,19 @@ fn run(script: &str, stdin: &str) -> (String, String, i32) {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn range_help_describes_both_explicit_bound_forms() {
+    let (out, err, code) = run("help range", "");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("`range start..end` (inclusive)"), "{out}");
+    assert!(out.contains("`range 'start..<end'` (exclusive)"), "{out}");
+    assert!(out.contains("spec : string"), "{out}");
+
+    let (out, _, code) = run("range 3 | to-json", "");
+    assert_eq!(code, 1);
+    assert!(out.is_empty(), "{out}");
+}
+
+#[test]
 fn range_inclusive() {
     let (out, err, code) = run("range 1..5 | to-json", "");
     assert_eq!(code, 0, "stderr: {}", err);

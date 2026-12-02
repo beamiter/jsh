@@ -58,6 +58,33 @@ fn a_lazy_source_into_an_aggregate_stops_on_a_signal() {
 }
 
 #[test]
+fn an_interrupted_save_leaves_the_destination_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data.txt");
+    for script in [
+        "range 0..100000000000 | save data.txt",
+        "set -o pipefail; range 0..100000000000 | save data.txt 2>/dev/null",
+    ] {
+        std::fs::write(&path, b"original\n").unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_jsh"))
+            .args(["--norc", "-c", script])
+            .current_dir(dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn jsh");
+
+        assert_eq!(
+            signal_until_exit(child, nix::sys::signal::Signal::SIGTERM),
+            Some(143),
+            "{script}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"original\n", "{script}");
+    }
+}
+
+#[test]
 fn closure_stages_stop_on_a_signal() {
     assert_interrupted("range 0..100000000000 | each {|n| $n + 1} | count");
     assert_interrupted("range 0..100000000000 | where {|n| $n < 0} | to-json");

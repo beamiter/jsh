@@ -220,6 +220,13 @@ fn test_word_parts_process_sub() {
     use jsh::parser::parse_word_parts;
     let parts = parse_word_parts("<(echo hi)");
     assert!(matches!(&parts[0], WordPart::ProcessSub(c, ProcessSubKind::Input) if c == "echo hi"));
+
+    let parts = parse_word_parts(r"<(printf '%s' 'a ) b\' $'it\'s')");
+    assert!(matches!(
+        parts.as_slice(),
+        [WordPart::ProcessSub(command, ProcessSubKind::Input)]
+            if command == r"printf '%s' 'a ) b\' $'it\'s'"
+    ));
 }
 
 #[test]

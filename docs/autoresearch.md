@@ -34,8 +34,8 @@ submission or jagent API changes are part of this change.
 The controller currently executes queued experiments **serially**. It supports
 multiple research branches and multi-parent lineage, but not parallel workers,
 automatic branch recombination or a model-driven hypothesis scheduler. An empty
-queue returns `needs_proposal` rather than pretending to perform autonomous
-research without a connected model.
+queue reports `needs_proposal` when an incumbent and sufficient budget are available,
+`needs_baseline_retry` when a baseline retry is needed, or `budget_exhausted`.
 
 ## Runtime and installation
 
@@ -81,11 +81,16 @@ configuration/usage errors and 130 for interrupted execution. A candidate that
 is valid but fails to improve the score is a normal research result, not an
 execution error.
 
+If a batch runs out of time budget after completing a trial, `run` returns
+the completed trials in `runs` and reports `budget_exhausted` in `stop_reason`.
+The next candidate stays queued.
+
 `enqueue` never executes commands and never accepts a model-supplied evaluator,
 metrics or resource override. It only accepts a hypothesis, an existing commit,
 a request ID and optional parent trial IDs. Replaying an identical request ID is
 idempotent; reusing it with different content is rejected. Relative refs are
 resolved on admission, so use exact commits for retry-safe external integration.
+An exact replay returns its recorded trial even if the repository has been archived.
 
 ## Frozen contract and evaluation
 
@@ -129,6 +134,9 @@ controller cannot prove that arbitrary code does so.
 The baseline must pass both stages. Candidates are compared against the current
 best using the identical seed sets and frozen contract. Only a mean improvement
 strictly beyond `min_delta` in **both** stages promotes the best pointer.
+The controller takes the signed difference for each paired seed, then compares
+their exact mean to the threshold using the normalized binary64 measurements.
+The rule applies to new evaluations. Completed trials retain their recorded outcomes.
 Screening losers skip confirmation. Confirmation losers are archived. Previous
 best candidates and negative results remain available as research stepping
 stones; multiple parents record idea lineage, **not** an automatic Git merge.
@@ -162,18 +170,32 @@ writer lock prevents competing controllers from launching the same trial.
 Loading checks that total charged time agrees with the per-trial ledger within
 floating-point tolerance. Duplicate trial/request IDs, invalid parent references,
 unknown statuses and invalid best pointers fail before execution or mutation.
+Before deriving a stage score, the controller validates its metrics and checks
+every recorded result digest. Older samples without a digest remain readable.
 Legacy optional metadata is preserved; running snapshots do not require a process
 group before a child has been launched.
+The 32 MiB ledger limit includes room to close an active trial. If there is
+insufficient room to start, the controller leaves the trial queued. If a seed
+produces a receipt that cannot fit in the ledger, the controller records a failed
+trial with measured elapsed time. It keeps earlier recorded seeds and the new
+receipt on disk. An ambiguous filesystem write uses explicit recovery from the
+last visible checkpoint.
 `status`, `export` and `stop` remain available while a run holds the writer lock.
 Newly created campaign directories are private (0700), and state files are 0600.
 Use an already-private parent directory and do not share state/logs casually.
 
 `max_trials` includes the baseline, candidates, failures and explicit retries.
 Before executing a trial, the controller reserves the worst-case total timeout
-for all its screening and confirmation seeds. It charges measured elapsed time
+for all its screening and confirmation seeds. A new explicit retry needs
+enough campaign time for that reservation before it can consume a trial slot.
+The controller charges measured elapsed time
 on normal completion, releasing unused reservation. A controller crash retains
 the full reservation, so restarting cannot erase consumed budget. Deadlines are
 polled; this is not a hard realtime or OS resource-quota mechanism.
+The controller checks STOP again after validating the candidate in Git. A stop
+observed there leaves the trial queued and its time budget available after resume.
+A stop observed while validating evaluator output marks the trial interrupted
+and keeps the raw result on disk for inspection.
 
 ```sh
 # May run from another terminal while evaluation is active.
@@ -192,9 +214,10 @@ jsh research --root /absolute/path/research-campaign run --execute
 
 Recovery with no running trial is read-only: it does not advance revision or
 invalidate a prepared proposal. After a real recovery, repeating the command
-also leaves revision and time charges unchanged. Status/export use the same
-complete ordered-seed evidence projection as agent context; partial or mismatched
-stages are not reported as measured means.
+also leaves revision and time charges unchanged. If projecting the interrupted
+trial detects invalid recorded evidence, recovery preserves the saved checkpoint.
+Status/export use the same complete ordered-seed evidence projection as agent
+context. Only complete matching stages produce measured means.
 
 The executor terminates the process group it created on completion, timeout,
 stop, Ctrl-C or SIGTERM. A SIGKILL/power loss can leave children behind. Recovery

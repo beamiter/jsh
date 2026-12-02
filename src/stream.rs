@@ -1,20 +1,180 @@
 /// Stream processing and utility commands
 /// Adds functional programming style commands to jsh
 /// sum - Add up all numbers in arguments
-use std::io::{BufRead, IsTerminal};
+use nix::libc;
+use std::io::{self, IsTerminal};
+use std::os::fd::RawFd;
 
-fn for_each_stdin_line(command: &str, mut consume: impl FnMut(String)) -> i32 {
-    let stdin = std::io::stdin();
-    for result in stdin.lock().lines() {
-        match result {
-            Ok(line) => consume(line),
-            Err(error) => {
+#[derive(Debug)]
+pub(crate) enum RecordReadError {
+    Signal(i32),
+    Io(io::Error),
+    Limit,
+}
+
+/// A reader bound to one descriptor. Seekable input can be buffered and
+/// rewound. Nonseekable input shared with later readers is read one byte at
+/// a time so an early return leaves subsequent records on the descriptor.
+pub(crate) struct RecordReader {
+    fd: RawFd,
+    buffer: Vec<u8>,
+    start: usize,
+    seekable: bool,
+    read_ahead: bool,
+    max_record_bytes: usize,
+}
+
+impl RecordReader {
+    pub(crate) fn new(fd: RawFd, read_ahead: bool, max_record_bytes: usize) -> Self {
+        // SAFETY: lseek only inspects the descriptor's current position.
+        let seekable = unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) } >= 0;
+        Self {
+            fd,
+            buffer: Vec::new(),
+            start: 0,
+            seekable,
+            read_ahead,
+            max_record_bytes,
+        }
+    }
+
+    fn fill(&mut self, max_bytes: usize) -> Result<bool, RecordReadError> {
+        if self.start > 0 {
+            self.buffer.drain(..self.start);
+            self.start = 0;
+        }
+        let chunk = if self.seekable || self.read_ahead {
+            64 * 1024
+        } else {
+            1
+        }
+        .min(max_bytes);
+        let old_len = self.buffer.len();
+        self.buffer.resize(old_len + chunk, 0);
+        loop {
+            if let Some(status) = crate::signal::pending_status() {
+                self.buffer.truncate(old_len);
+                return Err(RecordReadError::Signal(status));
+            }
+            // SAFETY: this slice is the writable tail of the resized buffer.
+            let read =
+                unsafe { libc::read(self.fd, self.buffer[old_len..].as_mut_ptr().cast(), chunk) };
+            if read >= 0 {
+                self.buffer.truncate(old_len + read as usize);
+                return Ok(read > 0);
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                self.buffer.truncate(old_len);
+                return Err(RecordReadError::Io(error));
+            }
+        }
+    }
+
+    /// A record includes its delimiter when present.
+    pub(crate) fn next_record(
+        &mut self,
+        delimiter: u8,
+    ) -> Result<Option<Vec<u8>>, RecordReadError> {
+        self.read_record(delimiter, self.max_record_bytes, false)
+            .map(|record| record.map(<[u8]>::to_vec))
+    }
+
+    /// Read a record within a remaining input budget that includes delimiters.
+    /// The slice is valid until this reader advances again.
+    pub(crate) fn next_record_bounded(
+        &mut self,
+        delimiter: u8,
+        limit: usize,
+    ) -> Result<Option<&[u8]>, RecordReadError> {
+        self.read_record(delimiter, limit.min(self.max_record_bytes), true)
+    }
+
+    fn read_record(
+        &mut self,
+        delimiter: u8,
+        limit: usize,
+        count_delimiter: bool,
+    ) -> Result<Option<&[u8]>, RecordReadError> {
+        let scan_limit = limit.saturating_add(usize::from(!count_delimiter));
+        let mut scanned = self.start;
+        loop {
+            let buffered = self.buffer.len() - self.start;
+            let scan_end = self.start + buffered.min(scan_limit);
+            if let Some(offset) = self.buffer[scanned..scan_end]
+                .iter()
+                .position(|&byte| byte == delimiter)
+            {
+                let end = scanned + offset + 1;
+                let record = &self.buffer[self.start..end];
+                self.start = end;
+                return Ok(Some(record));
+            }
+            if buffered > limit {
+                return Err(RecordReadError::Limit);
+            }
+            scanned = self.buffer.len();
+            let consumed = self.start;
+            // One extra byte distinguishes exact-length input from overflow.
+            if !self.fill((limit - buffered).saturating_add(1))? {
+                if self.start == self.buffer.len() {
+                    return Ok(None);
+                }
+                let record = &self.buffer[self.start..];
+                self.start = self.buffer.len();
+                return Ok(Some(record));
+            }
+            // `fill` moved the unread bytes to the start of the buffer.
+            scanned -= consumed;
+        }
+    }
+}
+
+impl Drop for RecordReader {
+    fn drop(&mut self) {
+        let unread = self.buffer.len() - self.start;
+        if self.seekable && unread > 0 {
+            // SAFETY: rewinds the shared file position by the unread bytes.
+            unsafe { libc::lseek(self.fd, -(unread as libc::off_t), libc::SEEK_CUR) };
+        }
+    }
+}
+
+pub(crate) fn for_each_stdin_line(
+    command: &str,
+    read_ahead: bool,
+    mut consume: impl FnMut(String),
+) -> i32 {
+    let mut reader = RecordReader::new(0, read_ahead, usize::MAX);
+    loop {
+        let mut record = match reader.next_record(b'\n') {
+            Ok(Some(record)) => record,
+            Ok(None) => return 0,
+            Err(RecordReadError::Signal(status)) => return status,
+            // Rust stdin treated an unreadable descriptor as EOF here.
+            Err(RecordReadError::Io(error)) if error.raw_os_error() == Some(libc::EBADF) => {
+                return 0
+            }
+            Err(RecordReadError::Io(error)) => {
                 eprintln!("jsh: {command}: stdin: {error}");
+                return 1;
+            }
+            Err(RecordReadError::Limit) => unreachable!("unbounded record size"),
+        };
+        if record.last() == Some(&b'\n') {
+            record.pop();
+            if record.last() == Some(&b'\r') {
+                record.pop();
+            }
+        }
+        match String::from_utf8(record) {
+            Ok(line) => consume(line),
+            Err(_) => {
+                eprintln!("jsh: {command}: stdin: stream did not contain valid UTF-8");
                 return 1;
             }
         }
     }
-    0
 }
 
 pub fn builtin_sum(args: &[String]) -> i32 {
@@ -89,7 +249,7 @@ pub fn builtin_lines(_args: &[String]) -> i32 {
         eprintln!("lines: requires piped input, e.g.: cat file | lines");
         return 1;
     }
-    for_each_stdin_line("lines", |line| {
+    for_each_stdin_line("lines", false, |line| {
         if !line.trim().is_empty() {
             println!("{}", line);
         }
@@ -138,7 +298,7 @@ pub fn builtin_count(args: &[String]) -> i32 {
     let mut words = 0;
     let mut chars = 0;
 
-    let status = for_each_stdin_line("count", |line| {
+    let status = for_each_stdin_line("count", false, |line| {
         lines += 1;
         words += line.split_whitespace().count();
         chars += line.chars().count();
@@ -169,7 +329,7 @@ pub fn builtin_reverse(args: &[String]) -> i32 {
         }
         // Read from stdin
         let mut lines = Vec::new();
-        let status = for_each_stdin_line("reverse", |line| lines.push(line));
+        let status = for_each_stdin_line("reverse", false, |line| lines.push(line));
         if status != 0 {
             return status;
         }
@@ -190,12 +350,16 @@ pub fn builtin_reverse(args: &[String]) -> i32 {
 
 /// upper - Convert to uppercase
 pub fn builtin_upper(args: &[String]) -> i32 {
+    upper(args, false)
+}
+
+pub(crate) fn upper(args: &[String], disposable_stdin_pipe: bool) -> i32 {
     if args.is_empty() {
         if std::io::stdin().is_terminal() {
             eprintln!("upper: requires piped input or arguments, e.g.: upper hello");
             return 1;
         }
-        let status = for_each_stdin_line("upper", |line| {
+        let status = for_each_stdin_line("upper", disposable_stdin_pipe, |line| {
             println!("{}", line.to_uppercase());
         });
         if status != 0 {
@@ -211,12 +375,16 @@ pub fn builtin_upper(args: &[String]) -> i32 {
 
 /// lower - Convert to lowercase
 pub fn builtin_lower(args: &[String]) -> i32 {
+    lower(args, false)
+}
+
+pub(crate) fn lower(args: &[String], disposable_stdin_pipe: bool) -> i32 {
     if args.is_empty() {
         if std::io::stdin().is_terminal() {
             eprintln!("lower: requires piped input or arguments, e.g.: lower HELLO");
             return 1;
         }
-        let status = for_each_stdin_line("lower", |line| {
+        let status = for_each_stdin_line("lower", disposable_stdin_pipe, |line| {
             println!("{}", line.to_lowercase());
         });
         if status != 0 {
@@ -228,4 +396,34 @@ pub fn builtin_lower(args: &[String]) -> i32 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RecordReadError, RecordReader};
+    use std::io::{Read, Seek, Write};
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn bounded_records_count_the_delimiter_and_rewind_unread_input() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"a\nb\n").unwrap();
+        file.rewind().unwrap();
+        let mut reader = RecordReader::new(file.as_raw_fd(), false, 4);
+        assert_eq!(
+            reader.next_record_bounded(b'\n', 2).unwrap(),
+            Some(&b"a\n"[..])
+        );
+        assert!(matches!(
+            reader.next_record_bounded(b'\n', 1),
+            Err(RecordReadError::Limit)
+        ));
+        drop(reader);
+        let mut tail = Vec::new();
+        file.read_to_end(&mut tail).unwrap();
+        assert_eq!(tail, b"b\n");
+
+        let mut reader = RecordReader::new(file.as_raw_fd(), false, 4);
+        assert_eq!(reader.next_record_bounded(b'\n', 0).unwrap(), None);
+    }
 }

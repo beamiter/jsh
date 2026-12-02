@@ -122,6 +122,11 @@ jsh -c 'echo '\''[{"name":"Ada","age":36},{"name":"Lin","age":28}]'\'' \
   | from-json | where age -gt 30 | select name | to-table'
 ```
 
+Adjacent structured builtins preserve their value types even in pipelines
+that also contain external commands. External stages still receive the
+ordinary stdout bytes. Byte-oriented operations such as `save file.bin` keep
+byte input as received, including text that happens to look like JSON.
+
 Files are decoded from their extension and can be converted on save:
 
 ```sh
@@ -182,6 +187,9 @@ without first rounding the integer to f64. By default (ascending),
 then numbers (including numeric strings and booleans), then other values by
 text; NaNs form a stable group at the end of the numeric category. Descending
 sort reverses this order. Both directions preserve the input order of equal values.
+`sort-by group name` orders by `group` first and breaks ties by `name`.
+Use `-r` or `--reverse` for descending order and `--` before a field name
+such as `-r`.
 
 Pure closure expressions reuse their parsed form across rows and read captured
 values without copying the entire scope. Integer arithmetic in typed closures
@@ -429,6 +437,15 @@ Vim buffer display. jsh restores the terminal-provided entry after startup files
 conda hooks, and session restoration replace `PATH`. User `vim` aliases and
 functions still take precedence; `JTERM_VIM9_AUTO_GUI=0 vim file` uses ordinary
 terminal Vim. Non-interactive execution keeps its existing command lookup.
+
+A frontend that guarantees the bytes for legacy Enter can launch jsh with
+`JSH_TERMINAL_ENTER=cr` or `JSH_TERMINAL_ENTER=crlf`. In `cr` mode, the next byte
+belongs to the foreground command, including an intentionally empty input
+line. In `crlf` mode, jsh waits for both bytes before submitting the command.
+When a new PTY can receive either form, its launcher should clear any inherited
+setting to use legacy compatibility handling. Complete keyboard escape sequences
+for Enter work in every mode. The setting belongs to the current terminal and
+is excluded from session snapshots.
 
 History is stored at `~/.jsh_history`; named session snapshots live under
 `~/.jsh/sessions`. New files are written with private permissions. History uses
@@ -1091,9 +1108,10 @@ Known differences and limits:
   `variance` use floating-point arithmetic; `sum`, `product`, `avg`, `min`, and
   `max` keep integers exact.
 - YAML conversion uses serde-saphyr with bounded parsing and optional
-  include/property expansion disabled. Field order, ordinary `<<` keys, and
-  non-finite-number-to-null conversion are preserved. Some mixed-type mapping
-  keys with identical text (such as boolean `true` and string `'true'`) are now
+  include/property expansion disabled. YAML round trips preserve field order,
+  ordinary `<<` keys, and non-finite floats. `to-json` writes non-finite floats
+  as `null`. Some mixed-type mapping keys with identical text (such as boolean
+  `true` and string `'true'`) are now
   rejected, explicit `!!timestamp` tags are unsupported, and nesting is limited
   to 32 levels so parsing stays within a normal worker thread's stack. Duplicate
   field names after conversion are errors; YAML quoting in field names derived

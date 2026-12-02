@@ -3,8 +3,7 @@
 /// Each value-aware builtin can declare a `Signature` describing its
 /// expected pipeline input type, output type, and positional parameters.
 /// Signatures power `help <cmd>` and `help -r <cmd>` (record form).
-/// Runtime arg-validation is intentionally deferred — these are
-/// declarative docs for now.
+/// In-process value pipelines also use them to validate argument arity.
 ///
 /// New entries: add a static `PARAMS_*` slice and an entry at the bottom
 /// of `SIGNATURES`. Cheap to extend.
@@ -139,9 +138,20 @@ impl Signature {
     /// The check is intentionally arity-only — type inspection happens
     /// inside each builtin where the runtime value is available.
     ///
-    /// Args that start with `-` are treated as flags and skipped, so
-    /// callers can mix flags with positionals freely.
+    /// For the default check, args that start with `-` are treated as flags.
     pub fn validate_args(&self, args: &[String]) -> Result<(), String> {
+        // `where` has two positional forms. Operators such as `-gt` are
+        // part of the field comparison, so do not treat them as flags.
+        if self.name == "where" {
+            return match args {
+                [_] | [_, _, _] => Ok(()),
+                _ => Err(format!(
+                    "where: expected a predicate or <field> <op> <value> (got {} args)",
+                    args.len()
+                )),
+            };
+        }
+
         // Walk left-to-right, skipping flags. We can't know which flags
         // consume an argument without per-builtin schemas, so as soon as
         // we see *any* short/long flag we stop enforcing the upper bound
@@ -225,10 +235,13 @@ impl Signature {
 // Static parameter slices
 // ---------------------------------------------------------------------------
 
-const NUMBER_OR_STR: &[Type] = &[Type::Number, Type::String];
 const CLOSURE_OR_STR: &[Type] = &[Type::Closure, Type::String];
 
-const PARAMS_WHERE: &[Param] = &[p("pred", Type::Union(CLOSURE_OR_STR))];
+const PARAMS_WHERE: &[Param] = &[
+    p("predicate_or_field", Type::Union(CLOSURE_OR_STR)),
+    p_opt("op", Type::String),
+    p_opt("value", Type::Any),
+];
 const PARAMS_EACH: &[Param] = &[p("closure", Type::Closure)];
 const PARAMS_REDUCE: &[Param] = &[p_opt("init", Type::Any), p("closure", Type::Closure)];
 const PARAMS_PREDICATE: &[Param] = &[p("closure", Type::Closure)];
@@ -244,7 +257,7 @@ const PARAMS_PARSE: &[Param] = &[p("template", Type::String)];
 const PARAMS_STR: &[Param] = &[p("op", Type::String), p_rest("args", Type::Any)];
 const PARAMS_FORMAT: &[Param] = &[p("template", Type::String)];
 const PARAMS_MATH: &[Param] = &[p("op", Type::String), p_rest("cols", Type::String)];
-const PARAMS_RANGE: &[Param] = &[p("spec", Type::Union(NUMBER_OR_STR))];
+const PARAMS_RANGE: &[Param] = &[p("spec", Type::String)];
 const PARAMS_DO: &[Param] = &[p("closure", Type::Closure), p_rest("args", Type::Any)];
 const PARAMS_TRY: &[Param] = &[
     p("closure", Type::Closure),
@@ -460,7 +473,7 @@ const SIGS: &[Signature] = &[
         input: Type::Table,
         output: Type::Table,
         params: PARAMS_SORT_BY,
-        desc: "Sort rows ascending by one or more fields.",
+        desc: "Sort rows by the listed fields in order. Use -r or --reverse for descending order and -- before literal field names that look like options.",
     },
     Signature {
         name: "group-by",
@@ -525,7 +538,7 @@ const SIGS: &[Signature] = &[
         input: Type::Null,
         output: Type::List,
         params: PARAMS_RANGE,
-        desc: "Generate an integer range. Args: `start..end` or `n`.",
+        desc: "Generate an integer range with `range start..end` (inclusive) or `range 'start..<end'` (exclusive).",
     },
     // control flow
     Signature {
@@ -765,8 +778,8 @@ const SIGS: &[Signature] = &[
         name: "unique",
         input: Type::List,
         output: Type::List,
-        params: &[],
-        desc: "Dedupe a list; -c also tallies counts.",
+        params: &[p_opt("field", Type::String)],
+        desc: "Deduplicate rows or field values. -c also tallies counts.",
     },
     Signature {
         name: "count",
@@ -1269,7 +1282,7 @@ mod tests {
         let s = SIGNATURES.get("where").expect("where signature exists");
         assert_eq!(s.input, Type::List);
         assert_eq!(s.output, Type::List);
-        assert_eq!(s.params.len(), 1);
+        assert_eq!(s.params.len(), 3);
     }
 
     #[test]

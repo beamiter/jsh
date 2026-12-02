@@ -109,8 +109,9 @@ fn par_each_with_threads_flag() {
 
 #[test]
 fn par_each_on_empty_input_returns_empty() {
-    let (out, _, code) = run("range 1..<1 | par-each {|x| $x * 2} | to-json", "");
-    assert_eq!(code, 0);
+    let (out, err, code) = run("range '1..<1' | par-each {|x| $x * 2} | to-json", "");
+    assert_eq!(code, 0, "{err}");
+    assert!(err.is_empty(), "{err}");
     let compact: String = out.chars().filter(|c| !c.is_whitespace()).collect();
     assert_eq!(compact, "[]");
 }

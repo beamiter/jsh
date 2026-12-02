@@ -91,6 +91,19 @@ fn help_completion_includes_typed_user_functions() {
 }
 
 #[test]
+fn command_lookup_reports_typed_user_functions() {
+    let (output, error, status) = run("def catalog_user_fn [value:string] {|value| $value }; \
+         catalog_user_fn example; type -t catalog_user_fn; command -v catalog_user_fn; \
+         command -V catalog_user_fn; hash catalog_user_fn");
+    assert_eq!(status, 0, "{error}");
+    assert_eq!(
+        output,
+        "example\nfunction\ncatalog_user_fn\ncatalog_user_fn is a typed function\n"
+    );
+    assert!(error.is_empty(), "{error}");
+}
+
+#[test]
 fn user_defined_record_help_has_one_schema_on_both_routes() {
     let definition = "def catalog_user_fn [value:string rest...:int] \
                       {|value, rest| $value }";

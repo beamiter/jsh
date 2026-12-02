@@ -153,6 +153,291 @@ fn unquoted_metacharacters_still_glob() {
     assert_eq!(fields("sub/*"), "[sub/x]\n");
 }
 
+#[test]
+fn globbed_paths_keep_explicit_current_directory_prefixes() {
+    assert_eq!(fields("./a*"), "[./a b][./aa][./ab]\n");
+    assert_eq!(fields(".//./a*"), "[.//./a b][.//./aa][.//./ab]\n");
+    assert_eq!(fields(r#""./sub/"*"#), "[./sub/x]\n");
+}
+
+#[test]
+fn globstar_only_recurses_for_an_enabled_double_star_component() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for path in ["one/two", "same", ".hidden"] {
+        std::fs::create_dir_all(dir.path().join(path)).expect("fixture directory");
+    }
+    for path in [
+        "top.ext",
+        "one/near.ext",
+        "one/two/deep.ext",
+        "same/yes.ext",
+        ".hidden/h.ext",
+        "prefix-X-suffix",
+        "prefix-suffix",
+        "stars*end",
+        "stars*longend",
+    ] {
+        std::fs::write(dir.path().join(path), b"").expect("fixture file");
+    }
+    assert_eq!(
+        run_in(dir.path(), r#"
+            shopt -u globstar
+            printf '[%s]' **/*.ext ***/*.ext prefix**suffix; echo
+            printf '[%s]' stars"*"**end stars[é**]**end; echo
+            shopt -s globstar
+            printf '[%s]' **/*.ext ***/*.ext ****/*.ext prefix**suffix; echo
+        "#),
+        concat!(
+            "[one/near.ext][same/yes.ext][one/near.ext][same/yes.ext][prefix-X-suffix][prefix-suffix]\n",
+            "[stars*end][stars*longend][stars*end][stars*longend]\n",
+            "[one/near.ext][one/two/deep.ext][same/yes.ext][top.ext]",
+            "[one/near.ext][same/yes.ext][one/near.ext][same/yes.ext][prefix-X-suffix][prefix-suffix]\n"
+        )
+    );
+}
+
+#[test]
+fn terminal_globstar_matches_files_and_directory_spellings() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for path in ["sub/deep", ".cache", "empty"] {
+        std::fs::create_dir_all(dir.path().join(path)).expect("fixture directory");
+    }
+    for path in [
+        "root.txt",
+        ".secret",
+        "sub/near",
+        "sub/deep/far",
+        ".cache/cache",
+    ] {
+        std::fs::write(dir.path().join(path), b"").expect("fixture file");
+    }
+    for (name, target) in [
+        ("link", "sub"),
+        ("broken", "missing"),
+        ("filelink", "root.txt"),
+        ("sub/sibling", "../empty"),
+    ] {
+        std::os::unix::fs::symlink(target, dir.path().join(name)).expect("fixture symlink");
+    }
+    assert_eq!(
+        run_in(dir.path(), r#"
+            shopt -s globstar
+            printf '[%s]' **; echo
+            printf '[%s]' **/; echo
+            printf '[%s]' sub/** sub/**/ empty/** missing/**; echo
+            printf '[%s]' ./**/ ./**/**; echo
+            printf '[%s]' link/** **/deep/** */**; echo
+            printf '[%s]' sub///**//; echo
+            (cd empty; printf '[%s]' ** **/ ./**; echo)
+            shopt -s dotglob
+            printf '[%s]' **; echo
+            shopt -s nullglob
+            set -- missing/**
+            printf '[%s]' "$#"; echo
+        "#),
+        concat!(
+            "[broken][empty][filelink][link][root.txt][sub][sub/deep][sub/deep/far][sub/near][sub/sibling]\n",
+            "[empty/][link/][sub/][sub/deep/][sub/sibling/]\n",
+            "[sub/][sub/deep][sub/deep/far][sub/near][sub/sibling][sub/][sub/deep/][sub/sibling/][empty/][missing/**]\n",
+            "[./][./empty/][./link/][./sub/][./sub/deep/][./sub/sibling/][.][./broken][./empty][./filelink]",
+            "[./link][./root.txt][./sub][./sub/deep][./sub/deep/far][./sub/near][./sub/sibling]\n",
+            "[link/][link/deep][link/deep/far][link/near][link/sibling][sub/deep][sub/deep/far]",
+            "[empty][link][link/deep][link/deep/far][link/near][link/sibling][sub][sub/deep][sub/deep/far][sub/near][sub/sibling]\n",
+            "[sub///][sub///deep/][sub///sibling/]\n[**][**/][./]\n",
+            "[.cache][.cache/cache][.secret][broken][empty][filelink][link][root.txt]",
+            "[sub][sub/deep][sub/deep/far][sub/near][sub/sibling]\n[0]\n"
+        )
+    );
+
+    let overlap = dir.path().join("overlap");
+    for path in ["a/a", "a/empty", "b/a"] {
+        std::fs::create_dir_all(overlap.join(path)).expect("fixture directory");
+    }
+    for path in ["a/a/two", "a/one", "b/a/three"] {
+        std::fs::write(overlap.join(path), b"").expect("fixture file");
+    }
+    let matches = "[a][a/a][a/a][a/a/two][a/a/two][a/empty][a/one][b/a][b/a/three]\n";
+    assert_eq!(
+        run_in(&overlap, r#"
+            shopt -s globstar
+            printf '[%s]' **/a/**; echo
+            printf '[%s]' **/a/**/; echo
+            printf '[%s]' **/**/a/**; echo
+            printf '[%s]' a///**/**; echo
+            printf '[%s]' a///**/**/; echo
+        "#),
+        format!(
+            "{matches}[a/][a/a/][a/a/][a/empty/][b/a/]\n{matches}[a//][a//a][a//a/two][a//empty][a//one]\n[a///][a///a/][a///empty/]\n"
+        )
+    );
+}
+
+#[test]
+fn terminal_globstar_resolves_extended_directory_components() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for path in [
+        "a/deep",
+        "b/x",
+        ".selected",
+        ".other",
+        "sub/a",
+        "sub/b",
+        "star*dir",
+    ] {
+        std::fs::create_dir_all(dir.path().join(path)).expect("fixture directory");
+    }
+    for path in [
+        "a/near",
+        "a/deep/far",
+        "b/near",
+        "b/x/file",
+        ".selected/private",
+        ".other/not-selected",
+        "sub/a/inside",
+        "sub/b/inside",
+        "star*dir/file",
+    ] {
+        std::fs::write(dir.path().join(path), b"").expect("fixture file");
+    }
+    std::os::unix::fs::symlink("a", dir.path().join("link")).expect("fixture symlink");
+    std::os::unix::fs::symlink("../b", dir.path().join("a/link")).expect("fixture symlink");
+    assert_eq!(
+        run_in(dir.path(), r#"
+            shopt -s globstar extglob
+            printf '[%s]' @(a|b)/**; echo
+            printf '[%s]' @(a|b)/**/; echo
+            printf '[%s]' ./@(a|b)/@(deep|x)/** @(a|b)/**/**; echo
+            printf '[%s]' **/@(a|b)/**; echo
+            printf '[%s]' @(.selected|a)/** @('missing/path'|a)/** @('star*dir'|b)/**; echo
+            printf '[%s]' @(link|a)/**; echo
+            printf '[%s]' @(a)///**/**; echo
+            shopt -s nullglob
+            set -- @(missing|also)/**
+            printf '[%s]' "$#"; echo
+        "#),
+        concat!(
+            "[a][a/deep][a/deep/far][a/link][a/near][b][b/near][b/x][b/x/file]\n",
+            "[a/][a/deep/][a/link/][b/][b/x/]\n",
+            "[./a/deep][./a/deep/far][./b/x][./b/x/file]",
+            "[a][a/deep][a/deep/far][a/link][a/near][b][b/near][b/x][b/x/file]\n",
+            "[a][a/deep][a/deep/far][a/link][a/near][b][b/near][b/x][b/x/file]",
+            "[sub/a][sub/a/inside][sub/b][sub/b/inside]\n",
+            "[.selected][.selected/private][a][a/deep][a/deep/far][a/link][a/near]",
+            "[a][a/deep][a/deep/far][a/link][a/near][b][b/near][b/x][b/x/file][star*dir][star*dir/file]\n",
+            "[a][a/deep][a/deep/far][a/link][a/near][link][link/deep][link/deep/far][link/link][link/near]\n",
+            "[a/][a/deep][a/deep/far][a/link][a/near]\n[0]\n"
+        )
+    );
+}
+
+#[test]
+fn extglob_resolves_directory_components_before_matching_the_leaf() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for path in [
+        "a/sub",
+        "b/sub",
+        "deep/a/sub",
+        ".closed",
+        ".other",
+        "star*dir",
+        "d space",
+    ] {
+        std::fs::create_dir_all(dir.path().join(path)).expect("fixture directory");
+    }
+    for path in [
+        "a/one.txt",
+        "a/keep",
+        "a/sub/hit",
+        "b/two.txt",
+        "b/keep",
+        "b/sub/hit",
+        "deep/a/one.txt",
+        ".closed/one.txt",
+        ".other/two.txt",
+        "star*dir/one.txt",
+        "d space/two.txt",
+        "fake",
+    ] {
+        std::fs::write(dir.path().join(path), b"").expect("fixture file");
+    }
+    for (name, target) in [("a/link", "../b"), ("link", "a"), ("a/broken", "missing")] {
+        std::os::unix::fs::symlink(target, dir.path().join(name)).expect("fixture symlink");
+    }
+    assert_eq!(
+        run_in(dir.path(), r#"
+            shopt -s globstar extglob
+            printf '[%s]' @(a|b)/*; echo
+            printf '[%s]' @(a|b)/@(one|two).txt *//@(one|two).txt; echo
+            printf '[%s]' @(a|b)/keep @(a|b)/*/hit; echo
+            printf '[%s]' ./@(a|b)/sub/* .//@(a|b)/@(one|two).txt; echo
+            printf '[%s]' @(a|fake)/ @(a|b)///; echo
+            printf '[%s]' @(a|b)/sub//hit a//sub/@(hit); echo
+            printf '[%s]' @('missing/path'|a)/@(one|two).txt @('star*dir'|'d space')/@(one|two).txt; echo
+            printf '[%s]' @(*|.closed)/@(one|two).txt @(link|a)/@(broken|one.txt); echo
+            printf '[%s]' **/@(one|two).txt @(a|b)/**/hit; echo
+            shopt -u globstar
+            printf '[%s]' **/@(one|two).txt; echo
+            shopt -s nullglob
+            set -- @(missing|also)/@(missing)
+            printf '[%s]' "$#"; echo
+        "#),
+        concat!(
+            "[a/broken][a/keep][a/link][a/one.txt][a/sub][b/keep][b/sub][b/two.txt]\n",
+            "[a/one.txt][b/two.txt][a/one.txt][b/two.txt][d space/two.txt][link/one.txt][star*dir/one.txt]\n",
+            "[a/keep][b/keep][a/sub/hit][b/sub/hit]\n",
+            "[./a/sub/hit][./b/sub/hit][.//a/one.txt][.//b/two.txt]\n[a/][a/][b/]\n",
+            "[a/sub/hit][b/sub/hit][a//sub/hit]\n",
+            "[a/one.txt][d space/two.txt][star*dir/one.txt]\n",
+            "[.closed/one.txt][a/one.txt][b/two.txt][d space/two.txt][link/one.txt][star*dir/one.txt]",
+            "[a/broken][a/one.txt][link/broken][link/one.txt]\n",
+            "[a/one.txt][b/two.txt][d space/two.txt][deep/a/one.txt][star*dir/one.txt][a/sub/hit][b/sub/hit]\n",
+            "[a/one.txt][b/two.txt][d space/two.txt][link/one.txt][star*dir/one.txt]\n[0]\n"
+        )
+    );
+}
+
+#[test]
+fn pathname_globs_apply_leading_dot_rules_per_component() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for path in ["open/.nested", ".closed/.nested"] {
+        std::fs::create_dir_all(dir.path().join(path)).expect("fixture directory");
+    }
+    for path in [
+        "visible.txt",
+        ".hidden.txt",
+        "open/inside.txt",
+        "open/.inside.txt",
+        "open/.nested/seen.txt",
+        ".closed/inside.txt",
+        ".closed/.inside.txt",
+        ".closed/.nested/seen.txt",
+    ] {
+        std::fs::write(dir.path().join(path), b"").expect("fixture file");
+    }
+    assert_eq!(
+        run_in(dir.path(), r#"
+            printf '[%s]' *.txt ./*.txt */*.txt .closed/*.txt [.]hidden.txt "."*.txt; echo
+            printf '[%s]' .* */. */..; echo
+            printf '[%s]' .*/visible.txt; echo
+            shopt -s globstar
+            printf '[%s]' **/*.txt **/.*.txt **/.nested/*.txt **/.*/visible.txt; echo
+            shopt -s dotglob
+            printf '[%s]' *.txt */*.txt .*; echo
+            shopt -u globskipdots
+            printf '[%s]' .*; echo
+        "#),
+        concat!(
+            "[visible.txt][./visible.txt][open/inside.txt][.closed/inside.txt][[.]hidden.txt][.hidden.txt]\n",
+            "[.closed][.hidden.txt][open/.][open/..]\n",
+            "[.*/visible.txt]\n",
+            "[open/inside.txt][visible.txt][.hidden.txt][open/.inside.txt][open/.nested/seen.txt][**/.*/visible.txt]\n",
+            "[.hidden.txt][visible.txt][.closed/.inside.txt][.closed/inside.txt]",
+            "[open/.inside.txt][open/inside.txt][.closed][.hidden.txt]\n",
+            "[.][..][.closed][.hidden.txt]\n"
+        )
+    );
+}
+
 /// Bash globs the *result* of an unquoted expansion, so this must keep working;
 /// it is the case that makes "just don't glob expansion output" wrong as a fix.
 #[test]
@@ -181,6 +466,135 @@ fn unquoted_expansions_are_still_glob_eligible() {
 fn protection_is_per_byte_not_per_word() {
     assert_eq!(fields("'a'*"), "[a b][aa][ab]\n");
     assert_eq!(fields("\"a\"*"), "[a b][aa][ab]\n");
+}
+
+#[test]
+fn quoting_extglob_keeps_it_literal_even_with_failglob() {
+    assert_eq!(
+        run_in_sandbox(
+            r#"shopt -s extglob failglob
+pattern='@(aa|ab)'
+printf '[%s]' '@(aa|ab)' "$pattern" "$(printf '%s' "$pattern")" \@\(aa\|ab\)
+printf '\n'
+printf '[%s]' '@(missing)'
+printf '\n'"#,
+        ),
+        "[@(aa|ab)][@(aa|ab)][@(aa|ab)][@(aa|ab)]\n[@(missing)]\n"
+    );
+}
+
+#[test]
+fn extglob_expands_legacy_saved_function_words() {
+    use jsh::environment::ShellState;
+    use jsh::expand::expand_word;
+    use jsh::parser::ast::Word;
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let matching_paths: Vec<_> = ["aa", "ab"]
+        .into_iter()
+        .map(|name| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"").unwrap();
+            path.to_string_lossy().into_owned()
+        })
+        .collect();
+    let mut state = ShellState::new(false);
+    state.shell_opts.extglob = true;
+    let prefix = format!("{}/", dir.path().display());
+    // Serialized AST forms from an older session contain no quoting metadata
+    // for the group delimiters in their Literal parts.
+    for saved in [
+        json!([{"Literal": format!("{prefix}@(aa|ab)")}]),
+        json!([{"Literal": prefix}, {"Glob": "?"}, {"Literal": "(aa|ab)"}]),
+    ] {
+        let word: Word = serde_json::from_value(saved).unwrap();
+        assert_eq!(expand_word(&word, &mut state), matching_paths);
+    }
+}
+
+#[test]
+fn extglob_preserves_quoted_alternatives_and_wildcards() {
+    assert_eq!(
+        run_in_sandbox(
+            r#"shopt -s extglob
+printf '[%s]' @('a*'|ab) @('aa|ab'|sub) @(aa\|ab|sub) @(@(aa|ab)|sub)
+printf '\n'
+printf '[%s]' sub/@('missing/|other)'|x)
+printf '\n'"#,
+        ),
+        "[ab][sub][sub][aa][ab][sub]\n[sub/x]\n"
+    );
+}
+
+#[test]
+fn extglob_requires_a_literal_leading_dot_in_the_matching_branch() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(dir.path().join(".folder")).expect("fixture directory");
+    for name in [
+        ".folder/.hidden",
+        ".hidden",
+        ".other",
+        ".foo",
+        ".foofoo",
+        ".suffix",
+        "shown",
+        "foo",
+        "foofoo",
+        "prefix.suffix",
+    ] {
+        std::fs::write(dir.path().join(name), b"").expect("fixture file");
+    }
+    assert_eq!(
+        run_in(dir.path(), r#"
+            shopt -s extglob
+            printf '[%s]' "."@(hidden|foo) @(.hidden|shown) ./.folder/@(.hidden|shown); echo
+            printf '[%s]' @(*|.hidden) @([.]hidden|shown) @(@(.foo|.hidden)|shown); echo
+            printf '[%s]' ?(prefix).suffix *(prefix).suffix @(prefix|).suffix +(.foo|foo); echo
+            printf '[%s]' !(.hidden|shown); echo
+            case .other in @(*)) printf 'case\n';; esac
+            [[ .other == @(*) ]] && printf 'test\n'
+            shopt -s dotglob
+            printf '[%s]' @(?hidden|shown); echo
+        "#),
+        concat!(
+            "[.foo][.hidden][.hidden][shown][./.folder/.hidden]\n",
+            "[.hidden][foo][foofoo][prefix.suffix][shown][shown][.foo][.hidden][shown]\n",
+            "[.suffix][prefix.suffix][.suffix][prefix.suffix][prefix.suffix][.foo][.foofoo][foo][foofoo]\n",
+            "[foo][foofoo][prefix.suffix]\ncase\ntest\n[.hidden][shown]\n"
+        )
+    );
+}
+
+#[test]
+fn printing_a_function_preserves_extglob_escapes() {
+    assert_eq!(
+        run_in_sandbox(
+            r#"shopt -s extglob
+show() { printf '[%s]' @(aa\|ab|sub) @('a*'|ab); }
+eval "$(declare -f show)"
+show
+printf '\n'"#,
+        ),
+        "[sub][ab]\n"
+    );
+}
+
+#[test]
+fn noglob_disables_extended_pathname_expansion() {
+    assert_eq!(
+        run_in_sandbox(
+            r#"shopt -s extglob failglob
+set -f
+pattern='@(aa|ab)'
+printf '[%s]' @(aa|ab) $pattern @(missing)
+printf '\n'
+set +f
+printf '[%s]' @(aa|ab) $pattern
+printf '\n'"#,
+        ),
+        "[@(aa|ab)][@(aa|ab)][@(missing)]\n[aa][ab][aa][ab]\n"
+    );
 }
 
 // ---------------------------------------------------------------------------

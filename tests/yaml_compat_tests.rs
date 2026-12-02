@@ -65,7 +65,7 @@ fn yaml_quoted_scalars_and_binary_payloads_remain_strings() {
 }
 
 #[test]
-fn yaml_nonfinite_values_still_become_null() {
+fn yaml_nonfinite_values_become_null_in_json() {
     assert_eq!(
         parse("[.nan, .NaN, .inf, -.Inf, +.INF, !!float .nan, !!float 1]"),
         json!([null, null, null, null, null, null, 1.0])

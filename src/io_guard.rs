@@ -410,17 +410,80 @@ pub(crate) fn read_private_text(path: &Path, max_bytes: usize) -> io::Result<Str
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-pub(crate) fn read_to_end_bounded(mut reader: impl Read, max_bytes: usize) -> io::Result<Vec<u8>> {
+/// Fill a buffer up to `limit` without probing for another byte at the limit.
+/// Callers decide how an exact-length input or a following byte is handled.
+pub(crate) fn read_prefix(
+    mut reader: impl Read,
+    bytes: &mut Vec<u8>,
+    limit: usize,
+) -> Result<(), ReadPrefixError> {
+    let mut scratch = [0; 8192];
+    while bytes.len() < limit {
+        let length = scratch.len().min(limit - bytes.len());
+        let read = match reader.read(&mut scratch[..length]) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(ReadPrefixError::Io(error)),
+        };
+        let needed = bytes.len() + read;
+        if needed > bytes.capacity() {
+            // The default Read::read_to_end can grow a full buffer before
+            // asking a capped reader whether it has reached EOF.
+            let capacity = bytes.capacity().saturating_mul(2).max(needed).min(limit);
+            bytes
+                .try_reserve_exact(capacity - bytes.len())
+                .map_err(|_| ReadPrefixError::Allocation { byte_count: needed })?;
+        }
+        bytes.extend_from_slice(&scratch[..read]);
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+pub(crate) enum ReadPrefixError {
+    Io(io::Error),
+    /// Includes the bytes read into the scratch buffer before allocation failed.
+    Allocation {
+        byte_count: usize,
+    },
+}
+
+impl From<ReadPrefixError> for io::Error {
+    fn from(error: ReadPrefixError) -> Self {
+        match error {
+            ReadPrefixError::Io(error) => error,
+            ReadPrefixError::Allocation { .. } => Self::from(io::ErrorKind::OutOfMemory),
+        }
+    }
+}
+
+pub(crate) fn read_to_end_bounded(reader: impl Read, max_bytes: usize) -> io::Result<Vec<u8>> {
+    read_bounded(reader, max_bytes, 0, "input")
+}
+
+fn read_bounded(
+    mut reader: impl Read,
+    max_bytes: usize,
+    initial_capacity: usize,
+    source: &str,
+) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    reader
-        .by_ref()
-        .take(max_bytes.saturating_add(1) as u64)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("input exceeds the {max_bytes} byte limit"),
-        ));
+    bytes
+        .try_reserve_exact(initial_capacity)
+        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+    read_prefix(&mut reader, &mut bytes, max_bytes)?;
+    if bytes.len() == max_bytes {
+        match reader.read_exact(&mut [0]) {
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {}
+            Err(error) => return Err(error),
+            Ok(()) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{source} exceeds the {max_bytes} byte limit"),
+                ));
+            }
+        }
     }
     Ok(bytes)
 }
@@ -436,7 +499,7 @@ fn read_regular_file_with_policy(
     } else {
         nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC
     };
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(flags)
         .open(path)?;
@@ -472,17 +535,7 @@ fn read_regular_file_with_policy(
         ));
     }
 
-    let mut bytes = Vec::with_capacity((metadata.len() as usize).min(max_bytes));
-    Read::by_ref(&mut file)
-        .take(max_bytes.saturating_add(1) as u64)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("file exceeds the {max_bytes} byte limit"),
-        ));
-    }
-    Ok(bytes)
+    read_bounded(file, max_bytes, metadata.len() as usize, "file")
 }
 
 /// Hold this guard across the complete read/modify/atomic-replace operation.
@@ -1030,6 +1083,29 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn bounded_reads_probe_only_after_accepting_the_limit() {
+        let limit = 3 * 8192 + 17;
+        let input = vec![42; limit + 16];
+        let mut reader = io::Cursor::new(&input);
+        let mut prefix = Vec::new();
+        read_prefix(&mut reader, &mut prefix, limit).unwrap();
+        assert_eq!(prefix, input[..limit]);
+        assert_eq!(reader.position(), limit as u64);
+
+        for length in [0, limit - 1, limit] {
+            assert_eq!(
+                read_to_end_bounded(&input[..length], limit).unwrap(),
+                input[..length]
+            );
+        }
+        let mut reader = io::Cursor::new(&input);
+        let error = read_to_end_bounded(&mut reader, limit).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(reader.position(), (limit + 1) as u64);
+        assert_eq!(read_to_end_bounded(&[][..], 0).unwrap(), b"");
+    }
 
     #[test]
     fn a_root_shell_still_trusts_the_system_helpers_it_could_write() {

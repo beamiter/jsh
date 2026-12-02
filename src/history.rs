@@ -41,7 +41,7 @@ pub struct HistoryEntry {
 /// On-disk JSONL envelope. Keeping a format marker separate from
 /// `HistoryEntry` lets us distinguish new records from legacy commands that
 /// happen to contain JSON.
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 struct HistoryRecord {
     /// The field was named `rsh_history_version` before the 0.2.0 rename. The
     /// alias is what makes a pre-rename history file readable at all: without
@@ -55,19 +55,58 @@ struct HistoryRecord {
     cwd: Option<String>,
 }
 
-impl From<&HistoryEntry> for HistoryRecord {
-    fn from(entry: &HistoryEntry) -> Self {
+#[derive(Serialize)]
+struct HistoryRecordRef<'a> {
+    jsh_history_version: u32,
+    command: &'a str,
+    timestamp: u64,
+    cwd: Option<&'a str>,
+}
+
+#[derive(Clone)]
+struct StoredHistoryEntry {
+    entry: HistoryEntry,
+    encoded_size: usize,
+    original_line: Option<Box<str>>,
+}
+
+impl StoredHistoryEntry {
+    fn new(entry: HistoryEntry, encoded_size: usize) -> Self {
         Self {
-            jsh_history_version: HISTORY_RECORD_VERSION,
-            command: entry.command.clone(),
-            timestamp: entry.timestamp,
-            cwd: entry.cwd.clone(),
+            entry,
+            encoded_size,
+            original_line: None,
+        }
+    }
+
+    fn from_line(entry: HistoryEntry, line: &str) -> io::Result<Self> {
+        let encoded_size = History::format_entry(&entry)?.len() + 1;
+        if encoded_size <= MAX_HISTORY_RECORD_BYTES {
+            return Ok(Self::new(entry, encoded_size));
+        }
+        // An older record can fit on disk while its canonical JSON spelling
+        // exceeds the limit. Preserve that readable record when rewriting.
+        Ok(Self {
+            entry,
+            encoded_size: line.len() + 1,
+            original_line: Some(line.into()),
+        })
+    }
+
+    fn write_to(&self, file: &mut File) -> io::Result<()> {
+        if let Some(line) = &self.original_line {
+            file.write_all(line.as_bytes())?;
+            file.write_all(b"\n")
+        } else {
+            file.write_all(&encode_entry(&self.entry)?)
         }
     }
 }
 
 pub struct History {
-    entries: Vec<HistoryEntry>,
+    entries: VecDeque<StoredHistoryEntry>,
+    // Sum of the retained records' encoded sizes, including their newlines.
+    encoded_bytes: usize,
     max_size: usize,
     file_path: PathBuf,
     position: usize,
@@ -99,7 +138,11 @@ impl History {
     /// builtin and command completion; callers never need to understand the
     /// JSONL or legacy on-disk formats.
     pub fn load_default_entries(max_size: usize) -> Vec<HistoryEntry> {
-        Self::new(max_size).entries
+        Self::new(max_size)
+            .entries
+            .into_iter()
+            .map(|stored| stored.entry)
+            .collect()
     }
 
     /// Tell the user, once, when a pre-rename history file was left behind.
@@ -125,10 +168,13 @@ impl History {
         };
         // The newest legacy record is the one that survives history trimming,
         // so its presence is a reliable "already imported" marker.
-        let Some(newest) = legacy_entries.iter().max_by_key(|entry| entry.timestamp) else {
+        let Some(newest) = legacy_entries
+            .iter()
+            .max_by_key(|stored| stored.entry.timestamp)
+        else {
             return;
         };
-        if self.entries.contains(newest) {
+        if self.iter().any(|entry| *entry == newest.entry) {
             return;
         }
         // `Path`'s Debug representation quotes and escapes arbitrary bytes.
@@ -147,7 +193,8 @@ impl History {
 
     fn new_with_path(max_size: usize, file_path: PathBuf) -> Self {
         let mut h = History {
-            entries: Vec::new(),
+            entries: VecDeque::new(),
+            encoded_bytes: 0,
             max_size: max_size.min(MAX_HISTORY_ENTRIES),
             file_path,
             position: 0,
@@ -172,6 +219,7 @@ impl History {
             Err(error) if error.kind() == io::ErrorKind::NotFound
         ) {
             self.entries.clear();
+            self.encoded_bytes = 0;
             self.position = 0;
             return;
         }
@@ -180,14 +228,15 @@ impl History {
                 Ok(entries) => entries,
                 Err(error) => {
                     warn_history_io("load", &self.file_path, &error);
-                    Vec::new()
+                    VecDeque::new()
                 }
             },
             Err(error) => {
                 warn_history_io("lock", &self.file_path, &error);
-                Vec::new()
+                VecDeque::new()
             }
         };
+        self.encoded_bytes = trim_to_storage_limits(&mut self.entries, self.max_size);
         self.position = self.entries.len();
     }
 
@@ -230,7 +279,13 @@ impl History {
     }
 
     fn format_entry(entry: &HistoryEntry) -> io::Result<String> {
-        serde_json::to_string(&HistoryRecord::from(entry)).map_err(io::Error::other)
+        serde_json::to_string(&HistoryRecordRef {
+            jsh_history_version: HISTORY_RECORD_VERSION,
+            command: &entry.command,
+            timestamp: entry.timestamp,
+            cwd: entry.cwd.as_deref(),
+        })
+        .map_err(io::Error::other)
     }
 
     pub fn save(&self) {
@@ -245,17 +300,20 @@ impl History {
         // Merge with what is currently on disk while holding the lock. This
         // preserves commands appended by shells launched after this instance.
         let mut merged = read_entries_or_empty(&self.file_path, MAX_HISTORY_ENTRIES)?;
-        let mut seen: HashSet<HistoryEntry> = merged.iter().cloned().collect();
-        for entry in &self.entries {
-            if seen.insert(entry.clone()) {
-                merged.push(entry.clone());
+        let mut seen: HashSet<HistoryEntry> =
+            merged.iter().map(|stored| stored.entry.clone()).collect();
+        for stored in &self.entries {
+            if seen.insert(stored.entry.clone()) {
+                merged.push_back(stored.clone());
             }
         }
         // A long-running shell may reintroduce old in-memory entries after a
         // different shell pruned the file. Timestamp ordering keeps those old
         // records at the front so the shared limit remains meaningful.
-        merged.sort_by_key(|entry| entry.timestamp);
-        trim_to_storage_limits(&mut merged, self.max_size, MAX_HISTORY_FILE_BYTES)?;
+        merged
+            .make_contiguous()
+            .sort_by_key(|stored| stored.entry.timestamp);
+        trim_to_storage_limits(&mut merged, self.max_size);
         write_entries_atomically(&self.file_path, &merged)
     }
 
@@ -267,11 +325,8 @@ impl History {
         if self.max_size == 0 {
             return;
         }
-        let command = entry.trim().to_string();
-        if command.is_empty() {
-            return;
-        }
-        if self.entries.last().map(|e| e.command.as_str()) == Some(&command) {
+        let command = entry.trim();
+        if command.is_empty() || self.last() == Some(command) {
             return;
         }
 
@@ -281,7 +336,7 @@ impl History {
             .unwrap_or(0);
 
         let Some(he) = normalize_history_entry(HistoryEntry {
-            command: command.clone(),
+            command: command.to_string(),
             timestamp,
             cwd: cwd.map(|s| s.to_string()),
         }) else {
@@ -297,46 +352,55 @@ impl History {
         };
         // Never retain a command in memory that this same build refuses to
         // persist: history expansion must not expose a truncated surrogate.
-        if let Err(error) = encode_entry(&he) {
-            warn_history_io("append", &self.file_path, &error);
-            return;
-        }
+        let record = match encode_entry(&he) {
+            Ok(record) => record,
+            Err(error) => {
+                warn_history_io("append", &self.file_path, &error);
+                return;
+            }
+        };
 
-        self.entries.push(he.clone());
-        // The in-memory history is a queue too. Keep it under both the entry
-        // ceiling and the same aggregate byte ceiling as the persisted JSONL,
-        // so a stream of individually valid near-1-MiB commands cannot grow a
-        // long-lived interactive shell without bound.
-        if let Err(error) =
-            trim_to_storage_limits(&mut self.entries, self.max_size, MAX_HISTORY_FILE_BYTES)
-        {
-            self.entries.pop();
+        let append_result = append_entry(&self.file_path, &he, &record, self.max_size);
+        self.push(StoredHistoryEntry::new(he, record.len()));
+
+        if let Err(error) = append_result {
             warn_history_io("append", &self.file_path, &error);
-            return;
+        }
+    }
+
+    fn push(&mut self, stored: StoredHistoryEntry) {
+        self.encoded_bytes += stored.encoded_size;
+        self.entries.push_back(stored);
+        while self.entries.len() > self.max_size || self.encoded_bytes > MAX_HISTORY_FILE_BYTES {
+            let oldest = self.entries.pop_front().expect("history exceeds limit");
+            self.encoded_bytes -= oldest.encoded_size;
         }
         self.position = self.entries.len();
+    }
 
-        if let Err(error) = append_entry(&self.file_path, &he, self.max_size) {
-            warn_history_io("append", &self.file_path, &error);
-        }
+    fn iter(&self) -> impl DoubleEndedIterator<Item = &HistoryEntry> {
+        self.entries.iter().map(|stored| &stored.entry)
     }
 
     pub fn last(&self) -> Option<&str> {
-        self.entries.last().map(|e| e.command.as_str())
+        self.entries
+            .back()
+            .map(|stored| stored.entry.command.as_str())
     }
 
     pub fn get(&self, index: usize) -> Option<&str> {
-        self.entries.get(index).map(|e| e.command.as_str())
+        self.entries
+            .get(index)
+            .map(|stored| stored.entry.command.as_str())
     }
 
     pub fn entries(&self) -> Vec<&str> {
-        self.entries.iter().map(|e| e.command.as_str()).collect()
+        self.iter().map(|e| e.command.as_str()).collect()
     }
 
     /// Commands recorded in one working directory, oldest first.
     pub fn commands_in_cwd(&self, cwd: &str) -> Vec<&str> {
-        self.entries
-            .iter()
+        self.iter()
             .filter(|e| e.cwd.as_deref() == Some(cwd))
             .map(|e| e.command.as_str())
             .collect()
@@ -353,7 +417,7 @@ impl History {
     pub fn prev(&mut self) -> Option<&str> {
         if self.position > 0 {
             self.position -= 1;
-            Some(&self.entries[self.position].command)
+            self.get(self.position)
         } else {
             None
         }
@@ -363,7 +427,7 @@ impl History {
     pub fn next(&mut self) -> Option<&str> {
         if !self.entries.is_empty() && self.position + 1 < self.entries.len() {
             self.position += 1;
-            Some(&self.entries[self.position].command)
+            self.get(self.position)
         } else {
             self.position = self.entries.len();
             None
@@ -378,7 +442,7 @@ impl History {
         if prefix.is_empty() {
             return None;
         }
-        for entry in self.entries.iter().rev() {
+        for entry in self.iter().rev() {
             if entry.command.starts_with(prefix) && entry.command.len() > prefix.len() {
                 return Some(&entry.command);
             }
@@ -393,8 +457,7 @@ impl History {
         if prefix.is_empty() {
             return None;
         }
-        self.entries
-            .iter()
+        self.iter()
             .rev()
             .find(|entry| {
                 entry.cwd.as_deref() == Some(cwd)
@@ -409,8 +472,7 @@ impl History {
         if query.is_empty() {
             return Vec::new();
         }
-        self.entries
-            .iter()
+        self.iter()
             .rev()
             .filter(|e| e.command.contains(query))
             .map(|e| e.command.as_str())
@@ -432,7 +494,7 @@ impl History {
         let query_lower: Vec<char> = query.to_lowercase().chars().collect();
         let mut results: Vec<ScoredHistoryMatch> = Vec::new();
 
-        for entry in self.entries.iter().rev() {
+        for entry in self.iter().rev() {
             let entry_lower: Vec<char> = entry.command.to_lowercase().chars().collect();
             if let Some((indices, score)) = fuzzy_match_score(&query_lower, &entry_lower) {
                 if !results.iter().any(|(e, _, _, _, _)| e == &entry.command) {
@@ -490,14 +552,6 @@ fn warn_history_io(operation: &str, path: &Path, error: &io::Error) {
     }
 }
 
-fn trim_to_limit(entries: &mut Vec<HistoryEntry>, max_size: usize) {
-    let max_size = max_size.min(MAX_HISTORY_ENTRIES);
-    if entries.len() > max_size {
-        let remove = entries.len() - max_size;
-        entries.drain(..remove);
-    }
-}
-
 /// History is rendered by the interactive editor and can later become an
 /// executable suggestion. Preserve structural newlines, but reject terminal
 /// controls and invisible/bidirectional formatting that could disguise a
@@ -523,27 +577,25 @@ fn normalize_history_entry(mut entry: HistoryEntry) -> Option<HistoryEntry> {
     Some(entry)
 }
 
-fn trim_to_storage_limits(
-    entries: &mut Vec<HistoryEntry>,
-    max_entries: usize,
-    max_bytes: usize,
-) -> io::Result<()> {
-    trim_to_limit(entries, max_entries);
+fn trim_to_storage_limits(entries: &mut VecDeque<StoredHistoryEntry>, max_entries: usize) -> usize {
     let mut retained_bytes = 0usize;
-    let mut keep_from = entries.len();
-    for (index, entry) in entries.iter().enumerate().rev() {
-        let encoded_bytes = encode_entry(entry)?.len();
-        if retained_bytes.saturating_add(encoded_bytes) > max_bytes {
+    let mut kept = 0;
+    for stored in entries
+        .iter()
+        .rev()
+        .take(max_entries.min(MAX_HISTORY_ENTRIES))
+    {
+        if retained_bytes + stored.encoded_size > MAX_HISTORY_FILE_BYTES {
             break;
         }
-        retained_bytes += encoded_bytes;
-        keep_from = index;
+        retained_bytes += stored.encoded_size;
+        kept += 1;
     }
-    entries.drain(..keep_from);
-    Ok(())
+    entries.drain(..entries.len() - kept);
+    retained_bytes
 }
 
-fn read_entries(path: &Path, max_entries: usize) -> io::Result<Vec<HistoryEntry>> {
+fn read_entries(path: &Path, max_entries: usize) -> io::Result<VecDeque<StoredHistoryEntry>> {
     let mut file = open_regular_file(path, true, false, false)?;
     set_private_open_file_permissions(&file)?;
     if file.metadata()?.len() > MAX_HISTORY_FILE_BYTES as u64 {
@@ -583,17 +635,23 @@ fn read_entries(path: &Path, max_entries: usize) -> io::Result<Vec<HistoryEntry>
                 entries.pop_front();
             }
             if max_entries != 0 {
-                entries.push_back(entry);
+                entries.push_back((entry, line));
             }
         }
     }
-    Ok(entries.into())
+    entries
+        .into_iter()
+        .map(|(entry, line)| StoredHistoryEntry::from_line(entry, line))
+        .collect()
 }
 
-fn read_entries_or_empty(path: &Path, max_entries: usize) -> io::Result<Vec<HistoryEntry>> {
+fn read_entries_or_empty(
+    path: &Path,
+    max_entries: usize,
+) -> io::Result<VecDeque<StoredHistoryEntry>> {
     match read_entries(path, max_entries) {
         Ok(entries) => Ok(entries),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(VecDeque::new()),
         Err(error) => Err(error),
     }
 }
@@ -616,8 +674,12 @@ fn encode_entry(entry: &HistoryEntry) -> io::Result<Vec<u8>> {
     Ok(record)
 }
 
-fn append_entry(path: &Path, entry: &HistoryEntry, max_entries: usize) -> io::Result<()> {
-    let record = encode_entry(entry)?;
+fn append_entry(
+    path: &Path,
+    entry: &HistoryEntry,
+    record: &[u8],
+    max_entries: usize,
+) -> io::Result<()> {
     let _lock = lock_history_file(path)?;
     let mut file = open_regular_file(path, true, true, true)?;
     set_private_open_file_permissions(&file)?;
@@ -639,11 +701,12 @@ fn append_entry(path: &Path, entry: &HistoryEntry, max_entries: usize) -> io::Re
         .saturating_add(record.len())
         <= MAX_HISTORY_FILE_BYTES
     {
-        let mut append_record = Vec::with_capacity(record.len() + usize::from(needs_separator));
-        if needs_separator {
-            append_record.push(b'\n');
+        if !needs_separator {
+            return file.write_all(record);
         }
-        append_record.extend_from_slice(&record);
+        let mut append_record = Vec::with_capacity(record.len() + 1);
+        append_record.push(b'\n');
+        append_record.extend_from_slice(record);
         return file.write_all(&append_record);
     }
 
@@ -651,22 +714,22 @@ fn append_entry(path: &Path, entry: &HistoryEntry, max_entries: usize) -> io::Re
     // retained preferentially and records keep their chronological order.
     drop(file);
     let mut entries = read_entries_or_empty(path, MAX_HISTORY_ENTRIES)?;
-    if !entries.contains(entry) {
-        entries.push(entry.clone());
+    if !entries.iter().any(|stored| &stored.entry == entry) {
+        entries.push_back(StoredHistoryEntry::new(entry.clone(), record.len()));
     }
-    entries.sort_by_key(|candidate| candidate.timestamp);
-    trim_to_storage_limits(&mut entries, max_entries, MAX_HISTORY_FILE_BYTES)?;
+    entries
+        .make_contiguous()
+        .sort_by_key(|stored| stored.entry.timestamp);
+    trim_to_storage_limits(&mut entries, max_entries);
     write_entries_atomically(path, &entries)
 }
 
-fn write_entries_atomically(path: &Path, entries: &[HistoryEntry]) -> io::Result<()> {
-    let encoded = entries
+fn write_entries_atomically(path: &Path, entries: &VecDeque<StoredHistoryEntry>) -> io::Result<()> {
+    let encoded_bytes = entries
         .iter()
-        .map(encode_entry)
-        .collect::<io::Result<Vec<_>>>()?;
-    let encoded_bytes = encoded
-        .iter()
-        .try_fold(0usize, |total, record| total.checked_add(record.len()))
+        .try_fold(0usize, |total, stored| {
+            total.checked_add(stored.encoded_size)
+        })
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "history size overflow"))?;
     if encoded_bytes > MAX_HISTORY_FILE_BYTES {
         return Err(io::Error::new(
@@ -693,8 +756,8 @@ fn write_entries_atomically(path: &Path, entries: &[HistoryEntry]) -> io::Result
             .mode(0o600)
             .open(&tmp_path)?;
         set_private_open_file_permissions(&file)?;
-        for record in &encoded {
-            file.write_all(record)?;
+        for stored in entries {
+            stored.write_to(&mut file)?;
         }
         file.sync_all()?;
         fs::rename(&tmp_path, path)?;
@@ -961,23 +1024,11 @@ mod tests {
 
     #[test]
     fn prefix_search_prefers_current_directory_then_falls_back() {
-        let history = History {
-            entries: vec![
-                HistoryEntry {
-                    command: "cargo test --workspace".into(),
-                    timestamp: 1,
-                    cwd: Some("/project/a".into()),
-                },
-                HistoryEntry {
-                    command: "cargo test --release".into(),
-                    timestamp: 2,
-                    cwd: Some("/project/b".into()),
-                },
-            ],
-            max_size: 10,
-            file_path: PathBuf::new(),
-            position: 2,
-        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("history");
+        let mut history = load_test_history(&path, 10);
+        history.add_with_cwd("cargo test --workspace", Some("/project/a"));
+        history.add_with_cwd("cargo test --release", Some("/project/b"));
 
         assert_eq!(
             history.search_prefix_in_cwd("cargo t", "/project/a"),
@@ -1000,7 +1051,7 @@ mod tests {
         let restored = load_test_history(&path, 10);
         assert_eq!(restored.len(), 1);
         assert_eq!(restored.last(), Some("if true\nthen echo \"hello\"\nfi"));
-        assert_eq!(restored.entries[0].cwd.as_deref(), Some("/tmp/a\tb"));
+        assert_eq!(restored.entries[0].entry.cwd.as_deref(), Some("/tmp/a\tb"));
 
         let on_disk = fs::read_to_string(&path).expect("history JSONL");
         assert_eq!(on_disk.lines().count(), 1);
@@ -1025,10 +1076,10 @@ mod tests {
 
         let history = load_test_history(&path, 10);
         assert_eq!(history.len(), 3);
-        assert_eq!(history.entries[0].command, "plain legacy");
-        assert_eq!(history.entries[1].timestamp, 10);
-        assert_eq!(history.entries[1].cwd.as_deref(), Some("/old"));
-        assert_eq!(history.entries[2], json_entry);
+        assert_eq!(history.entries[0].entry.command, "plain legacy");
+        assert_eq!(history.entries[1].entry.timestamp, 10);
+        assert_eq!(history.entries[1].entry.cwd.as_deref(), Some("/old"));
+        assert_eq!(history.entries[2].entry, json_entry);
     }
 
     /// A pre-rename history file uses `rsh_history_version`. Without the serde
@@ -1055,7 +1106,7 @@ mod tests {
 
         assert_eq!(history.len(), 2);
         assert_eq!(
-            history.entries[0],
+            history.entries[0].entry,
             HistoryEntry {
                 command: "echo one".into(),
                 timestamp: 10,
@@ -1063,7 +1114,7 @@ mod tests {
             }
         );
         assert_eq!(
-            history.entries[1],
+            history.entries[1].entry,
             HistoryEntry {
                 command: "if true\nthen echo hi\nfi".into(),
                 timestamp: 11,
@@ -1100,11 +1151,7 @@ mod tests {
         assert!(commands.contains(&"echo old"), "{commands:?}");
         // The unparsable line is preserved verbatim rather than discarded.
         assert!(commands.contains(&"{not json at all"), "{commands:?}");
-        let cwds: Vec<Option<&str>> = restored
-            .entries
-            .iter()
-            .map(|entry| entry.cwd.as_deref())
-            .collect();
+        let cwds: Vec<Option<&str>> = restored.iter().map(|entry| entry.cwd.as_deref()).collect();
         assert!(cwds.contains(&Some("/old")), "{cwds:?}");
     }
 
@@ -1166,6 +1213,60 @@ mod tests {
     }
 
     #[test]
+    fn a_large_legacy_record_survives_appending_and_rewriting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("history");
+        let legacy = format!("echo '{}'", "\\".repeat(MAX_HISTORY_RECORD_BYTES / 2));
+        fs::write(&path, format!("{legacy}\n")).expect("legacy fixture");
+        let mut history = load_test_history(&path, 10);
+        assert_eq!(history.last(), Some(legacy.as_str()));
+        assert!(encode_entry(&history.entries[0].entry).is_err());
+
+        history.add("echo after legacy record");
+        assert_eq!(history.last(), Some("echo after legacy record"));
+        history.save_inner().expect("rewrite mixed history");
+
+        let restored = load_test_history(&path, 10);
+        assert_eq!(
+            restored.entries(),
+            [legacy.as_str(), "echo after legacy record"]
+        );
+        assert_eq!(
+            restored.encoded_bytes,
+            fs::metadata(&path).unwrap().len() as usize
+        );
+    }
+
+    #[test]
+    fn the_history_queue_keeps_an_exact_byte_limit_and_evicts_the_oldest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut history = load_test_history(&dir.path().join("history"), 100);
+        let records_at_limit = MAX_HISTORY_FILE_BYTES / MAX_HISTORY_RECORD_BYTES;
+        for index in 0..records_at_limit {
+            history.push(StoredHistoryEntry::new(
+                HistoryEntry {
+                    command: index.to_string(),
+                    timestamp: 0,
+                    cwd: None,
+                },
+                MAX_HISTORY_RECORD_BYTES,
+            ));
+        }
+        assert_eq!(history.encoded_bytes, MAX_HISTORY_FILE_BYTES);
+        assert_eq!(history.get(0), Some("0"));
+
+        history.add("echo overflow");
+        assert_eq!(history.len(), records_at_limit);
+        assert_eq!(history.get(0), Some("1"));
+        assert_eq!(history.prev(), Some("echo overflow"));
+        assert_eq!(
+            history.encoded_bytes,
+            MAX_HISTORY_FILE_BYTES - MAX_HISTORY_RECORD_BYTES
+                + history.entries.back().unwrap().encoded_size
+        );
+    }
+
+    #[test]
     fn history_and_lock_files_are_private() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("history");
@@ -1217,7 +1318,8 @@ mod tests {
             cwd: None,
         };
 
-        append_entry(&path, &entry, 10).expect("a shared parent is not a private file");
+        let record = encode_entry(&entry).expect("fixture record");
+        append_entry(&path, &entry, &record, 10).expect("a shared parent is not a private file");
 
         assert_eq!(
             fs::metadata(&path).expect("metadata").permissions().mode() & 0o7777,
@@ -1240,7 +1342,9 @@ mod tests {
             cwd: None,
         };
 
-        let error = append_entry(path, &entry, 10).expect_err("another user's directory accepted");
+        let record = encode_entry(&entry).expect("fixture record");
+        let error =
+            append_entry(path, &entry, &record, 10).expect_err("another user's directory accepted");
 
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert!(!path.exists());
@@ -1453,7 +1557,7 @@ mod tests {
         let mut history = load_test_history(&path, 10);
 
         assert_eq!(history.entries(), vec!["echo safe"]);
-        assert_eq!(history.entries[0].cwd, None);
+        assert_eq!(history.entries[0].entry.cwd, None);
         history.add("echo \u{200b}hidden");
         assert_eq!(history.entries(), vec!["echo safe"]);
     }
@@ -1462,18 +1566,16 @@ mod tests {
     fn loader_keeps_only_the_newest_requested_entries() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("history");
-        let records = (0..5)
-            .map(|index| HistoryEntry {
-                command: format!("echo {index}"),
-                timestamp: index,
-                cwd: None,
-            })
-            .collect::<Vec<_>>();
-        write_entries_atomically(&path, &records).expect("history fixture");
+        let mut fixture = load_test_history(&path, 5);
+        for index in 0..5 {
+            fixture.add(&format!("echo {index}"));
+        }
 
-        let history = load_test_history(&path, 2);
+        let mut history = load_test_history(&path, 2);
 
         assert_eq!(history.entries(), vec!["echo 3", "echo 4"]);
+        history.add("echo 5");
+        assert_eq!(history.entries(), vec!["echo 4", "echo 5"]);
     }
 
     #[test]

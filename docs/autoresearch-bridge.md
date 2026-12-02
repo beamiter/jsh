@@ -29,6 +29,8 @@ paths, not `--root`; they operate on a saved context. Their input readers reject
 oversized files, symlinks and nonregular files, including FIFOs without blocking.
 Use the `response_schema` emitted by prepare-request to construct a proposal.
 It contains the exact identity/revision/incumbent binding and eligible parents.
+Both proposal readers accept a 32 KiB JSON payload followed by one newline, so
+an exact-limit `proposal.json` saved by `auto-run` can be validated and replayed.
 
 ## What is bound
 
@@ -47,14 +49,15 @@ old proposals. Corrupt identities fail closed rather than silently resetting.
 Rust validation checks a saved snapshot, which can become stale immediately.
 `submit` independently repeats all binding and readiness checks under the live
 writer lock, verifies the exact commit exists and enforces the original editable
-and protected-path rules. Invalid submissions consume neither trial slots nor
+and protected-path rules. It checks STOP again after Git validation, immediately
+before admission. Invalid submissions consume neither trial slots nor
 evaluation time. Exact request replays return the existing trial even after the
 best changes or the campaign stops. Reusing an ID for different content/schema
 is rejected. Replay never starts a new evaluation.
 
-`resume` now advances state revision, invalidating proposals prepared before a
-stop/resume cycle. Never silently rewrite a stale proposal's binding to make it
-pass: retain the commit, obtain fresh context and reassess the candidate.
+`resume` advances state revision when it clears STOP, invalidating proposals
+prepared before a stop/resume cycle. To revisit a stale proposal, retain the
+commit, obtain fresh context and reassess the candidate.
 
 ## Bounded research memory
 
@@ -62,14 +65,15 @@ The context contains at most 16 trials, 2048 UTF-8 bytes per hypothesis,
 completed-stage scores only, a separate best-candidate identity and an explicit
 omitted-trial count. Usually these are the latest 16 trials. If the incumbent is
 older, its record and measured scores occupy one slot alongside the latest 15,
-so long runs never lose the target score from model context. Raw logs and ambient
-environment are not included. Encoded
-context is limited to 256 KiB and proposals to 32 KiB. Full historical evidence
-remains in campaign state and per-seed receipts; bounded context is not a
-replacement for that evidence.
+so long runs retain the target score. To fit the 256 KiB encoded context limit,
+the bridge marks older hypothesis text as omitted before dropping trial records.
+If records must be dropped, it starts with the oldest and preserves the incumbent
+and a visible queue or recovery record for the current action. Full history remains
+in the campaign state and per-seed receipts. Encoded proposals are limited to 32 KiB.
 
 Scores require the exact ordered, integer seed set and valid numeric/guardrail
 metrics. Incomplete, duplicate, reordered or mismatched seeds are not averaged.
+Stage means stay within the observed seed-score range at floating-point boundaries.
 Confirmation is only exposed when screening is complete. The updated jagent
 validator additionally rejects scores inconsistent with the recorded outcome.
 

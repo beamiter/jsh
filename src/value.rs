@@ -4,6 +4,7 @@
 /// `Closure` is declared but only populated in Phase 5b.
 use indexmap::IndexMap;
 use serde_json::{Number, Value as JsonValue};
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
@@ -22,6 +23,25 @@ pub enum Value {
     Closure(Arc<ClosureData>),
 }
 
+/// Serialize a value directly, with each format's handling of floats.
+pub(crate) struct SerializableValue<T>(pub(crate) T);
+
+impl<T: Borrow<Value>> serde::Serialize for SerializableValue<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0.borrow() {
+            Value::Float(number) => serializer.serialize_f64(*number),
+            Value::String(text) => serializer.serialize_str(text),
+            Value::List(items) => serializer.collect_seq(items.iter().map(SerializableValue)),
+            Value::Record(fields) => serializer.collect_map(
+                fields
+                    .iter()
+                    .map(|(key, value)| (key, SerializableValue(value))),
+            ),
+            other => serde::Serialize::serialize(&other.to_json(), serializer),
+        }
+    }
+}
+
 /// Closure payload. `captured` is a by-value snapshot of let_vars taken at
 /// definition time so the closure is a pure value (no aliasing surprises).
 #[derive(Debug, Clone)]
@@ -35,13 +55,22 @@ impl ClosureData {
     /// Resolve a closure-local binding without cloning its captured scope or
     /// argument records. Missing parameters still shadow captures with Null.
     pub(crate) fn lookup<'a>(&'a self, args: &'a [Value], name: &str) -> Option<&'a Value> {
-        if let Some(index) = self.params.iter().rposition(|parameter| parameter == name) {
-            return Some(args.get(index).unwrap_or(&Value::Null));
-        }
-        self.captured
-            .get(name)
-            .or_else(|| (name == "in").then(|| args.first().unwrap_or(&Value::Null)))
+        lookup_closure_binding(&self.params, &self.captured, args, name)
     }
+}
+
+pub(crate) fn lookup_closure_binding<'a>(
+    params: &[String],
+    captured: &'a HashMap<String, Value>,
+    args: &'a [Value],
+    name: &str,
+) -> Option<&'a Value> {
+    if let Some(index) = params.iter().rposition(|parameter| parameter == name) {
+        return Some(args.get(index).unwrap_or(&Value::Null));
+    }
+    captured
+        .get(name)
+        .or_else(|| (name == "in").then(|| args.first().unwrap_or(&Value::Null)))
 }
 
 impl PartialEq for Value {
@@ -138,32 +167,11 @@ impl NumericValue {
 impl Value {
     /// Best-effort string projection for comparison/display.
     pub fn to_display_string(&self) -> String {
-        match self {
-            Value::Null => String::new(),
-            Value::Bool(b) => b.to_string(),
-            Value::Int(i) => i.to_string(),
-            Value::Float(f) => {
-                if f.fract() == 0.0 && f.abs() < 1e16 {
-                    format!("{}", *f as i64)
-                } else {
-                    f.to_string()
-                }
-            }
-            Value::String(s) => s.clone(),
-            Value::List(items) => {
-                let inner: Vec<String> = items.iter().map(|v| v.to_display_string()).collect();
-                format!("[{}]", inner.join(", "))
-            }
-            Value::Record(map) => {
-                let inner: Vec<String> = map
-                    .iter()
-                    .map(|(k, v)| format!("{}: {}", k, v.to_display_string()))
-                    .collect();
-                format!("{{{}}}", inner.join(", "))
-            }
-            Value::Binary(b) => format!("<{} bytes>", b.len()),
-            Value::Closure(_) => "<closure>".to_string(),
-        }
+        self.display_text().to_string()
+    }
+
+    pub(crate) fn display_text(&self) -> impl fmt::Display + '_ {
+        ValueText(self)
     }
 
     /// Try to coerce to f64 for numeric comparisons / math.
@@ -200,7 +208,10 @@ impl Value {
                 (Some(a), Some(b)) => a.sort_order(b),
                 (Some(_), None) => Ordering::Less,
                 (None, Some(_)) => Ordering::Greater,
-                (None, None) => self.to_display_string().cmp(&other.to_display_string()),
+                (None, None) => match (self, other) {
+                    (Self::String(a), Self::String(b)) => a.cmp(b),
+                    _ => self.to_display_string().cmp(&other.to_display_string()),
+                },
             },
         }
     }
@@ -266,6 +277,46 @@ impl Value {
     }
 }
 
+/// The inline display form used in a cell, argument or standalone scalar.
+struct ValueText<'a>(&'a Value);
+
+impl fmt::Display for ValueText<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Value::Null => Ok(()),
+            Value::Bool(value) => write!(f, "{value}"),
+            Value::Int(value) => write!(f, "{value}"),
+            Value::Float(value) if value.fract() == 0.0 && value.abs() < 1e16 => {
+                write!(f, "{}", *value as i64)
+            }
+            Value::Float(value) => write!(f, "{value}"),
+            Value::String(text) => f.write_str(text),
+            Value::List(items) => {
+                f.write_str("[")?;
+                for (index, value) in items.iter().enumerate() {
+                    if index != 0 {
+                        f.write_str(", ")?;
+                    }
+                    value.display_text().fmt(f)?;
+                }
+                f.write_str("]")
+            }
+            Value::Record(fields) => {
+                f.write_str("{")?;
+                for (index, (key, value)) in fields.iter().enumerate() {
+                    if index != 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{key}: {}", value.display_text())?;
+                }
+                f.write_str("}")
+            }
+            Value::Binary(bytes) => write!(f, "<{} bytes>", bytes.len()),
+            Value::Closure(_) => f.write_str("<closure>"),
+        }
+    }
+}
+
 impl fmt::Display for Value {
     /// "Show" form for top-level pipeline output.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -275,17 +326,17 @@ impl fmt::Display for Value {
             }
             Value::Record(map) => {
                 for (k, v) in map {
-                    writeln!(f, "{}: {}", k, v.to_display_string())?;
+                    writeln!(f, "{}: {}", k, v.display_text())?;
                 }
                 Ok(())
             }
             Value::List(items) => {
                 for item in items {
-                    writeln!(f, "{}", item.to_display_string())?;
+                    writeln!(f, "{}", item.display_text())?;
                 }
                 Ok(())
             }
-            _ => f.write_str(&self.to_display_string()),
+            _ => self.display_text().fmt(f),
         }
     }
 }

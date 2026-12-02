@@ -3,8 +3,8 @@
 /// Each fn takes `PipelineData` input and returns `PipelineData`, threading
 /// typed `Value`s through the pipeline without forking.
 use crate::environment::ShellState;
-use crate::pipeline_data::PipelineData;
-use crate::value::{render_table, ClosureData, NumericValue, Value};
+use crate::pipeline_data::{PipelineData, ValueStream};
+use crate::value::{render_table, ClosureData, NumericValue, SerializableValue, Value};
 use indexmap::IndexMap;
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
@@ -201,6 +201,27 @@ fn vb_from_ndjson(
     args: &[String],
     _state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
+    let parser = ndjson_parser(args)?;
+    let (bytes, values): (_, Option<ValueStream>) = match input.materialize_deferred_values()? {
+        PipelineData::Empty => (Vec::new(), None),
+        PipelineData::Bytes(bytes) => (bytes, None),
+        PipelineData::Values(values) => (Vec::new(), Some(Box::new(values.into_iter()))),
+        PipelineData::Stream(values) => (Vec::new(), Some(values)),
+        PipelineData::DeferredValues(_) => unreachable!("materialized above"),
+    };
+    Ok(PipelineData::Stream(Box::new(
+        NdjsonLines {
+            bytes,
+            offset: 0,
+            values,
+            final_segment: false,
+            parser,
+        }
+        .fuse(),
+    )))
+}
+
+fn ndjson_parser(args: &[String]) -> Result<NdjsonParser, i32> {
     let mut strict = false;
     for arg in args {
         match arg.as_str() {
@@ -211,77 +232,135 @@ fn vb_from_ndjson(
             }
         }
     }
-    let bytes: Vec<u8> = match input {
-        PipelineData::Empty => Vec::new(),
-        PipelineData::Bytes(b) => b,
-        PipelineData::Values(vs) => vs
-            .iter()
-            .map(|v| v.to_display_string())
-            .collect::<Vec<_>>()
-            .join("\n")
-            .into_bytes(),
-        PipelineData::Stream(it) => it
-            .map(|v| v.to_display_string())
-            .collect::<Vec<_>>()
-            .join("\n")
-            .into_bytes(),
-    };
-    let text = match String::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
-    };
-    Ok(PipelineData::Stream(Box::new(NdjsonLines {
-        text,
-        offset: 0,
+    Ok(NdjsonParser {
         line_number: 0,
         strict,
         finished: false,
-    })))
+    })
 }
 
-/// Lazily parses the lines of one owned buffer, without a second copy of each
-/// line or of the line index.
+pub(crate) fn ndjson_from_stdin(args: &[String], read_ahead: bool) -> Result<PipelineData, i32> {
+    use crate::pipeline_data::{record_stream_failure, MAX_VALUE_PIPE_INPUT_BYTES};
+    use crate::stream::{RecordReadError, RecordReader};
+
+    let mut parser = ndjson_parser(args)?;
+    let mut reader = RecordReader::new(0, read_ahead, MAX_VALUE_PIPE_INPUT_BYTES);
+    let mut remaining = MAX_VALUE_PIPE_INPUT_BYTES;
+    let records = std::iter::from_fn(move || {
+        while !parser.finished {
+            let line = match reader.next_record_bounded(b'\n', remaining) {
+                Ok(Some(line)) => line,
+                Ok(None) | Err(RecordReadError::Signal(_)) => return None,
+                Err(RecordReadError::Io(error)) => {
+                    if error.raw_os_error() != Some(nix::libc::EBADF) {
+                        record_stream_failure(format!("value pipeline stdin: {error}"));
+                    }
+                    return None;
+                }
+                Err(RecordReadError::Limit) => {
+                    record_stream_failure(format!(
+                        "value pipeline stdin: input exceeds the {MAX_VALUE_PIPE_INPUT_BYTES} byte limit"
+                    ));
+                    return None;
+                }
+            };
+            remaining -= line.len();
+            if let Some(value) = parser.parse_line(line.strip_suffix(b"\n").unwrap_or(line)) {
+                return Some(value);
+            }
+        }
+        None
+    });
+    Ok(PipelineData::Stream(Box::new(records.fuse())))
+}
+
+/// Parse an owned byte buffer, or refill it with one typed value at a time.
 struct NdjsonLines {
-    text: String,
+    bytes: Vec<u8>,
     offset: usize,
+    values: Option<ValueStream>,
+    final_segment: bool,
+    parser: NdjsonParser,
+}
+
+struct NdjsonParser {
     line_number: usize,
     strict: bool,
     finished: bool,
+}
+
+impl NdjsonParser {
+    fn fail(&mut self, column: usize, detail: impl std::fmt::Display) {
+        if self.strict {
+            self.finished = true;
+            crate::pipeline_data::record_stream_failure(format!(
+                "from-ndjson: line {}, column {column}: {detail}",
+                self.line_number
+            ));
+        }
+    }
+
+    fn parse_line(&mut self, bytes: &[u8]) -> Option<Value> {
+        self.line_number += 1;
+        let line = match std::str::from_utf8(bytes) {
+            Ok(line) => line,
+            Err(error) => {
+                self.fail(error.valid_up_to() + 1, "invalid UTF-8");
+                return None;
+            }
+        };
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.trim().is_empty() {
+            return None;
+        }
+        match serde_json::from_str::<serde_json::Value>(line) {
+            Ok(value) => Some(Value::from_json(value)),
+            Err(error) if self.strict => {
+                let detail = error.to_string();
+                let detail = detail
+                    .rsplit_once(" at line ")
+                    .map_or(detail.as_str(), |(detail, _)| detail);
+                self.fail(error.column(), format_args!("invalid JSON: {detail}"));
+                None
+            }
+            Err(_) => None,
+        }
+    }
 }
 
 impl Iterator for NdjsonLines {
     type Item = Value;
 
     fn next(&mut self) -> Option<Value> {
-        while !self.finished && self.offset < self.text.len() {
-            let rest = &self.text[self.offset..];
-            let (line, advance) = match rest.find('\n') {
+        while !self.parser.finished && crate::signal::pending_status().is_none() {
+            if self.offset == self.bytes.len() {
+                // A typed value represents one display string before join's
+                // separator. Count its trailing empty segment without
+                // growing the buffer just to add a newline.
+                if std::mem::take(&mut self.final_segment) {
+                    self.parser.parse_line(b"");
+                }
+                let values = self.values.as_mut()?;
+                self.bytes = Vec::new();
+                let value = values.next()?;
+                self.bytes = match value {
+                    Value::String(text) => text.into_bytes(),
+                    value => value.to_display_string().into_bytes(),
+                };
+                self.offset = 0;
+                self.final_segment = true;
+            }
+            let rest = &self.bytes[self.offset..];
+            let (line, advance) = match rest.iter().position(|&byte| byte == b'\n') {
                 Some(end) => (&rest[..end], end + 1),
-                None => (rest, rest.len()),
+                None => {
+                    self.final_segment = false;
+                    (rest, rest.len())
+                }
             };
             self.offset += advance;
-            self.line_number += 1;
-            let line = line.strip_suffix('\r').unwrap_or(line);
-            if line.trim().is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<serde_json::Value>(line) {
-                Ok(value) => return Some(Value::from_json(value)),
-                Err(error) if self.strict => {
-                    self.finished = true;
-                    // serde positions are relative to this one line; report the
-                    // input's line number and serde's column within it.
-                    let detail = error.to_string();
-                    let detail = detail
-                        .rsplit_once(" at line ")
-                        .map_or(detail.as_str(), |(detail, _)| detail);
-                    crate::pipeline_data::record_stream_failure(format!(
-                        "from-ndjson: line {}, column {}: invalid JSON: {detail}",
-                        self.line_number,
-                        error.column()
-                    ));
-                }
-                Err(_) => {}
+            if let Some(value) = self.parser.parse_line(line) {
+                return Some(value);
             }
         }
         None
@@ -293,6 +372,11 @@ fn vb_to_json(
     _args: &[String],
     _state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
+    if input.is_stream() {
+        let bytes = input.into_bytes();
+        crate::pipeline_data::check_stream_completion()?;
+        return Ok(PipelineData::Bytes(bytes));
+    }
     let vs = input.into_values()?;
     let bytes = PipelineData::Values(vs).into_bytes();
     Ok(PipelineData::Bytes(bytes))
@@ -330,26 +414,62 @@ fn vb_where(
         }
         return Ok(PipelineData::Values(out));
     }
-    if args.len() != 3 {
+    let [field, op, rhs] = args else {
         eprintln!("Usage: where <field> <op> <value> | where {{|r| ...}}");
         return Err(1);
-    }
-    let field = args[0].clone();
-    let op = args[1].clone();
-    let rhs = args[2].clone();
-    if !matches!(
-        op.as_str(),
-        "==" | "=" | "!=" | ">" | "-gt" | ">=" | "-ge" | "<" | "-lt" | "<=" | "-le" | "=~"
-    ) {
+    };
+    let Some(comparison) = FieldComparison::new(field, op, rhs) else {
         eprintln!("where: unknown comparison operator '{op}'");
         return Err(1);
+    };
+    input.filter_values(move |value| comparison.matches(value))
+}
+
+struct FieldComparison {
+    field: String,
+    op: String,
+    rhs: String,
+    rhs_number: Option<NumericValue>,
+}
+
+impl FieldComparison {
+    fn new(field: &str, op: &str, rhs: &str) -> Option<Self> {
+        matches!(
+            op,
+            "==" | "=" | "!=" | ">" | "-gt" | ">=" | "-ge" | "<" | "-lt" | "<=" | "-le" | "=~"
+        )
+        .then(|| Self {
+            field: field.into(),
+            op: op.into(),
+            rhs: rhs.into(),
+            rhs_number: NumericValue::parse(rhs),
+        })
     }
-    input.filter_values(move |value| {
-        value
-            .get(&field)
-            .map(|field_value| compare(field_value, &op, &rhs))
-            .unwrap_or(false)
-    })
+
+    fn matches(&self, value: &Value) -> bool {
+        use std::borrow::Cow;
+        let Some(field) = value.get(&self.field) else {
+            return false;
+        };
+        let text = || match field {
+            Value::String(text) => Cow::Borrowed(text.as_str()),
+            other => Cow::Owned(other.to_display_string()),
+        };
+        let order = || match (field.as_number(), self.rhs_number) {
+            (Some(left), Some(right)) => left.compare(right),
+            _ => Some(text().as_ref().cmp(self.rhs.as_str())),
+        };
+        match self.op.as_str() {
+            "==" | "=" => text().as_ref() == self.rhs,
+            "!=" => text().as_ref() != self.rhs,
+            ">" | "-gt" => order().is_some_and(std::cmp::Ordering::is_gt),
+            ">=" | "-ge" => order().is_some_and(std::cmp::Ordering::is_ge),
+            "<" | "-lt" => order().is_some_and(std::cmp::Ordering::is_lt),
+            "<=" | "-le" => order().is_some_and(std::cmp::Ordering::is_le),
+            "=~" => text().contains(self.rhs.as_str()),
+            _ => false,
+        }
+    }
 }
 
 fn vb_each(
@@ -360,18 +480,7 @@ fn vb_each(
     // Split flags out from the closure argument: `each [-k|--keep-empty] {|x| ...}`.
     // Without -k, closure results that are Null are dropped (matches nushell's
     // default of treating Null as "skip this row").
-    let mut keep_empty = false;
-    let mut closure_arg: Option<&String> = None;
-    for a in args {
-        match a.as_str() {
-            "-k" | "--keep-empty" => keep_empty = true,
-            _ => {
-                if closure_arg.is_none() {
-                    closure_arg = Some(a);
-                }
-            }
-        }
-    }
+    let (closure_arg, keep_empty) = each_closure_options(args);
     let closure = match lookup_closure(closure_arg, state) {
         Some(c) => c,
         None => {
@@ -418,6 +527,160 @@ enum ClosureStageMode {
     Filter,
     /// `each`: yield the closure's results, dropping Null unless asked not to.
     Map { keep_empty: bool },
+}
+
+enum RowEffect {
+    Keep,
+    Drop,
+    Replace(Value),
+}
+
+fn closure_effect(mode: ClosureStageMode, value: Value) -> RowEffect {
+    match (mode, value) {
+        (ClosureStageMode::Filter, value) if is_truthy(&value) => RowEffect::Keep,
+        (ClosureStageMode::Filter, _) => RowEffect::Drop,
+        (ClosureStageMode::Map { keep_empty: false }, Value::Null) => RowEffect::Drop,
+        (ClosureStageMode::Map { .. }, value) => RowEffect::Replace(value),
+    }
+}
+
+enum RowOperation {
+    Field(FieldComparison),
+    Closure {
+        params: Vec<String>,
+        expression: crate::closure_expr::CompiledExpr,
+        mode: ClosureStageMode,
+    },
+}
+
+pub(crate) struct RowTransform(RowOperation);
+
+impl RowTransform {
+    pub(crate) fn field_comparison(args: &[String], state: &ShellState) -> Option<Self> {
+        if lookup_closure(args.first(), state).is_some() {
+            return None;
+        }
+        let [field, op, rhs] = args else {
+            return None;
+        };
+        FieldComparison::new(field, op, rhs).map(|comparison| Self(RowOperation::Field(comparison)))
+    }
+
+    pub(crate) fn closure(
+        name: &str,
+        params: &[String],
+        body: &str,
+        keep_empty: bool,
+    ) -> Option<Self> {
+        let expression = crate::closure_expr::compile(body).ok()??;
+        let mode = if name == "where" {
+            ClosureStageMode::Filter
+        } else {
+            ClosureStageMode::Map { keep_empty }
+        };
+        Some(Self(RowOperation::Closure {
+            params: params.to_vec(),
+            expression,
+            mode,
+        }))
+    }
+
+    fn apply(&self, row: &Value, captured: &HashMap<String, Value>) -> Result<RowEffect, String> {
+        match &self.0 {
+            RowOperation::Field(comparison) => Ok(if comparison.matches(row) {
+                RowEffect::Keep
+            } else {
+                RowEffect::Drop
+            }),
+            RowOperation::Closure {
+                params,
+                expression,
+                mode,
+            } => expression
+                .evaluate_with(|name| {
+                    crate::value::lookup_closure_binding(
+                        params,
+                        captured,
+                        std::slice::from_ref(row),
+                        name,
+                    )
+                })
+                .map(|value| closure_effect(*mode, value)),
+        }
+    }
+}
+
+pub(crate) struct PrefixDemand {
+    pub(crate) count: usize,
+    pub(crate) transforms: Vec<RowTransform>,
+}
+
+impl PrefixDemand {
+    pub(crate) fn collect(
+        &self,
+        input: crate::pipeline_data::ValueStream,
+        captured: &HashMap<String, Value>,
+    ) -> Vec<Value> {
+        if self.transforms.is_empty() || self.count == 0 {
+            return input.take(self.count).collect();
+        }
+        let mut output = Vec::new();
+        for row in input {
+            match self.selects(&row, captured) {
+                Ok(false) => continue,
+                Ok(true) => output.push(row),
+                Err(_) => {
+                    // Keep the failing input so the real stage owns its
+                    // diagnostic and status. Do not read past that row.
+                    output.push(row);
+                    break;
+                }
+            }
+            if output.len() == self.count {
+                break;
+            }
+        }
+        output
+    }
+
+    fn selects(&self, row: &Value, captured: &HashMap<String, Value>) -> Result<bool, String> {
+        let mut mapped = None;
+        for transform in &self.transforms {
+            match transform.apply(mapped.as_ref().unwrap_or(row), captured)? {
+                RowEffect::Keep => {}
+                RowEffect::Drop => return Ok(false),
+                RowEffect::Replace(value) => mapped = Some(value),
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn each_closure_options(args: &[String]) -> (Option<&String>, bool) {
+    let mut closure_arg = None;
+    let mut keep_empty = false;
+    for arg in args {
+        match arg.as_str() {
+            "-k" | "--keep-empty" => keep_empty = true,
+            _ => {
+                closure_arg.get_or_insert(arg);
+            }
+        }
+    }
+    (closure_arg, keep_empty)
+}
+
+/// Prove a resolved closure stage can keep borrowing the shell's stdin. The
+/// actual stage evaluates the closure with its own original captures.
+pub(crate) fn bound_closure_stage_is_lazy(name: &str, args: &[String], state: &ShellState) -> bool {
+    let closure_arg = match (name, args) {
+        ("where", [arg] | [arg, _, _]) => Some(arg),
+        ("each", args) => each_closure_options(args).0,
+        _ => return false,
+    };
+    lookup_closure(closure_arg, state).is_some_and(|closure| {
+        matches!(crate::closure_expr::compile(&closure.body_src), Ok(Some(_)))
+    })
 }
 
 /// Apply a closure to a stream lazily when that is observably the same as the
@@ -489,15 +752,11 @@ impl Iterator for ClosureStage {
             let result = self
                 .expression
                 .evaluate_with(|name| closure.lookup(std::slice::from_ref(&row), name));
-            match (result, self.mode) {
-                (Ok(keep), ClosureStageMode::Filter) => {
-                    if is_truthy(&keep) {
-                        return Some(row);
-                    }
-                }
-                (Ok(Value::Null), ClosureStageMode::Map { keep_empty: false }) => {}
-                (Ok(mapped), ClosureStageMode::Map { .. }) => return Some(mapped),
-                (Err(message), _) => {
+            match result.map(|value| closure_effect(self.mode, value)) {
+                Ok(RowEffect::Keep) => return Some(row),
+                Ok(RowEffect::Drop) => {}
+                Ok(RowEffect::Replace(value)) => return Some(value),
+                Err(message) => {
                     self.finished = true;
                     crate::pipeline_data::record_stream_failure(message);
                     return None;
@@ -666,22 +925,38 @@ fn vb_sort_by(
     args: &[String],
     _state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
-    if args.is_empty() {
-        eprintln!("Usage: sort-by <field> [-r]");
+    let mut fields = Vec::new();
+    let mut reverse = false;
+    let mut options = true;
+    for arg in args {
+        if options {
+            match arg.as_str() {
+                "-r" | "--reverse" => {
+                    reverse = true;
+                    continue;
+                }
+                "--" => {
+                    options = false;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        fields.push(arg);
+    }
+    if fields.is_empty() {
+        eprintln!("Usage: sort-by [-r|--reverse] [--] <field> [field ...]");
         return Err(1);
     }
-    let field = &args[0];
-    let reverse = args.get(1).map(|s| s == "-r").unwrap_or(false);
     let mut vs = input.into_values()?;
     vs.sort_by(|a, b| {
-        let va = a.get(field);
-        let vb = b.get(field);
-        let cmp = compare_opt(va, vb);
-        if reverse {
-            cmp.reverse()
-        } else {
-            cmp
+        for field in &fields {
+            let order = compare_opt(a.get(field), b.get(field));
+            if !order.is_eq() {
+                return if reverse { order.reverse() } else { order };
+            }
         }
+        std::cmp::Ordering::Equal
     });
     Ok(PipelineData::Values(vs))
 }
@@ -1101,38 +1376,39 @@ fn vb_from_csv(
     _args: &[String],
     _state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
-    let bytes = match input {
+    let bytes = match input.materialize_deferred_values()? {
         PipelineData::Empty => Vec::new(),
         PipelineData::Bytes(b) => b,
-        PipelineData::Values(_) | PipelineData::Stream(_) => {
+        PipelineData::Values(_) | PipelineData::Stream(_) | PipelineData::DeferredValues(_) => {
             eprintln!("from-csv: expected text input");
             return Err(1);
         }
     };
     let s = String::from_utf8_lossy(&bytes);
-    let lines: Vec<&str> = s.lines().collect();
-    if lines.is_empty() {
+    let mut rows = crate::structured::csv_records(&s);
+    let report_error = |error| {
+        eprintln!("from-csv: {error}");
+        1
+    };
+    let Some(headers) = rows.next().transpose().map_err(report_error)? else {
         return Ok(PipelineData::Values(Vec::new()));
-    }
-    let headers = parse_csv_line(lines[0]);
+    };
     let mut out = Vec::new();
-    for line in &lines[1..] {
-        if line.trim().is_empty() {
+    for row in rows {
+        let row = row.map_err(report_error)?;
+        if row.blank {
             continue;
         }
-        let cells = parse_csv_line(line);
-        let mut rec = IndexMap::new();
-        for (i, h) in headers.iter().enumerate() {
-            let cell = cells.get(i).cloned().unwrap_or_default();
-            // Try numeric coercion
-            let val = if let Ok(i) = cell.parse::<i64>() {
-                Value::Int(i)
-            } else if let Ok(f) = cell.parse::<f64>() {
-                Value::Float(f)
-            } else {
-                Value::String(cell)
+        let mut cells = row.fields.into_iter();
+        let mut rec = IndexMap::with_capacity(headers.fields.len());
+        for header in &headers.fields {
+            let cell = cells.next().unwrap_or_default();
+            let val = match NumericValue::parse(&cell) {
+                Some(NumericValue::Int(number)) => Value::Int(number),
+                Some(NumericValue::Float(number)) => Value::Float(number),
+                None => Value::String(cell.into_owned()),
             };
-            rec.insert(h.clone(), val);
+            rec.insert(header.to_string(), val);
         }
         out.push(Value::Record(rec));
     }
@@ -1149,18 +1425,32 @@ fn vb_length(
 
 /// Row-count commands default to one row, but never silently reinterpret
 /// malformed or additional arguments as that default.
-fn parse_row_count(command: &str, args: &[String]) -> Result<usize, i32> {
+pub(crate) fn row_count(args: &[String]) -> Option<usize> {
     match args {
-        [] => Ok(1),
-        [count] => count.parse::<usize>().map_err(|_| {
-            eprintln!("{command}: count must be a non-negative integer");
-            1
-        }),
-        _ => {
-            eprintln!("{command}: expected at most one count argument");
-            Err(1)
-        }
+        [] => Some(1),
+        [count] => count.parse::<usize>().ok(),
+        _ => None,
     }
+}
+
+/// Upper bound on rows observed by a resolved value adapter.
+pub(crate) fn input_row_limit(name: &str, args: &[String]) -> Option<usize> {
+    match (name, args) {
+        ("first" | "take", _) => row_count(args),
+        ("zip", [list]) => Some(zip_list(list)?.len()),
+        _ => None,
+    }
+}
+
+fn parse_row_count(command: &str, args: &[String]) -> Result<usize, i32> {
+    row_count(args).ok_or_else(|| {
+        if args.len() == 1 {
+            eprintln!("{command}: count must be a non-negative integer");
+        } else {
+            eprintln!("{command}: expected at most one count argument");
+        }
+        1
+    })
 }
 
 fn vb_first(
@@ -1168,14 +1458,7 @@ fn vb_first(
     args: &[String],
     _state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
-    let n = parse_row_count("first", args)?;
-    if input.is_stream() {
-        let vs: Vec<Value> = input.into_value_iter()?.take(n).collect();
-        return Ok(PipelineData::Values(vs));
-    }
-    let mut vs = input.into_values()?;
-    vs.truncate(n);
-    Ok(PipelineData::Values(vs))
+    input.take_prefix(parse_row_count("first", args)?)
 }
 
 fn vb_last(
@@ -1229,20 +1512,19 @@ fn vb_from_yaml(
     _args: &[String],
     _state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
-    let bytes = match input {
+    let bytes = match input.materialize_deferred_values()? {
         PipelineData::Empty => Vec::new(),
         PipelineData::Bytes(b) => b,
-        PipelineData::Values(_) | PipelineData::Stream(_) => {
+        PipelineData::Values(_) | PipelineData::Stream(_) | PipelineData::DeferredValues(_) => {
             eprintln!("from-yaml: expected text input");
             return Err(1);
         }
     };
-    let jval = crate::yaml::from_slice(&bytes).map_err(|e| {
+    let value = crate::yaml::from_slice_value(&bytes).map_err(|e| {
         eprintln!("from-yaml: {}", e);
         1
     })?;
-    let v = Value::from_json(jval);
-    let out = match v {
+    let out = match value {
         Value::List(items) => items,
         other => vec![other],
     };
@@ -1255,12 +1537,12 @@ fn vb_to_yaml(
     _state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
     let vs = input.into_values()?;
-    let jval = if vs.len() == 1 {
-        vs.into_iter().next().unwrap().to_json()
+    let value = if vs.len() == 1 {
+        vs.into_iter().next().unwrap()
     } else {
-        Value::List(vs).to_json()
+        Value::List(vs)
     };
-    let s = serde_saphyr::to_string(&jval).map_err(|e| {
+    let s = serde_saphyr::to_string(&SerializableValue(&value)).map_err(|e| {
         eprintln!("to-yaml: {}", e);
         1
     })?;
@@ -1272,21 +1554,26 @@ fn vb_from_toml(
     _args: &[String],
     _state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
-    let bytes = match input {
+    let bytes = match input.materialize_deferred_values()? {
         PipelineData::Empty => Vec::new(),
         PipelineData::Bytes(b) => b,
-        PipelineData::Values(_) | PipelineData::Stream(_) => {
+        PipelineData::Values(_) | PipelineData::Stream(_) | PipelineData::DeferredValues(_) => {
             eprintln!("from-toml: expected text input");
             return Err(1);
         }
     };
-    let s = String::from_utf8_lossy(&bytes);
-    let tval: toml::Value = toml::from_str(&s).map_err(|e| {
+    let text = std::str::from_utf8(&bytes).map_err(|error| {
+        eprintln!(
+            "from-toml: invalid UTF-8 at byte {}",
+            error.valid_up_to() + 1
+        );
+        1
+    })?;
+    let tval: toml::Value = toml::from_str(text).map_err(|e| {
         eprintln!("from-toml: {}", e);
         1
     })?;
-    let v = Value::from_json(toml_to_json(tval));
-    Ok(PipelineData::Values(vec![v]))
+    Ok(PipelineData::Values(vec![value_from_toml(tval)]))
 }
 
 fn vb_to_toml(
@@ -1299,8 +1586,7 @@ fn vb_to_toml(
         eprintln!("to-toml: expects a single record");
         return Err(1);
     }
-    let jval = vs.into_iter().next().unwrap().to_json();
-    let s = toml::to_string(&jval).map_err(|e| {
+    let s = toml::to_string(&SerializableValue(&vs[0])).map_err(|e| {
         eprintln!("to-toml: {}", e);
         1
     })?;
@@ -1312,104 +1598,173 @@ fn vb_from_xml(
     _args: &[String],
     _state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
-    use quick_xml::events::Event;
-    use quick_xml::reader::Reader;
-
-    let bytes = match input {
+    let bytes = match input.materialize_deferred_values()? {
         PipelineData::Empty => Vec::new(),
         PipelineData::Bytes(b) => b,
-        PipelineData::Values(_) | PipelineData::Stream(_) => {
+        PipelineData::Values(_) | PipelineData::Stream(_) | PipelineData::DeferredValues(_) => {
             eprintln!("from-xml: expected text input");
             return Err(1);
         }
     };
-    let mut reader = Reader::from_reader(bytes.as_slice());
-    reader.config_mut().trim_text(true);
-    // Build a nested record: each element is {tag, attrs, content, children}.
-    // Stack-based: top of stack is the open element we're populating.
+    parse_xml(&bytes)
+        .map(PipelineData::Values)
+        .map_err(|error| {
+            eprintln!("from-xml: {error}");
+            1
+        })
+}
+
+fn parse_xml(bytes: &[u8]) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+    use quick_xml::{escape::resolve_xml_entity, events::Event, Reader, XmlVersion};
+
+    let mut reader = Reader::from_reader(bytes);
+    let config = reader.config_mut();
+    config.expand_empty_elements = true;
+    config.check_comments = true;
+
     struct Open {
-        tag: String,
-        attrs: IndexMap<String, Value>,
+        fields: IndexMap<String, Value>,
         children: Vec<Value>,
         text: String,
     }
     let mut stack: Vec<Open> = Vec::new();
-    let mut top_level: Vec<Value> = Vec::new();
-    let mut buf = Vec::new();
+    let mut top_level = Vec::new();
+    let mut version = XmlVersion::default();
+    let mut seen_doctype = false;
     loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(ev @ Event::Start(_)) | Ok(ev @ Event::Empty(_)) => {
-                let is_empty = matches!(ev, Event::Empty(_));
-                let e = match &ev {
-                    Event::Start(e) | Event::Empty(e) => e,
-                    _ => unreachable!(),
-                };
-                let tag = e.name().as_ref().to_string();
-                let mut attrs = IndexMap::new();
-                for a in e.attributes().flatten() {
-                    let k = a.key.as_ref().to_string();
-                    let v = a.value.into_owned();
-                    attrs.insert(k, Value::String(v));
+        let at_start = reader.buffer_position() == 0;
+        let event = reader.read_event()?;
+        validate_xml_characters(event.chars(), version, false)?;
+        match event {
+            Event::Start(element) => {
+                let tag = element.name();
+                if !valid_xml_name(tag.as_ref()) {
+                    return Err(format!("invalid element name {:?}", tag.as_ref()).into());
                 }
-                let opened = Open {
-                    tag,
-                    attrs,
+                let mut attrs = IndexMap::new();
+                for attr in element.attributes() {
+                    let attr = attr?;
+                    if !valid_xml_name(attr.key.as_ref()) || attr.value.contains('<') {
+                        return Err(format!("invalid attribute {:?}", attr.key.as_ref()).into());
+                    }
+                    let value = attr.normalized_value(version)?.into_owned();
+                    validate_xml_characters(value.chars(), version, true)?;
+                    attrs.insert(attr.key.as_ref().to_owned(), Value::String(value));
+                }
+                let mut fields = IndexMap::new();
+                fields.insert("tag".to_owned(), Value::String(tag.as_ref().to_owned()));
+                if !attrs.is_empty() {
+                    fields.insert("attrs".to_owned(), Value::Record(attrs));
+                }
+                stack.push(Open {
+                    fields,
                     children: Vec::new(),
                     text: String::new(),
-                };
-                stack.push(opened);
-                if is_empty {
-                    // Synthesize an End event by popping immediately.
-                    if let Some(o) = stack.pop() {
-                        let mut rec = IndexMap::new();
-                        rec.insert("tag".to_string(), Value::String(o.tag));
-                        if !o.attrs.is_empty() {
-                            rec.insert("attrs".to_string(), Value::Record(o.attrs));
-                        }
-                        let v = Value::Record(rec);
-                        match stack.last_mut() {
-                            Some(parent) => parent.children.push(v),
-                            None => top_level.push(v),
-                        }
+                });
+            }
+            Event::Text(text) => {
+                let text = text.xml_content(version);
+                if let Some(element) = stack.last_mut() {
+                    if text.contains("]]>") {
+                        return Err("unexpected ]]> in character data".into());
                     }
+                    element.text.push_str(&text);
+                } else if !text
+                    .bytes()
+                    .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                {
+                    return Err("character data outside an element".into());
                 }
             }
-            Ok(Event::Text(t)) => {
-                if let Some(o) = stack.last_mut() {
-                    o.text.push_str(&t);
+            Event::CData(text) => {
+                let element = stack.last_mut().ok_or("CDATA outside an element")?;
+                element.text.push_str(&text.xml_content(version));
+            }
+            Event::GeneralRef(reference) => {
+                let element = stack.last_mut().ok_or("reference outside an element")?;
+                if let Some(ch) = reference.resolve_char_ref()? {
+                    validate_xml_characters(std::iter::once(ch), version, true)?;
+                    element.text.push(ch);
+                } else {
+                    let name = reference.as_ref();
+                    let replacement = resolve_xml_entity(name)
+                        .ok_or_else(|| format!("unrecognized entity &{name};"))?;
+                    element.text.push_str(replacement);
                 }
             }
-            Ok(Event::End(_)) => {
-                if let Some(o) = stack.pop() {
-                    let mut rec = IndexMap::new();
-                    rec.insert("tag".to_string(), Value::String(o.tag));
-                    if !o.attrs.is_empty() {
-                        rec.insert("attrs".to_string(), Value::Record(o.attrs));
-                    }
-                    let txt = o.text.trim().to_string();
-                    if !txt.is_empty() {
-                        rec.insert("text".to_string(), Value::String(txt));
-                    }
-                    if !o.children.is_empty() {
-                        rec.insert("children".to_string(), Value::List(o.children));
-                    }
-                    let v = Value::Record(rec);
-                    match stack.last_mut() {
-                        Some(parent) => parent.children.push(v),
-                        None => top_level.push(v),
-                    }
+            Event::End(_) => {
+                let mut element = stack.pop().ok_or("unmatched closing tag")?;
+                if !element.text.is_empty() {
+                    element
+                        .fields
+                        .insert("text".to_owned(), Value::String(element.text));
+                }
+                if !element.children.is_empty() {
+                    element
+                        .fields
+                        .insert("children".to_owned(), Value::List(element.children));
+                }
+                let node = Value::Record(element.fields);
+                match stack.last_mut() {
+                    Some(parent) => parent.children.push(node),
+                    None => top_level.push(node),
                 }
             }
-            Ok(Event::Eof) => break,
-            Err(e) => {
-                eprintln!("from-xml: {}", e);
-                return Err(1);
+            Event::Decl(declaration) if at_start => version = declaration.xml_version()?,
+            Event::Decl(_) => return Err("misplaced XML declaration".into()),
+            Event::DocType(_) if stack.is_empty() && top_level.is_empty() && !seen_doctype => {
+                // Recognize the declaration without evaluating DTDs or resolving entities.
+                seen_doctype = true;
             }
-            _ => {}
+            Event::DocType(_) => return Err("misplaced document type declaration".into()),
+            Event::Comment(_) | Event::PI(_) => {}
+            Event::Empty(_) => unreachable!("reader expands empty elements"),
+            Event::Eof => {
+                if let Some(element) = stack.last() {
+                    return Err(format!(
+                        "unclosed element {}",
+                        element.fields["tag"].to_display_string()
+                    )
+                    .into());
+                }
+                return Ok(top_level);
+            }
         }
-        buf.clear();
     }
-    Ok(PipelineData::Values(top_level))
+}
+
+fn validate_xml_characters(
+    mut chars: impl Iterator<Item = char>,
+    version: quick_xml::XmlVersion,
+    allow_restricted_references: bool,
+) -> Result<(), &'static str> {
+    let valid = chars.all(|ch| match ch {
+        '\0' | '\u{FFFE}' | '\u{FFFF}' => false,
+        '\u{1}'..='\u{8}' | '\u{B}'..='\u{C}' | '\u{E}'..='\u{1F}' => {
+            version == quick_xml::XmlVersion::Explicit1_1 && allow_restricted_references
+        }
+        '\u{7F}'..='\u{84}' | '\u{86}'..='\u{9F}' => {
+            version != quick_xml::XmlVersion::Explicit1_1 || allow_restricted_references
+        }
+        _ => true,
+    });
+    valid.then_some(()).ok_or("character not allowed in XML")
+}
+
+fn valid_xml_name(name: &str) -> bool {
+    fn name_start(ch: char) -> bool {
+        matches!(ch, ':' | '_' | 'A'..='Z' | 'a'..='z'
+            | '\u{C0}'..='\u{D6}' | '\u{D8}'..='\u{F6}' | '\u{F8}'..='\u{2FF}'
+            | '\u{370}'..='\u{37D}' | '\u{37F}'..='\u{1FFF}' | '\u{200C}'..='\u{200D}'
+            | '\u{2070}'..='\u{218F}' | '\u{2C00}'..='\u{2FEF}' | '\u{3001}'..='\u{D7FF}'
+            | '\u{F900}'..='\u{FDCF}' | '\u{FDF0}'..='\u{FFFD}' | '\u{10000}'..='\u{EFFFF}')
+    }
+    let mut chars = name.chars();
+    chars.next().is_some_and(name_start)
+        && chars.all(|ch| {
+            name_start(ch)
+                || matches!(ch, '-' | '.' | '0'..='9' | '\u{B7}' | '\u{300}'..='\u{36F}' | '\u{203F}'..='\u{2040}')
+        })
 }
 
 fn vb_to_xml(
@@ -1429,7 +1784,7 @@ fn render_xml_node(v: &Value, out: &mut String) {
     let rec = match v {
         Value::Record(r) => r,
         other => {
-            out.push_str(&xml_escape(&other.to_display_string()));
+            write_xml_escaped(out, &other.to_display_string(), false);
             return;
         }
     };
@@ -1445,7 +1800,7 @@ fn render_xml_node(v: &Value, out: &mut String) {
             out.push_str(k);
             out.push('=');
             out.push('"');
-            out.push_str(&xml_escape(&v.to_display_string()));
+            write_xml_escaped(out, &v.to_display_string(), true);
             out.push('"');
         }
     }
@@ -1460,7 +1815,7 @@ fn render_xml_node(v: &Value, out: &mut String) {
     }
     out.push('>');
     if let Some(t) = text {
-        out.push_str(&xml_escape(&t));
+        write_xml_escaped(out, &t, false);
     }
     if let Some(items) = children {
         for c in items {
@@ -1472,31 +1827,41 @@ fn render_xml_node(v: &Value, out: &mut String) {
     out.push('>');
 }
 
-fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+fn write_xml_escaped(out: &mut String, text: &str, attribute: bool) {
+    let mut start = 0;
+    for (index, byte) in text.bytes().enumerate() {
+        let escaped = match byte {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\r' => "&#13;",
+            b'\n' if attribute => "&#10;",
+            b'\t' if attribute => "&#9;",
+            _ => continue,
+        };
+        // Matched bytes are ASCII, so these offsets are character boundaries.
+        out.push_str(&text[start..index]);
+        out.push_str(escaped);
+        start = index + 1;
+    }
+    out.push_str(&text[start..]);
 }
 
-pub(crate) fn toml_to_json(t: toml::Value) -> serde_json::Value {
+pub(crate) fn value_from_toml(t: toml::Value) -> Value {
     use toml::Value as T;
     match t {
-        T::String(s) => serde_json::Value::String(s),
-        T::Integer(i) => serde_json::Value::Number(i.into()),
-        T::Float(f) => serde_json::Number::from_f64(f)
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null),
-        T::Boolean(b) => serde_json::Value::Bool(b),
-        T::Datetime(d) => serde_json::Value::String(d.to_string()),
-        T::Array(arr) => serde_json::Value::Array(arr.into_iter().map(toml_to_json).collect()),
-        T::Table(tbl) => {
-            let mut obj = serde_json::Map::new();
-            for (k, v) in tbl {
-                obj.insert(k, toml_to_json(v));
-            }
-            serde_json::Value::Object(obj)
-        }
+        T::String(s) => Value::String(s),
+        T::Integer(i) => Value::Int(i),
+        T::Float(f) => Value::Float(f),
+        T::Boolean(b) => Value::Bool(b),
+        T::Datetime(d) => Value::String(d.to_string()),
+        T::Array(arr) => Value::List(arr.into_iter().map(value_from_toml).collect()),
+        T::Table(tbl) => Value::Record(
+            tbl.into_iter()
+                .map(|(key, value)| (key, value_from_toml(value)))
+                .collect(),
+        ),
     }
 }
 
@@ -1658,24 +2023,6 @@ fn is_truthy(v: &Value) -> bool {
     }
 }
 
-fn compare(v: &Value, op: &str, rhs: &str) -> bool {
-    let lhs_str = v.to_display_string();
-    let order = match (v.as_number(), NumericValue::parse(rhs)) {
-        (Some(left), Some(right)) => left.compare(right),
-        _ => Some(lhs_str.as_str().cmp(rhs)),
-    };
-    match op {
-        "==" | "=" => lhs_str == rhs,
-        "!=" => lhs_str != rhs,
-        ">" | "-gt" => order.is_some_and(std::cmp::Ordering::is_gt),
-        ">=" | "-ge" => order.is_some_and(std::cmp::Ordering::is_ge),
-        "<" | "-lt" => order.is_some_and(std::cmp::Ordering::is_lt),
-        "<=" | "-le" => order.is_some_and(std::cmp::Ordering::is_le),
-        "=~" => lhs_str.contains(rhs),
-        _ => false,
-    }
-}
-
 fn compare_opt(a: Option<&Value>, b: Option<&Value>) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     match (a, b) {
@@ -1686,43 +2033,11 @@ fn compare_opt(a: Option<&Value>, b: Option<&Value>) -> std::cmp::Ordering {
     }
 }
 
-fn parse_csv_line(line: &str) -> Vec<String> {
-    let mut fields = Vec::new();
-    let mut cur = String::new();
-    let mut in_quotes = false;
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if in_quotes {
-            if c == '"' {
-                if chars.peek() == Some(&'"') {
-                    cur.push('"');
-                    chars.next();
-                } else {
-                    in_quotes = false;
-                }
-            } else {
-                cur.push(c);
-            }
-        } else {
-            match c {
-                '"' => in_quotes = true,
-                ',' => {
-                    fields.push(cur.trim().to_string());
-                    cur = String::new();
-                }
-                _ => cur.push(c),
-            }
-        }
-    }
-    fields.push(cur.trim().to_string());
-    fields
-}
-
 // ---------------------------------------------------------------------------
 // Phase 6a — `open` / `save` (file I/O bridges to converters)
 // ---------------------------------------------------------------------------
 
-fn detect_format(path: &str) -> &'static str {
+pub(crate) fn detect_format(path: &str) -> &'static str {
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".json") {
         "json"
@@ -1816,21 +2131,9 @@ fn vb_save(
         // text/raw/csv-fallback: write Bytes as-is; for Values, render Display.
         _ => match input {
             PipelineData::Bytes(b) => PipelineData::Bytes(b),
-            PipelineData::Empty => PipelineData::Bytes(Vec::new()),
-            PipelineData::Values(vs) => {
+            values => {
                 let mut s = String::new();
-                for (i, v) in vs.iter().enumerate() {
-                    if i > 0 {
-                        s.push('\n');
-                    }
-                    s.push_str(&v.to_display_string());
-                }
-                PipelineData::Bytes(s.into_bytes())
-            }
-            PipelineData::Stream(it) => {
-                let vs: Vec<_> = it.collect();
-                let mut s = String::new();
-                for (i, v) in vs.iter().enumerate() {
+                for (i, v) in values.into_value_iter()?.enumerate() {
                     if i > 0 {
                         s.push('\n');
                     }
@@ -1844,28 +2147,70 @@ fn vb_save(
         PipelineData::Bytes(b) => b,
         _ => Vec::new(),
     };
-    use std::fs::OpenOptions;
-    use std::io::Write as IoWrite;
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true);
-    if append {
-        opts.append(true);
-    } else {
-        opts.truncate(true);
-    }
-    match opts.open(path) {
-        Ok(mut f) => {
-            if let Err(e) = f.write_all(&bytes) {
-                eprintln!("save: {}: {}", path, e);
-                return Err(1);
-            }
-        }
-        Err(e) => {
-            eprintln!("save: {}: {}", path, e);
-            return Err(1);
-        }
+    // An earlier stage may have already materialized a truncated stream.
+    // Check again here before opening, truncating or appending to the file.
+    crate::pipeline_data::check_stream_completion()?;
+    if let Err(error) = write_save_file(std::path::Path::new(path), &bytes, append) {
+        eprintln!("save: {path}: {error}");
+        return Err(1);
     }
     Ok(PipelineData::Empty)
+}
+
+fn write_save_file(path: &std::path::Path, bytes: &[u8], append: bool) -> std::io::Result<()> {
+    use nix::libc;
+    use std::fs::OpenOptions;
+    use std::io::{self, Write};
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).append(append);
+    let limit = if bytes.is_empty() {
+        libc::RLIM_INFINITY
+    } else {
+        let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+        // SAFETY: getrlimit initializes the result on success.
+        if unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, limit.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        unsafe { limit.assume_init() }.rlim_cur
+    };
+    if limit == libc::RLIM_INFINITY {
+        return opts
+            .create(true)
+            .truncate(!append)
+            .open(path)?
+            .write_all(bytes);
+    }
+
+    // Avoid truncating an existing file, or creating a missing target, until
+    // a write that cannot fit has been ruled out. Opening follows symlinks and
+    // preserves an existing inode. A finite size limit does not apply to
+    // devices or pipes, so check the opened descriptor's file type.
+    let mut file = match opts.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            check_save_size(0, bytes.len(), limit)?;
+            opts.create(true).open(path)?
+        }
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if metadata.is_file() {
+        let offset = if append { metadata.len() } else { 0 };
+        check_save_size(offset, bytes.len(), limit)?;
+        if !append {
+            file.set_len(0)?;
+        }
+    }
+    // Other writers can still grow an append target after the size check.
+    file.write_all(bytes)
+}
+
+fn check_save_size(offset: u64, len: usize, limit: nix::libc::rlim_t) -> std::io::Result<()> {
+    if u128::from(offset) + len as u128 > limit as u128 {
+        return Err(std::io::Error::from_raw_os_error(nix::libc::EFBIG));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1873,7 +2218,7 @@ fn vb_save(
 // ---------------------------------------------------------------------------
 
 fn input_as_string(input: PipelineData) -> Result<String, i32> {
-    let input = match input {
+    let input = match input.materialize_deferred_values()? {
         PipelineData::Stream(it) => PipelineData::Values(it.collect()),
         other => other,
     };
@@ -1895,7 +2240,9 @@ fn input_as_string(input: PipelineData) -> Result<String, i32> {
             }
             Ok(s)
         }
-        PipelineData::Stream(_) => unreachable!("normalized above"),
+        PipelineData::Stream(_) | PipelineData::DeferredValues(_) => {
+            unreachable!("normalized above")
+        }
     }
 }
 
@@ -1939,7 +2286,7 @@ fn vb_split(
             return Err(1);
         }
     };
-    let input = match input {
+    let input = match input.materialize_deferred_values()? {
         PipelineData::Stream(it) => PipelineData::Values(it.collect()),
         other => other,
     };
@@ -1964,7 +2311,9 @@ fn vb_split(
                 }
                 Ok(PipelineData::Values(out))
             }
-            PipelineData::Stream(_) => unreachable!("normalized above"),
+            PipelineData::Stream(_) | PipelineData::DeferredValues(_) => {
+                unreachable!("normalized above")
+            }
         }
     } else {
         // split column SEP NAME...
@@ -1991,7 +2340,9 @@ fn vb_split(
                 let out: Vec<Value> = vs.iter().map(|v| process(&v.to_display_string())).collect();
                 Ok(PipelineData::Values(out))
             }
-            PipelineData::Stream(_) => unreachable!("normalized above"),
+            PipelineData::Stream(_) | PipelineData::DeferredValues(_) => {
+                unreachable!("normalized above")
+            }
         }
     }
 }
@@ -2049,14 +2400,16 @@ fn vb_parse(
             }
         }
     };
-    let lines: Vec<String> = match input {
+    let lines: Vec<String> = match input.materialize_deferred_values()? {
         PipelineData::Empty => Vec::new(),
         PipelineData::Bytes(b) => String::from_utf8_lossy(&b)
             .lines()
             .map(|s| s.to_string())
             .collect(),
         PipelineData::Values(vs) => vs.iter().map(|v| v.to_display_string()).collect(),
-        PipelineData::Stream(it) => it.map(|v| v.to_display_string()).collect(),
+        PipelineData::Stream(it) | PipelineData::DeferredValues(it) => {
+            it.map(|v| v.to_display_string()).collect()
+        }
     };
     let mut out = Vec::new();
     for line in &lines {
@@ -2235,7 +2588,7 @@ fn vb_str(
         };
         Ok(coerce(map_str(&s)?))
     };
-    match input {
+    match input.materialize_deferred_values()? {
         PipelineData::Empty => Ok(PipelineData::Empty),
         PipelineData::Bytes(b) => {
             // Bytes from upstream commands typically carry a trailing newline
@@ -2253,7 +2606,7 @@ fn vb_str(
             }
             Ok(PipelineData::Values(out))
         }
-        PipelineData::Stream(it) => {
+        PipelineData::Stream(it) | PipelineData::DeferredValues(it) => {
             let mut out = Vec::new();
             for v in it {
                 out.push(convert(v)?);
@@ -2641,10 +2994,16 @@ fn vb_range(
     args: &[String],
     _state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
+    Ok(PipelineData::Stream(Box::new(
+        range_bounds(args)?.map(Value::Int),
+    )))
+}
+
+pub(crate) fn range_bounds(args: &[String]) -> Result<std::ops::RangeInclusive<i64>, i32> {
     let spec = match args.first() {
         Some(s) => s,
         None => {
-            eprintln!("range: usage `range N..M` (inclusive) or `range N..<M` (exclusive)");
+            eprintln!("range: usage `range N..M` (inclusive) or `range 'N..<M'` (exclusive)");
             return Err(1);
         }
     };
@@ -2663,13 +3022,14 @@ fn vb_range(
             return Err(1);
         }
     };
-    // Keep the inclusive bound in the iterator: converting it to `hi + 1`
-    // overflows for i64::MAX, even when the consumer only requests one item.
-    // Both forms remain lazy so a downstream `take` bounds the work.
+    // Use one replayable iterator for both forms. Subtract only when an
+    // exclusive range contains values, so i64::MIN is also a valid bound.
     if inclusive {
-        Ok(PipelineData::Stream(Box::new((lo..=hi).map(Value::Int))))
+        Ok(lo..=hi)
+    } else if lo < hi {
+        Ok(lo..=(hi - 1))
     } else {
-        Ok(PipelineData::Stream(Box::new((lo..hi).map(Value::Int))))
+        Ok(std::ops::RangeInclusive::new(1, 0))
     }
 }
 
@@ -2719,16 +3079,7 @@ fn vb_take(
     args: &[String],
     _state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
-    let n = parse_row_count("take", args)?;
-    // Phase 15b: short-circuit on Stream — pull only N items.
-    if input.is_stream() {
-        let it = input.into_value_iter()?.take(n);
-        let vs: Vec<Value> = it.collect();
-        return Ok(PipelineData::Values(vs));
-    }
-    let mut vs = input.into_values()?;
-    vs.truncate(n);
-    Ok(PipelineData::Values(vs))
+    input.take_prefix(parse_row_count("take", args)?)
 }
 
 fn vb_skip(
@@ -2761,6 +3112,16 @@ fn vb_enumerate(
     })
 }
 
+fn zip_list(arg: &str) -> Option<Vec<serde_json::Value>> {
+    if !arg.trim_start().starts_with('[') {
+        return None;
+    }
+    match serde_json::from_str(arg).ok()? {
+        serde_json::Value::Array(items) => Some(items),
+        _ => None,
+    }
+}
+
 fn vb_zip(
     input: PipelineData,
     args: &[String],
@@ -2774,20 +3135,26 @@ fn vb_zip(
             return Err(1);
         }
     };
-    let other: Vec<Value> = match serde_json::from_str::<serde_json::Value>(other_arg) {
-        Ok(serde_json::Value::Array(arr)) => arr.into_iter().map(Value::from_json).collect(),
-        _ => {
-            eprintln!("zip: argument must be a JSON list");
-            return Err(1);
-        }
+    let Some(other) = zip_list(other_arg) else {
+        eprintln!("zip: argument must be a JSON list");
+        return Err(1);
     };
-    let vs = input.into_values()?;
-    let out: Vec<Value> = vs
+    let streaming = matches!(
+        &input,
+        PipelineData::Stream(_) | PipelineData::DeferredValues(_)
+    );
+    let values = input.into_prefix_iter()?;
+    // Drive the pairing with the finite literal so reaching its end never
+    // requests another value from the upstream stream.
+    let out = other
         .into_iter()
-        .zip(other)
-        .map(|(a, b)| Value::List(vec![a, b]))
-        .collect();
-    Ok(PipelineData::Values(out))
+        .zip(values)
+        .map(|(right, left)| Value::List(vec![left, Value::from_json(right)]));
+    if streaming {
+        Ok(PipelineData::DeferredValues(Box::new(out)))
+    } else {
+        Ok(PipelineData::Values(out.collect()))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3446,7 +3813,7 @@ fn vb_do(
         .map(|s| Value::String(s.clone()))
         .collect();
     if call_args.is_empty() {
-        match input {
+        match input.materialize_deferred_values()? {
             PipelineData::Empty => {}
             PipelineData::Bytes(b) => {
                 let s = String::from_utf8_lossy(&b)
@@ -3463,7 +3830,7 @@ fn vb_do(
                     call_args.push(Value::List(vs));
                 }
             }
-            PipelineData::Stream(it) => {
+            PipelineData::Stream(it) | PipelineData::DeferredValues(it) => {
                 let mut vs: Vec<Value> = it.collect();
                 if vs.len() == 1 {
                     call_args.push(vs.remove(0));
@@ -3661,8 +4028,13 @@ fn vb_to_csv(
         }
     }
     let escape = |s: &str| -> String {
-        // RFC 4180: wrap in quotes if value contains comma, quote, or newline.
-        if s.contains(',') || s.contains('"') || s.contains('\n') {
+        // Distinguish a one-column empty record from an ignored blank line.
+        // Quoting also preserves whitespace and a leading BOM as cell data.
+        if (cols.len() == 1 && s.is_empty())
+            || s.trim() != s
+            || s.starts_with('\u{feff}')
+            || s.contains([',', '"', '\r', '\n'])
+        {
             format!("\"{}\"", s.replace('"', "\"\""))
         } else {
             s.to_string()
@@ -3850,12 +4222,12 @@ fn vb_split_by(
 // Phase 11b — encode / decode (base64 / hex), hand-rolled, no extra deps
 // ---------------------------------------------------------------------------
 
-fn input_as_bytes(input: PipelineData) -> Vec<u8> {
-    let input = match input {
+fn input_as_bytes(input: PipelineData) -> Result<Vec<u8>, i32> {
+    let input = match input.materialize_deferred_values()? {
         PipelineData::Stream(it) => PipelineData::Values(it.collect()),
         other => other,
     };
-    match input {
+    Ok(match input {
         PipelineData::Empty => Vec::new(),
         PipelineData::Bytes(b) => {
             // Strip one trailing newline so `echo foo | encode hex` doesn't
@@ -3867,7 +4239,9 @@ fn input_as_bytes(input: PipelineData) -> Vec<u8> {
                 b
             }
         }
-        PipelineData::Stream(_) => unreachable!("normalized above"),
+        PipelineData::Stream(_) | PipelineData::DeferredValues(_) => {
+            unreachable!("normalized above")
+        }
         PipelineData::Values(vs) => {
             if vs.len() == 1 {
                 match &vs[0] {
@@ -3883,7 +4257,7 @@ fn input_as_bytes(input: PipelineData) -> Vec<u8> {
                     .into_bytes()
             }
         }
-    }
+    })
 }
 
 const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -3990,7 +4364,7 @@ fn vb_encode(
             return Err(1);
         }
     };
-    let bytes = input_as_bytes(input);
+    let bytes = input_as_bytes(input)?;
     let s = match scheme {
         "base64" | "b64" => b64_encode(&bytes),
         "hex" => hex_encode(&bytes),
@@ -4016,7 +4390,7 @@ fn vb_decode(
             return Err(1);
         }
     };
-    let bytes = input_as_bytes(input);
+    let bytes = input_as_bytes(input)?;
     let s = String::from_utf8_lossy(&bytes).into_owned();
     let decoded = match scheme {
         "base64" | "b64" => b64_decode(&s).map_err(|e| {
@@ -4630,7 +5004,7 @@ fn vb_fill(
             }
         }
     };
-    match input {
+    match input.materialize_deferred_values()? {
         PipelineData::Empty => Ok(PipelineData::Empty),
         PipelineData::Bytes(b) => {
             let s = String::from_utf8_lossy(&b);
@@ -4644,7 +5018,7 @@ fn vb_fill(
                 .collect();
             Ok(PipelineData::Values(out))
         }
-        PipelineData::Stream(it) => {
+        PipelineData::Stream(it) | PipelineData::DeferredValues(it) => {
             let out: Vec<Value> = it
                 .map(|v| Value::String(pad_one(&v.to_display_string())))
                 .collect();
@@ -4660,8 +5034,8 @@ fn vb_fill(
 /// Convert a pipeline input to a single Value for closure-arg passing.
 /// Mirrors the convention used by `vb_do`: single value passes through,
 /// multiple are wrapped in a List, bytes become a trimmed string.
-fn input_to_value(input: PipelineData) -> Value {
-    match input {
+fn input_to_value(input: PipelineData) -> Result<Value, i32> {
+    Ok(match input.materialize_deferred_values()? {
         PipelineData::Empty => Value::Null,
         PipelineData::Bytes(b) => {
             let s = String::from_utf8_lossy(&b);
@@ -4676,7 +5050,7 @@ fn input_to_value(input: PipelineData) -> Value {
                 Value::List(vs)
             }
         }
-        PipelineData::Stream(it) => {
+        PipelineData::Stream(it) | PipelineData::DeferredValues(it) => {
             let mut vs: Vec<Value> = it.collect();
             if vs.is_empty() {
                 Value::Null
@@ -4686,7 +5060,7 @@ fn input_to_value(input: PipelineData) -> Value {
                 Value::List(vs)
             }
         }
-    }
+    })
 }
 
 /// Wrap a closure-result Value back into PipelineData. List results are spread
@@ -4729,7 +5103,7 @@ fn vb_try(
         None
     };
 
-    let in_val = input_to_value(input);
+    let in_val = input_to_value(input)?;
     let call_args: Vec<Value> = if matches!(in_val, Value::Null) {
         Vec::new()
     } else {
@@ -5211,7 +5585,7 @@ fn vb_http(
         }
         Some(b.into_bytes())
     } else {
-        match input {
+        match input.materialize_deferred_values()? {
             PipelineData::Empty => None,
             PipelineData::Bytes(b) if b.len() > MAX_HTTP_BODY_BYTES => {
                 let msg =
@@ -5228,12 +5602,13 @@ fn vb_http(
                 state.set_error(msg, 1);
                 1
             })?,
-            PipelineData::Stream(it) => bounded_http_values(it).map_err(|error| {
-                let msg = format!("http: request body serialization failed: {error}");
-                eprintln!("{msg}");
-                state.set_error(msg, 1);
-                1
-            })?,
+            PipelineData::Stream(it) | PipelineData::DeferredValues(it) => bounded_http_values(it)
+                .map_err(|error| {
+                    let msg = format!("http: request body serialization failed: {error}");
+                    eprintln!("{msg}");
+                    state.set_error(msg, 1);
+                    1
+                })?,
         }
     };
 

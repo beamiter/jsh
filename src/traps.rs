@@ -559,6 +559,7 @@ pub fn leave_function(state: &mut ShellState, saved: SavedFunctionTraps) {
 /// functrace.
 pub fn enter_subshell(state: &mut ShellState) {
     state.in_subshell = true;
+    state.outer_pipeline_stage = false;
     let errtrace = shell_flag(state, "errtrace");
     let functrace = shell_flag(state, "functrace");
     let mut reset: HashMap<String, String> = HashMap::new();

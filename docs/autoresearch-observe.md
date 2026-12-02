@@ -13,8 +13,9 @@ jsh research --root ~/research/pilot auto-run --execute --limit 2
 
 `auto-preflight` reads the existing campaign/loop, checks the shared admission
 policy, reads the selected files from Git, invokes the actual jagent author
-validator and rechecks the context after validation. A small private temporary
-input file is removed afterwards. It does not call the model, execute candidate
+validator and rechecks both the campaign context and auto ledger after
+validation. A changed context or ledger returns `freshness_check_failed`. A small
+private temporary input file is removed afterwards. It does not call the model, execute candidate
 code, reserve tokens/trials/time, or write campaign state. Exit 0 means
 `ready_offline`; exit 1 means not ready; invalid state/IO errors exit 2.
 `network_checked`, `execution_authorized` and `sandbox_verified` are explicitly
@@ -35,14 +36,28 @@ was recorded. It names the actual `compared_to` trial and commit, even if a
 different candidate is best today. Complete stages include sample count,
 candidate/reference means, signed improvement (positive always means better),
 min/max per-seed improvement, number of improved seeds and the strict
-`min_delta` decision. Incomplete/mismatched stages are omitted. These are
+`min_delta` comparison under the current scoring implementation. The comparison
+uses the exact mean of the paired seed differences. The displayed improvement
+is rounded to a JSON number and can equal the threshold when the comparison passes.
+Each stage also reports `recorded_meets_min_delta`, inferred from the saved terminal
+outcome when it establishes a stage decision. A null value means the saved
+outcome does not establish one. Incomplete/mismatched stages are omitted. These are
 descriptive measurements, not confidence intervals or a significance test.
 Report comparisons do not expand the model's typed-feedback schema or change
 promotion decisions.
 
 Execution, reports and preflight use one admission policy for stopped campaigns,
 pending work/recovery, context readiness, persistent budgets, failure ceilings and
-no-improvement limits. A queued candidate still requires explicit execution.
+no-improvement limits. If the next attempt's evidence path already exists,
+they report `attempt_evidence_conflict` before reserving anything. A queued
+candidate still requires explicit execution.
+If even the smallest next proposal cannot fit in the campaign ledger, these
+commands report `state_capacity_exhausted` before reserving an auto attempt.
+Capacity reached later in the attempt keeps the work already charged.
+`auto-report` includes `remaining.campaign_seconds` and
+`next_trial_reservation_seconds` so a campaign time shortage is visible.
+Compare `remaining.reserved_output_tokens` with
+`next_attempt_reservation_output_tokens` to see whether another model request fits.
 
 ## Typed feedback, with backward-compatible jagent requests
 
@@ -77,6 +92,8 @@ it is visible in the supplied context. Numeric spellings such as `8` and `8.0`
 compare equally, and a missing context stage corresponds to a null feedback
 stage. A complete history cannot refer to a nonexistent feedback trial; a bounded
 window may still refer to omitted history. V1 category-only feedback is unchanged.
+Recovery can link an earlier attempt to a trial admitted later. Feedback keeps
+the original attempt indices and checks each trial's status and scores.
 
 ## Optional no-improvement policy
 
@@ -89,8 +106,9 @@ configuration. Existing loops are not rewritten or reinitialized on upgrade.
 This is separate from `max_failures`: a valid experiment that does not improve is
 not an infrastructure failure. Failed/invalid/authoring attempts count toward the
 failure ceiling, but not as measured non-improvements. A kept candidate or a new
-incumbent starts a new plateau window. Counters are derived from the durable
-attempt ledger, so restarting or stop/resume cannot reset them. Reaching the
+incumbent starts a new plateau window. Measured outcomes use the trial ID of
+their recorded comparison, so remeasuring the same Git commit can establish a
+new incumbent. Counters survive restarting and stop/resume. Reaching the
 plateau limit returns `no_improvement_limit`, a normal bounded stop, not a claim
 that the research problem is solved. There is no automatic budget/patience override.
 
@@ -109,13 +127,19 @@ jsh research --root ~/research/pilot recover
 jsh research --root ~/research/pilot auto-recover
 ```
 
+A saved author attempt still marked running gives `auto-run --execute` a
+structured `stop_reason` of `needs_recovery`. A campaign STOP takes precedence
+and reports `stopped`. Both execution and recovery require the loop writer lock.
+
 A completed but unreconciled candidate is reported as `needs_reconciliation`
-when the campaign is otherwise ready. New authoring does not proceed until the
-ledger is reconciled. Recovery takes the loop lock and then campaign writer lock,
+ahead of queue and budget conditions. A campaign STOP or work still running
+takes precedence. Recovery takes the loop lock and then campaign writer lock,
 refuses live process groups or running trials, checks identity bindings before
 saving, recomputes failure streaks in attempt order and does not replay HTTP,
 rerun experiments, change token reservations or refund unknown work. Repeated
 recovery without changes does not rewrite the loop state.
+An interrupted attempt that already matches its terminal trial keeps its
+recorded stage for subsequent feedback.
 
 Time-ledger loading additionally checks that the total agrees with the sum of
 per-attempt charges. Duplicate attempt IDs, invalid statuses/stages or inconsistent

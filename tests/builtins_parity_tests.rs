@@ -139,6 +139,78 @@ fn mapfile_match_bash() {
 }
 
 #[test]
+fn mapfile_callbacks_observe_the_current_descriptor_position() {
+    check(&[
+        (
+            r#"
+                callback() { IFS= read -r next; printf 'cb:%s:%s:%s\n' "$1" "$2" "$next"; }
+                printf 'a\nb\nc\nd\n' > records
+                { mapfile -t -C callback -c 1 rows; printf '<%s>\n' "${rows[@]}"; } < records
+            "#,
+            "cb:0:a:b\ncb:1:c:d\n<a>\n<c>\n",
+            0,
+        ),
+        (
+            r#"
+                callback() { IFS= read -r next; printf 'cb:%s:%s:%s\n' "$1" "$2" "$next"; }
+                printf 'a\nb\nc\nd\n' | {
+                    mapfile -t -C callback -c 1 rows
+                    printf '<%s>\n' "${rows[@]}"
+                }
+            "#,
+            "cb:0:a:b\ncb:1:c:d\n<a>\n<c>\n",
+            0,
+        ),
+        (
+            r#"
+                callback() { IFS= read -r -u 3 next; printf 'cb:%s:%s:%s\n' "$1" "$2" "$next"; }
+                printf 'a\nb\nc\n' > records
+                exec 3< records
+                readarray -u 3 -t -n 1 -C callback -c 1 rows
+                IFS= read -r -u 3 rest
+                printf '<%s>:<%s>\n' "${rows[0]}" "$rest"
+            "#,
+            "cb:0:a:b\n<a>:<c>\n",
+            0,
+        ),
+        (
+            r#"
+                callback() { if [ "$1" = 0 ]; then exec 3< replacement; fi; }
+                printf 'a\nb\n' > original
+                printf 'c\nd\n' > replacement
+                exec 3< original
+                mapfile -u 3 -t -C callback -c 1 rows
+                printf '<%s>\n' "${rows[@]}"
+            "#,
+            "<a>\n<c>\n<d>\n",
+            0,
+        ),
+        (
+            r#"
+                callback() { exec 8<&-; }
+                printf 'a\nb\nc\n' > records
+                exec 8< records
+                mapfile -u 8 -t -C callback -c 1 rows
+                printf '%s/<%s>\n' "$?" "${rows[*]}"
+                mapfile -u 8 rows 2>/dev/null
+                printf '%s\n' "$?"
+            "#,
+            "0/<a>\n1\n",
+            0,
+        ),
+        (
+            r#"
+                exec 8> records
+                readarray -u 8 -s 1 -t rows
+                printf '%s/%s\n' "$?" "${#rows[@]}"
+            "#,
+            "0/0\n",
+            0,
+        ),
+    ]);
+}
+
+#[test]
 fn umask_match_bash() {
     check(&[
         // umask_cmd

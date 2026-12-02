@@ -249,15 +249,15 @@ pub(super) fn builtin_kill(args: &[String], state: &mut ShellState) -> i32 {
         // A job's processes form one process group (the background child
         // calls setpgid on itself), so a job spec signals the whole group.
         let (pid, group) = if target.starts_with('%') {
-            let Some(pid) = state
+            let Some(target) = state
                 .jobs
                 .resolve_spec(target)
-                .and_then(|id| state.jobs.get_by_id(id).map(|job| job.pid.as_raw()))
+                .and_then(|id| state.jobs.get_by_id(id).map(|job| job.signal_target()))
             else {
                 eprintln!("jsh: kill: {target}: no such job");
                 continue;
             };
-            (pid, true)
+            target
         } else {
             match target.parse::<libc::pid_t>() {
                 Ok(pid) => (pid, false),

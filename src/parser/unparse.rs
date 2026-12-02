@@ -44,6 +44,18 @@ pub fn format_function(name: &str, body: &CompoundCommand) -> String {
     printer.out
 }
 
+pub(crate) fn format_pipeline(pipeline: &Pipeline) -> String {
+    let mut printer = Printer::default();
+    printer.pipeline(pipeline);
+    printer.out
+}
+
+pub(crate) fn format_job(command: &CompleteCommand) -> String {
+    let mut printer = Printer::default();
+    printer.and_or(command);
+    printer.out
+}
+
 #[derive(Default)]
 struct Printer {
     out: String,
@@ -617,7 +629,7 @@ fn is_empty_word(word: &Word) -> bool {
 /// Print a word outside of any quotes. `command_position` marks the first word
 /// of a simple command, where reserved words and `NAME=` prefixes would change
 /// the command's meaning if they were printed bare.
-fn unquoted_word(word: &Word, command_position: bool) -> String {
+pub(crate) fn unquoted_word(word: &Word, command_position: bool) -> String {
     if is_empty_word(word) {
         return "''".to_string();
     }
@@ -692,6 +704,7 @@ impl WordWriter {
     fn part(&mut self, part: &WordPart, next: Option<&WordPart>) {
         match part {
             WordPart::Literal(text) => self.literal(text),
+            WordPart::Escaped(c) => self.escaped(*c),
             WordPart::SingleQuoted(text) => self.raw(&single_quote(text)),
             WordPart::DoubleQuoted(parts) => {
                 let inner = double_quoted_inner(parts);
@@ -832,6 +845,7 @@ fn double_quoted_inner(parts: &[WordPart]) -> String {
                     out.push(c);
                 }
             }
+            WordPart::Escaped(c) => out.push(*c),
             WordPart::Variable(name) => {
                 let next = parts
                     .get(index + 1)

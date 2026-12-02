@@ -1,5 +1,7 @@
 /// Structured data pipeline: JSON-based data processing builtins.
 use serde_json::Value;
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::io::{self, BufRead, IsTerminal, Write};
 use unicode_width::UnicodeWidthStr;
 
@@ -237,74 +239,197 @@ pub fn to_table(records: &[Value]) -> String {
     output
 }
 
-/// Read CSV from stdin (first line = headers).
+/// Read CSV from stdin (first record = headers).
 pub fn read_csv_stdin() -> Vec<Value> {
-    let stdin = io::stdin();
-    let mut lines = Vec::new();
-    for line in stdin.lock().lines() {
-        match line {
-            Ok(l) => lines.push(l),
-            Err(_) => break,
+    match read_csv_as_json(io::stdin().lock()) {
+        Ok(records) => records,
+        Err(error) => {
+            eprintln!("from-csv: {error}");
+            Vec::new()
         }
     }
-    if lines.is_empty() {
-        return Vec::new();
-    }
+}
 
-    let headers = parse_csv_line(&lines[0]);
+fn read_csv_as_json(mut reader: impl io::Read) -> io::Result<Vec<Value>> {
+    let mut input = Vec::new();
+    reader.read_to_end(&mut input)?;
+    let text = String::from_utf8_lossy(&input);
+    let mut rows = csv_records(&text);
+    let Some(headers) = rows.next().transpose()? else {
+        return Ok(Vec::new());
+    };
     let mut records = Vec::new();
-    for line in &lines[1..] {
-        let values = parse_csv_line(line);
+    for row in rows {
+        let mut fields = row?.fields.into_iter();
         let mut map = serde_json::Map::new();
-        for (i, header) in headers.iter().enumerate() {
-            let val = values.get(i).map(|s| s.as_str()).unwrap_or("");
-            // Try to parse as number
-            if let Ok(n) = val.parse::<f64>() {
-                map.insert(
-                    header.clone(),
-                    Value::Number(
-                        serde_json::Number::from_f64(n).unwrap_or(serde_json::Number::from(0)),
-                    ),
-                );
+        for header in &headers.fields {
+            let field = fields.next().unwrap_or_default();
+            let value = if let Ok(n) = field.parse::<f64>() {
+                Value::Number(
+                    serde_json::Number::from_f64(n).unwrap_or(serde_json::Number::from(0)),
+                )
             } else {
-                map.insert(header.clone(), Value::String(val.to_string()));
-            }
+                Value::String(field.into_owned())
+            };
+            map.insert(header.to_string(), value);
         }
         records.push(Value::Object(map));
     }
-    records
+    Ok(records)
 }
 
-fn parse_csv_line(line: &str) -> Vec<String> {
-    let mut fields = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if in_quotes {
-            if c == '"' {
-                if chars.peek() == Some(&'"') {
-                    current.push('"');
-                    chars.next();
-                } else {
-                    in_quotes = false;
-                }
-            } else {
-                current.push(c);
-            }
-        } else {
-            match c {
-                '"' => in_quotes = true,
-                ',' => {
-                    fields.push(current.trim().to_string());
-                    current = String::new();
-                }
-                _ => current.push(c),
+pub(crate) struct CsvRecord<'a> {
+    pub fields: Vec<Cow<'a, str>>,
+    pub blank: bool,
+}
+
+/// Read a header and logical records with unique column names and no extra
+/// cells. Importers can pad short rows with empty cells.
+pub(crate) fn csv_records(input: &str) -> impl Iterator<Item = io::Result<CsvRecord<'_>>> {
+    csv_records_with_blank_policy(input, false)
+}
+
+/// Read only the header and the first nonblank data record for field inference.
+pub(crate) fn csv_header_and_sample(
+    input: &str,
+) -> io::Result<Option<(CsvRecord<'_>, Option<CsvRecord<'_>>)>> {
+    let mut records = csv_records_with_blank_policy(input, true);
+    let Some(header) = records.next().transpose()? else {
+        return Ok(None);
+    };
+    Ok(Some((header, records.next().transpose()?)))
+}
+
+fn csv_records_with_blank_policy(
+    input: &str,
+    skip_blank_data: bool,
+) -> impl Iterator<Item = io::Result<CsvRecord<'_>>> {
+    let mut rest = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let mut record_number = 0;
+    let mut header_width = None;
+    std::iter::from_fn(move || {
+        if skip_blank_data && header_width.is_some() {
+            while let Some(remaining) = after_blank_csv_record(rest) {
+                rest = remaining;
+                record_number += 1;
             }
         }
+        if rest.is_empty() {
+            return None;
+        }
+        record_number += 1;
+        let parsed =
+            parse_csv_record(rest)
+                .map_err(Cow::Borrowed)
+                .and_then(|(record, remaining)| {
+                    let width = record.fields.len();
+                    match header_width {
+                        None => {
+                            let mut names = HashSet::new();
+                            for name in &record.fields {
+                                if !names.insert(name.as_ref()) {
+                                    return Err(Cow::Owned(format!("duplicate column {name:?}")));
+                                }
+                            }
+                            header_width = Some(width);
+                        }
+                        Some(expected) if width > expected => {
+                            return Err(Cow::Owned(format!(
+                                "expected at most {expected} fields, found {width}"
+                            )));
+                        }
+                        Some(_) => {}
+                    }
+                    Ok((record, remaining))
+                });
+        match parsed {
+            Ok((record, remaining)) => {
+                rest = remaining;
+                Some(Ok(record))
+            }
+            Err(message) => {
+                rest = "";
+                Some(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("record {record_number}: {message}"),
+                )))
+            }
+        }
+    })
+}
+
+fn after_blank_csv_record(input: &str) -> Option<&str> {
+    let rest = input.trim_start_matches(csv_padding);
+    match rest.as_bytes().first() {
+        Some(b'\n') => Some(&rest[1..]),
+        Some(b'\r') => Some(rest[1..].strip_prefix('\n').unwrap_or(&rest[1..])),
+        None if !input.is_empty() => Some(rest),
+        _ => None,
     }
-    fields.push(current.trim().to_string());
-    fields
+}
+
+fn parse_csv_record(mut rest: &str) -> Result<(CsvRecord<'_>, &str), &'static str> {
+    let mut fields = Vec::new();
+    let mut blank = true;
+    let remaining = loop {
+        if let Some(quoted) = rest.trim_start_matches(csv_padding).strip_prefix('"') {
+            let (field, remaining) = parse_quoted_csv_field(quoted)?;
+            fields.push(field);
+            rest = remaining.trim_start_matches(csv_padding);
+            blank = false;
+        } else {
+            let end = rest.find([',', '"', '\r', '\n']).unwrap_or(rest.len());
+            let (field, remaining) = rest.split_at(end);
+            if remaining.starts_with('"') {
+                return Err("quote inside an unquoted field");
+            }
+            let field = field.trim();
+            fields.push(Cow::Borrowed(field));
+            rest = remaining;
+            blank &= field.is_empty();
+        }
+
+        match rest.as_bytes().first() {
+            Some(b',') => {
+                rest = &rest[1..];
+                blank = false;
+            }
+            Some(b'\n') => break &rest[1..],
+            Some(b'\r') => break rest[1..].strip_prefix('\n').unwrap_or(&rest[1..]),
+            None => break rest,
+            _ => return Err("expected a delimiter after the closing quote"),
+        }
+    };
+    Ok((CsvRecord { fields, blank }, remaining))
+}
+
+// Preserve the historical tolerance for padding around unquoted cells, plus
+// optional padding outside quotes. Newlines still delimit an unquoted record.
+fn csv_padding(c: char) -> bool {
+    c.is_whitespace() && !matches!(c, '\r' | '\n')
+}
+
+fn parse_quoted_csv_field(mut rest: &str) -> Result<(Cow<'_, str>, &str), &'static str> {
+    let mut decoded = None::<String>;
+    loop {
+        let quote = rest.find('"').ok_or("unterminated quoted field")?;
+        let (piece, after_quote) = (&rest[..quote], &rest[quote + 1..]);
+        if let Some(remaining) = after_quote.strip_prefix('"') {
+            let decoded = decoded.get_or_insert_with(String::new);
+            decoded.push_str(piece);
+            decoded.push('"');
+            rest = remaining;
+        } else {
+            let field = match decoded {
+                Some(mut decoded) => {
+                    decoded.push_str(piece);
+                    Cow::Owned(decoded)
+                }
+                None => Cow::Borrowed(piece),
+            };
+            return Ok((field, after_quote));
+        }
+    }
 }
 
 /// Group records by a field value.

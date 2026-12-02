@@ -10,6 +10,7 @@ from test_research_auto import AutoFixture, a, r
 
 class AttemptDeadlineTests(AutoFixture):
     def set_budget(self):
+        self.manifest['budget']['timeout_seconds'] = 2
         self.config['max_seconds'] = 133
         self.ready()
         self.clock = [1000.0]
@@ -120,6 +121,24 @@ class AttemptDeadlineTests(AutoFixture):
         self.assertEqual(result['stop_reason'], 'interrupted')
         self.assertEqual(result['attempts'][0]['status'], 'interrupted')
         self.assertIsNone(self.loop._attempt_deadline)
+
+    def test_interrupt_during_capacity_check_takes_priority_over_deadline(self):
+        self.set_budget()
+
+        def interrupted(*args):
+            self.clock[0] += 134
+            raise KeyboardInterrupt()
+
+        with patch.object(a, 'MAX_INPUT', 16 * 1024), \
+             patch.object(a.time, 'monotonic', side_effect=lambda: self.clock[0]), \
+             patch.object(self.loop, 'author_input', side_effect=interrupted), \
+             patch.object(self.loop, 'native') as native:
+            result = self.loop.run(execute=True)
+        self.assertEqual(result['stop_reason'], 'interrupted')
+        self.assertEqual(result['attempts'][0]['status'], 'interrupted')
+        self.assertEqual(result['charged_seconds'], 134)
+        self.assertIsNone(self.loop._attempt_deadline)
+        native.assert_not_called()
 
     def test_initial_save_failure_does_not_leave_an_active_deadline(self):
         self.set_budget()

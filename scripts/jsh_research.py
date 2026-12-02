@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
+from fractions import Fraction
 import hashlib
 import json
 import math
@@ -27,11 +28,23 @@ VERSION = "jsh.research/v1"
 MAX_JSON = 1024 * 1024
 MAX_STATE = 32 * MAX_JSON
 MAX_LOG = 8 * MAX_JSON
+# A running trial must be able to write its terminal status, time charges,
+# finished time, and a short fallback reason even at the byte limit. The
+# extra checkpoint space covers process-group tracking and the next stage key.
+TERMINAL_STATE_HEADROOM = 512
+RUNNING_STATE_HEADROOM = TERMINAL_STATE_HEADROOM + 256
+# Admission also leaves room for the claim's reservation and timestamps.
+QUEUED_STATE_HEADROOM = RUNNING_STATE_HEADROOM + 256
+STATE_CAPACITY_MESSAGE = "campaign ledger is out of space; start a new campaign"
 TERMINAL = {"baseline", "kept", "archived", "screened_out", "invalid", "failed", "interrupted"}
 
 
 class ResearchError(Exception):
     """An actionable, user-facing configuration or execution error."""
+
+
+class CampaignBusy(ResearchError):
+    """The campaign writer lock is held by another operation."""
 
 
 class Stopped(ResearchError):
@@ -42,14 +55,35 @@ class InvalidResult(ResearchError):
     pass
 
 
+class TrialTimeBudgetExhausted(ResearchError):
+    """The next trial cannot reserve enough campaign time."""
+
+    def __init__(self):
+        super().__init__("time budget cannot cover the next trial's timeout reservation")
+
+
+class StateCapacityExhausted(ResearchError):
+    def __init__(self):
+        super().__init__(STATE_CAPACITY_MESSAGE)
+
+
+class CampaignWriteError(OSError):
+    """A campaign write may have reached the filesystem before failing."""
+
+
+class AuthorInputTooLarge(ResearchError):
+    def __init__(self):
+        super().__init__('author input is too large')
+
+
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise ResearchError(message)
 
 
-def canonical(value: Any) -> bytes:
+def canonical(value: Any, *, ensure_ascii: bool = True) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"),
-                      ensure_ascii=True, allow_nan=False).encode("utf-8")
+                      ensure_ascii=ensure_ascii, allow_nan=False).encode("utf-8")
 
 
 def digest(value: Any) -> str:
@@ -68,12 +102,14 @@ def invalid_constant(value: str) -> None:
     raise ResearchError(f"non-finite JSON number: {value}")
 
 
-def read_json(path: Path, limit: int = MAX_JSON) -> Any:
+def read_json(path: Path, limit: int = MAX_JSON, *, allow_trailing_lf: bool = False) -> Any:
     # No pipes, devices, symlinks, duplicate fields, oversized files or NaNs.
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode), f"not a regular file: {path}")
-        data = stream.read(limit + 1)
+        data = stream.read(limit + 1 + int(allow_trailing_lf))
+    if allow_trailing_lf and len(data) == limit + 1 and data.endswith(b"\n"):
+        data = data[:-1]
     require(len(data) <= limit, f"JSON exceeds {limit} bytes: {path}")
     try:
         return json.loads(data, object_pairs_hook=unique_object, parse_constant=invalid_constant)
@@ -81,9 +117,13 @@ def read_json(path: Path, limit: int = MAX_JSON) -> Any:
         raise ResearchError(f"invalid JSON in {path}: {error}") from error
 
 
-def atomic_json(path: Path, value: Any) -> None:
-    data = canonical(value) + b"\n"
+def atomic_json(path: Path, value: Any, *, ensure_ascii: bool = True) -> None:
+    data = canonical(value, ensure_ascii=ensure_ascii) + b"\n"
     require(len(data) <= MAX_STATE, "research state exceeds 32 MiB; start a new campaign")
+    replace_json_bytes(path, data)
+
+
+def replace_json_bytes(path: Path, data: bytes) -> None:
     # The writer holds the campaign lock. O_EXCL prevents following a stale link.
     temp = path.with_name(path.name + f".tmp-{os.getpid()}-{time.time_ns()}")
     try:
@@ -297,7 +337,7 @@ class Store:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as error:
-                raise ResearchError("campaign writer is busy; status/export/stop remain available") from error
+                raise CampaignBusy("campaign writer is busy; status/export/stop remain available") from error
             yield
         finally:
             os.close(fd)
@@ -312,9 +352,23 @@ class Store:
         validate_ledger(state)
         return state
 
-    def save(self, state: dict[str, Any]) -> None:
+    @staticmethod
+    def next_state_bytes(state: dict[str, Any]) -> bytes:
+        return canonical({**state, "revision": state["revision"] + 1}) + b"\n"
+
+    def queued_trial_fits(self, state: dict[str, Any], trial: dict[str, Any]) -> bool:
+        projected = {**state, "trials": [*state["trials"], trial]}
+        return len(self.next_state_bytes(projected)) + QUEUED_STATE_HEADROOM <= MAX_STATE
+
+    def save(self, state: dict[str, Any], *, headroom: int = 0) -> None:
+        data = self.next_state_bytes(state)
+        if len(data) + headroom > MAX_STATE:
+            raise StateCapacityExhausted()
+        try:
+            replace_json_bytes(self.state_path, data)
+        except OSError as error:
+            raise CampaignWriteError(str(error)) from error
         state["revision"] += 1
-        atomic_json(self.state_path, state)
 
     def initialize(self, raw: Any, relative_to: Path) -> dict[str, Any]:
         manifest = normalize_manifest(raw, relative_to)
@@ -325,7 +379,7 @@ class Store:
                      "trials": [{"id": "baseline", "request_id": "baseline", "commit": manifest["baseline"],
                                  "hypothesis": "Frozen baseline", "kind": "baseline", "parents": [], "status": "queued",
                                  "results": {}, "charged_seconds": 0.0}]}
-            self.save(state)
+            self.save(state, headroom=QUEUED_STATE_HEADROOM)
             return state
 
     def stopped(self) -> bool:
@@ -350,14 +404,17 @@ class Store:
         with self.lock():
             state = self.load()
             manifest = state["manifest"]
-            sha = commit_id(Path(manifest["repo"]), proposal["commit"])
+            previous = next((trial for trial in state["trials"] if trial["request_id"] == request_id), None)
+            # A replay with the exact stored object ID does not need the Git repository.
+            sha = proposal["commit"]
+            if previous is None or sha != previous["commit"]:
+                sha = commit_id(Path(manifest["repo"]), sha)
             # Hash the submitted parent list, not a changing implicit best_id.
             request = {**proposal, "commit": sha}
             request_hash = digest(request)
-            for trial in state["trials"]:
-                if trial["request_id"] == request_id:
-                    require(trial.get("request_digest") == request_hash, "request_id replay has different content")
-                    return trial
+            if previous is not None:
+                require(previous.get("request_digest") == request_hash, "request_id replay has different content")
+                return previous
             require(state["best_id"] is not None, "run a valid baseline before proposing candidates")
             require(len(state["trials"]) < manifest["budget"]["max_trials"], "trial budget exhausted")
             parents = proposal.get("parents", [state["best_id"]])
@@ -371,8 +428,16 @@ class Store:
                      "request_digest": request_hash, "commit": sha, "hypothesis": hypothesis,
                      "parents": parents, "kind": "candidate", "status": "queued", "results": {}, "charged_seconds": 0.0}
             state["trials"].append(trial)
-            self.save(state)
+            self.save(state, headroom=QUEUED_STATE_HEADROOM)
             return trial
+
+
+def trial_time_budget(state: dict[str, Any]) -> tuple[float, bool]:
+    """Return the full trial reservation and whether the campaign can cover it."""
+    manifest = state["manifest"]
+    budget = manifest["budget"]
+    reservation = sum(len(manifest[stage]["seeds"]) for stage in ("screen", "confirm")) * budget["timeout_seconds"]
+    return reservation, state["charged_seconds"] + reservation <= budget["max_seconds"]
 
 
 def retry(store: Store, trial_id: str, request_id: str) -> dict[str, Any]:
@@ -393,11 +458,14 @@ def retry(store: Store, trial_id: str, request_id: str) -> dict[str, Any]:
         require(source["kind"] != "baseline" or not any(
             item["kind"] == "baseline" and item["status"] in ("queued", "running")
             for item in state["trials"]), "baseline attempt already pending")
+        _, enough_time = trial_time_budget(state)
+        if not enough_time:
+            raise TrialTimeBudgetExhausted()
         trial = {key: source[key] for key in ("commit", "hypothesis", "kind")}
         trial.update(id=f"e{len(state['trials']):06d}", request_id=request_id, request_digest=request_hash,
                      parents=[source["id"]], retry_of=source["id"], status="queued", results={}, charged_seconds=0.0)
         state["trials"].append(trial)
-        store.save(state)
+        store.save(state, headroom=QUEUED_STATE_HEADROOM)
         return trial
 
 
@@ -432,7 +500,11 @@ def validate_metrics(raw: Any, manifest: dict[str, Any]) -> dict[str, float]:
 
 def mean_score(results: list[dict[str, Any]], metric: str) -> float:
     require(bool(results), "cannot score an empty evaluation")
-    return math.fsum(result["metrics"][metric] / len(results) for result in results)
+    values = [result["metrics"][metric] for result in results]
+    mean = math.fsum(value / len(values) for value in values)
+    # Rounded divisions can move the computed mean just beyond the range of
+    # its samples. Keep the established arithmetic inside that range.
+    return min(max(mean, float(min(values))), float(max(values)))
 
 
 def stage_scores(trial: dict[str, Any] | None, manifest: dict[str, Any]) -> dict[str, float]:
@@ -451,17 +523,33 @@ def stage_scores(trial: dict[str, Any] | None, manifest: dict[str, Any]) -> dict
             [item["seed"] for item in results] != seeds):
             continue
         for item in results:
-            validate_metrics({"valid": True, "metrics": item.get("metrics")}, manifest)
+            payload = {"valid": True, "metrics": item.get("metrics")}
+            validate_metrics(payload, manifest)
+            if "result_sha256" in item:
+                require(item["result_sha256"] == digest(payload), "seed result digest mismatch")
         scores[stage] = mean_score(results, manifest["objective"]["metric"])
     return scores
 
 
-def improves(candidate: list[dict[str, Any]], incumbent: list[dict[str, Any]], objective: dict[str, Any]) -> bool:
+def stage_improvement(candidate: list[dict[str, Any]], incumbent: list[dict[str, Any]],
+                      objective: dict[str, Any]) -> tuple[list[Fraction], Fraction, bool]:
+    """Compare paired samples in the evaluator's stored floating-point domain."""
+    require(bool(candidate), "cannot score an empty evaluation")
     require([item["seed"] for item in candidate] == [item["seed"] for item in incumbent],
             "cannot compare different seed sets")
     sign = 1 if objective["direction"] == "max" else -1
     metric = objective["metric"]
-    return sign * (mean_score(candidate, metric) - mean_score(incumbent, metric)) > objective["min_delta"]
+    # Form the exact differences of the normalized samples, then compare
+    # before rounding. Separately rounded means can invert a strict threshold.
+    deltas = [sign * (Fraction(float(item["metrics"][metric])) - Fraction(float(base["metrics"][metric])))
+              for item, base in zip(candidate, incumbent)]
+    mean = sum(deltas) / len(deltas)
+    return deltas, mean, mean > float(objective["min_delta"])
+
+
+def improves(candidate: list[dict[str, Any]], incumbent: list[dict[str, Any]], objective: dict[str, Any]) -> bool:
+    _, _, improved = stage_improvement(candidate, incumbent, objective)
+    return improved
 
 
 def kill_group(process: subprocess.Popen) -> None:
@@ -503,7 +591,7 @@ def run_seed(store: Store, state: dict[str, Any], trial: dict[str, Any], stage: 
                                    stdout=stdout, stderr=stderr, start_new_session=True)
         try:
             trial["active_process_group"] = process.pid
-            store.save(state)
+            store.save(state, headroom=TERMINAL_STATE_HEADROOM)
             while process.poll() is None:
                 if store.stopped():
                     raise Stopped("stop requested")
@@ -532,14 +620,36 @@ def run_seed(store: Store, state: dict[str, Any], trial: dict[str, Any], stage: 
         metrics = validate_metrics(read_json(result_path), manifest)
     except (ResearchError, OSError) as error:
         raise InvalidResult(str(error)) from error
-    if store.stopped():
-        raise Stopped("stop requested during result validation")
+    finally:
+        if store.stopped():
+            raise Stopped("stop requested during result validation")
     require(time.monotonic() - started <= request["timeout_seconds"], "evaluation validation timed out")
     result = {"seed": seed, "metrics": metrics, "elapsed_seconds": time.monotonic() - started,
               "evidence": str(directory.relative_to(store.root)),
-              "result_sha256": hashlib.sha256(canonical({"valid": True, "metrics": metrics})).hexdigest()}
+              "result_sha256": digest({"valid": True, "metrics": metrics})}
     atomic_json(directory / "receipt.json", {**request, **result})
     return result
+
+
+def campaign_readiness(state: dict[str, Any], *, stopped: bool) -> tuple[str, float]:
+    """Return the next campaign action and the full trial-time reservation."""
+    trials = state["trials"]
+    reservation, enough_time = trial_time_budget(state)
+    if stopped:
+        action = "stopped"
+    elif any(trial["status"] == "running" for trial in trials):
+        action = "needs_recovery"
+    elif not enough_time:
+        action = "budget_exhausted"
+    elif any(trial["status"] == "queued" for trial in trials):
+        action = "evaluate_queued"
+    elif len(trials) >= state["manifest"]["budget"]["max_trials"]:
+        action = "budget_exhausted"
+    elif state["best_id"] is None:
+        action = "needs_baseline_retry"
+    else:
+        action = "needs_proposal"
+    return action, reservation
 
 
 def step(store: Store, expected_trial_id: str | None = None, deadline: float | None = None) -> dict[str, Any]:
@@ -555,7 +665,8 @@ def step(store: Store, expected_trial_id: str | None = None, deadline: float | N
             require(trial is not None and trial["id"] == expected_trial_id,
                     "queue head changed; refusing unrelated trial")
         if trial is None:
-            return {"protocol": VERSION, "status": "needs_proposal", "best_id": state["best_id"]}
+            action, _ = campaign_readiness(state, stopped=False)
+            return {"protocol": VERSION, "status": action, "best_id": state["best_id"]}
         manifest = state["manifest"]
         require(trial["kind"] == "baseline" or state["best_id"] is not None, "no valid baseline")
         incumbent = next((item for item in state["trials"] if item["id"] == state["best_id"]), None)
@@ -564,24 +675,34 @@ def step(store: Store, expected_trial_id: str | None = None, deadline: float | N
                     set(stage_scores(incumbent, manifest)) == {"screen", "confirm"},
                     "incumbent lacks complete valid evidence")
         check_candidate(manifest, trial["commit"], deadline=deadline)
-        reservation = sum(len(manifest[stage]["seeds"]) for stage in ("screen", "confirm")) * manifest["budget"]["timeout_seconds"]
-        require(state["charged_seconds"] + reservation <= manifest["budget"]["max_seconds"],
-                "time budget cannot cover the next trial's timeout reservation")
+        reservation, enough_time = trial_time_budget(state)
+        if not enough_time:
+            raise TrialTimeBudgetExhausted()
         require(remaining_timeout(reservation, deadline) >= reservation,
                 "operation deadline cannot cover the next trial's timeout reservation")
-        trial.update(status="running", charged_seconds=reservation, started_unix=time.time())
+        if store.stopped():
+            raise Stopped("stop requested before trial admission")
+        trial.update(status="running", charged_seconds=reservation, started_unix=time.time(),
+                     compared_to=state["best_id"])
         state["charged_seconds"] += reservation
-        store.save(state)  # Charge before launching; crashes cannot reset the budget.
+        store.save(state, headroom=RUNNING_STATE_HEADROOM)
         started = time.monotonic()
         trial_deadline = started + reservation if deadline is None else min(started + reservation, deadline)
         interrupted = False
         try:
-            trial["compared_to"] = state["best_id"]
             for stage in ("screen", "confirm"):
-                trial["results"][stage] = []
+                results = trial["results"][stage] = []
                 for seed in manifest[stage]["seeds"]:
-                    trial["results"][stage].append(run_seed(store, state, trial, stage, seed, trial_deadline))
-                    store.save(state)
+                    results.append(run_seed(store, state, trial, stage, seed, trial_deadline))
+                    try:
+                        store.save(state, headroom=RUNNING_STATE_HEADROOM)
+                    except StateCapacityExhausted:
+                        # The ledger never received this result. Its receipt is
+                        # retained, and earlier durable results stay attached.
+                        results.pop()
+                        if store.stopped():
+                            raise Stopped("stop requested before selection")
+                        raise
                 if store.stopped():
                     raise Stopped("stop requested before selection")
                 require(time.monotonic() <= trial_deadline, "trial deadline reached before selection")
@@ -597,14 +718,23 @@ def step(store: Store, expected_trial_id: str | None = None, deadline: float | N
             interrupted = True
         except InvalidResult as error:
             trial.update(status="invalid", reason=str(error)[:4096])
+        except CampaignWriteError:
+            # Replacement may already be visible. Leave the last durable
+            # checkpoint for recovery instead of overwriting it in this run.
+            raise
         except (OSError, subprocess.SubprocessError, ResearchError) as error:
             trial.update(status="failed", reason=str(error)[:4096])
-        finally:
-            elapsed = time.monotonic() - started
-            state["charged_seconds"] += elapsed - reservation
-            trial["charged_seconds"] = elapsed
-            trial["finished_unix"] = time.time()
-            trial.pop("active_process_group", None)
+        trial["charged_seconds"] = time.monotonic() - started
+        # Re-sum the ledger so refunding a large reservation cannot erase elapsed time.
+        state["charged_seconds"] = math.fsum(item["charged_seconds"] for item in state["trials"])
+        trial["finished_unix"] = time.time()
+        trial.pop("active_process_group", None)
+        try:
+            store.save(state)
+        except StateCapacityExhausted:
+            # The running checkpoint reserved space for a short reason. A long
+            # evaluator diagnostic can use that space only when it fits.
+            trial["reason"] = "trial diagnostic exceeds available ledger space; inspect trial evidence"
             store.save(state)
         if interrupted:
             raise Stopped("execution interrupted; state persisted")
@@ -619,19 +749,24 @@ def recover(store: Store) -> dict[str, Any]:
             if trial["status"] != "running":
                 continue
             group = trial.get("active_process_group")
-            if group:
+            if group is not None:
+                require(type(group) is int and group > 1, "invalid recorded process group")
                 try:
                     os.killpg(group, 0)
                 except ProcessLookupError:
                     pass
+                except OverflowError as error:
+                    raise ResearchError("invalid recorded process group") from error
                 else:
                     raise ResearchError(f"process group {group} may still be alive; inspect/stop it before recovery")
             trial.update(status="interrupted", reason="controller recovery; full timeout reservation retained")
             trial.pop("active_process_group", None)
             changed = True
+        result = summary(store, state)
         if changed:
             store.save(state)
-        return summary(store, state)
+            result["revision"] = state["revision"]
+        return result
 
 
 def summary(store: Store, state: dict[str, Any]) -> dict[str, Any]:
@@ -709,12 +844,19 @@ def main(argv: list[str] | None = None) -> int:
             require(args.execute, "run requires --execute; review the frozen manifest and trust boundary first")
             require(1 <= args.limit <= 10000, "--limit must be in 1..10000")
             trials = []
-            for _ in range(args.limit):
-                trial = step(store)
-                trials.append(trial)
-                if trial["status"] in ("needs_proposal", "failed", "invalid", "interrupted"):
-                    break
             result = {"protocol": VERSION, "runs": trials}
+            for _ in range(args.limit):
+                try:
+                    trial = step(store)
+                except TrialTimeBudgetExhausted:
+                    if not trials:
+                        raise
+                    result["stop_reason"] = "budget_exhausted"
+                    break
+                trials.append(trial)
+                if trial["status"] in ("needs_proposal", "needs_baseline_retry", "budget_exhausted",
+                                       "failed", "invalid", "interrupted"):
+                    break
         print(json.dumps(result, indent=2, ensure_ascii=True, allow_nan=False))
         if args.command == "run" and any(item["status"] in ("failed", "invalid", "interrupted") for item in result["runs"]):
             return 1

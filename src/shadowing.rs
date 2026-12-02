@@ -13,8 +13,8 @@
 //! A shadowing builtin runs when any of these holds:
 //!
 //! 1. its stdin carries typed values from an upstream jsh value stage and the
-//!    builtin consumes typed input (`from-json | sort`). The system program could
-//!    only ever see their JSON wire form, which is never what was meant;
+//!    builtin consumes typed input (`from-json | sort`). The system program
+//!    would see only the public byte rendering of those values;
 //! 2. its arguments use jsh's own syntax, as judged by the entry's predicate
 //!    (`date now`, `split row ,`, `sum 1 2 3`);
 //! 3. no program of that name is on PATH: the builtin keeps its behavior,
@@ -30,8 +30,11 @@
 //! Rule 1 needs to know what fd 0 carries, and bytes alone cannot tell: a JSON
 //! file piped from `cat` is text to the system `sort`. The shell therefore
 //! tracks the provenance of fd 0 as an [`InputOrigin`]. A forked pipeline stage
-//! records what its upstream stage runs, judged from that stage's words
-//! ([`stage_output_origin`]); a stdin redirection on the command overrides it.
+//! records what its upstream stage runs, using words that can be inspected
+//! without expansion side effects ([`stage_output`]). Ordered stdin
+//! redirections can override or restore that connection.
+//! A stage with unresolved output publishes its type as soon as dispatch and
+//! redirections determine it.
 //! Provenance describes data piped to the stage's own command: inside a
 //! compound stage or a function body (`... | while read l; do last; done`)
 //! commands see the shell's ordinary stdin ([`stage_input_origin`]).
@@ -47,7 +50,7 @@
 //! # Routes
 //!
 //! * A single command and every forked pipeline stage decide after expansion,
-//!   with exact arguments ([`runs_system_program`]).
+//!   with exact arguments and the resolved input origin.
 //! * The in-process value pipeline runs builtins only. It is chosen from the
 //!   words before expansion ([`value_pipeline_runs_builtins`]); when any stage
 //!   would run its system program, the pipeline takes the forked route instead,
@@ -70,9 +73,11 @@
 //!   program has the name (`where` exists only on Windows).
 
 use crate::environment::ShellState;
-use crate::parser::ast::{Command, Redirect, RedirectKind, SimpleCommand, Word, WordPart};
+use crate::executor::{pipeline_fd, PipelineFd};
+use crate::parser::ast::{Command, Redirect, SimpleCommand, Word, WordPart};
 use crate::value::Value;
 use indexmap::IndexMap;
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// What a command's fd 0 carries, as far as the shell can tell before running it.
@@ -86,9 +91,11 @@ pub enum InputOrigin {
     /// stage (an external program, a classic builtin, a compound command), or
     /// from a stdin redirection on the command itself.
     Text = 1,
-    /// Typed values from an upstream jsh value stage. Across a fork they arrive
-    /// in their JSON wire form.
+    /// Typed values from an upstream jsh value stage. Across a fork, connected
+    /// value adapters receive the private payload alongside public stdout.
     Values = 2,
+    /// The stage will publish its output type after expanding its arguments.
+    Deferred = 3,
 }
 
 /// Provenance of this process's fd 0. It is process-wide because fd 0 is: a
@@ -110,6 +117,7 @@ fn decode_origin(raw: u8) -> InputOrigin {
     match raw {
         1 => InputOrigin::Text,
         2 => InputOrigin::Values,
+        3 => InputOrigin::Deferred,
         _ => InputOrigin::Inherited,
     }
 }
@@ -299,27 +307,86 @@ pub fn system_program(name: &str) -> Option<String> {
     crate::builtins::find_in_path(name)
 }
 
-/// After expansion: whether `name args...` should run the system program
-/// rather than the builtin. False for every name that does not shadow one.
-pub fn runs_system_program(name: &str, args: &[String], redirects: &[Redirect]) -> bool {
-    get(name).is_some_and(|shadow| {
-        let origin = command_origin(redirects, stdin_origin());
-        !shadow.selects_builtin(args, origin) && system_program(name).is_some()
-    })
+#[derive(PartialEq, Eq)]
+pub(crate) enum CommandRoute {
+    Builtin,
+    System,
+    DependsOnInput,
+    DependsOnRedirects,
+}
+
+/// Whether a known invocation should run a system program.
+pub fn runs_system_program(
+    name: &str,
+    args: &[String],
+    redirects: &[Redirect],
+    origin: InputOrigin,
+    state: Option<&ShellState>,
+) -> bool {
+    command_route(name, args, redirects, origin, state) == CommandRoute::System
+}
+
+pub(crate) fn command_route(
+    name: &str,
+    args: &[String],
+    redirects: &[Redirect],
+    origin: InputOrigin,
+    state: Option<&ShellState>,
+) -> CommandRoute {
+    let Some(shadow) = get(name) else {
+        return CommandRoute::Builtin;
+    };
+    let mut pending = CommandRoute::DependsOnInput;
+    let origin = if origin == InputOrigin::Text {
+        origin
+    } else {
+        match pipeline_fd(redirects, 0, state) {
+            PipelineFd::Connected => origin,
+            PipelineFd::Unresolved
+                if matches!(origin, InputOrigin::Values | InputOrigin::Deferred) =>
+            {
+                pending = CommandRoute::DependsOnRedirects;
+                InputOrigin::Deferred
+            }
+            _ => InputOrigin::Text,
+        }
+    };
+    match origin {
+        InputOrigin::Deferred => {
+            let builtin_for_text = shadow.selects_builtin(args, InputOrigin::Text);
+            let builtin_for_values = shadow.selects_builtin(args, InputOrigin::Values);
+            if (builtin_for_text && builtin_for_values) || system_program(name).is_none() {
+                CommandRoute::Builtin
+            } else if builtin_for_text != builtin_for_values {
+                pending
+            } else {
+                CommandRoute::System
+            }
+        }
+        origin => {
+            if shadow.selects_builtin(args, origin) || system_program(name).is_none() {
+                CommandRoute::Builtin
+            } else {
+                CommandRoute::System
+            }
+        }
+    }
 }
 
 /// Whether the in-process value pipeline may run every stage of `cmds` as a
 /// builtin. Each caller has already checked that every stage is a value-aware
-/// simple command; this only rules out stages that would run a program.
+/// simple command; this checks its actual command resolution.
 pub fn value_pipeline_runs_builtins(cmds: &[Command], state: &ShellState) -> bool {
     let mut origin = stdin_origin();
     for cmd in cmds {
         if let Command::Simple(simple) = cmd {
-            if stage_runs_system_program(simple, origin, state) {
+            if literal_head(simple).is_some_and(|name| shell_overrides_value_builtin(name, state))
+                || stage_runs_system_program(simple, origin, state)
+            {
                 return false;
             }
         }
-        origin = stage_output_origin(cmd, origin, state);
+        origin = stage_output(cmd, origin, state).origin();
     }
     true
 }
@@ -334,9 +401,11 @@ pub fn value_pipeline_runs_builtins(cmds: &[Command], state: &ShellState) -> boo
 /// loop's input, so such stages see the shell's ordinary stdin.
 pub fn stage_input_origin(cmd: &Command, upstream: InputOrigin, state: &ShellState) -> InputOrigin {
     let runs_shell_code = match cmd {
-        Command::Simple(simple) => literal_head(simple).is_some_and(|name| {
-            state.functions.contains_key(name) || state.user_typed_fns.contains_key(name)
-        }),
+        Command::Simple(simple) => match crate::executor::resolve_simple_aliases(simple, state) {
+            Some(command) => preview_head(&command.words, state)
+                .is_some_and(|(name, _, _)| is_shell_function(&name, state)),
+            None => true,
+        },
         _ => true,
     };
     if runs_shell_code {
@@ -346,32 +415,378 @@ pub fn stage_input_origin(cmd: &Command, upstream: InputOrigin, state: &ShellSta
     }
 }
 
-/// What a pipeline stage hands to the next one, judged from its words before
-/// expansion. `origin` is what the stage itself reads.
-///
-/// Only a value builtin that runs as a builtin produces values: a function or
-/// alias of the same name runs instead of it, `ls`/`ps` are the external
-/// programs outside the in-process route, and a shadowing builtin may run its
-/// system program. The `to-*` serializers are value builtins whose whole job
-/// is to turn values into text (JSON, CSV, YAML, TOML, XML, a rendered table),
-/// so what follows them reads text exactly as if it came from a file.
-pub fn stage_output_origin(cmd: &Command, origin: InputOrigin, state: &ShellState) -> InputOrigin {
+/// A known byte producer cannot publish a typed payload or a stream failure
+/// that a row reader would have to check at EOF.
+pub(crate) fn stage_writes_only_bytes(cmd: &Command, state: &ShellState) -> bool {
     let Command::Simple(simple) = cmd else {
-        return InputOrigin::Text;
+        return true;
     };
-    let Some(name) = literal_head(simple) else {
-        return InputOrigin::Text;
+    let Some(simple) = crate::executor::resolve_simple_aliases(simple, state) else {
+        return false;
     };
-    if state.functions.contains_key(name)
-        || state.aliases.contains_key(name)
-        || state.user_typed_fns.contains_key(name)
-        || !crate::value_builtins::is_value_aware(name)
-        || name.starts_with("to-")
-        || stage_runs_system_program(simple, origin, state)
+    let Some((name, args, remaining)) = preview_head(&simple.words, state) else {
+        return false;
+    };
+    if is_shell_function(&name, state) || !crate::builtins::is_enabled_builtin(&name, state) {
+        return true;
+    }
+    if !matches!(name.as_ref(), "command" | "builtin") {
+        return !crate::builtins::runs_value_adapter(&name);
+    }
+    if !simple.assignments.is_empty() || !simple.redirects.is_empty() {
+        return false;
+    }
+    let Some(args) = preview_args(args, remaining, state) else {
+        return false;
+    };
+    matches!(
+        crate::builtins::predict_value_adapter(&name, &args, state, false),
+        crate::builtins::AdapterPrediction::Bytes
+    )
+}
+
+/// A connected zip passes through one row for each pairing, so an adjacent
+/// prefix consumer can lower its demand. A redirected zip still needs its
+/// own full result when its stdout does not reach that consumer.
+fn stage_row_limit(downstream: &[Command], state: &ShellState) -> Option<usize> {
+    let (first, rest) = downstream.split_first()?;
+    let (mut count, mut follows_zip) = connected_row_limit(first, state)?;
+    for cmd in rest {
+        if count == 0 || !follows_zip {
+            break;
+        }
+        let Some((next_count, next_follows_zip)) = connected_row_limit(cmd, state) else {
+            break;
+        };
+        count = count.min(next_count);
+        follows_zip = next_follows_zip;
+    }
+    Some(count)
+}
+
+fn connected_row_limit(cmd: &Command, state: &ShellState) -> Option<(usize, bool)> {
+    let simple = simple_stage_for_demand(cmd, state)?;
+    if !keeps_demand_fd(&simple, 0, state) {
+        return None;
+    }
+    let (count, zip) = preview_row_limit(&simple, state)?;
+    Some((count, zip && keeps_demand_fd(&simple, 1, state)))
+}
+
+/// Anticipate an immediate receiver's private payload capacity without
+/// limiting how many rows the producer sends on stdout.
+pub(crate) fn stage_payload_row_limit(cmd: &Command, state: &ShellState) -> Option<usize> {
+    let simple = simple_stage_for_demand(cmd, state)?;
+    preview_row_limit(&simple, state).map(|(count, _)| count)
+}
+
+fn preview_row_limit(simple: &SimpleCommand, state: &ShellState) -> Option<(usize, bool)> {
+    let (name, args, remaining) = preview_head(&simple.words, state)?;
+    if !matches!(
+        name.as_ref(),
+        "take" | "first" | "zip" | "builtin" | "command"
+    ) || is_shell_function(&name, state)
+        || !crate::builtins::is_enabled_builtin(&name, state)
     {
+        return None;
+    }
+    let args = preview_args(args, remaining, state)?;
+    let (adapter, args) = crate::builtins::resolved_value_adapter(&name, &args, state, false)?;
+    let count = crate::value_builtins::input_row_limit(adapter, args)?;
+    Some((count, adapter == "zip"))
+}
+
+pub(crate) fn stage_prefix_demand(
+    producer: &Command,
+    downstream: &[Command],
+    state: &ShellState,
+) -> Option<crate::value_builtins::PrefixDemand> {
+    use crate::value_builtins::PrefixDemand;
+
+    let (first, rest) = downstream.split_first()?;
+    if let Some(count) = stage_row_limit(downstream, state) {
+        return Some(PrefixDemand {
+            count,
+            transforms: Vec::new(),
+        });
+    }
+    let first_transform = preview_row_transform(first, state)?;
+    let producer = simple_stage_for_demand(producer, state)?;
+    if !keeps_demand_fd(&producer, 1, state) {
+        return None;
+    }
+    let (name, args, words) = preview_head(&producer.words, state)?;
+    if is_shell_function(&name, state) || !crate::builtins::is_enabled_builtin(&name, state) {
+        return None;
+    }
+    let args = preview_args(args, words, state)?;
+    let (source, _) = crate::builtins::resolved_value_adapter(&name, &args, state, false)?;
+    if !matches!(source, "range" | "from-ndjson") {
+        return None;
+    }
+
+    let mut transforms = vec![first_transform];
+    for (index, cmd) in rest.iter().enumerate() {
+        if let Some(count) = stage_row_limit(&rest[index..], state) {
+            return Some(PrefixDemand { count, transforms });
+        }
+        transforms.push(preview_row_transform(cmd, state)?);
+    }
+    None
+}
+
+/// Check for a materializing row limit in an in-process value pipeline.
+/// The executor has already resolved every stage as a simple builtin without
+/// assignments or redirections. A source borrowing stdin can therefore stay
+/// live through these lazy stages and be dropped before arbitrary shell code.
+pub(crate) fn in_process_prefix_has_limit(downstream: &[Command], state: &ShellState) -> bool {
+    for (index, cmd) in downstream.iter().enumerate() {
+        if stage_row_limit(&downstream[index..], state).is_some() {
+            return true;
+        }
+        let Command::Simple(simple) = cmd else {
+            return false;
+        };
+        if let Some(name @ ("where" | "each")) = literal_head(simple) {
+            // In-process execution uses the same closure and captures as this
+            // lookup. Mixed prefix replay cannot reuse this proof.
+            if preview_row_transform(cmd, state).is_none()
+                && !preview_args(Vec::new(), &simple.words[1..], state).is_some_and(|args| {
+                    crate::value_builtins::bound_closure_stage_is_lazy(name, &args, state)
+                })
+            {
+                return false;
+            }
+        } else if !matches!(
+            literal_head(simple),
+            Some(
+                "skip"
+                    | "enumerate"
+                    | "wrap"
+                    | "flatten"
+                    | "select"
+                    | "reject"
+                    | "compact"
+                    | "default"
+                    | "chunks"
+                    | "window"
+            )
+        ) || !simple.words[1..]
+            .iter()
+            .all(|word| crate::expand::preview_word(word, state).is_some())
+        {
+            return false;
+        }
+    }
+    false
+}
+
+fn simple_stage_for_demand<'a>(
+    cmd: &'a Command,
+    state: &ShellState,
+) -> Option<Cow<'a, SimpleCommand>> {
+    let Command::Simple(simple) = cmd else {
+        return None;
+    };
+    if !state.traps.is_empty() || state.shell_opts.xtrace {
+        return None;
+    }
+    let simple = crate::executor::resolve_simple_aliases(simple, state)?;
+    simple.assignments.is_empty().then_some(simple)
+}
+
+fn keeps_demand_fd(simple: &SimpleCommand, fd: std::os::fd::RawFd, state: &ShellState) -> bool {
+    simple.redirects.iter().all(|redirect| {
+        redirect.fd_var.is_none()
+            && !redirect
+                .here_doc
+                .as_ref()
+                .is_some_and(|doc| doc.expand_vars)
+            && crate::expand::preview_word(&redirect.target, state)
+                .is_some_and(|fields| fields.len() == 1)
+    }) && crate::executor::keeps_pipeline_fd(&simple.redirects, fd, Some(state))
+}
+
+fn preview_row_transform(
+    cmd: &Command,
+    state: &ShellState,
+) -> Option<crate::value_builtins::RowTransform> {
+    use crate::value_builtins::RowTransform;
+
+    let simple = simple_stage_for_demand(cmd, state)?;
+    if !simple.redirects.is_empty() {
+        return None;
+    }
+    let (name, mut args, words) = preview_head(&simple.words, state)?;
+    if !matches!(name.as_ref(), "where" | "each" | "builtin" | "command")
+        || is_shell_function(&name, state)
+        || !crate::builtins::is_enabled_builtin(&name, state)
+    {
+        return None;
+    }
+    let mut closure = None;
+    for word in words {
+        if let [WordPart::Closure { params, body_src }] = word.as_slice() {
+            if closure.is_some() {
+                return None;
+            }
+            // Resolve wrappers without registering the closure in shell state.
+            closure = Some((args.len(), params, body_src));
+            args.push(UNEXPANDED.to_owned());
+        } else {
+            args.extend(crate::expand::preview_word(word, state)?);
+        }
+    }
+    let (adapter, operands) = crate::builtins::resolved_value_adapter(&name, &args, state, false)?;
+    let Some((index, params, body)) = closure else {
+        return match adapter {
+            "where" => RowTransform::field_comparison(operands, state),
+            _ => None,
+        };
+    };
+    let index = index.checked_sub(args.len() - operands.len())?;
+    match adapter {
+        "where" if index == 0 && operands.len() == 1 => {
+            RowTransform::closure(adapter, params, body, false)
+        }
+        "each"
+            if operands.iter().enumerate().all(|(i, operand)| {
+                i == index || matches!(operand.as_str(), "-k" | "--keep-empty")
+            }) =>
+        {
+            RowTransform::closure(adapter, params, body, operands.len() > 1)
+        }
+        _ => None,
+    }
+}
+
+fn preview_args(mut args: Vec<String>, words: &[Word], state: &ShellState) -> Option<Vec<String>> {
+    for word in words {
+        args.extend(crate::expand::preview_word(word, state)?);
+    }
+    Some(args)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StageOutput {
+    Bytes,
+    Unresolved,
+    Adapter(InputOrigin),
+}
+
+impl StageOutput {
+    pub(crate) fn origin(self) -> InputOrigin {
+        match self {
+            Self::Bytes => InputOrigin::Text,
+            Self::Unresolved => InputOrigin::Deferred,
+            Self::Adapter(origin) => origin,
+        }
+    }
+}
+
+/// Predict the output of a stage before expansion. Only a proven value adapter
+/// can be marked incomplete before the command actually runs.
+///
+/// `to-*` serializers and raw `open` preserve the adapter's failure tracking
+/// and produce bytes. `save` also uses the adapter and emits no values.
+pub(crate) fn stage_output(cmd: &Command, origin: InputOrigin, state: &ShellState) -> StageOutput {
+    use crate::builtins::AdapterPrediction;
+
+    let Command::Simple(simple) = cmd else {
+        return StageOutput::Bytes;
+    };
+    let Some(simple) = crate::executor::resolve_simple_aliases(simple, state) else {
+        return StageOutput::Bytes;
+    };
+    let Some((name, mut args, arguments)) = preview_head(&simple.words, state) else {
+        return if !simple.words.is_empty()
+            && pipeline_fd(&simple.redirects, 1, None) != PipelineFd::Replaced
+        {
+            StageOutput::Unresolved
+        } else {
+            StageOutput::Bytes
+        };
+    };
+    if is_shell_function(&name, state) || !crate::builtins::is_enabled_builtin(&name, state) {
+        return StageOutput::Bytes;
+    }
+    let redirect_state = (!simple.redirects.is_empty()
+        && arguments
+            .iter()
+            .all(|word| crate::expand::preview_word(word, state).is_some()))
+    .then_some(state);
+    let output = pipeline_fd(&simple.redirects, 1, redirect_state);
+    if output == PipelineFd::Replaced {
+        return StageOutput::Bytes;
+    }
+    let adapter_output = |name, args| {
+        let origin = adapter_output_origin(name, args);
+        if output == PipelineFd::Connected {
+            StageOutput::Adapter(origin)
+        } else if origin == InputOrigin::Text {
+            StageOutput::Bytes
+        } else {
+            StageOutput::Unresolved
+        }
+    };
+    if !matches!(name.as_ref(), "builtin" | "command" | "open") && get(&name).is_none() {
+        return if crate::builtins::runs_value_adapter(&name) {
+            adapter_output(name.as_ref(), &[])
+        } else {
+            StageOutput::Bytes
+        };
+    }
+    args.extend(static_args(arguments, state));
+    if cfg!(target_os = "macos") && name == "open" && args.iter().any(|arg| arg == UNEXPANDED) {
+        return StageOutput::Unresolved;
+    }
+    match command_route(&name, &args, &simple.redirects, origin, redirect_state) {
+        CommandRoute::System => return StageOutput::Bytes,
+        CommandRoute::DependsOnInput | CommandRoute::DependsOnRedirects => {
+            return StageOutput::Unresolved
+        }
+        CommandRoute::Builtin => {}
+    }
+    // `command` looks up a shadowed program after redirections and temporary
+    // assignments take effect. Other adapter names do not depend on PATH.
+    let path_may_change = !simple.assignments.is_empty()
+        || !simple.redirects.is_empty()
+        || args.iter().any(|arg| arg == UNEXPANDED);
+    match crate::builtins::predict_value_adapter(&name, &args, state, path_may_change) {
+        AdapterPrediction::Bytes => StageOutput::Bytes,
+        AdapterPrediction::Unresolved => StageOutput::Unresolved,
+        AdapterPrediction::Value(adapter, args) => adapter_output(adapter, args),
+    }
+}
+
+pub(crate) fn adapter_output_origin(name: &str, args: &[String]) -> InputOrigin {
+    if name == "open" {
+        if let Some(path) = args.first() {
+            if path == UNEXPANDED {
+                return InputOrigin::Deferred;
+            }
+            if crate::value_builtins::detect_format(path) == "raw" {
+                return InputOrigin::Text;
+            }
+        }
+    }
+    if name == "save" || name.starts_with("to-") {
         return InputOrigin::Text;
     }
     InputOrigin::Values
+}
+
+fn is_shell_function(name: &str, state: &ShellState) -> bool {
+    state.functions.contains_key(name) || state.user_typed_fns.contains_key(name)
+}
+
+fn shell_overrides_value_builtin(name: &str, state: &ShellState) -> bool {
+    is_shell_function(name, state)
+        || state.aliases.contains_key(name)
+        // Context-only ls and ps participate in the in-process route even
+        // though dispatch of an individual command treats them as external.
+        || (crate::value_builtins::is_value_aware(name)
+            && !crate::builtins::is_enabled_builtin(name, state))
 }
 
 /// Before expansion: whether this stage runs a shadowing builtin's program.
@@ -383,11 +798,11 @@ fn stage_runs_system_program(
     let Some(name) = literal_head(simple) else {
         return false;
     };
-    get(name).is_some_and(|shadow| {
-        let origin = command_origin(&simple.redirects, origin);
-        let args = static_args(&simple.words[1..], state);
-        !shadow.selects_builtin(&args, origin) && system_program(name).is_some()
-    })
+    if get(name).is_none() {
+        return false;
+    }
+    let args = static_args(&simple.words[1..], state);
+    command_route(name, &args, &simple.redirects, origin, None) != CommandRoute::Builtin
 }
 
 /// The command word, when it is a bare literal. Like the value pipeline's own
@@ -399,68 +814,41 @@ fn literal_head(simple: &SimpleCommand) -> Option<&str> {
     }
 }
 
-/// A redirection of fd 0 on the command itself replaces whatever the pipeline
-/// connected, so the command reads text from a file, here-doc or descriptor.
-fn command_origin(redirects: &[Redirect], origin: InputOrigin) -> InputOrigin {
-    let replaces_stdin = redirects.iter().any(|redirect| match redirect.kind {
-        RedirectKind::Input
-        | RedirectKind::HereString
-        | RedirectKind::HereDoc
-        | RedirectKind::DupInput => redirect.fd.unwrap_or(0) == 0,
-        _ => redirect.fd == Some(0),
-    });
-    if replaces_stdin {
-        InputOrigin::Text
-    } else {
-        origin
-    }
-}
-
 /// Stands in for an argument that still needs expansion. A real argument can
 /// never contain NUL (argv entries are C strings), so this matches no jsh
 /// syntax: every predicate treats a word it cannot see yet as not being jsh's
 /// own form. Such a stage takes the forked route, which decides again after
 /// expansion, so a wrong guess costs a fork rather than correctness.
-const UNEXPANDED: &str = "\0";
+pub(crate) const UNEXPANDED: &str = "\0";
 
-/// Arguments as far as they are known before expansion. Literal and quoted
-/// text is exact, and so is an ordinary set scalar variable (reading one has
-/// no side effects; field splitting may still change the argv, which again
-/// only makes a guess wrong). Anything else is [`UNEXPANDED`]: expanding it
-/// here would run command substitutions and `${x:=y}` assignments twice.
+/// Arguments determined by quoting, stored values, and IFS without evaluating
+/// substitutions or expanding filenames. Unknown words use [`UNEXPANDED`].
 fn static_args(words: &[Word], state: &ShellState) -> Vec<String> {
     words
         .iter()
-        .map(|word| static_text(word, state).unwrap_or_else(|| UNEXPANDED.to_string()))
+        .flat_map(|word| {
+            crate::expand::preview_word(word, state).unwrap_or_else(|| vec![UNEXPANDED.to_string()])
+        })
         .collect()
 }
 
-fn static_text(word: &[WordPart], state: &ShellState) -> Option<String> {
-    let mut text = String::new();
-    for part in word {
-        match part {
-            WordPart::Literal(s) | WordPart::SingleQuoted(s) => text.push_str(s),
-            WordPart::DoubleQuoted(parts) => text.push_str(&static_text(parts, state)?),
-            WordPart::Variable(name) if is_plain_scalar(name, state) => {
-                text.push_str(state.get_var(name)?)
+fn preview_head<'a>(
+    mut words: &'a [Word],
+    state: &ShellState,
+) -> Option<(Cow<'a, str>, Vec<String>, &'a [Word])> {
+    while let Some((word, rest)) = words.split_first() {
+        if let [WordPart::Literal(name)] = word.as_slice() {
+            if !name.is_empty() && (!state.shell_opts.extglob || !name.contains('(')) {
+                return Some((Cow::Borrowed(name), Vec::new(), rest));
             }
-            _ => return None,
         }
+        let mut fields = crate::expand::preview_word(word, state)?.into_iter();
+        if let Some(name) = fields.next() {
+            return Some((Cow::Owned(name), fields.collect(), rest));
+        }
+        words = rest;
     }
-    Some(text)
-}
-
-/// A set shell variable named by a bare identifier: not a parameter
-/// operator, positional or special parameter, array, or typed `let` value.
-fn is_plain_scalar(name: &str, state: &ShellState) -> bool {
-    let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && !state.is_array(name)
-        && !state.let_vars.contains_key(name)
-        && state.get_var(name).is_some()
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -495,7 +883,7 @@ fn last_syntax(args: &[String], origin: InputOrigin) -> bool {
 }
 
 fn zip_syntax(args: &[String], _origin: InputOrigin) -> bool {
-    matches!(args, [list] if json_is(list, |value| value.is_array()))
+    crate::value_builtins::input_row_limit("zip", args).is_some()
 }
 
 fn merge_syntax(args: &[String], _origin: InputOrigin) -> bool {
@@ -718,17 +1106,25 @@ mod tests {
     }
 
     #[test]
-    fn stdin_redirections_make_the_command_read_text() {
-        let parsed = crate::parser::parse("sort < f; sort 0<&3; sort <<< x; sort 2>&1").unwrap();
-        let origins: Vec<InputOrigin> = parsed
+    fn predicts_pipeline_stdin_after_ordered_redirections() {
+        let parsed = crate::parser::parse(
+            r#"sort < f; sort 0<&3; sort <<< x; sort 2>&1;
+               sort 3<&0 < f 0<&"$(printf 3)"; sort 3<&"$(printf 0)" < /dev/null"#,
+        )
+        .unwrap();
+        let state = ShellState::new(false);
+        let connections: Vec<PipelineFd> = parsed
             .iter()
             .map(|complete| match &complete.list.first.commands[0] {
-                Command::Simple(simple) => command_origin(&simple.redirects, InputOrigin::Values),
+                Command::Simple(simple) => pipeline_fd(&simple.redirects, 0, Some(&state)),
                 _ => unreachable!(),
             })
             .collect();
-        use InputOrigin::*;
-        assert_eq!(origins, [Text, Text, Text, Values]);
+        use PipelineFd::*;
+        assert_eq!(
+            connections,
+            [Replaced, Replaced, Replaced, Connected, Unresolved, Replaced]
+        );
     }
 
     fn stages(source: &str) -> Vec<Command> {
@@ -740,19 +1136,54 @@ mod tests {
     }
 
     #[test]
+    fn in_process_prefix_proves_only_pure_bound_closures() {
+        let mut state = ShellState::new(false);
+        for (name, body) in [("pure", "$n > 0"), ("effectful", "printf '%s' \"$n\"")] {
+            state.let_vars.insert(
+                name.to_owned(),
+                Value::Closure(std::sync::Arc::new(crate::value::ClosureData {
+                    params: vec!["n".to_owned()],
+                    body_src: body.to_owned(),
+                    captured: Default::default(),
+                })),
+            );
+        }
+        for (transform, expected) in [
+            ("where pure", true),
+            ("where pure == operand", true),
+            ("each -k pure ignored --keep-empty", true),
+            ("where effectful", false),
+            ("each --keep-empty effectful pure -k", false),
+            ("each -k pure $(printf ignored)", false),
+        ] {
+            let commands = stages(&format!("from-ndjson | {transform} | take 1"));
+            assert_eq!(
+                in_process_prefix_has_limit(&commands[1..], &state),
+                expected,
+                "{transform}"
+            );
+            assert!(
+                stage_prefix_demand(&commands[0], &commands[1..], &state).is_none(),
+                "{transform}"
+            );
+        }
+    }
+
+    #[test]
     fn only_value_builtins_running_as_builtins_hand_on_values() {
         use InputOrigin::*;
         let mut state = ShellState::new(false);
         let output = |source: &str, origin: InputOrigin, state: &ShellState| {
-            stage_output_origin(&stages(source)[0], origin, state)
+            stage_output(&stages(source)[0], origin, state).origin()
         };
         assert_eq!(output("from-json", Inherited, &state), Values);
-        assert_eq!(output("where a > 1", Text, &state), Values);
+        assert_eq!(output("where a -gt 1", Text, &state), Values);
+        assert_eq!(output("where a > 1", Text, &state), Text);
         assert_eq!(output("to-json", Values, &state), Text);
         assert_eq!(output("ls", Inherited, &state), Text);
         assert_eq!(output("cat", Values, &state), Text);
         assert_eq!(output("{ from-json; }", Inherited, &state), Text);
-        assert_eq!(output("\"$cmd\"", Values, &state), Text);
+        assert_eq!(output("\"$cmd\"", Values, &state), Deferred);
         // A shadowing builtin hands on values exactly when it runs as one.
         assert_eq!(output("sort", Values, &state), Values);
         let sort_without_values = if system_program("sort").is_some() {

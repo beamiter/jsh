@@ -4,6 +4,7 @@ import time
 import os
 import tempfile
 import json
+import shlex
 import subprocess
 import sys
 import unittest
@@ -36,6 +37,7 @@ class GateTests(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 3)
 
     def test_cli_rejects_stderr_status_and_file_mismatches(self):
+        bash = str(Path(os.environ.get('JSH_GATE_BASH', '/bin/bash')).resolve())
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             fixtures = root / 'cases.json'
@@ -43,12 +45,14 @@ class GateTests(unittest.TestCase):
             for mutation in ('printf extra >&2', 'exit 9', 'printf changed >result'):
                 with self.subTest(mutation=mutation):
                     wrapper = root / 'shell'
-                    wrapper.write_text('#!/bin/sh\n/bin/bash "$@"\n' + mutation + '\n')
+                    wrapper.write_text(f'#!/bin/sh\n{shlex.quote(bash)} "$@"\n{mutation}\n')
                     wrapper.chmod(0o700)
                     result = subprocess.run([sys.executable, str(Path(gate.__file__)),
-                                             '--jsh', str(wrapper), '--fixtures', str(fixtures)],
+                                             '--bash', bash, '--jsh', str(wrapper),
+                                             '--fixtures', str(fixtures)],
                                             capture_output=True, timeout=5)
                     self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertTrue(result.stdout, result.stderr.decode(errors='replace'))
                     self.assertEqual(len(json.loads(result.stdout)['failures']), 1)
 
     def test_jsh_job_process_group_is_cleaned(self):

@@ -257,13 +257,20 @@ fn exec_replaces_the_shell_and_preserves_argv_and_status() {
         &[],
     );
     compare("exec -a custom /bin/sh -c 'printf \"%s\" \"$0\"'", &[]);
-    compare("exec -c /usr/bin/env", &[]);
     compare("exec jsh_no_such_exec_program_861f725a; printf NEVER", &[]);
     compare(
         "shopt -s execfail; exec jsh_no_such_exec_program_861f725a; printf '|%s' $?",
         &[],
     );
     let dir = tempfile::tempdir().unwrap();
+    let empty_env = run(
+        env!("CARGO_BIN_EXE_jsh"),
+        dir.path(),
+        "export JSH_EXEC_TEST=present; exec -c /usr/bin/env",
+    );
+    assert!(empty_env.status.success());
+    assert!(empty_env.stdout.is_empty(), "{empty_env:?}");
+
     let output = run(
         env!("CARGO_BIN_EXE_jsh"),
         dir.path(),

@@ -4,6 +4,7 @@
 
 use crate::environment::{AbortKind, ShellState};
 use crate::parser::ast::{Word, WordPart};
+use crate::parser::lexer::matching_subscript_end;
 use crate::variables::{
     array_assignment_body, double_quote_value, quote_assoc_key, single_quote_value, VarValue,
     Variable,
@@ -26,9 +27,9 @@ pub(super) enum ParamResult {
         items: Vec<String>,
         star: bool,
     },
-    /// A `${x:-word}`-style operand, still to be expanded in the caller's
-    /// quoting context: `${x:-"a b"}` is one field even unquoted.
-    Word(Word),
+    /// The source of a `${x:-word}`-style operand. The caller's quoting
+    /// context determines whether its unquoted characters can be split.
+    Word(String),
 }
 
 impl ParamResult {
@@ -46,7 +47,9 @@ impl ParamResult {
                 };
                 items.join(&sep)
             }
-            ParamResult::Word(word) => expand_word_to_string(&word, state),
+            ParamResult::Word(word) => {
+                expand_word_to_string(&crate::parser::parse_word_parts(&word), state)
+            }
         }
     }
 }
@@ -91,22 +94,8 @@ fn split_param(body: &str) -> Option<(&str, Option<&str>, &str)> {
     let name = &body[..end];
     let identifier = first == b'_' || first.is_ascii_alphabetic();
     if identifier && b.get(end) == Some(&b'[') {
-        let mut depth = 0usize;
-        let mut i = end;
-        loop {
-            match b.get(i)? {
-                b'[' => depth += 1,
-                b']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        return Some((name, Some(&body[end + 1..i]), &body[i + 1..]));
+        let close = end + matching_subscript_end(&body[end..])?;
+        return Some((name, Some(&body[end + 1..close]), &body[close + 1..]));
     }
     Some((name, None, &body[end..]))
 }
@@ -172,6 +161,8 @@ struct List {
     indices: Option<Vec<i64>>,
     /// `$@`/`$*`, whose slices count `$0` as element 0.
     positional: bool,
+    /// `${name[@]}` on a scalar still uses character offsets for a slice.
+    scalar: bool,
 }
 
 /// A parameter's value before its operator is applied.
@@ -355,6 +346,7 @@ fn positional_list(star: bool, state: &ShellState) -> Base {
         star,
         indices: None,
         positional: true,
+        scalar: false,
     })
 }
 
@@ -376,19 +368,22 @@ fn base_value(name: &str, subscript: Option<&str>, state: &mut ShellState) -> Re
     if subscript == "@" || subscript == "*" {
         let star = subscript == "*";
         let var = state.find_variable(&name);
-        let (items, indices) = match var.map(|v| &v.value) {
-            Some(VarValue::Indexed(a)) => {
-                (a.values().cloned().collect(), Some(a.indices().collect()))
-            }
-            Some(VarValue::Assoc(m)) => (m.values(), None),
-            Some(VarValue::Scalar(s)) => (vec![s.clone()], Some(vec![0])),
-            _ => (Vec::new(), Some(Vec::new())),
+        let (items, indices, scalar) = match var.map(|v| &v.value) {
+            Some(VarValue::Indexed(a)) => (
+                a.values().cloned().collect(),
+                Some(a.indices().collect()),
+                false,
+            ),
+            Some(VarValue::Assoc(m)) => (m.values(), None, false),
+            Some(VarValue::Scalar(s)) => (vec![s.clone()], None, true),
+            _ => (Vec::new(), Some(Vec::new()), false),
         };
         return Ok(Base::List(List {
             items,
             star,
             indices,
             positional: false,
+            scalar,
         }));
     }
     element_value(&name, subscript, state)
@@ -398,7 +393,14 @@ fn base_value(name: &str, subscript: Option<&str>, state: &mut ShellState) -> Re
 fn element_value(name: &str, subscript: &str, state: &mut ShellState) -> Result<Base, String> {
     let assoc = state.find_variable(name).is_some_and(Variable::is_assoc);
     let key = expand_subscript_text(subscript, state);
+    if state.expansion_error.is_some() {
+        return Ok(Base::Unset);
+    }
     if assoc {
+        if key.is_empty() {
+            eprintln!("jsh: {name}: bad array subscript");
+            return Ok(Base::Unset);
+        }
         return Ok(match state.get_array_element(name, &key) {
             Some(value) => Base::Scalar(value),
             None => Base::Unset,
@@ -409,13 +411,18 @@ fn element_value(name: &str, subscript: &str, state: &mut ShellState) -> Result<
     let index = match key.trim().parse::<i64>() {
         Ok(n) => n,
         Err(_) => {
-            let value = expand_arithmetic(&key, state);
-            if let Some(message) = state.expansion_error.take() {
-                // Unlike `$((...))`, a bad index ends a bash script.
-                state.raise_expansion_error(message, AbortKind::Fatal);
+            let Some(text) = crate::expand::expand_arithmetic_text(&key, state) else {
                 return Ok(Base::Unset);
+            };
+            match crate::expand::evaluate_arithmetic_text(&text, state) {
+                Ok(index) => index,
+                Err(message) => {
+                    if state.expansion_error.is_none() {
+                        state.raise_expansion_error(message, AbortKind::AssignmentArithmetic);
+                    }
+                    return Ok(Base::Unset);
+                }
             }
-            value.trim().parse().unwrap_or(0)
         }
     };
     let value = match state.find_variable(name).map(|v| &v.value) {
@@ -491,7 +498,7 @@ fn apply_operator(body: &str, spec: &Spec<'_>, base: Base, state: &mut ShellStat
         return match kind {
             '-' => {
                 if missing {
-                    ParamResult::Word(crate::parser::parse_word_parts(operand))
+                    ParamResult::Word(operand.to_string())
                 } else {
                     base.into_result()
                 }
@@ -508,7 +515,7 @@ fn apply_operator(body: &str, spec: &Spec<'_>, base: Base, state: &mut ShellStat
                         _ => ParamResult::Unset,
                     }
                 } else {
-                    ParamResult::Word(crate::parser::parse_word_parts(operand))
+                    ParamResult::Word(operand.to_string())
                 }
             }
             '=' => {
@@ -544,6 +551,11 @@ fn apply_operator(body: &str, spec: &Spec<'_>, base: Base, state: &mut ShellStat
 
     let first = op.as_bytes()[0];
     match first {
+        b'#' | b'%' | b'/' | b'^' | b',' | b'~' if !base.is_set() => base.into_result(),
+        // Trimming an empty scalar also leaves the pattern unevaluated.
+        b'#' | b'%' if matches!(&base, Base::Scalar(value) if value.is_empty()) => {
+            base.into_result()
+        }
         b'#' | b'%' => {
             let longest = op.len() > 1 && op.as_bytes()[1] == first;
             let pattern = &op[if longest { 2 } else { 1 }..];
@@ -580,24 +592,39 @@ fn apply_operator(body: &str, spec: &Spec<'_>, base: Base, state: &mut ShellStat
 /// `${name=word}` / `${name:=word}`: assign the expanded word, then expand
 /// to the variable's (attribute-processed) value.
 fn assign_default(spec: &Spec<'_>, operand: &str, state: &mut ShellState) -> ParamResult {
+    if state.expansion_error.is_some() {
+        return ParamResult::Unset;
+    }
     let value = expand_word_to_string(&crate::parser::parse_word_parts(operand), state);
+    if state.expansion_error.is_some() {
+        return ParamResult::Unset;
+    }
     let assignable = spec.form == Form::Plain && crate::environment::is_valid_identifier(spec.name);
     if !assignable || matches!(spec.subscript, Some("@" | "*")) {
         state.expansion_error = Some(format!("${}: cannot assign in this way", spec.name));
         return ParamResult::Unset;
     }
-    match spec.subscript {
+    let assigned = match spec.subscript {
         Some(subscript) => {
             let key = expand_subscript_text(subscript, state);
-            state.assign_element(spec.name, &key, &value, false);
-            match element_value(spec.name, subscript, state) {
-                Ok(base) => base.into_result(),
-                Err(_) => ParamResult::Scalar(value),
+            if state.expansion_error.is_some() {
+                return ParamResult::Unset;
             }
+            state.assign_element_value(spec.name, subscript, &key, &value)
         }
-        None => {
-            state.set_var(spec.name, &value);
-            ParamResult::Scalar(state.get_var(spec.name).unwrap_or(&value).to_string())
+        None => state
+            .try_assign_scalar(spec.name, &value, false)
+            .map(|()| state.get_var(spec.name).unwrap_or(&value).to_string()),
+    };
+    match assigned {
+        Ok(stored) => ParamResult::Scalar(stored),
+        Err((message, kind)) => {
+            let kind = match kind {
+                AbortKind::Line => AbortKind::AssignmentExpansion,
+                other => other,
+            };
+            state.raise_expansion_error(message, kind);
+            ParamResult::Unset
         }
     }
 }
@@ -990,9 +1017,23 @@ fn eval_arith_operand(text: &str, state: &mut ShellState) -> Option<i64> {
 /// `${v:offset}` / `${v:offset:length}`: substring of a scalar, slice of a
 /// list. Offset and length are arithmetic expressions.
 fn substring(name: &str, spec: &str, base: Base, state: &mut ShellState) -> ParamResult {
-    // Bash leaves the offset of an unset variable unevaluated.
-    if matches!(base, Base::Unset) {
-        return ParamResult::Unset;
+    let (base, scalar_list_star) = match base {
+        Base::List(List {
+            items,
+            star,
+            scalar: true,
+            ..
+        }) => (
+            Base::Scalar(items.into_iter().next().unwrap_or_default()),
+            Some(star),
+        ),
+        other => (other, None),
+    };
+    // No arithmetic is needed for an unset scalar or an empty array.
+    match &base {
+        Base::Unset => return ParamResult::Unset,
+        Base::List(list) if !list.positional && list.items.is_empty() => return base.into_result(),
+        _ => {}
     }
     let (offset_text, length_text) = split_offset_length(spec);
     let operand = |text: &str, state: &mut ShellState| {
@@ -1006,12 +1047,10 @@ fn substring(name: &str, spec: &str, base: Base, state: &mut ShellState) -> Para
     let Some(offset) = operand(offset_text, state) else {
         return ParamResult::Unset;
     };
-    let length = match length_text {
-        Some(text) => match operand(text, state) {
-            Some(n) => Some(n),
-            None => return ParamResult::Unset,
-        },
-        None => None,
+    let evaluate_length = |state: &mut ShellState| {
+        length_text
+            .map(|text| operand(text, state).ok_or(()))
+            .transpose()
     };
     match base {
         Base::Unset => ParamResult::Unset,
@@ -1028,8 +1067,17 @@ fn substring(name: &str, spec: &str, base: Base, state: &mut ShellState) -> Para
                 offset
             };
             if start < 0 || start > len {
+                if let Some(star) = scalar_list_star {
+                    return ParamResult::List {
+                        items: Vec::new(),
+                        star,
+                    };
+                }
                 return ParamResult::Scalar(String::new());
             }
+            let Ok(length) = evaluate_length(state) else {
+                return ParamResult::Unset;
+            };
             let end = match length {
                 None => len,
                 Some(n) if n < 0 => {
@@ -1048,6 +1096,16 @@ fn substring(name: &str, spec: &str, base: Base, state: &mut ShellState) -> Para
             ParamResult::Scalar(value[bounds[start as usize]..bounds[end as usize]].to_string())
         }
         Base::List(list) => {
+            let star = list.star;
+            let Some(start) = list_substring_start(&list, offset) else {
+                return ParamResult::List {
+                    items: Vec::new(),
+                    star,
+                };
+            };
+            let Ok(length) = evaluate_length(state) else {
+                return ParamResult::Unset;
+            };
             if length.is_some_and(|n| n < 0) {
                 state.expansion_error = Some(format!(
                     "{}: substring expression < 0",
@@ -1055,71 +1113,65 @@ fn substring(name: &str, spec: &str, base: Base, state: &mut ShellState) -> Para
                 ));
                 return ParamResult::Unset;
             }
-            let star = list.star;
-            let items = slice_list(list, offset, length, state);
+            let length = if !list.positional && list.indices.is_none() && length == Some(0) {
+                // A zero-length associative slice still includes its first entry.
+                Some(1)
+            } else {
+                length
+            };
+            let items = slice_list(list, start, length, state);
             ParamResult::List { items, star }
         }
     }
 }
 
-fn slice_list(list: List, offset: i64, length: Option<i64>, state: &ShellState) -> Vec<String> {
-    let take = |items: Vec<String>| -> Vec<String> {
-        match length {
-            Some(n) => items.into_iter().take(n.max(0) as usize).collect(),
-            None => items,
-        }
-    };
-    if list.positional {
-        // `$0` is element 0 of `$@` for slicing.
-        let mut all = Vec::with_capacity(list.items.len() + 1);
-        all.push(state.arg0.clone());
-        all.extend(list.items);
-        let len = all.len() as i64;
+fn list_substring_start(list: &List, offset: i64) -> Option<i64> {
+    if let Some(indices) = &list.indices {
+        // Indexed offsets refer to subscripts, including gaps, and a
+        // negative offset counts from one past the last subscript.
+        let last = *indices.last()?;
         let start = if offset < 0 {
-            len.saturating_add(offset)
+            last.saturating_add(offset + 1)
         } else {
             offset
         };
-        if start < 0 || start > len {
-            return Vec::new();
-        }
-        return take(all.into_iter().skip(start as usize).collect());
+        return (0..=last).contains(&start).then_some(start);
     }
-    match list.indices {
-        Some(indices) => {
-            // Indexed arrays slice by subscript: the elements at or after
-            // `offset`, which counts back from one past the last index.
-            let end = indices.last().map_or(0, |max| max.saturating_add(1));
-            let start = if offset < 0 {
-                end.saturating_add(offset)
-            } else {
-                offset
-            };
-            if start < 0 {
-                return Vec::new();
-            }
-            take(
-                indices
-                    .into_iter()
-                    .zip(list.items)
-                    .filter(|(i, _)| *i >= start)
-                    .map(|(_, v)| v)
-                    .collect(),
-            )
-        }
-        None => {
-            let len = list.items.len() as i64;
-            let start = if offset < 0 {
-                len.saturating_add(offset)
-            } else {
-                offset
-            };
-            if start < 0 || start > len {
-                return Vec::new();
-            }
-            take(list.items.into_iter().skip(start as usize).collect())
-        }
+    let len = list.items.len() as i64;
+    let start = if offset < 0 {
+        len.saturating_add(offset + 1)
+    } else {
+        offset
+    };
+    if list.positional {
+        // Positional slices include `$0` and allow one past the last argument.
+        (0..=len + 1).contains(&start).then_some(start)
+    } else {
+        // Associative positions are one-based, with 0 also selecting the first entry.
+        (0..=len).contains(&start).then(|| (start - 1).max(0))
     }
+}
+
+fn slice_list(list: List, start: i64, length: Option<i64>, state: &ShellState) -> Vec<String> {
+    let mut items: Vec<_> = if list.positional {
+        std::iter::once(state.arg0.clone())
+            .chain(list.items)
+            .skip(start as usize)
+            .collect()
+    } else if let Some(indices) = list.indices {
+        indices
+            .into_iter()
+            .zip(list.items)
+            .filter(|(index, _)| *index >= start)
+            .map(|(_, value)| value)
+            .collect()
+    } else {
+        list.items.into_iter().skip(start as usize).collect()
+    };
+    if let Some(n) = length {
+        items.truncate(usize::try_from(n).unwrap_or(usize::MAX));
+    }
+    items
 }
 
 /// `${v@op}`.

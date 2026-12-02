@@ -19,7 +19,8 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::environment::{remove_env_checked, set_env_checked, ShellState};
+use crate::environment::{remove_env_checked, set_env_checked, AbortKind, ShellState};
+use crate::parser::ast::Word;
 
 /// Names the process environment may hold: everything inherited at startup
 /// plus everything the shell has exported since. The shell only adds to its
@@ -475,6 +476,18 @@ pub enum Slot {
 pub struct VarRef {
     pub name: String,
     pub subscript: Option<String>,
+}
+
+type AssignmentResult<T> = Result<T, (String, AbortKind)>;
+
+enum ElementAssignment<'a> {
+    Ordinary { append: bool },
+    Syntax { subscript: &'a str, append: bool },
+}
+
+enum CompoundInput<'a> {
+    Words(&'a [Word]),
+    Expanded(Vec<CompoundElement>),
 }
 
 /// Split `name[subscript]` into its parts; `None` for anything else.
@@ -1056,6 +1069,20 @@ impl ShellState {
         std::mem::take(&mut self.assignment_failed)
     }
 
+    fn report_assignment_result<T>(&mut self, result: AssignmentResult<T>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err((message, kind)) => {
+                self.report_assignment_error(&message);
+                self.assignment_failure_fatal = matches!(
+                    kind,
+                    AbortKind::AssignmentArithmetic | AbortKind::Fatal | AbortKind::Unbound
+                );
+                None
+            }
+        }
+    }
+
     fn allexport(&self) -> bool {
         self.shell_opts
             .tracked_opts
@@ -1064,23 +1091,22 @@ impl ShellState {
             .unwrap_or(false)
     }
 
-    /// Evaluate an integer variable's assignment. `None` when the expression
-    /// is malformed; the error has been reported.
-    fn eval_integer(&mut self, expr: &str) -> Option<i64> {
-        let outer = self.expansion_error.take();
-        let text = crate::expand::expand_arithmetic(expr, self);
-        match self.expansion_error.take() {
-            Some(error) => {
-                self.expansion_error = outer;
-                self.report_assignment_error(&error);
-                // A malformed `-i` value ends a bash script.
-                self.assignment_failure_fatal = true;
-                None
+    /// Evaluate the arithmetic in an integer value or indexed subscript.
+    fn eval_integer_assignment(&mut self, expr: &str) -> AssignmentResult<i64> {
+        let outer = self.take_expansion_failure();
+        let evaluated = crate::expand::expand_arithmetic_text(expr, self)
+            .map(|text| crate::expand::evaluate_arithmetic_text(&text, self));
+        let failure = self.take_expansion_failure();
+        if let Some((message, kind)) = outer {
+            self.raise_expansion_error(message, kind);
+        }
+        match (evaluated, failure) {
+            (_, Some((message, AbortKind::Unbound))) => Err((message, AbortKind::Unbound)),
+            (_, Some((message, _))) | (Some(Err(message)), None) => {
+                Err((message, AbortKind::AssignmentArithmetic))
             }
-            None => {
-                self.expansion_error = outer;
-                Some(text.trim().parse().unwrap_or(0))
-            }
+            (Some(Ok(value)), None) => Ok(value),
+            (None, None) => unreachable!("failed arithmetic expansion records a diagnostic"),
         }
     }
 
@@ -1093,19 +1119,29 @@ impl ShellState {
         value: &str,
         old: Option<&str>,
     ) -> Option<String> {
+        let result = self.transform_assignment_value(attrs, value, old);
+        self.report_assignment_result(result)
+    }
+
+    fn transform_assignment_value(
+        &mut self,
+        attrs: VarAttrs,
+        value: &str,
+        old: Option<&str>,
+    ) -> AssignmentResult<String> {
         if attrs.contains(VarAttrs::INTEGER) {
-            let mut n = self.eval_integer(value)?;
+            let mut n = self.eval_integer_assignment(value)?;
             if let Some(old) = old {
-                let base = self.eval_integer(if old.is_empty() { "0" } else { old })?;
+                let base = self.eval_integer_assignment(if old.is_empty() { "0" } else { old })?;
                 n = base.wrapping_add(n);
             }
-            return Some(n.to_string());
+            return Ok(n.to_string());
         }
         let joined = match old {
             Some(old) => format!("{old}{value}"),
             None => value.to_string(),
         };
-        Some(if attrs.intersects(VarAttrs::CASE) {
+        Ok(if attrs.intersects(VarAttrs::CASE) {
             apply_case(attrs, &joined)
         } else {
             joined
@@ -1125,13 +1161,18 @@ impl ShellState {
 
     /// Refuse to modify a readonly variable, reporting it as bash does.
     fn check_writable(&mut self, slot: Option<Slot>, name: &str) -> bool {
+        let result = self.ensure_writable(slot, name);
+        self.report_assignment_result(result).is_some()
+    }
+
+    fn ensure_writable(&self, slot: Option<Slot>, name: &str) -> AssignmentResult<()> {
         let readonly = slot
             .and_then(|slot| self.var_at(slot, name))
             .is_some_and(|v| v.attrs.contains(VarAttrs::READONLY));
         if readonly {
-            self.report_assignment_error(&format!("{name}: readonly variable"));
+            return Err((format!("{name}: readonly variable"), AbortKind::Line));
         }
-        !readonly
+        Ok(())
     }
 
     /// Assign `$name` (an ordinary `name=value`): the innermost scope that
@@ -1149,26 +1190,40 @@ impl ShellState {
     /// Assign or append to `$name`; false when the assignment was refused
     /// (and reported).
     pub fn assign_scalar(&mut self, name: &str, value: &str, append: bool) -> bool {
-        let Some(target) = self.assignment_target(name) else {
-            return false;
-        };
+        let result = self.try_assign_scalar(name, value, append);
+        self.report_assignment_result(result).is_some()
+    }
+
+    /// Assign or append without reporting failures before the caller handles them.
+    pub(crate) fn try_assign_scalar(
+        &mut self,
+        name: &str,
+        value: &str,
+        append: bool,
+    ) -> AssignmentResult<()> {
+        let target = self
+            .resolve_nameref(name)
+            .map_err(|message| (message, AbortKind::Line))?;
         if let Some(subscript) = target.subscript {
-            return self.assign_element(&target.name, &subscript, value, append);
+            return self.assign_element_with(
+                &target.name,
+                &subscript,
+                value,
+                ElementAssignment::Ordinary { append },
+                |_| (),
+            );
         }
         let name = target.name;
         match self.slot_of(&name) {
-            Some(slot) => self.assign_scalar_at(slot, &name, value, append),
+            Some(slot) => self.try_assign_scalar_at(slot, &name, value, append),
             None => {
-                let Some(stored) =
-                    self.transform_value(VarAttrs::NONE, value, append.then_some(""))
-                else {
-                    return false;
-                };
+                let stored =
+                    self.transform_assignment_value(VarAttrs::NONE, value, append.then_some(""))?;
                 // Evaluating the value cannot have declared `name` in an inner
                 // scope, but it may have created it as a global.
                 let slot = self.slot_of(&name).unwrap_or(Slot::Global);
                 self.store_scalar_at(slot, &name, stored);
-                true
+                Ok(())
             }
         }
     }
@@ -1177,9 +1232,18 @@ impl ShellState {
     /// declaration builtins pick the scope themselves), applying its
     /// attributes. False when refused (and reported).
     pub fn assign_scalar_at(&mut self, slot: Slot, name: &str, value: &str, append: bool) -> bool {
-        if !self.check_writable(Some(slot), name) {
-            return false;
-        }
+        let result = self.try_assign_scalar_at(slot, name, value, append);
+        self.report_assignment_result(result).is_some()
+    }
+
+    pub(crate) fn try_assign_scalar_at(
+        &mut self,
+        slot: Slot,
+        name: &str,
+        value: &str,
+        append: bool,
+    ) -> AssignmentResult<()> {
+        self.ensure_writable(Some(slot), name)?;
         let (attrs, old) = match self.var_at(slot, name) {
             Some(var) => (var.attrs, var.scalar_value().map(str::to_string)),
             None => (VarAttrs::NONE, None),
@@ -1189,11 +1253,9 @@ impl ShellState {
         } else {
             None
         };
-        let Some(stored) = self.transform_value(attrs, value, old.as_deref()) else {
-            return false;
-        };
+        let stored = self.transform_assignment_value(attrs, value, old.as_deref())?;
         self.store_scalar_at(slot, name, stored);
-        true
+        Ok(())
     }
 
     /// Store an already transformed value into `name` at `slot` (no attribute
@@ -1338,10 +1400,15 @@ impl ShellState {
     /// Evaluate an indexed-array subscript. The subscript is an arithmetic
     /// expression (`a[i+1]`); a plain integer skips the evaluator.
     pub(crate) fn eval_index(&mut self, subscript: &str) -> Option<i64> {
+        let result = self.eval_assignment_index(subscript);
+        self.report_assignment_result(result)
+    }
+
+    fn eval_assignment_index(&mut self, subscript: &str) -> AssignmentResult<i64> {
         if let Ok(n) = subscript.trim().parse::<i64>() {
-            return Some(n);
+            return Ok(n);
         }
-        self.eval_integer(subscript)
+        self.eval_integer_assignment(subscript)
     }
 
     /// `name[subscript]=value` (or `+=`): an associative array takes the
@@ -1355,23 +1422,97 @@ impl ShellState {
         value: &str,
         append: bool,
     ) -> bool {
-        let Some(target) = self.assignment_target(name) else {
-            return false;
-        };
+        let result = self.assign_element_with(
+            name,
+            subscript,
+            value,
+            ElementAssignment::Ordinary { append },
+            |_| (),
+        );
+        self.report_assignment_result(result).is_some()
+    }
+
+    /// Assign an element from shell syntax and pass failures to the caller.
+    pub(crate) fn try_assign_element(
+        &mut self,
+        name: &str,
+        source_subscript: &str,
+        subscript: &str,
+        value: &str,
+        append: bool,
+    ) -> AssignmentResult<()> {
+        self.assign_element_with(
+            name,
+            subscript,
+            value,
+            ElementAssignment::Syntax {
+                subscript: source_subscript,
+                append,
+            },
+            |_| (),
+        )
+    }
+
+    /// Assign an element and return the value stored after applying attributes.
+    pub(crate) fn assign_element_value(
+        &mut self,
+        name: &str,
+        source_subscript: &str,
+        subscript: &str,
+        value: &str,
+    ) -> AssignmentResult<String> {
+        self.assign_element_with(
+            name,
+            subscript,
+            value,
+            ElementAssignment::Syntax {
+                subscript: source_subscript,
+                append: false,
+            },
+            str::to_owned,
+        )
+    }
+
+    fn assign_element_with<T>(
+        &mut self,
+        name: &str,
+        subscript: &str,
+        value: &str,
+        assignment: ElementAssignment<'_>,
+        result: impl FnOnce(&str) -> T,
+    ) -> AssignmentResult<T> {
+        let target = self
+            .resolve_nameref(name)
+            .map_err(|msg| (msg, AbortKind::Line))?;
         let name = target.name;
         let slot = self.slot_of(&name);
-        if !self.check_writable(slot, &name) {
-            return false;
-        }
+        let append = match assignment {
+            ElementAssignment::Ordinary { append } => {
+                self.ensure_writable(slot, &name)?;
+                append
+            }
+            ElementAssignment::Syntax { append, .. } => append,
+        };
         let (attrs, assoc) = match slot.and_then(|s| self.var_at(s, &name)) {
             Some(var) => (var.attrs, var.is_assoc()),
             None => (VarAttrs::NONE, false),
         };
         if assoc {
+            if let ElementAssignment::Syntax {
+                subscript: source, ..
+            } = assignment
+            {
+                if subscript.is_empty() {
+                    return Err((
+                        format!("{name}[{source}]: bad array subscript"),
+                        AbortKind::Line,
+                    ));
+                }
+                self.ensure_writable(slot, &name)?;
+            }
             let old = append.then(|| self.assoc_get(&name, subscript).unwrap_or_default());
-            let Some(stored) = self.transform_value(attrs, value, old.as_deref()) else {
-                return false;
-            };
+            let stored = self.transform_assignment_value(attrs, value, old.as_deref())?;
+            let result = result(&stored);
             let slot = self.slot_of(&name).unwrap_or(Slot::Global);
             let var = self.table_mut(slot).entry(name.clone()).or_default();
             if !matches!(var.value, VarValue::Assoc(_)) {
@@ -1385,11 +1526,9 @@ impl ShellState {
                 self.builtin_state.optind_assigned(&scalar);
             }
             self.sync_env(&name);
-            return true;
+            return Ok(result);
         }
-        let Some(index) = self.eval_index(subscript) else {
-            return false;
-        };
+        let index = self.eval_assignment_index(subscript)?;
         let resolved = {
             let array = self.find_variable(&name).map(|v| &v.value);
             match array {
@@ -1406,17 +1545,26 @@ impl ShellState {
             }
         };
         let Some(index) = resolved else {
-            self.report_assignment_error(&format!("{name}[{subscript}]: bad array subscript"));
-            return false;
+            let source = match assignment {
+                ElementAssignment::Ordinary { .. } => subscript,
+                ElementAssignment::Syntax { subscript, .. } => subscript,
+            };
+            return Err((
+                format!("{name}[{source}]: bad array subscript"),
+                AbortKind::Line,
+            ));
         };
+        if matches!(assignment, ElementAssignment::Syntax { .. }) {
+            // Shell syntax evaluates the subscript before rejecting readonly.
+            self.ensure_writable(slot, &name)?;
+        }
         let old = if append {
             Some(self.indexed_element(&name, index).unwrap_or("").to_string())
         } else {
             None
         };
-        let Some(stored) = self.transform_value(attrs, value, old.as_deref()) else {
-            return false;
-        };
+        let stored = self.transform_assignment_value(attrs, value, old.as_deref())?;
+        let result = result(&stored);
         let slot = self.slot_of(&name).unwrap_or(Slot::Global);
         let allexport = self.allexport();
         let var = self.table_mut(slot).entry(name.clone()).or_default();
@@ -1435,7 +1583,7 @@ impl ShellState {
             self.builtin_state.optind_assigned(&scalar);
         }
         self.sync_env(&name);
-        true
+        Ok(result)
     }
 
     fn assoc_get(&self, name: &str, key: &str) -> Option<String> {
@@ -1606,8 +1754,17 @@ impl ShellState {
         };
         let slot = slot.or_else(|| self.slot_of(name)).unwrap_or(Slot::Global);
         let allexport = self.allexport();
+        let var = self.set_compound_value(name, slot, new_value);
+        if allexport {
+            var.attrs.insert(VarAttrs::EXPORT);
+        }
+        self.sync_env(name);
+        Ok(())
+    }
+
+    fn set_compound_value(&mut self, name: &str, slot: Slot, value: VarValue) -> &mut Variable {
         let var = self.table_mut(slot).entry(name.to_string()).or_default();
-        match new_value {
+        match value {
             VarValue::Indexed(_) => {
                 var.attrs.remove(VarAttrs::ASSOC);
                 var.attrs.insert(VarAttrs::ARRAY);
@@ -1618,11 +1775,246 @@ impl ShellState {
             }
             _ => {}
         }
-        var.value = new_value;
-        if allexport {
-            var.attrs.insert(VarAttrs::EXPORT);
+        var.value = value;
+        var
+    }
+
+    /// Bind an assignment statement to its actual array target.
+    pub(crate) fn assign_array_words(
+        &mut self,
+        name: &str,
+        words: &[Word],
+        append: bool,
+    ) -> AssignmentResult<Vec<CompoundElement>> {
+        let target = self
+            .resolve_nameref(name)
+            .map_err(|message| (message, AbortKind::Line))?;
+        if let Some(index) = target.subscript {
+            return Err((
+                format!("`{}[{index}]': not a valid identifier", target.name),
+                AbortKind::Arithmetic,
+            ));
         }
+        let slot = self.slot_of(&target.name).unwrap_or(Slot::Global);
+        self.bind_compound_words(&target.name, slot, CompoundInput::Words(words), append)
+    }
+
+    /// A declaration expands all the words before it starts binding elements.
+    pub(crate) fn assign_declared_array_elements(
+        &mut self,
+        name: &str,
+        slot: Slot,
+        elements: Vec<CompoundElement>,
+        append: bool,
+    ) -> AssignmentResult<()> {
+        self.bind_compound_words(name, slot, CompoundInput::Expanded(elements), append)
+            .map(|_| ())
+    }
+
+    fn bind_compound_words(
+        &mut self,
+        name: &str,
+        slot: Slot,
+        input: CompoundInput<'_>,
+        append: bool,
+    ) -> AssignmentResult<Vec<CompoundElement>> {
+        self.ensure_writable(Some(slot), name)?;
+        let (attrs, assoc) = self
+            .var_at(slot, name)
+            .map_or((VarAttrs::NONE, false), |var| (var.attrs, var.is_assoc()));
+        let result = if assoc {
+            self.bind_associative_words(name, slot, attrs, input, append)
+        } else {
+            let declaration = matches!(&input, CompoundInput::Expanded(_));
+            let elements = match input {
+                CompoundInput::Expanded(elements) => elements,
+                CompoundInput::Words(words) => {
+                    crate::expand::expand_compound_before_binding(name, words, false, self)?
+                }
+            };
+            let was_unassigned = self.var_at(slot, name).is_some_and(|var| !var.is_set());
+            let array = if append {
+                match self
+                    .var_at_mut(slot, name)
+                    .map(|var| std::mem::take(&mut var.value))
+                {
+                    Some(VarValue::Indexed(array)) => array,
+                    Some(VarValue::Scalar(value)) => IndexedArray::from_values(vec![value]),
+                    _ => IndexedArray::new(),
+                }
+            } else {
+                IndexedArray::new()
+            };
+            let next = array.next_index();
+            // Raw subscripts and integer values may address the prefix that
+            // is already bound, or assign more elements themselves.
+            self.set_compound_value(name, slot, VarValue::Indexed(array));
+            self.sync_env(name);
+            let binding = self.bind_indexed_elements(name, slot, attrs, next, &elements);
+            if declaration && was_unassigned && binding.is_err() {
+                if let Some(var) = self.var_at_mut(slot, name) {
+                    if matches!(&var.value, VarValue::Indexed(array) if array.is_empty()) {
+                        var.value = VarValue::Unset;
+                    }
+                }
+            }
+            binding.map(|()| elements)
+        };
         self.sync_env(name);
+        result
+    }
+
+    fn bind_indexed_elements(
+        &mut self,
+        name: &str,
+        slot: Slot,
+        attrs: VarAttrs,
+        mut next: Option<i64>,
+        elements: &[CompoundElement],
+    ) -> AssignmentResult<()> {
+        for element in elements {
+            let index = match element.key.as_deref() {
+                Some(target @ ("@" | "*")) => {
+                    eprintln!("jsh: {name}[{target}]: cannot assign to non-numeric index");
+                    continue;
+                }
+                Some("") => None,
+                Some(key) => {
+                    let index = self.eval_assignment_index(key)?;
+                    match &self.var_at(slot, name).expect("live indexed array").value {
+                        VarValue::Indexed(array) => array.resolve(index),
+                        _ => unreachable!("indexed compound assignment"),
+                    }
+                }
+                None => next,
+            };
+            let Some(index) = index else {
+                let target = element.key.as_deref().unwrap_or("");
+                eprintln!("jsh: {name}[{target}]: bad array subscript");
+                continue;
+            };
+            let old = element.append.then(|| {
+                self.var_at(slot, name)
+                    .and_then(|var| match &var.value {
+                        VarValue::Indexed(array) => array.get(index),
+                        _ => None,
+                    })
+                    .unwrap_or("")
+                    .to_string()
+            });
+            let stored = self.transform_assignment_value(attrs, &element.value, old.as_deref())?;
+            let VarValue::Indexed(array) = &mut self
+                .var_at_mut(slot, name)
+                .expect("live indexed array")
+                .value
+            else {
+                unreachable!("indexed compound assignment");
+            };
+            array.set(index, stored);
+            next = index.checked_add(1);
+        }
+        Ok(())
+    }
+
+    fn bind_associative_words(
+        &mut self,
+        name: &str,
+        slot: Slot,
+        attrs: VarAttrs,
+        input: CompoundInput<'_>,
+        append: bool,
+    ) -> AssignmentResult<Vec<CompoundElement>> {
+        let mut replacement = (!append).then(AssocArray::new);
+        let elements = match input {
+            CompoundInput::Expanded(elements) => {
+                for element in &elements {
+                    self.bind_associative_element(name, slot, attrs, &mut replacement, element)?;
+                }
+                elements
+            }
+            CompoundInput::Words(words) => {
+                let keyed = crate::expand::compound_has_keys(words);
+                let mut elements = Vec::new();
+                for words in words.chunks(if keyed { 1 } else { 2 }) {
+                    if let Some(element) = crate::expand::expand_assoc_compound_element(
+                        name, words, keyed, false, self,
+                    )? {
+                        self.bind_associative_element(
+                            name,
+                            slot,
+                            attrs,
+                            &mut replacement,
+                            &element,
+                        )?;
+                        if keyed {
+                            elements.push(element);
+                        } else {
+                            elements.push(CompoundElement {
+                                key: None,
+                                value: element.key.expect("alternating associative key"),
+                                append: false,
+                            });
+                            if words.len() == 2 {
+                                elements.push(CompoundElement {
+                                    key: None,
+                                    value: element.value,
+                                    append: false,
+                                });
+                            }
+                        }
+                    }
+                }
+                elements
+            }
+        };
+        // Replacements are staged, so expansion and integer values can still
+        // read the original map. Appends have been inserted in place.
+        if let Some(map) = replacement {
+            self.set_compound_value(name, slot, VarValue::Assoc(map));
+        } else if self.var_at(slot, name).is_none_or(|var| !var.is_set()) {
+            self.set_compound_value(name, slot, VarValue::Assoc(AssocArray::new()));
+        }
+        Ok(elements)
+    }
+
+    fn bind_associative_element(
+        &mut self,
+        name: &str,
+        slot: Slot,
+        attrs: VarAttrs,
+        replacement: &mut Option<AssocArray>,
+        element: &CompoundElement,
+    ) -> AssignmentResult<()> {
+        let key = element.key.as_deref().expect("associative compound key");
+        if key.is_empty() {
+            eprintln!("jsh: {name}[]: bad array subscript");
+            return Ok(());
+        }
+        let old = element.append.then(|| {
+            self.var_at(slot, name)
+                .and_then(|var| match &var.value {
+                    VarValue::Assoc(map) => map.get(key),
+                    _ => None,
+                })
+                .unwrap_or("")
+                .to_string()
+        });
+        let value = self.transform_assignment_value(attrs, &element.value, old.as_deref())?;
+        if let Some(map) = replacement {
+            map.insert(key.to_string(), value);
+        } else {
+            if self.var_at(slot, name).is_none_or(|var| !var.is_set()) {
+                self.set_compound_value(name, slot, VarValue::Assoc(AssocArray::new()));
+            }
+            let VarValue::Assoc(map) = &mut self
+                .var_at_mut(slot, name)
+                .expect("live associative array")
+                .value
+            else {
+                unreachable!("associative compound assignment");
+            };
+            map.insert(key.to_string(), value);
+        }
         Ok(())
     }
 

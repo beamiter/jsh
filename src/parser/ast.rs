@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum WordPart {
     Literal(String),
+    /// A character protected by a backslash.
+    Escaped(char),
     SingleQuoted(String),
     DoubleQuoted(Vec<WordPart>),
     Variable(String),

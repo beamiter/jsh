@@ -54,12 +54,284 @@ fn selected_parameter_operands_are_evaluated() {
 }
 
 #[test]
+fn selected_unquoted_operands_split_only_unprotected_text() {
+    assert_eq!(
+        run(r#"
+            unset opt missing
+            printf '<%s>' before${opt:-A ${missing:-B C}}after
+            printf '<%s>' ${opt:-first "keep together" tail}
+            printf '<%s>' ${opt:-first\ second tail} "${opt:-outer quote}"
+            printf '<%s>' ${opt:-left\
+right tail}
+            set -- ${opt:- } ${opt:-""}
+            printf '<%s><%s>' "$#" "$1"
+            set -- ${opt:-"" middle ""}
+            printf '<%s><%s><%s><%s>' "$#" "$1" "$2" "$3"
+            IFS='*'
+            set -- ${opt:-**}
+            printf '<%s><%s><%s>' "$#" "$1" "$2"
+            IFS=:
+            printf '<%s>' ${opt:-first\:inner:second::third}
+            set -f
+            printf '<%s>' ${opt:-[a\:b]:tail}
+            printf '<%s>' "${opt:-[a\ b]}"
+            opt=set
+            printf '<%s>' ${opt:+first:second}
+            IFS=
+            printf '<%s>' ${opt:+no split}
+        "#),
+        concat!(
+            "<beforeA><B><Cafter><first><keep together><tail>",
+            "<first second><tail><outer quote><leftright><tail><1><>",
+            "<3><><middle><><2><><>",
+            "<first:inner><second><><third><[a:b]><tail><[a\\ b]><first><second><no split>"
+        )
+    );
+}
+
+#[test]
+fn array_default_assignment_reports_both_invalid_key_errors_and_skips_the_line() {
+    let script = r#"
+        declare -A values=()
+        key=
+        printf '%s' "${values[$key]:=value}"; echo skipped
+        printf 'size=%s\n' "${#values[@]}"
+    "#;
+    let output = Command::new(env!("CARGO_BIN_EXE_jsh"))
+        .args(["--norc", "-c", script])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run jsh");
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"size=0\n");
+    assert_eq!(
+        output.stderr,
+        b"jsh: values: bad array subscript\njsh: values[$key]: bad array subscript\n"
+    );
+}
+
+#[test]
+fn parameter_assignment_failures_report_the_status_of_their_input_context() {
+    let script = r#"
+        readonly x
+        printf '%s' "${x:=value}"; echo skipped
+        printf 'line=%s\n' "$?"
+        set -o pipefail
+        printf '%s' "${x:=value}" | cat || printf 'pipeline=%s:%s\n' "$?" "${PIPESTATUS[*]}"
+        (printf '%s' "${x:=value}" | cat || printf 'subshell=%s:%s\n' "$?" "${PIPESTATUS[*]}")
+        set -u
+        printf '%s' "$unset_value" | cat || printf 'nounset=%s:%s\n' "$?" "${PIPESTATUS[*]}"
+        value="$(printf '%s' "$unset_value" | cat)"
+        printf 'substitution=%s\n' "$?"
+    "#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("assignment-status.sh");
+    std::fs::write(&path, script).unwrap();
+    let file = path.to_str().unwrap();
+    for (args, expected) in [
+        (
+            vec!["--norc", "-c", script],
+            "line=1\npipeline=1:1 0\nsubshell=2:2 0\nnounset=127:127 0\nsubstitution=1\n",
+        ),
+        (
+            vec!["--norc", file],
+            "line=2\npipeline=2:2 0\nsubshell=2:2 0\nnounset=1:1 0\nsubstitution=1\n",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_jsh"))
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run jsh");
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, expected.as_bytes());
+        assert_eq!(String::from_utf8_lossy(&output.stderr).lines().count(), 5);
+    }
+}
+
+#[test]
+fn array_arithmetic_failures_recover_at_the_next_line_in_a_script_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("array-failure.sh");
+    std::fs::write(
+        dir.path().join("sourced.sh"),
+        r#"
+        printf '%s' "${a[1/0]:=value}"; echo skipped
+        echo skipped
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        &path,
+        r#"
+        set -e
+        a=()
+        printf '%s' "${a[1/0]:=value}"; echo skipped
+        i=0
+        printf '%s' "${a[1/(1-i++)]:=value}"; echo skipped
+        declare -Ai numbers=()
+        printf '%s' "${numbers[key]:=1/0}"; echo skipped
+        trap 'echo err-trap' ERR
+        trap 'echo return-trap' RETURN
+        eval 'printf "%s" "${a[1/0]:=value}"; echo skipped
+        echo skipped'; echo skipped
+        printf 'eval=%s\n' "$?"
+        source sourced.sh; echo skipped
+        printf 'source=%s\n' "$?"
+        printf '%s:%s\n' "${#a[@]}" "${#numbers[@]}"
+        "#,
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_jsh"))
+        .arg("--norc")
+        .arg(path)
+        .current_dir(dir.path())
+        .stdin(Stdio::null())
+        .output()
+        .expect("run jsh");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"eval=1\nsource=1\n0:0\n");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr)
+            .matches("division by 0")
+            .count(),
+        5
+    );
+}
+
+#[test]
 fn parameter_lengths_and_substrings_count_unicode_characters() {
     assert_eq!(
         run(
             r#"v='甲é🙂z'; a=('甲é🙂z'); printf '%s|%s|%s|%s|%s|%s|%s' "${#v}" "${#a[0]}" "${v:1:2}" "${v: -2}" "${v:0:-1}" "${v:9}" "${v:1:9223372036854775807}""#
         ),
         "4|4|é🙂|🙂z|甲é🙂||é🙂z"
+    );
+}
+
+#[test]
+fn associative_subscripts_respect_quotes_and_escapes() {
+    assert_eq!(
+        run(r#"
+            declare -A a
+            a['right]key=part']=one
+            a['right]key=part']+=two
+            a["左[key"]='中文'
+            a[\]]=escaped
+            a[$(printf %s '[[]')]=command
+            printf '%s|%s|%s|%s|%s|%s' "${a['right]key=part']}" "${#a["左[key"]}" "${a["左[key"]}" "${a[\]]}" "${a[$(printf %s '[[]')]}" "${a['no[']:-fallback}"
+        "#),
+        "onetwo|2|中文|escaped|command|fallback"
+    );
+}
+
+#[test]
+fn compound_assignments_keep_brackets_inside_associative_keys() {
+    assert_eq!(
+        run(r#"
+            declare -A a
+            a=(['k]part']=one ["k[part"]=two [k\]]=three)
+            a+=([k\]]+=! ['k]part']+=!)
+            declare -A b=(['q]part']=four ["q[part"]=five)
+            printf '%s|%s|%s|%s|%s' "${a['k]part']}" "${a['k[part']}" "${a['k]']}" "${b['q]part']}" "${b['q[part']}"
+        "#),
+        "one!|two|three!|four|five"
+    );
+}
+
+#[test]
+fn compound_assignments_keep_parentheses_inside_keys_and_values() {
+    assert_eq!(
+        run(r#"
+            declare -A a
+            a=(
+                # A closing parenthesis in a comment: )
+                ['right)key']=one
+                ["left(key"]=$(printf %s 'two)')
+                [name;#tag]=four
+            )
+            declare -A b=([escaped\)key]='three(')
+            printf '%s|%s|%s|%s' "${a['right)key']}" "${a['left(key']}" "${b['escaped)key']}" "${a['name;#tag']}"
+        "#),
+        "one|two)|three(|four"
+    );
+}
+
+#[test]
+fn compound_array_elements_preserve_escaped_ansi_c_quotes() {
+    assert_eq!(
+        run(r#"
+            a=($'it\'s good' tail)
+            declare -a b=($'don\'t split\tthis' tail)
+            declare -A map=([$'it\'s key']=$'a \'quoted\' value')
+            declare -a string="(\$'re-parse \'inside\'' tail)"
+            key="it's key"
+            printf '%s|%s|%s|%s|%s|%s|%s' \
+                "${#a[@]}" "${a[0]}" "${a[1]}" "${b[0]}" "${map[$key]}" "${string[0]}" "${string[1]}"
+        "#),
+        "2|it's good|tail|don't split\tthis|a 'quoted' value|re-parse 'inside'|tail"
+    );
+}
+
+#[test]
+fn compound_array_elements_preserve_process_substitutions() {
+    assert_eq!(
+        run(r#"
+            a=(<(: 'input ) with spaces') >(: "output ( with spaces") tail)
+            declare -A map=([input]=<(: $'it\'s ) here') [tail]=last)
+            literal=("literal <(" 'literal >(')
+            printf '%s|%s|%s|%s|%s|%s' \
+                "${#a[@]}" "${a[2]}" "${#map[@]}" "${map[tail]}" "${literal[0]}" "${literal[1]}"
+        "#),
+        "3|tail|2|last|literal <(|literal >("
+    );
+}
+
+#[test]
+fn substitution_comments_do_not_close_the_body() {
+    assert_eq!(
+        run(r#"
+            value=$(printf '%s' command # ) ' ignored
+            )
+            process=$(cat <(printf '%s' process # ) ignored
+            ))
+            array=(<(: # ) ignored
+            ) $(printf '%s' 'first second' # ) ignored
+            ) tail)
+            continued=$(printf '%s' next \
+# ) ignored
+            )
+            literal=$(printf '%s|%s|%s' mid\
+#word \# ${missing:-;#fallback})
+            printf '%s|%s|%s|%s|%s|%s|%s|%s' \
+                "$value" "$process" "${#array[@]}" "${array[1]}" "${array[2]}" "${array[3]}" "$continued" "$literal"
+        "#),
+        "command|process|4|first|second|tail|next|mid#word|#|;#fallback"
+    );
+}
+
+#[test]
+fn nested_substitutions_respect_quoted_delimiters() {
+    assert_eq!(
+        run(r#"
+            unset missing other
+            brace="${missing:-"$(printf '%s' "x}y")"}"
+            paren=$(printf '%s' "${missing:-"x)y"}")
+            nested="${missing:-"${other:-"a}b"}"}"
+            legacy="${missing:-`printf '%s' }legacy`}"
+            comment="${missing:-"$(printf '%s' "x}y" # ) } ignored
+            )"}"
+            printf '%s|%s|%s|%s|%s' "$brace" "$paren" "$nested" "$legacy" "$comment"
+        "#),
+        "x}y|x)y|a}b|}legacy|x}y"
+    );
+}
+
+#[test]
+fn declaration_operands_require_balanced_expanded_subscripts() {
+    assert_eq!(
+        run(r#"declare -A a["left[key"]=foo 2>/dev/null; printf '%s' "$?""#),
+        "1"
     );
 }
 

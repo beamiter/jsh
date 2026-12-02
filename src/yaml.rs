@@ -1,7 +1,9 @@
 //! YAML conversion shared by pipelines and completion.
 //!
-//! Keep the shell's JSON-compatible model, including ordered fields and YAML
-//! text for non-string keys, without retaining an unmaintained parser backend.
+//! Share parser normalization and field-name conversion between typed
+//! pipelines and JSON-backed completion.
+use crate::value::Value;
+use indexmap::IndexMap;
 use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -9,16 +11,20 @@ use serde_json::Value as Json;
 use serde_saphyr::{Error, Span, Spanned, Tagged};
 
 pub(crate) fn from_slice(bytes: &[u8]) -> Result<Json, Error> {
-    parse(bytes, false)
+    parse(bytes)?.into_json(false)
+}
+
+pub(crate) fn from_slice_value(bytes: &[u8]) -> Result<Value, Error> {
+    parse(bytes)?.into_value()
 }
 
 /// Configuration completion only names string fields. In particular a numeric
 /// Docker Compose service key must not turn into a suggested service name.
 pub(crate) fn from_slice_string_keys_only(bytes: &[u8]) -> Result<Json, Error> {
-    parse(bytes, true)
+    parse(bytes)?.into_json(true)
 }
 
-fn parse(bytes: &[u8], string_keys_only: bool) -> Result<Json, Error> {
+fn parse(bytes: &[u8]) -> Result<Node, Error> {
     let source = std::str::from_utf8(bytes).map_err(|_| Error::InvalidUtf8Input)?;
     let options = serde_saphyr::options! {
         // Node/tag/span visitors need more stack than a direct typed parse.
@@ -33,7 +39,7 @@ fn parse(bytes: &[u8], string_keys_only: bool) -> Result<Json, Error> {
     };
     let mut node: Node = serde_saphyr::from_str_with_options(source, options)?;
     node.normalize_scalars(source);
-    node.into_json(string_keys_only)
+    Ok(node)
 }
 
 // A JSON value cannot represent arbitrary YAML mapping keys or non-finite
@@ -129,23 +135,9 @@ impl Node {
                     if string_keys_only && !matches!(key.kind, Kind::String(_)) {
                         continue;
                     }
-                    let name = match key {
-                        Node {
-                            kind: Kind::String(name),
-                            ref tag,
-                            ..
-                        } if string_keys_only || !is_local_tag(tag.as_deref()) => name,
-                        other => serde_saphyr::to_string(&other)
-                            .map_err(<Error as serde::de::Error>::custom)?
-                            .trim()
-                            .to_owned(),
-                    };
-                    match object.entry(name) {
+                    match object.entry(key.into_field_name(string_keys_only)?) {
                         serde_json::map::Entry::Occupied(entry) => {
-                            return Err(<Error as serde::de::Error>::custom(format!(
-                                "duplicate mapping key after YAML-to-JSON conversion: {:?}",
-                                entry.key()
-                            )));
+                            return Err(duplicate_field(entry.key()));
                         }
                         serde_json::map::Entry::Vacant(entry) => {
                             entry.insert(value.into_json(string_keys_only)?);
@@ -156,6 +148,54 @@ impl Node {
             }
         })
     }
+
+    fn into_value(self) -> Result<Value, Error> {
+        Ok(match self.kind {
+            Kind::Float(value) => Value::Float(value),
+            Kind::Sequence(values) => Value::List(
+                values
+                    .into_iter()
+                    .map(Node::into_value)
+                    .collect::<Result<_, _>>()?,
+            ),
+            Kind::Mapping(entries) => {
+                let mut fields = IndexMap::new();
+                for (key, value) in entries {
+                    match fields.entry(key.into_field_name(false)?) {
+                        indexmap::map::Entry::Occupied(entry) => {
+                            return Err(duplicate_field(entry.key()));
+                        }
+                        indexmap::map::Entry::Vacant(entry) => {
+                            entry.insert(value.into_value()?);
+                        }
+                    }
+                }
+                Value::Record(fields)
+            }
+            // Retain the existing scalar coercions, including wide unsigned
+            // integers beyond the shell's signed integer range.
+            _ => Value::from_json(self.into_json(false)?),
+        })
+    }
+
+    fn into_field_name(self, string_keys_only: bool) -> Result<String, Error> {
+        match self {
+            Node {
+                kind: Kind::String(name),
+                ref tag,
+                ..
+            } if string_keys_only || !is_local_tag(tag.as_deref()) => Ok(name),
+            other => serde_saphyr::to_string(&other)
+                .map_err(<Error as serde::de::Error>::custom)
+                .map(|name| name.trim().to_owned()),
+        }
+    }
+}
+
+fn duplicate_field(name: &str) -> Error {
+    <Error as serde::de::Error>::custom(format!(
+        "duplicate mapping key after YAML-to-JSON conversion: {name:?}"
+    ))
 }
 
 fn is_local_tag(tag: Option<&str>) -> bool {

@@ -23,7 +23,7 @@ use syntax::{
     effective_command_index, escape_in_quote, extract_word_at, is_command_position,
     is_redirect_target, leading_path_expansion, open_quote_context, quote_aware_words,
     resolve_transparent_alias, split_command_segments, trailing_quote_context, unescape_shell_word,
-    wrapper_value_kind, WrapperValueKind,
+    without_line_continuations, wrapper_value_kind, WrapperValueKind,
 };
 use tables::{
     command_file_extensions, option_value_choices, COMMON_FLAGS, COMPOSE_FILE_NAMES,
@@ -194,7 +194,9 @@ pub fn last_source() -> Option<&'static str> {
 pub fn complete(buffer: &str, cursor: usize, state: &mut ShellState) -> (usize, Vec<Completion>) {
     let buf = &buffer[..cursor];
     let (word, word_start) = extract_word_at(buf);
-    let is_cmd_pos = is_command_position(buf, word_start);
+    let word = without_line_continuations(&word);
+    let typed_before = active_command_segment(&buf[..word_start]);
+    let is_cmd_pos = is_command_position(typed_before);
     // Completion may run with the caret in an earlier stage; inspect the
     // entire editable buffer so `l<TAB> | where ...` still sees that `ls` is
     // a valid context-only route.
@@ -205,8 +207,6 @@ pub fn complete(buffer: &str, cursor: usize, state: &mut ShellState) -> (usize, 
     // Everything after the command name reasons about the alias-expanded
     // line: with `alias gs='git status'`, `gs -<TAB>` is a `git status` flag
     // position, not the first argument of some command named `gs`.
-    let segment_start = active_command_segment_start(&buf[..word_start]);
-    let typed_before = &buf[segment_start..word_start];
     let expanded_before = alias_expanded_segment(typed_before, &state.aliases);
     let cmd = command_words(expanded_before.trim())
         .next()
@@ -273,8 +273,9 @@ pub fn complete(buffer: &str, cursor: usize, state: &mut ShellState) -> (usize, 
     }
 
     // Detect if we're after a pipe for smart recommendations
-    let after_pipe = {
-        let before = buf[..word_start].trim_end();
+    let after_pipe = is_cmd_pos && {
+        let before = without_line_continuations(&buf[..word_start]);
+        let before = before.trim_end();
         before.ends_with('|') && !before.ends_with("||")
     };
 
@@ -564,7 +565,11 @@ fn apply_completion_spec(
                 state.return_depth,
             );
             let saved_loop = (state.loop_break, state.loop_continue, state.loop_depth);
-            let saved_abort = (state.abort_current_program, state.abort_fatal);
+            let saved_abort = (
+                state.abort_current_program,
+                state.abort_fatal,
+                state.abort_to_outer_line,
+            );
             let saved_errexit = state.errexit_status.take();
             let saved_failure_exempt = std::mem::replace(&mut state.last_failure_exempt, false);
             let saved_expansion_error = state.expansion_error.take();
@@ -578,6 +583,7 @@ fn apply_completion_spec(
             state.loop_depth = 0;
             state.abort_current_program = false;
             state.abort_fatal = false;
+            state.abort_to_outer_line = false;
 
             // Execute the function
             crate::executor::execute_compound(&func_body, state);
@@ -608,7 +614,11 @@ fn apply_completion_spec(
                 state.return_depth,
             ) = saved_return;
             (state.loop_break, state.loop_continue, state.loop_depth) = saved_loop;
-            (state.abort_current_program, state.abort_fatal) = saved_abort;
+            (
+                state.abort_current_program,
+                state.abort_fatal,
+                state.abort_to_outer_line,
+            ) = saved_abort;
             state.errexit_status = saved_errexit;
             state.last_failure_exempt = saved_failure_exempt;
             state.expansion_error = saved_expansion_error;
@@ -2286,7 +2296,13 @@ fn pipeline_field_completions(
         .into_iter()
         .map(|(name, kind)| Completion::new(name, CompletionKind::Other).with_desc(&kind))
         .collect();
-    let ranked = rank_prefix_then_fuzzy(completions, prefix);
+    let mut ranked = rank_prefix_then_fuzzy(completions, &unescape_shell_word(prefix));
+    for completion in &mut ranked {
+        completion.text = escape_shell_word(&completion.text);
+        if completion.text.starts_with('~') {
+            completion.text.insert(0, '\\');
+        }
+    }
     (!ranked.is_empty()).then_some(ranked)
 }
 
@@ -2333,35 +2349,33 @@ fn structured_fields(content: &str, format: &str) -> Option<Vec<(String, String)
             let first = content.lines().find(|line| !line.trim().is_empty())?;
             serde_json::from_str(first).ok()?
         }
-        "yaml" | "yml" => crate::yaml::from_slice(content.as_bytes()).ok()?,
+        "yaml" | "yml" => {
+            return native_field_types(crate::yaml::from_slice_value(content.as_bytes()).ok()?);
+        }
         "toml" => {
-            // The same conversion `from-toml` itself uses, so a field named
-            // here is the field that pipeline would carry.
             let parsed: toml::Value = toml::from_str(content).ok()?;
-            crate::value_builtins::toml_to_json(parsed)
+            return native_field_types(crate::value_builtins::value_from_toml(parsed));
         }
         "csv" => {
-            // The header row names the fields; the first data row types them.
-            let mut lines = content.lines().filter(|line| !line.trim().is_empty());
-            let header = lines.next()?;
-            let sample: Vec<&str> = lines
-                .next()
-                .map(|row| row.split(',').collect())
-                .unwrap_or_default();
+            // Use the same logical header and row boundaries as CSV import.
+            // Only sample the first nonblank data record.
+            let (header, sample) = crate::structured::csv_header_and_sample(content).ok()??;
             return Some(
                 header
-                    .split(',')
+                    .fields
+                    .into_iter()
                     .enumerate()
-                    .map(|(index, name)| {
-                        let name = name.trim().trim_matches('"').to_string();
-                        let kind = sample
-                            .get(index)
-                            .map(|value| csv_value_kind(value.trim()))
-                            .unwrap_or("column");
-                        (name, kind.to_string())
-                    })
-                    .filter(|(name, _)| !name.is_empty())
+                    .filter(|(_, name)| !name.is_empty())
                     .take(MAX_COMPLETION_ITEMS)
+                    .map(|(index, name)| {
+                        let kind = match &sample {
+                            Some(record) => csv_value_kind(
+                                record.fields.get(index).map_or("", |cell| cell.as_ref()),
+                            ),
+                            None => "column",
+                        };
+                        (name.into_owned(), kind.to_string())
+                    })
                     .collect(),
             );
         }
@@ -2383,11 +2397,44 @@ fn structured_fields(content: &str, format: &str) -> Option<Vec<(String, String)
     )
 }
 
+fn native_field_types(value: crate::value::Value) -> Option<Vec<(String, String)>> {
+    use crate::value::Value;
+
+    let fields = match value {
+        Value::Record(fields) => fields,
+        Value::List(rows) => rows.into_iter().find_map(|row| match row {
+            Value::Record(fields) => Some(fields),
+            _ => None,
+        })?,
+        _ => return None,
+    };
+    Some(
+        fields
+            .into_iter()
+            .take(MAX_COMPLETION_ITEMS)
+            .map(|(name, value)| {
+                let kind = match value {
+                    Value::Null => "null",
+                    Value::Bool(_) => "bool",
+                    Value::Int(_) => "int",
+                    Value::Float(_) => "float",
+                    Value::String(_) => "string",
+                    Value::List(_) => "list",
+                    Value::Record(_) => "record",
+                    Value::Binary(_) => "binary",
+                    Value::Closure(_) => "closure",
+                };
+                (name, kind.to_owned())
+            })
+            .collect(),
+    )
+}
+
 fn json_value_kind(value: &serde_json::Value) -> &'static str {
     match value {
         serde_json::Value::Null => "null",
         serde_json::Value::Bool(_) => "bool",
-        serde_json::Value::Number(number) if number.is_i64() || number.is_u64() => "int",
+        serde_json::Value::Number(number) if number.is_i64() => "int",
         serde_json::Value::Number(_) => "float",
         serde_json::Value::String(_) => "string",
         serde_json::Value::Array(_) => "list",
@@ -2396,17 +2443,11 @@ fn json_value_kind(value: &serde_json::Value) -> &'static str {
 }
 
 fn csv_value_kind(value: &str) -> &'static str {
-    let value = value.trim_matches('"');
-    if value.is_empty() {
-        "column"
-    } else if value.parse::<i64>().is_ok() {
-        "int"
-    } else if value.parse::<f64>().is_ok() {
-        "float"
-    } else if matches!(value, "true" | "false") {
-        "bool"
-    } else {
-        "string"
+    use crate::value::NumericValue;
+    match NumericValue::parse(value) {
+        Some(NumericValue::Int(_)) => "int",
+        Some(NumericValue::Float(_)) => "float",
+        None => "string",
     }
 }
 
@@ -4588,11 +4629,11 @@ pub fn record_accepted(cmd: &str, candidate: &str) {
 pub fn command_at(buffer: &str, cursor: usize, state: &ShellState) -> Option<String> {
     let buf = &buffer[..cursor.min(buffer.len())];
     let (_, word_start) = extract_word_at(buf);
-    if is_command_position(buf, word_start) {
+    let typed_before = active_command_segment(&buf[..word_start]);
+    if is_command_position(typed_before) {
         return None;
     }
-    let segment_start = active_command_segment_start(&buf[..word_start]);
-    let expanded = alias_expanded_segment(&buf[segment_start..word_start], &state.aliases);
+    let expanded = alias_expanded_segment(typed_before, &state.aliases);
     let cmd = command_words(expanded.trim()).next()?.to_string();
     (!cmd.is_empty()).then_some(cmd)
 }
@@ -5494,11 +5535,56 @@ mod tests {
         let (_, completions) = complete(buffer, buffer.len(), &mut state);
         assert!(completions.iter().any(|item| item.text == "--force"));
 
-        assert!(is_command_position("echo ok\ncar", "echo ok\n".len()));
+        assert!(is_command_position(active_command_segment("echo ok\n")));
 
         let word_start = "false || ".len();
         let before = "false || "[..word_start].trim_end();
         assert!(!before.ends_with('|') || before.ends_with("||"));
+    }
+
+    #[test]
+    fn completion_respects_multiline_word_boundaries() {
+        let mut state = ShellState::new(false);
+        for (buffer, typed_word, expected) in [
+            ("printf hi\nech", "ech", "echo"),
+            ("printf hi\nec\\\nh", "ec\\\nh", "echo"),
+            ("git \\\npush --for", "--for", "--force"),
+            ("gi\\\nt push --fo\\\nr", "--fo\\\nr", "--force"),
+        ] {
+            clear_cache();
+            let (word_start, completions) = complete(buffer, buffer.len(), &mut state);
+            assert_eq!(&buffer[word_start..], typed_word, "{buffer:?}");
+            assert!(
+                completions.iter().any(|item| item.text == expected),
+                "{buffer:?}: {completions:?}"
+            );
+        }
+
+        assert_eq!(
+            without_line_continuations("'keep\\\nthis' \"join\\\nthis\" keep\\\\\nthis"),
+            "'keep\\\nthis' \"jointhis\" keep\\\\\nthis"
+        );
+
+        clear_cache();
+        let buffer = "ls | \\\n gr";
+        let (_, completions) = complete(buffer, buffer.len(), &mut state);
+        assert_eq!(last_source(), Some("pipe target"));
+        assert!(completions.iter().any(|item| item.text == "grep"));
+    }
+
+    #[test]
+    fn escaped_connector_arguments_keep_completion_in_the_same_command() {
+        let mut state = ShellState::new(false);
+        for connector in [';', '|', '(', '{'] {
+            clear_cache();
+            let buffer = format!("git push target\\{connector} --for");
+            let (word_start, completions) = complete(&buffer, buffer.len(), &mut state);
+            assert_eq!(&buffer[word_start..], "--for", "{buffer}");
+            assert!(
+                completions.iter().any(|item| item.text == "--force"),
+                "{buffer}: {completions:?}"
+            );
+        }
     }
 
     #[test]
@@ -5557,6 +5643,11 @@ mod tests {
 
         clear_cache();
         let buffer = "sudo git push -";
+        let (_, completions) = complete(buffer, buffer.len(), &mut state);
+        assert!(completions.iter().any(|item| item.text == "--force"));
+
+        clear_cache();
+        let buffer = "sudo -u 'example user' git push --for";
         let (_, completions) = complete(buffer, buffer.len(), &mut state);
         assert!(completions.iter().any(|item| item.text == "--force"));
     }
@@ -7174,8 +7265,25 @@ mod tests {
     }
 
     #[test]
+    fn structured_csv_fields_read_only_the_first_logical_data_record() {
+        let csv = "\"long\nheader\",n\r\n\r\nfirst,1\r\nextra,cell,ignored\r\n";
+        let fields = structured_fields(csv, "csv").unwrap();
+        assert_eq!(
+            fields,
+            [
+                ("long\nheader".to_owned(), "string".to_owned()),
+                ("n".to_owned(), "int".to_owned())
+            ]
+        );
+        assert!(structured_fields("a,a\n1,2\n", "csv").is_none());
+    }
+
+    #[test]
     fn structured_yaml_fields_follow_runtime_key_and_tag_conversion() {
-        let content = "zeta: !label example\non: off\n42: [1, 2]\ntruth: true\n";
+        let content = concat!(
+            "zeta: !label example\non: off\n42: [1, 2]\ntruth: true\n",
+            "limit: .inf\nmissing: null\nwide: 18446744073709551615\n",
+        );
         let fields = structured_fields(content, "yaml").unwrap();
         assert_eq!(
             fields,
@@ -7184,8 +7292,25 @@ mod tests {
                 ("on".to_string(), "string".to_string()),
                 ("42".to_string(), "list".to_string()),
                 ("truth".to_string(), "bool".to_string()),
+                ("limit".to_string(), "float".to_string()),
+                ("missing".to_string(), "null".to_string()),
+                ("wide".to_string(), "float".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn structured_json_field_types_follow_the_signed_integer_range() {
+        let content = r#"{"signed":9223372036854775807,"wide":18446744073709551615}"#;
+        for format in ["json", "ndjson"] {
+            assert_eq!(
+                structured_fields(content, format).unwrap(),
+                [
+                    ("signed".to_owned(), "int".to_owned()),
+                    ("wide".to_owned(), "float".to_owned())
+                ]
+            );
+        }
     }
 
     #[test]

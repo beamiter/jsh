@@ -165,6 +165,351 @@ fn assignment_only_command_uses_the_last_command_substitution_status() {
 }
 
 #[test]
+fn ordinary_assignment_arithmetic_recovers_in_file_and_stdin_input() {
+    let script = r#"
+set -e
+declare -i n=7
+a=(kept)
+n+=1/0; echo skipped
+printf 'scalar:%s:%s\n' "$?" "$n"
+a[1/0]=lost; echo skipped
+printf 'element:%s:%s\n' "$?" "${a[0]}"
+eval 'a[1/0]=lost; echo skipped
+echo skipped'; echo skipped
+printf 'eval:%s:%s\n' "$?" "${a[0]}"
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("assignment.sh");
+    std::fs::write(&path, script).unwrap();
+    for output in [jsh(&[path.to_str().unwrap()], ""), jsh(&["-s"], script)] {
+        assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+        assert_eq!(stdout(&output), "scalar:1:7\nelement:1:kept\neval:1:kept\n");
+        assert_eq!(stderr(&output).matches("division by 0").count(), 3);
+    }
+
+    for command in [script, "a=(); a[1/0]=lost\necho skipped"] {
+        let output = run_c(command);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(stdout(&output).is_empty());
+        assert_eq!(stderr(&output).matches("division by 0").count(), 1);
+    }
+}
+
+#[test]
+fn ordinary_assignment_arithmetic_preserves_nounset_status() {
+    for assignment in ["declare -i n=7; n=missing", "a=(); a[missing]=lost"] {
+        let script = format!("set -u; unset missing; {assignment}\necho skipped");
+        let command = run_c(&script);
+        let input = jsh(&["-s"], &script);
+        for (output, status) in [(command, 127), (input, 1)] {
+            assert_eq!(output.status.code(), Some(status));
+            assert!(stdout(&output).is_empty());
+            assert!(stderr(&output).contains("missing: unbound variable"));
+        }
+    }
+}
+
+#[test]
+fn ordinary_assignment_waits_for_value_and_subscript_expansion() {
+    let output = run_c(
+        r#"
+set -e
+n=kept; i=0; a=(kept)
+n=$((1/0)); echo skipped
+printf 'scalar:%s:%s\n' "$?" "$n"
+a[$((i++))]=$((1/0)); echo skipped
+printf 'value:%s:%s:%s\n' "$?" "$i" "${a[0]}"
+a[$((1/0))]=$((i++)); echo skipped
+printf 'key:%s:%s:%s\n' "$?" "$i" "${a[0]}"
+a[$((i++))]=$((i++))
+printf 'stored:%s:%s:%s\n' "$i" "${#a[@]}" "${a[2]}"
+"#,
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "scalar:1:kept\nvalue:1:0:kept\nkey:1:1:kept\nstored:3:2:1\n"
+    );
+    assert_eq!(stderr(&output).matches("division by 0").count(), 3);
+}
+
+#[test]
+fn declaration_arithmetic_failure_uses_the_input_recovery_scope() {
+    let script = r#"
+set -e
+declare -i n=7
+declare -r n=1/0; echo skipped
+printf 'scalar:%s\n' "$?"
+declare -p n
+a=(kept)
+declare a[1/0]=lost; echo skipped
+printf 'element:%s:%s\n' "$?" "${a[0]}"
+f() { local -i inner=1/0; echo skipped; }
+f; echo skipped
+printf 'function:%s\n' "$?"
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("declaration.sh");
+    std::fs::write(&path, script).unwrap();
+    for output in [jsh(&[path.to_str().unwrap()], ""), jsh(&["-s"], script)] {
+        assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+        assert_eq!(
+            stdout(&output),
+            "scalar:1\ndeclare -ir n=\"7\"\nelement:1:kept\nfunction:1\n"
+        );
+        assert_eq!(stderr(&output).matches("division by 0").count(), 3);
+    }
+
+    let output = run_c(script);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout(&output).is_empty());
+    assert_eq!(stderr(&output).matches("division by 0").count(), 1);
+}
+
+#[test]
+fn declaration_arithmetic_failure_preserves_nounset_status() {
+    for assignment in [
+        "declare -i n=unset_number",
+        "a=(); declare a[unset_number]=lost",
+    ] {
+        let script = format!("set -u; unset unset_number; {assignment}\necho skipped");
+        for (output, status) in [(run_c(&script), 127), (jsh(&["-s"], &script), 1)] {
+            assert_eq!(output.status.code(), Some(status));
+            assert!(stdout(&output).is_empty());
+            assert!(stderr(&output).contains("unset_number: unbound variable"));
+        }
+    }
+}
+
+#[test]
+fn declaration_elements_distinguish_bad_subscripts_from_failed_expansion() {
+    let output = run_c(
+        r#"
+a=(kept); empty=
+declare 'a[$((1/0))]=lost'; echo skipped
+printf 'arithmetic:%s:%s\n' "$?" "${a[0]}"
+declare 'a[]=lost'; printf 'empty:%s:%s\n' "$?" "${a[0]}"
+declare 'a[@]=lost'; printf 'at:%s:%s\n' "$?" "${a[0]}"
+declare 'a[$empty]=updated'; printf 'dynamic:%s:%s\n' "$?" "${a[0]}"
+declare -A m=([key]=kept)
+declare 'm[$empty]=lost'; printf 'assoc:%s:%s:%s\n' "$?" "${#m[@]}" "${m[key]}"
+"#,
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "arithmetic:1:kept\nempty:1:kept\nat:1:kept\ndynamic:0:updated\nassoc:1:1:kept\n"
+    );
+    assert_eq!(stderr(&output).matches("division by 0").count(), 1);
+    assert_eq!(stderr(&output).matches("bad array subscript").count(), 3);
+}
+
+#[test]
+fn indexed_compound_assignment_expands_before_binding_a_live_prefix() {
+    let output = run_c(
+        r#"
+declare -ai a=(7 9)
+a=(2 'a[0]+3')
+printf 'replace:%s\n' "${a[*]}"
+a+=('a[0]+3' 'a[2]+4')
+printf 'append:%s\n' "${a[*]}"
+i=0
+a=(1 [$((1/0))]=2 $((i++))); echo skipped
+printf 'failed-replace:%s:%s:%s\n' "$?" "$i" "${a[*]}"
+a+=(1 "$((1/0))" "$((i++))"); echo skipped
+printf 'failed-append:%s:%s:%s\n' "$?" "$i" "${a[*]}"
+"#,
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "replace:2 5\nappend:2 5 5 9\nfailed-replace:1:0:2 5 5 9\nfailed-append:1:0:2 5 5 9\n"
+    );
+    assert_eq!(stderr(&output).matches("division by 0").count(), 2);
+}
+
+#[test]
+fn associative_compound_assignment_respects_binding_and_expansion_phases() {
+    let output = run_c(
+        r#"
+declare -A a=([x]=old)
+a=([x]=new [y]=${a[x]})
+printf 'replace:%s:%s\n' "${a[x]}" "${a[y]}"
+a+=([x]=appended [y]=${a[x]})
+printf 'append:%s:%s\n' "${a[x]}" "${a[y]}"
+declare -A a+=([x]=declared [y]=${a[x]})
+printf 'declare:%s:%s\n' "${a[x]}" "${a[y]}"
+i=0
+a=([x]=lost [bad]=$((1/0)) [later]=$((i++))); echo skipped
+printf 'failed-replace:%s:%s:%s:%s\n' "$?" "$i" "${a[x]}" "${a[later]-missing}"
+a+=([x]=retained [bad]=$((1/0)) [later]=$((i++))); echo skipped
+printf 'failed-append:%s:%s:%s:%s\n' "$?" "$i" "${a[x]}" "${a[later]-missing}"
+declare -A a+=([x]=lost [bad]=$((1/0)) [later]=$((i++))); echo skipped
+printf 'failed-declare:%s:%s:%s:%s\n' "$?" "$i" "${a[x]}" "${a[later]-missing}"
+"#,
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        concat!(
+            "replace:new:old\nappend:appended:appended\ndeclare:declared:appended\n",
+            "failed-replace:1:0:declared:missing\nfailed-append:1:0:retained:missing\n",
+            "failed-declare:1:0:retained:missing\n"
+        )
+    );
+    assert_eq!(stderr(&output).matches("division by 0").count(), 3);
+}
+
+#[test]
+fn array_declarations_expand_before_creating_or_retyping_the_target() {
+    let output = run_c(
+        r#"
+set -e
+outer=visible
+f() { local -a outer=($outer second); declare -p outer; }
+f
+array=(old)
+declare -n ref='array[0]'
+g() { local -a ref=(first second); printf 'local:%s\n' "${ref[*]}"; }
+g
+h() { local -n ref='array[0]'; local -a ref=(ignored); printf 'local-reference:%s\n' "$ref"; }
+h
+printf 'referent:%s\n' "${array[0]}"
+target=original
+declare -a target=($((1/0))); echo skipped
+declare -p target
+declare -a missing=($((1/0))); echo skipped
+printf 'next:%s\n' "$?"
+if declare -p missing 2>/dev/null; then exit 91; fi
+"#,
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "declare -a outer=([0]=\"visible\" [1]=\"second\")\nlocal:first second\nlocal-reference:old\nreferent:old\ndeclare -- target=\"original\"\nnext:1\n"
+    );
+    assert_eq!(stderr(&output).matches("division by 0").count(), 2);
+}
+
+#[test]
+fn compound_declaration_kind_conflicts_recover_at_the_input_boundary() {
+    let script = r#"
+set -e
+unset a
+declare -A a=([x]=${a[1]:=kept}); echo skipped
+printf 'created:%s:%s\n' "$?" "${a[1]}"
+readonly -A map=([x]=kept)
+if declare -a map=(ignored); then echo skipped; else echo skipped; fi
+printf 'readonly:%s:%s\n' "$?" "${map[x]}"
+eval 'declare -A a=([x]=ignored); echo skipped
+printf "eval:%s:%s\n" "$?" "${a[1]}"'
+f() {
+    local -a inner=(held)
+    if declare -A inner=([x]=ignored); then
+        echo skipped
+    else
+        printf 'local:%s:%s\n' "$?" "${inner[0]}"
+    fi
+}
+f
+if declare -a 'map=(ignored)'; then echo skipped; else printf 'quoted:%s\n' "$?"; fi
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("compound-conflict.sh");
+    std::fs::write(&path, script).unwrap();
+    for output in [
+        run_c(script),
+        jsh(&["-s"], script),
+        jsh(&[path.to_str().unwrap()], ""),
+    ] {
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(
+            stdout(&output),
+            "created:1:kept\nreadonly:1:kept\neval:1:kept\nlocal:1:held\nquoted:1\n"
+        );
+        assert_eq!(stderr(&output).matches("cannot convert").count(), 4);
+        assert_eq!(stderr(&output).matches("readonly variable").count(), 1);
+    }
+}
+
+#[test]
+fn compound_assignment_arithmetic_retains_the_expected_values_after_failure() {
+    let script = r#"
+set -e
+declare -ai a=([9]=7)
+trap 'printf "exit:%s:%s:%s:%s\n" "$?" "${a[2]-missing}" "${a[5]-missing}" "${a[9]-missing}"' EXIT
+a=([2]=2 [1/0]=bad [5]=5); echo skipped
+printf 'indexed-replace:%s:%s:%s\n' "$?" "${a[2]}" "${a[5]-missing}"
+a+=([5]='a[2]+3' [6]=1/0 [8]=8); echo skipped
+printf 'indexed-append:%s:%s:%s\n' "$?" "${a[5]}" "${a[8]-missing}"
+declare -Ai m=([old]=7)
+m=([one]=2 [bad]=1/0 [later]=5); echo skipped
+printf 'assoc-replace:%s:%s:%s\n' "$?" "${m[old]}" "${m[one]-missing}"
+declare -Ai m+=([one]=2 [bad]=1/0 [later]=5); echo skipped
+printf 'assoc-declare-append:%s:%s:%s:%s\n' "$?" "${m[old]}" "${m[one]}" "${m[later]-missing}"
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("compound.sh");
+    std::fs::write(&path, script).unwrap();
+    for output in [jsh(&[path.to_str().unwrap()], ""), jsh(&["-s"], script)] {
+        assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+        assert_eq!(
+            stdout(&output),
+            concat!(
+                "indexed-replace:1:2:missing\nindexed-append:1:5:missing\n",
+                "assoc-replace:1:7:missing\nassoc-declare-append:1:7:2:missing\n",
+                "exit:0:2:5:missing\n"
+            )
+        );
+        assert_eq!(stderr(&output).matches("division by 0").count(), 4);
+    }
+    let output = run_c(script);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stdout(&output), "exit:1:2:missing:missing\n");
+    assert_eq!(stderr(&output).matches("division by 0").count(), 1);
+}
+
+#[test]
+fn compound_assignment_nounset_retains_prefix_and_input_specific_status() {
+    let script = r#"
+set -u; unset missing_integer
+declare -Ai a=([old]=7)
+trap 'printf "exit:%s:%s:%s:%s\n" "$?" "${a[old]}" "${a[one]-missing}" "${a[later]-missing}"' EXIT
+a+=([one]=2 [bad]=missing_integer [later]=5); echo skipped
+echo skipped
+"#;
+    for (output, status, expected) in [
+        (run_c(script), 127, "exit:127:7:2:missing\n"),
+        (jsh(&["-s"], script), 1, "exit:1:7:2:missing\n"),
+    ] {
+        assert_eq!(output.status.code(), Some(status));
+        assert_eq!(stdout(&output), expected);
+        assert!(stderr(&output).contains("missing_integer: unbound variable"));
+    }
+}
+
+#[test]
+fn compound_assignment_skips_invalid_elements_and_keeps_later_values() {
+    let output = run_c(
+        r#"
+empty=; i=0
+a=([2]=one [""]=$((i++)) [$empty]=bad []=bad [-20]=bad [@]=bad after)
+printf 'indexed:%s:%s:%s:%s:%s\n' "$?" "$i" "${#a[@]}" "${a[2]}" "${a[3]}"
+declare -A a_map=([old]=kept)
+a_map+=([one]=one [""]=$((i++)) [$empty]=bad []=bad [@]=at [*]=star [after]=after)
+printf 'assoc:%s:%s:%s:%s:%s:%s:%s\n' "$?" "$i" "${#a_map[@]}" "${a_map[old]}" "${a_map['@']}" "${a_map['*']}" "${a_map[after]}"
+"#,
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "indexed:0:1:2:one:after\nassoc:0:1:5:kept:at:star:after\n"
+    );
+    assert_eq!(stderr(&output).lines().count(), 8);
+    assert!(stderr(&output).matches("bad array subscript").count() >= 7);
+}
+
+#[test]
 fn command_substitution_honors_exit_and_its_own_errexit() {
     let output = run_c(
         "out=$(exit 7; printf SHOULD_NOT); \
@@ -207,6 +552,82 @@ fn lastpipe_runs_final_stage_in_current_shell() {
     );
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
     assert_eq!(stdout(&output).trim(), "<>");
+}
+
+#[test]
+fn pipelines_connect_stages_when_standard_descriptors_are_closed() {
+    let output = run_c(
+        "exec 0<&-; printf 'through stdin\\n' | cat; \
+         : 2>/dev/null 9<&0; printf 'stdin:%s\\n' \"$?\"; \
+         exec 1>&-; printf 'through stdout\\n' | cat >&2; \
+         : 2>/dev/null 9>&1; printf 'stdout:%s\\n' \"$?\" >&2",
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout(&output), "through stdin\nstdin:1\n");
+    assert_eq!(stderr(&output), "through stdout\nstdout:1\n");
+}
+
+#[test]
+fn debug_trap_redirections_leave_internal_pipeline_descriptors_usable() {
+    let output = run_c("exec 3>&-; trap 'exec 3>&-' DEBUG; printf x | cat; printf 'reached\\n'");
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), "xreached\n");
+}
+
+#[test]
+fn coprocess_connects_both_pipes_when_stdin_and_stdout_are_closed() {
+    let output = run_c(
+        r#"exec 0<&- 3>&1 1>&-; coproc cat
+           printf 'coprocess data\n' >&"${COPROC[1]}"
+           exec {COPROC[1]}>&-
+           read -r item <&"${COPROC[0]}"
+           printf '%s:%s\n' "$?" "$item" >&3
+           wait "$COPROC_PID""#,
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), "0:coprocess data\n");
+}
+
+#[test]
+fn lastpipe_restores_closed_stdin_after_reading_its_pipeline() {
+    let output = run_c(
+        "set +m; shopt -s lastpipe; exec 0<&-; \
+         printf 'value\\n' | read -r item; printf '%s:%s\\n' \"$?\" \"$item\"; \
+         : 2>/dev/null 9<&0; printf 'stdin:%s\\n' \"$?\"",
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout(&output), "0:value\nstdin:1\n");
+    assert!(output.stderr.is_empty(), "stderr: {}", stderr(&output));
+}
+
+#[test]
+fn background_stdin_defaults_to_dev_null_unless_redirected_or_monitored() {
+    let output = jsh(
+        &[
+            "-c",
+            "read -r item & wait $!; printf 'simple:%s\\n' \"$?\"; \
+             { read -r item; } & wait $!; printf 'group:%s\\n' \"$?\"; \
+             { read -r item; printf 'redirected:%s\\n' \"$item\"; } <<< explicit & wait $!; \
+             read -r item; printf 'foreground:%s\\n' \"$item\"; \
+             set -m; { read -r item; printf 'monitored:%s\\n' \"$item\"; } & wait $!",
+        ],
+        "kept\ninherited\n",
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "simple:1\ngroup:1\nredirected:explicit\nforeground:kept\nmonitored:inherited\n"
+    );
+}
+
+#[test]
+fn lastpipe_does_not_run_in_the_parent_with_monitor_enabled() {
+    let output = run_c(
+        "set -m; shopt -s lastpipe; unset item; printf 'value\\n' | read -r item; \
+         printf '%s:<%s>\\n' \"$?\" \"$item\"",
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), "0:<>\n");
 }
 
 #[test]
@@ -611,6 +1032,9 @@ fn idle_interactive_term_returns_signal_status() {
     );
     let mut script = Command::new("script")
         .args(["-qfec", &command, "/dev/null"])
+        .env("HOME", dir.path())
+        .env_remove("JSH_REAL_HOME")
+        .env_remove("JSH_SESSION_ID")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

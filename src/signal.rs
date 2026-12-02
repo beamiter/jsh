@@ -225,23 +225,34 @@ pub enum WaitOutcome {
 /// delivered inside `sigsuspend` and wakes it, so none is lost. SIGCHLD
 /// wakes it when a child changes state.
 pub fn wait_interruptibly(pid: Pid) -> WaitOutcome {
+    wait_interruptibly_with_events(pid, WaitPidFlag::empty())
+}
+
+pub(crate) fn wait_interruptibly_with_events(pid: Pid, events: WaitPidFlag) -> WaitOutcome {
     let Ok(old_mask) = SigSet::thread_get_mask() else {
-        return WaitOutcome::Done(waitpid(pid, None));
+        return WaitOutcome::Done(waitpid(pid, Some(events)));
     };
     // A subshell resets SIGCHLD to its default, which discards the signal
     // without waking `sigsuspend`. Catch it for the duration of the wait.
-    let chld = SigAction::new(
-        SigHandler::Handler(sigchld_handler),
-        SaFlags::SA_RESTART | SaFlags::SA_NOCLDSTOP,
-        SigSet::empty(),
-    );
+    let observe_changes = events.intersects(WaitPidFlag::WUNTRACED | WaitPidFlag::WCONTINUED);
+    let mut flags = SaFlags::SA_RESTART;
+    if !observe_changes {
+        flags |= SaFlags::SA_NOCLDSTOP;
+    }
+    let chld = SigAction::new(SigHandler::Handler(sigchld_handler), flags, SigSet::empty());
     // SAFETY: the handler only stores to an atomic.
     let saved_chld = unsafe { signal::sigaction(Signal::SIGCHLD, &chld) }.ok();
     if let Some(previous) = saved_chld {
         if matches!(previous.handler(), SigHandler::SigAction(_)) {
-            // A trap on CHLD is already installed; keep its handler.
-            // SAFETY: restoring the disposition that was just replaced.
-            let _ = unsafe { signal::sigaction(Signal::SIGCHLD, &previous) };
+            // Keep a user CHLD trap active while waiting. When stop/continue
+            // events matter, also make them wake sigsuspend.
+            let mut flags = previous.flags();
+            if observe_changes {
+                flags.remove(SaFlags::SA_NOCLDSTOP);
+            }
+            let action = SigAction::new(previous.handler(), flags, previous.mask());
+            // SAFETY: this is the already installed handler and mask.
+            let _ = unsafe { signal::sigaction(Signal::SIGCHLD, &action) };
         }
     }
     let _ = signal::pthread_sigmask(SigmaskHow::SIG_BLOCK, Some(&SigSet::all()), None);
@@ -249,7 +260,7 @@ pub fn wait_interruptibly(pid: Pid) -> WaitOutcome {
     sleep_mask.remove(Signal::SIGCHLD);
 
     let outcome = loop {
-        match waitpid(pid, Some(WaitPidFlag::WNOHANG)) {
+        match waitpid(pid, Some(WaitPidFlag::WNOHANG | events)) {
             Ok(WaitStatus::StillAlive) => {}
             other => break WaitOutcome::Done(other),
         }
@@ -265,10 +276,8 @@ pub fn wait_interruptibly(pid: Pid) -> WaitOutcome {
 
     let _ = signal::pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&old_mask), None);
     if let Some(previous) = saved_chld {
-        if !matches!(previous.handler(), SigHandler::SigAction(_)) {
-            // SAFETY: restoring the disposition that was just replaced.
-            let _ = unsafe { signal::sigaction(Signal::SIGCHLD, &previous) };
-        }
+        // SAFETY: restoring the disposition that was just replaced.
+        let _ = unsafe { signal::sigaction(Signal::SIGCHLD, &previous) };
     }
     outcome
 }

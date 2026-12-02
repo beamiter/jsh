@@ -7,6 +7,35 @@ from test_research_auto import AutoFixture, r
 
 
 class AttemptAllocationTests(AutoFixture):
+    def test_existing_evidence_path_blocks_admission_without_budget_charge(self):
+        self.ready()
+        ledgers = (self.loop.state_path, self.store.state_path, self.bridge.identity_path)
+        before = [path.read_bytes() for path in ledgers]
+        directory = self.loop.directory / 'attempt-000001'
+        with patch.object(self.loop, 'native', side_effect=lambda *args: directory.mkdir()):
+            preflight = self.loop.preflight()
+        self.assertEqual(preflight['reason'], 'attempt_evidence_conflict')
+        with patch.object(self.loop, 'sources') as sources, patch.object(self.loop, 'native') as native:
+            preflight = self.loop.preflight()
+            self.assertEqual(preflight['reason'], 'attempt_evidence_conflict')
+            report = self.loop.report()
+            self.assertEqual(report['next_action'], 'attempt_evidence_conflict')
+            self.assertFalse(report['can_run'])
+            run = self.loop.run(limit=2, execute=True)
+            self.assertEqual(run['stop_reason'], 'attempt_evidence_conflict')
+            self.assertEqual(run['attempts'], [])
+            self.assertEqual(run['reserved_output_tokens'], 0)
+            self.assertEqual(run['charged_seconds'], 0)
+            self.assertEqual([path.read_bytes() for path in ledgers], before)
+            self.assertTrue(directory.is_dir())
+            directory.rmdir()
+            directory.symlink_to(directory.with_name('missing'))
+            self.assertEqual(self.loop.preflight()['reason'], 'attempt_evidence_conflict')
+            self.assertTrue(directory.is_symlink())
+            sources.assert_not_called()
+            native.assert_not_called()
+        self.assertEqual(self.server.calls, [])
+
     def test_failed_reservation_write_does_not_strand_next_directory(self):
         self.ready()
         before = self.loop.state_path.read_bytes()

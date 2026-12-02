@@ -20,12 +20,14 @@ import sys
 import tempfile
 import time
 import types
+import unicodedata
 import uuid
 from urllib.parse import urlsplit
 
 PROTOCOL = "jsh.research.auto/v1"
 MAX_RESPONSE = 1024 * 1024
 MAX_INPUT = 512 * 1024
+MAX_SOURCE_BYTES = 64 * 1024
 SUCCESS = {'kept', 'archived', 'screened_out'}
 STATUSES = SUCCESS | {'running', 'invalid', 'failed', 'interrupted', 'author_failed'}
 STAGES = {'prepare', 'model_request', 'validate_plan', 'commit_candidate', 'submit',
@@ -89,22 +91,8 @@ def diagnostic_code(attempt):
     return FAILURE_CODES.get(attempt.get('stage'), 'legacy_unknown')
 
 
-def streaks(attempts, best_commit=None):
-    failures, no_improvement = 0, 0
-    for attempt in attempts:
-        status = attempt['status']
-        if status == 'running':
-            continue
-        failures = 0 if status in SUCCESS else failures + 1
-        if status == 'kept':
-            no_improvement = 0
-        elif status in ('archived', 'screened_out'):
-            # A new incumbent installed by a human also starts a new plateau.
-            if best_commit is None or attempt.get('base_commit') == best_commit:
-                no_improvement += 1
-            else:
-                no_improvement = 0
-    return failures, no_improvement
+def author_payload(context, files, feedback):
+    return {'schema_version': 2, 'context': context, 'files': files, 'feedback': feedback}
 
 
 class AutoLoop:
@@ -135,7 +123,7 @@ class AutoLoop:
         campaign = self.campaign.load()
         return campaign, self.bridge.context(campaign, self.bridge.identity(campaign))
 
-    def load(self):
+    def read_state(self):
         r = self.r
         value = r.read_json(self.state_path, r.MAX_STATE)
         r.fields(value, {'protocol', 'loop_id', 'campaign_id', 'manifest_digest', 'config', 'config_digest',
@@ -163,12 +151,43 @@ class AutoLoop:
                 r.require(attempt['failure_code'] == diagnostic_code(attempt), 'inconsistent failure category')
         r.require(math.isclose(math.fsum(charges), value['charged_seconds'], rel_tol=1e-9, abs_tol=1e-6),
                   'time charges do not match attempt ledger')
-        _, context = self.view()
-        r.require(context['campaign_id'] == value['campaign_id'] and context['manifest_digest'] == value['manifest_digest'], 'auto loop belongs to another campaign')
         return value
+
+    def check_campaign_identity(self, state, context):
+        self.r.require(context['campaign_id'] == state['campaign_id'] and
+                       context['manifest_digest'] == state['manifest_digest'], 'auto loop belongs to another campaign')
+
+    def load(self, context=None):
+        state = self.read_state()
+        if context is None:
+            _, context = self.view()
+        self.check_campaign_identity(state, context)
+        return state
+
+    def snapshot(self):
+        # Campaign trials are written before the auto ledger refers to them.
+        state = self.read_state()
+        campaign, context = self.view()
+        self.check_campaign_identity(state, context)
+        return state, campaign, context
 
     def save(self, state):
         self.r.atomic_json(self.state_path, state)
+
+    def attempt_directory(self, index):
+        return self.directory / ('attempt-%06d' % index)
+
+    @staticmethod
+    def next_request_id(state):
+        return 'auto-' + state['loop_id'] + '-' + str(len(state['attempts']) + 1)
+
+    @staticmethod
+    def bound_proposal(context, request_id, hypothesis):
+        return {'schema_version': 2, 'campaign_id': context['campaign_id'],
+                'manifest_digest': context['manifest_digest'], 'expected_revision': context['revision'],
+                'expected_best_commit': context['best']['commit'], 'request_id': request_id,
+                'commit': '0' * len(context['best']['commit']), 'hypothesis': hypothesis,
+                'parents': [context['best']['id']]}
 
     def sampling(self, raw):
         r = self.r
@@ -236,7 +255,8 @@ class AutoLoop:
                   'allow_remote': bool(allow_remote), 'api_key_env': key_env, 'response_format': response_format,
                   'sampling': sampling, 'token_limit_field': token_limit_field, **limits}
         r.require(self.reservation(config, context) <= config['max_seconds'], 'time budget cannot cover one reserved attempt')
-        self.sources(context, config)
+        files = self.sources(context, config)
+        self.fit_author_input(context, files, [])
         with self.lock_store.lock(create=True):
             r.require(not os.path.lexists(self.state_path), 'auto loop already initialized; never resets budgets')
             self.check_live(context)
@@ -258,31 +278,85 @@ class AutoLoop:
                 'limits': {key: state['config'][key] for key in ('max_attempts', 'max_output_tokens', 'max_seconds', 'max_failures')},
                 'attempts': state['attempts']}
 
+    def trial_for_attempt(self, attempt, trials):
+        # The candidate commit is saved before submission. A manually reused
+        # request ID alone does not bind its trial to this author attempt.
+        candidate = attempt.get('candidate_commit')
+        if candidate is not None:
+            self.r.require(isinstance(candidate, str) and re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?', candidate),
+                           'invalid recorded candidate commit')
+        trial = trials.get(attempt['id']) if candidate is not None else None
+        trial_id = attempt.get('trial_id')
+        self.r.require(trial_id is None or (trial is not None and trial['id'] == trial_id),
+                       'attempt/trial identity mismatch')
+        self.r.require(trial is None or trial['commit'] == candidate, 'attempt/trial identity mismatch')
+        if attempt['status'] in SUCCESS | {'failed', 'invalid'}:
+            self.r.require(trial is not None and trial['status'] == attempt['status'],
+                           'outcome requires campaign evidence')
+        return trial
+
+    def streaks(self, attempts, *, best=None, trials=None):
+        failures, no_improvement = 0, 0
+        for attempt in attempts:
+            status = attempt['status']
+            if status == 'running':
+                continue
+            failures = 0 if status in SUCCESS else failures + 1
+            if status == 'kept':
+                no_improvement = 0
+            elif status in ('archived', 'screened_out'):
+                if best is not None:
+                    trial = self.trial_for_attempt(attempt, trials)
+                    compared_to = trial.get('compared_to')
+                    # Older measurements may only identify the incumbent commit.
+                    same_incumbent = (compared_to == best['id'] if compared_to is not None
+                                      else attempt.get('base_commit') == best['commit'])
+                    if not same_incumbent:
+                        no_improvement = 0
+                        continue
+                no_improvement += 1
+        return failures, no_improvement
+
     def decision(self, state, campaign, context):
         """One admission policy shared by execution, report and offline preflight."""
-        if context['next_action'] == 'stopped':
+        action = context['next_action']
+        if action == 'stopped':
             return 'stopped'
-        if any(item['status'] == 'running' for item in state['attempts']):
+        if action == 'needs_recovery' or any(item['status'] == 'running' for item in state['attempts']):
             return 'needs_recovery'
-        if context['next_action'] != 'needs_proposal':
-            return context['next_action']
         trials = {item['request_id']: item for item in campaign['trials']}
         for item in state['attempts']:
-            trial = trials.get(item['id'])
+            trial = self.trial_for_attempt(item, trials)
             if item['status'] in ('interrupted', 'author_failed') and trial and trial['status'] in self.r.TERMINAL:
                 if item.get('trial_id') != trial['id'] or item['status'] != trial['status']:
                     return 'needs_reconciliation'
+        if action != 'needs_proposal':
+            return action
         config = state['config']
         if (len(state['attempts']) >= config['max_attempts'] or
             state['reserved_output_tokens'] + config['max_tokens_per_call'] > config['max_output_tokens'] or
             state['charged_seconds'] + self.reservation(config, context) > config['max_seconds']):
             return 'auto_budget_exhausted'
-        failures, plateau = streaks(state['attempts'], context['best']['commit'])
+        failures, plateau = self.streaks(state['attempts'], best=context['best'], trials=trials)
         if max(failures, state['failure_streak']) >= config['max_failures']:
             return 'failure_limit'
         if config.get('max_no_improvement', 0) and plateau >= config['max_no_improvement']:
             return 'no_improvement_limit'
+        if os.path.lexists(self.attempt_directory(len(state['attempts']) + 1)):
+            return 'attempt_evidence_conflict'
+        # One ASCII byte is enough for a valid nonblank hypothesis.
+        proposal = self.bound_proposal(context, self.next_request_id(state), 'x')
+        trial = self.bridge.queued_trial(campaign, proposal, self.r.digest(proposal))
+        if not self.campaign.queued_trial_fits(campaign, trial):
+            return 'state_capacity_exhausted'
         return 'needs_proposal'
+
+    def advisory_decision(self, state, campaign, context):
+        reason = self.decision(state, campaign, context)
+        # A concurrent run saves its reservation before creating attempt evidence.
+        if reason == 'attempt_evidence_conflict' and self.load(context) != state:
+            return 'freshness_check_failed'
+        return reason
 
     def scores(self, trial, manifest):
         return {'screen': None, 'confirm': None, **self.r.stage_scores(trial, manifest)}
@@ -295,20 +369,23 @@ class AutoLoop:
         self.r.require(reference is not None and reference['id'] != trial['id'] and
                        reference['status'] in ('baseline', 'kept'), 'invalid comparison incumbent')
         scores, reference_scores = self.scores(trial, manifest), self.scores(reference, manifest)
-        metric = manifest['objective']['metric']
-        sign = 1 if manifest['objective']['direction'] == 'max' else -1
+        recorded = {
+            'screened_out': {'screen': False},
+            'archived': {'screen': True, 'confirm': False},
+            'kept': {'screen': True, 'confirm': True},
+        }.get(trial['status'], {})
         stages = {}
         for stage in ('screen', 'confirm'):
             if scores[stage] is None or reference_scores[stage] is None:
                 continue
-            deltas = [sign * (item['metrics'][metric] - base['metrics'][metric])
-                      for item, base in zip(trial['results'][stage], reference['results'][stage])]
-            improvement = sign * (scores[stage] - reference_scores[stage])
+            deltas, improvement, meets_min_delta = self.r.stage_improvement(
+                trial['results'][stage], reference['results'][stage], manifest['objective'])
             stages[stage] = {'samples': len(deltas), 'candidate_mean': scores[stage],
-                             'reference_mean': reference_scores[stage], 'mean_improvement': improvement,
-                             'min_improvement': min(deltas), 'max_improvement': max(deltas),
+                             'reference_mean': reference_scores[stage], 'mean_improvement': float(improvement),
+                             'min_improvement': float(min(deltas)), 'max_improvement': float(max(deltas)),
                              'improved_seeds': sum(delta > 0 for delta in deltas),
-                             'meets_min_delta': improvement > manifest['objective']['min_delta']}
+                             'meets_min_delta': meets_min_delta,
+                             'recorded_meets_min_delta': recorded.get(stage)}
         return {'reference': {'id': reference['id'], 'commit': reference['commit']}, 'stages': stages}
 
     def observations(self, state, campaign, recent=4, include_running=False):
@@ -317,40 +394,62 @@ class AutoLoop:
                    if include_running or item['status'] != 'running']
         observations = []
         for index, item in indexed[-recent:]:
-            trial = trials.get(item['id'])
-            if trial is not None:
-                self.r.require(item.get('candidate_commit', trial['commit']) == trial['commit'] and
-                               item.get('trial_id', trial['id']) == trial['id'], 'attempt/trial identity mismatch')
-            if item['status'] in SUCCESS | {'failed', 'invalid'}:
-                self.r.require(trial is not None and trial['status'] == item['status'], 'outcome requires campaign evidence')
+            trial = self.trial_for_attempt(item, trials)
             observations.append({'attempt': index, 'status': item['status'], 'stage': item.get('stage', 'prepare'),
                                  'failure_code': diagnostic_code(item), 'trial_id': trial['id'] if trial else None,
                                  'scores': self.scores(trial, campaign['manifest'])})
         return observations
 
     def author_input(self, state, context, files, campaign):
-        value = {'schema_version': 2, 'context': context, 'files': files,
-                 'feedback': self.observations(state, campaign)}
-        self.r.require(len(self.r.canonical(value)) + 1 <= MAX_INPUT, 'author input is too large')
+        return self.fit_author_input(context, files, self.observations(state, campaign))
+
+    def fit_author_input(self, context, files, feedback):
+        value = author_payload(context, files, feedback)
+        # Use the same UTF-8 JSON plus newline as the native handoff file.
+        def wire_size():
+            return len(self.r.canonical(value, ensure_ascii=False)) + 1
+
+        if wire_size() <= MAX_INPUT:
+            return value
+        value['feedback'] = []
+        if wire_size() > MAX_INPUT:
+            value['context'] = None
+            # Subtract the wrapper with the null placeholder excluded.
+            context_limit = MAX_INPUT - wire_size() + len(b'null')
+            fitted = self.bridge.fit_context(context, context_limit, ensure_ascii=False)
+            if fitted is None:
+                raise self.r.AuthorInputTooLarge()
+            value['context'] = fitted
+        value['feedback'] = feedback
+        while wire_size() > MAX_INPUT:
+            if not feedback:
+                raise self.r.AuthorInputTooLarge()
+            del feedback[0]
         return value
+
+    def author_input_may_overflow(self, context, paths):
+        # Feedback can be dropped. A source byte needs at most six bytes in
+        # UTF-8 JSON (a control escape), and Git object IDs are at most 64 bytes.
+        files = [{'path': path, 'blob': '0' * 64, 'content': ''} for path in paths]
+        empty = self.r.canonical(author_payload(context, files, []), ensure_ascii=False)
+        return len(empty) + 1 + 6 * MAX_SOURCE_BYTES > MAX_INPUT
 
     def report(self, recent=16):
         self.r.require(type(recent) is int and 1 <= recent <= 64, 'recent must be 1..64')
-        state = self.load()
-        campaign, context = self.view()
+        state, campaign, context = self.snapshot()
         config = state['config']
+        budget = context['budget']
         counts = {status: 0 for status in sorted(STATUSES)}
         for item in state['attempts']:
             counts[item['status']] += 1
         best = next((item for item in campaign['trials'] if item['id'] == campaign['best_id']), None)
         trials = {item['id']: item for item in campaign['trials']}
         attempts = self.observations(state, campaign, recent, include_running=True)
-        by_request = {item['request_id']: item for item in campaign['trials']}
         for item in attempts:
-            trial = by_request.get(state['attempts'][item['attempt'] - 1]['id'])
-            item['comparison'] = self.comparison(trial, trials, campaign['manifest'])
-        failures, plateau = streaks(state['attempts'], best['commit'] if best else None)
-        action = self.decision(state, campaign, context)
+            item['comparison'] = self.comparison(trials.get(item['trial_id']), trials, campaign['manifest'])
+        trials_by_request = {item['request_id']: item for item in campaign['trials']}
+        failures, plateau = self.streaks(state['attempts'], best=best, trials=trials_by_request)
+        action = self.advisory_decision(state, campaign, context)
         return {'protocol': 'jsh.research.auto.report/v1', 'campaign_id': state['campaign_id'],
                 'loop_id': state['loop_id'], 'revision': context['revision'], 'snapshot_only': True,
                 'next_action': action, 'can_run': action == 'needs_proposal', 'counts': counts,
@@ -361,38 +460,56 @@ class AutoLoop:
                 'remaining': {'attempts': config['max_attempts'] - len(state['attempts']),
                               'reserved_output_tokens': config['max_output_tokens'] - state['reserved_output_tokens'],
                               'controller_seconds': max(0.0, config['max_seconds'] - state['charged_seconds']),
-                              'campaign_trials': context['budget']['max_trials'] - context['budget']['trials_used']},
+                              'campaign_trials': budget['max_trials'] - budget['trials_used'],
+                              'campaign_seconds': max(0.0, budget['max_seconds'] - budget['charged_seconds'])},
                 'next_attempt_reservation_seconds': self.reservation(config, context),
+                'next_attempt_reservation_output_tokens': config['max_tokens_per_call'],
+                'next_trial_reservation_seconds': budget['trial_reservation_seconds'],
                 'recent_attempts': attempts,
                 'omitted_attempts': max(0, len(state['attempts']) - recent)}
 
     def preflight(self):
-        state = self.load()
-        campaign, context = self.view()
+        state, campaign, context = self.snapshot()
         result = {'protocol': 'jsh.research.auto.preflight/v1', 'revision': context['revision'],
                   'ready': False, 'network_checked': False, 'execution_authorized': False,
-                  'sandbox_verified': False, 'reason': self.decision(state, campaign, context)}
+                  'sandbox_verified': False, 'reason': self.advisory_decision(state, campaign, context)}
         if result['reason'] != 'needs_proposal':
             return result
         stage = 'sources'
         try:
             files = self.sources(context, state['config'])
+            stage = 'author_input'
+            payload = self.author_input(state, context, files, campaign)
             stage = 'validator'
             # Private temporary scratch only; no campaign writes or reservations.
             with tempfile.TemporaryDirectory(prefix='jsh-research-preflight-') as temporary:
                 path = Path(temporary) / 'input.json'
-                self.r.atomic_json(path, self.author_input(state, context, files, campaign))
+                self.r.atomic_json(path, payload, ensure_ascii=False)
                 self.native('author-prepare', path)
             stage = 'freshness'
-            self.check_live(context)
+            live = self.check_live(context)
+            self.r.require(self.load(live) == state, 'auto loop changed during preflight')
+            reason = self.advisory_decision(state, campaign, live)
+            if reason != 'needs_proposal':
+                result['reason'] = reason
+                return result
             result.update(ready=True, reason='ready_offline', source_files=len(files),
                           source_bytes=sum(len(item['content'].encode('utf-8')) for item in files))
+        except self.r.AuthorInputTooLarge:
+            result['reason'] = 'author_input_too_large'
         except (self.r.ResearchError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
             result['reason'] = stage + '_check_failed'
         return result
 
+    def check_source_paths(self, paths):
+        # Match jagent's nonblank literal source paths and Unicode control check.
+        self.r.require(all(isinstance(path, str) and path.strip() and
+                           not any(unicodedata.category(char) == 'Cc' for char in path)
+                           for path in paths), 'invalid selected source path')
+
     def sources(self, context, config):
         r = self.r
+        self.check_source_paths(config['source_paths'])
         manifest = self.campaign.load()['manifest']
         repo = Path(manifest['repo'])
         base = context['best']['commit']
@@ -415,7 +532,7 @@ class AutoLoop:
                       'source must be a regular tracked file, not a link/submodule')
             size = int(size_text)
             total += size
-            r.require(size >= 0 and total <= 65536, 'selected source exceeds 64 KiB')
+            r.require(size >= 0 and total <= MAX_SOURCE_BYTES, 'selected source exceeds 64 KiB')
             entries[path] = (blob, size)
         r.require(set(entries) == set(config['source_paths']), 'source must name exactly one tracked file')
         queries = ''.join(entries[path][0] + '\n' for path in config['source_paths']).encode('ascii')
@@ -436,6 +553,18 @@ class AutoLoop:
         r.require(offset == len(content), 'unexpected source batch content')
         return files
 
+    def prepare_source_input(self, state, context, config, campaign):
+        files = self.sources(context, config)
+        self.remaining()
+        try:
+            payload = self.author_input(state, context, files, campaign)
+        except self.r.AuthorInputTooLarge:
+            # Honor the deadline before reporting an uncharged capacity stop.
+            self.remaining()
+            raise
+        self.remaining()
+        return files, payload
+
     def native(self, command, *paths):
         self.r.require(self.binary is not None, 'compiled jsh binary required for shared jagent validation')
         result = subprocess.run([self.binary, 'research', command, *map(str, paths)],
@@ -452,6 +581,7 @@ class AutoLoop:
         _, live = self.view()
         self.r.require(live['next_action'] == 'needs_proposal' and all(live[key] == context[key]
                        for key in ('campaign_id', 'manifest_digest', 'revision', 'best')), 'research context changed during authoring')
+        return live
 
     def model_call(self, state, attempt, directory, prepared):
         r, config = self.r, state['config']
@@ -507,7 +637,7 @@ class AutoLoop:
         manifest = self.campaign.load()['manifest']
         replacements = {item['path']: item['content'] for item in plan['edits']}
         r.require(sum(len(replacements.get(item['path'], item['content']).encode('utf-8'))
-                      for item in files) <= 65536, 'replacement exceeds next-round source budget')
+                      for item in files) <= MAX_SOURCE_BYTES, 'replacement exceeds next-round source budget')
         worktree = directory / 'candidate'
         r.git(Path(manifest['repo']), 'worktree', 'add', '--detach', str(worktree), context['best']['commit'],
               timeout=self.remaining(30))
@@ -523,7 +653,17 @@ class AutoLoop:
             fd = os.open(target, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(fd, 'r+b') as stream:
                 r.require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode), 'not a regular source file')
-                r.require(stream.read(65537) == source['content'].encode(), 'checkout content differs from source snapshot')
+                source_bytes = source['content'].encode('utf-8')
+                checkout_bytes = stream.read(2 * min(len(source_bytes), MAX_SOURCE_BYTES) + 1)
+                if checkout_bytes != source_bytes:
+                    crlf = source_bytes.replace(b'\r\n', b'\n').replace(b'\n', b'\r\n')
+                    r.require(checkout_bytes == crlf, 'checkout content differs from source snapshot')
+                    # Consult the frozen index even if the plan edits .gitattributes.
+                    attrs = r.git(worktree, 'check-attr', '--cached', '-z', 'text', 'eol', '--', edit['path'],
+                                  timeout=self.remaining(30))
+                    _, _, text, _, _, eol, _ = attrs.split('\0')
+                    r.require(text in ('set', 'auto', 'unspecified') and eol == 'crlf',
+                              'checkout content differs from source snapshot')
                 stream.seek(0)
                 stream.write(edit['content'].encode('utf-8'))
                 stream.truncate()
@@ -534,6 +674,17 @@ class AutoLoop:
         diff = r.git(worktree, 'diff', '--cached', '--no-ext-diff', '--name-only', '-z', '--', timeout=self.remaining(30))
         paths = {p for p in diff.split('\0') if p}
         r.require(bool(paths) and paths <= set(changed), 'empty change or unexpected staged paths')
+        # Git attributes can transform file contents during add. Bind each staged
+        # blob to the exact bytes returned in the validated plan before committing.
+        staged_blobs = r.git(worktree, 'rev-parse', *(f':{path}' for path in changed),
+                             timeout=self.remaining(30)).splitlines()
+        r.require(len(staged_blobs) == len(changed), 'missing staged edit blob')
+        for path, staged_blob in zip(changed, staged_blobs):
+            expected_blob = subprocess.run(
+                ['git', '-C', str(worktree), 'hash-object', '--no-filters', '--stdin'],
+                input=replacements[path].encode('utf-8'), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                timeout=self.remaining(30), check=True).stdout.decode('ascii').strip()
+            r.require(staged_blob == expected_blob, 'staged edit differs from validated replacement')
         r.git(worktree, '-c', 'user.name=JSH Research', '-c', 'user.email=research@jsh.invalid',
               '-c', 'commit.gpgsign=false', 'commit', '-m', 'research(auto): ' + request_id,
               timeout=self.remaining(30))
@@ -551,14 +702,22 @@ class AutoLoop:
             if key is not None:
                 os.environ[config['api_key_env']] = key
 
-    def run(self, limit=1, execute=False):
+    def run(self, limit=1, execute=False, *, report_recovery=False):
+        result, _ = self._run_invocation(limit, execute, report_recovery=report_recovery)
+        return result
+
+    def _run_invocation(self, limit, execute, *, report_recovery):
         r = self.r
+        attempt_errors = (r.ResearchError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
         r.require(execute, 'auto-run requires --execute; authoring transmits selected source and evaluates generated code')
         r.require(type(limit) is int and 1 <= limit <= 1000, 'limit must be 1..1000')
         with self.lock_store.lock():
             state = self.load()
-            r.require(not any(a['status'] == 'running' for a in state['attempts']), 'interrupted auto attempt: inspect and use auto-recover')
+            if not report_recovery:
+                r.require(not any(a['status'] == 'running' for a in state['attempts']),
+                          'interrupted auto attempt: inspect and use auto-recover')
             stop_reason = 'invocation_limit'
+            last_attempt_status = None
             for _ in range(limit):
                 campaign, context = self.view()
                 config = state['config']
@@ -566,12 +725,29 @@ class AutoLoop:
                 if action != 'needs_proposal':
                     stop_reason = action
                     break
+                self.check_source_paths(config['source_paths'])
                 reservation = self.reservation(config, context)
                 started = time.monotonic()
                 deadline = started + min(reservation, config['max_seconds'] - state['charged_seconds'])
+                local_input, preparation_error = None, None
+                if self.author_input_may_overflow(context, config['source_paths']):
+                    # Discover an impossible handoff before admission. Successful
+                    # preparation is reused, and other failures still get an
+                    # attempt record with elapsed time under the same deadline.
+                    self._attempt_deadline = deadline
+                    try:
+                        self.remaining()
+                        local_input = self.prepare_source_input(state, context, config, campaign)
+                    except r.AuthorInputTooLarge:
+                        stop_reason = 'author_input_too_large'
+                        break
+                    except (KeyboardInterrupt, AttemptExpired, *attempt_errors) as error:
+                        preparation_error = error
+                    finally:
+                        self._attempt_deadline = None
                 index = len(state['attempts']) + 1
-                request_id = 'auto-' + state['loop_id'] + '-' + str(index)
-                directory = self.directory / ('attempt-%06d' % index)
+                request_id = self.next_request_id(state)
+                directory = self.attempt_directory(index)
                 attempt = {'id': request_id, 'status': 'running', 'stage': 'prepare', 'context_revision': context['revision'],
                            'base_commit': context['best']['commit'], 'reserved_output_tokens': config['max_tokens_per_call'],
                            'charged_seconds': reservation, 'evidence': str(directory.relative_to(self.campaign.root))}
@@ -585,12 +761,14 @@ class AutoLoop:
                 # no in-memory deadline leaks into a subsequent invocation.
                 self._attempt_deadline = deadline
                 try:
+                    if preparation_error is not None:
+                        raise preparation_error
                     self.remaining()
                     directory.mkdir(mode=0o700, exist_ok=False)
-                    files = self.sources(context, config)
-                    self.remaining()
+                    files, payload = local_input if local_input is not None else self.prepare_source_input(
+                        state, context, config, campaign)
                     input_path = directory / 'author-input.json'
-                    r.atomic_json(input_path, self.author_input(state, context, files, campaign))
+                    r.atomic_json(input_path, payload, ensure_ascii=False)
                     self.remaining()
                     prepared = self.native('author-prepare', input_path)
                     self.check_live(context)
@@ -602,6 +780,9 @@ class AutoLoop:
                     plan = self.native('author-decode', input_path, response_path)
                     self.remaining()
                     r.atomic_json(directory / 'plan.json', plan)
+                    proposal = self.bound_proposal(context, request_id, plan['hypothesis'])
+                    # A new commit has the repository's existing hash width.
+                    self.bridge.validate_shape(proposal)
                     attempt['stage'] = 'commit_candidate'
                     self.save(state)
                     self.remaining(minimum=context['budget']['trial_reservation_seconds'])
@@ -610,9 +791,7 @@ class AutoLoop:
                     attempt['stage'] = 'submit'
                     self.save(state)
                     self.remaining(minimum=context['budget']['trial_reservation_seconds'])
-                    proposal = {'schema_version': 2, 'campaign_id': context['campaign_id'], 'manifest_digest': context['manifest_digest'],
-                                'expected_revision': context['revision'], 'expected_best_commit': context['best']['commit'],
-                                'request_id': request_id, 'commit': sha, 'hypothesis': plan['hypothesis'], 'parents': [context['best']['id']]}
+                    proposal['commit'] = sha
                     r.atomic_json(directory / 'proposal.json', proposal)
                     self.remaining(minimum=context['budget']['trial_reservation_seconds'])
                     trial = self.bridge.submit(proposal, deadline=self._attempt_deadline)
@@ -629,37 +808,42 @@ class AutoLoop:
                     r.require(outcome['status'] in r.TERMINAL, 'trial is owned by another controller; inspect before recovery')
                     attempt['status'] = outcome['status']
                     attempt['stage'] = 'finished'
+                    if outcome['status'] == 'failed' and outcome.get('reason') == r.STATE_CAPACITY_MESSAGE:
+                        stop_reason = 'state_capacity_exhausted'
                 except (KeyboardInterrupt, r.Stopped):
                     attempt['status'] = 'interrupted'
                     stop_reason = 'interrupted'
                 except AttemptExpired:
                     attempt['status'] = 'author_failed'
                     stop_reason = 'auto_budget_exhausted'
-                except (r.ResearchError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                except attempt_errors as error:
                     attempt['status'] = 'author_failed'
                     if self.campaign.stopped():
                         attempt['status'] = 'interrupted'
                         stop_reason = 'interrupted'
                     elif time.monotonic() >= deadline:
                         stop_reason = 'auto_budget_exhausted'
+                    elif isinstance(error, r.StateCapacityExhausted):
+                        stop_reason = 'state_capacity_exhausted'
                     elif attempt['stage'] == 'model_request':
                         stop_reason = 'transport_error'
                 finally:
                     elapsed = time.monotonic() - started
-                    state['charged_seconds'] += elapsed - reservation
                     attempt['charged_seconds'] = elapsed
+                    state['charged_seconds'] = math.fsum(item.get('charged_seconds', 0) for item in state['attempts'])
                     attempt['failure_code'] = diagnostic_code(attempt)
                     attempt.pop('active_process_group', None)
-                    state['failure_streak'] = streaks(state['attempts'])[0]
+                    state['failure_streak'] = self.streaks(state['attempts'])[0]
                     try:
                         self.save(state)
                         if stop_reason != 'interrupted' and time.monotonic() >= deadline:
                             stop_reason = 'auto_budget_exhausted'
                     finally:
                         self._attempt_deadline = None
-                if stop_reason in ('interrupted', 'transport_error', 'auto_budget_exhausted'):
+                last_attempt_status = attempt['status']
+                if stop_reason in ('interrupted', 'transport_error', 'auto_budget_exhausted', 'state_capacity_exhausted'):
                     break
-            return {**self.summary(state), 'stop_reason': stop_reason}
+            return {**self.summary(state), 'stop_reason': stop_reason}, last_attempt_status
 
     def recover(self):
         r = self.r
@@ -671,6 +855,7 @@ class AutoLoop:
             trials = {item['request_id']: item for item in campaign['trials']}
             before = r.canonical(state)
             for attempt in state['attempts']:
+                trial = self.trial_for_attempt(attempt, trials)
                 if attempt['status'] not in ('running', 'interrupted', 'author_failed'):
                     continue
                 group = attempt.get('active_process_group')
@@ -682,11 +867,14 @@ class AutoLoop:
                         pass
                     else:
                         raise r.ResearchError('model process group may still be alive; inspect before recovery')
-                trial = trials.get(attempt['id'])
                 r.require(trial is None or trial['status'] != 'running', 'inspect campaign recovery first')
                 if trial is not None:
-                    r.require(attempt.get('candidate_commit', trial['commit']) == trial['commit'] and
-                              attempt.get('trial_id', trial['id']) == trial['id'], 'attempt/trial identity mismatch')
+                    # Preserve the observed stage when this interruption is already bound.
+                    if (attempt['status'] == trial['status'] == 'interrupted' and
+                            attempt.get('trial_id') == trial['id'] and
+                            attempt.get('stage') in ('submit', 'evaluate', 'finished', 'recovered_without_replay')):
+                        attempt.pop('active_process_group', None)
+                        continue
                     attempt['trial_id'] = trial['id']
                     attempt['status'] = trial['status'] if trial['status'] in r.TERMINAL else 'interrupted'
                 elif attempt['status'] != 'running':
@@ -696,7 +884,7 @@ class AutoLoop:
                 attempt['stage'] = 'recovered_without_replay'
                 attempt['failure_code'] = diagnostic_code(attempt)
                 attempt.pop('active_process_group', None)
-            state['failure_streak'] = streaks(state['attempts'])[0]
+            state['failure_streak'] = self.streaks(state['attempts'])[0]
             if r.canonical(state) != before:
                 self.save(state)
             return self.summary(state)
@@ -730,7 +918,7 @@ def main(argv, engine, bridge_module, binary):
         if args.command == 'auto-init':
             result = loop.initialize(engine.read_json(args.config), args.allow_remote)
         elif args.command == 'auto-run':
-            result = loop.run(args.limit, args.execute)
+            result, last_attempt_status = loop._run_invocation(args.limit, args.execute, report_recovery=True)
         elif args.command == 'auto-recover':
             result = loop.recover()
         elif args.command == 'auto-report':
@@ -742,12 +930,20 @@ def main(argv, engine, bridge_module, binary):
         sys.stdout.write(engine.canonical(result).decode() + '\n')
         if args.command == 'auto-preflight':
             return 0 if result['ready'] else 1
-        if result.get('stop_reason') == 'interrupted':
+        if args.command != 'auto-run':
+            return 0
+        stop_reason = result['stop_reason']
+        if stop_reason == 'interrupted':
             return 130
-        if args.command == 'auto-run' and (result.get('stop_reason') in ('failure_limit', 'needs_recovery', 'needs_reconciliation', 'needs_baseline_retry', 'transport_error') or
-                                         (result['attempts'] and result['attempts'][-1]['status'] in ('author_failed', 'failed', 'invalid', 'interrupted'))):
+        if (stop_reason in ('failure_limit', 'needs_recovery', 'needs_reconciliation', 'needs_baseline_retry',
+                            'transport_error', 'author_input_too_large', 'attempt_evidence_conflict',
+                            'state_capacity_exhausted') or
+                last_attempt_status in ('author_failed', 'failed', 'invalid', 'interrupted')):
             return 1
         return 0
+    except engine.AuthorInputTooLarge as error:
+        print(json.dumps({'protocol': PROTOCOL, 'error': str(error)}), file=sys.stderr)
+        return 2
     except (engine.ResearchError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         print(json.dumps({'protocol': PROTOCOL, 'error': 'auto operation rejected; inspect configuration, campaign state and attempt stage'}), file=sys.stderr)
         return 2

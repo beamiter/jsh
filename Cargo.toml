@@ -23,6 +23,7 @@ regex = "1"
 # out so jsh puts the same bytes on the wire as the rest of the family.
 serde_json = { version = "1", features = ["preserve_order"] }
 serde = { version = "1", features = ["derive"] }
+sha2 = { version = "0.10", default-features = false }
 indexmap = { version = "2", features = ["serde"] }
 once_cell = "1"
 unicode-width = "0.2.3"
@@ -41,12 +42,12 @@ jagent = { git = "https://github.com/beamiter/jagent.git", rev = "5513d173932656
 serde-saphyr = { version = "2", default-features = false, features = ["serialize", "deserialize"] }
 toml = "1.1"
 quick-xml = { version = "0.42", features = ["serialize"] }
+tempfile = "3"
 
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }
 flate2 = "1"
 serde_json = { version = "1", features = ["raw_value"] }
-tempfile = "3"
 
 [[bench]]
 name = "bench_core"

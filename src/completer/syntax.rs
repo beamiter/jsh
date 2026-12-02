@@ -6,6 +6,7 @@
 //! be sliced at — the editor replaces a range with the chosen candidate, and
 //! a wrong offset there is a panic on a keystroke.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// The command an alias stands for, following one-word aliases and taking
@@ -49,9 +50,9 @@ pub(super) fn resolve_transparent_alias(
 /// a multi-word alias contributes its own subcommands and options exactly as
 /// if they had been typed.
 pub(super) fn alias_expanded_segment(segment: &str, aliases: &HashMap<String, String>) -> String {
-    let mut expanded = segment.to_string();
+    let mut expanded = without_line_continuations(segment).into_owned();
     for _ in 0..8 {
-        let words: Vec<&str> = expanded.split_whitespace().collect();
+        let words = quote_aware_words(&expanded);
         let index = effective_command_index(&words);
         let Some(head) = words.get(index).copied() else {
             break;
@@ -63,22 +64,13 @@ pub(super) fn alias_expanded_segment(segment: &str, aliases: &HashMap<String, St
         // expands once and then stands for the real command, exactly as the
         // shell itself resolves it.
         let self_referential = expansion.split_whitespace().next() == Some(head);
-        let Some(offset) = word_offset(&expanded, index) else {
-            break;
-        };
+        let offset = head.as_ptr() as usize - expanded.as_ptr() as usize;
         expanded.replace_range(offset..offset + head.len(), expansion);
         if self_referential {
             break;
         }
     }
     expanded
-}
-
-/// Byte offset of the nth whitespace-separated word.
-pub(super) fn word_offset(text: &str, index: usize) -> Option<usize> {
-    text.split_whitespace()
-        .nth(index)
-        .map(|word| word.as_ptr() as usize - text.as_ptr() as usize)
 }
 
 pub(super) fn first_command(buf: &str) -> String {
@@ -89,7 +81,7 @@ pub(super) fn first_command(buf: &str) -> String {
 }
 
 pub(super) fn command_words(segment: &str) -> impl Iterator<Item = &str> {
-    let words: Vec<&str> = segment.split_whitespace().collect();
+    let words = quote_aware_words(segment);
     let command_index = effective_command_index(&words);
     words.into_iter().skip(command_index)
 }
@@ -188,6 +180,7 @@ pub(super) fn skip_wrapper_options(
 /// operators that name a file (`>`, `>>`, `<`, `2>`, `&>`, `<>`), false for
 /// `>&`/`<&`, whose operand is a file descriptor.
 pub(super) fn is_redirect_target(before: &str) -> bool {
+    let before = without_line_continuations(before);
     let before = before.trim_end_matches([' ', '\t']);
     // `>|` is one output-redirection operator. Let the quote-aware scan
     // inspect its `>` just like ordinary output redirection; a quoted or
@@ -350,8 +343,8 @@ pub(super) enum WrapperValueKind {
 /// user or group (`sudo -u <TAB>`)? Only while still inside sudo's own option
 /// zone — once the wrapped command starts, its flags are its own.
 pub(super) fn wrapper_value_kind(before: &str) -> Option<WrapperValueKind> {
-    let segment = active_command_segment(before);
-    let words: Vec<&str> = segment.split_whitespace().collect();
+    let segment = without_line_continuations(active_command_segment(before));
+    let words = quote_aware_words(&segment);
     let mut index = 0;
     while index < words.len() && is_assignment_word(words[index]) {
         index += 1;
@@ -422,7 +415,7 @@ pub(super) fn extract_word_at(buf: &str) -> (String, usize) {
             _ => match ch {
                 '\\' => escaped = true,
                 '\'' | '"' => quote = Some(ch),
-                ' ' | '\t' | '|' | '&' | ';' | '(' | ')' | '<' | '>' => {
+                ' ' | '\t' | '\n' | '|' | '&' | ';' | '(' | ')' | '<' | '>' => {
                     start = index + ch.len_utf8();
                 }
                 _ => {}
@@ -433,24 +426,42 @@ pub(super) fn extract_word_at(buf: &str) -> (String, usize) {
     (word, start)
 }
 
-pub(super) fn is_command_position(buf: &str, word_start: usize) -> bool {
-    let before = buf[..word_start].trim_end_matches([' ', '\t']);
-    if before.is_empty()
-        || (before.ends_with('|') && !is_redirect_target(before))
-        || before.ends_with("&&")
-        || before.ends_with("||")
-        || before.ends_with(';')
-        || before.ends_with('\n')
-        || before.ends_with('(')
-        || before.ends_with('{')
-    {
-        return true;
+pub(super) fn is_command_position(segment: &str) -> bool {
+    let before = without_line_continuations(segment);
+    let words = quote_aware_words(&before);
+    effective_command_index(&words) >= words.len() || words.last() == Some(&"{")
+}
+
+/// Remove active backslash-newline pairs for matching. The editor still uses
+/// offsets from the original buffer when it inserts a candidate.
+pub(super) fn without_line_continuations(text: &str) -> Cow<'_, str> {
+    if !text.contains("\\\n") {
+        return Cow::Borrowed(text);
     }
 
-    let words: Vec<&str> = active_command_segment(&buf[..word_start])
-        .split_whitespace()
-        .collect();
-    effective_command_index(&words) >= words.len()
+    let mut normalized = String::with_capacity(text.len());
+    let mut quote = None;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && quote != Some('\'') {
+            if chars.next_if_eq(&'\n').is_some() {
+                continue;
+            }
+            normalized.push(ch);
+            if quote.is_none() || matches!(chars.peek(), Some('$' | '`' | '"' | '\\')) {
+                normalized.extend(chars.next());
+            }
+            continue;
+        }
+
+        match (quote, ch) {
+            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+            (None, '\'' | '"') => quote = Some(ch),
+            _ => {}
+        }
+        normalized.push(ch);
+    }
+    Cow::Owned(normalized)
 }
 
 pub(super) fn unescape_shell_word(word: &str) -> String {

@@ -76,6 +76,91 @@ fn to_csv_quotes_comma_and_quote() {
 }
 
 #[test]
+fn csv_round_trip_preserves_multiline_and_empty_cells() {
+    let records = serde_json::json!([
+        {" note\r\nheading ": " first\r\nsecond, \"quoted\"\nthird\r  "},
+        {" note\r\nheading ": ""},
+        {" note\r\nheading ": "  "}
+    ]);
+    let (out, err, status) = run(
+        "from-json | to-csv | from-csv | to-json",
+        &records.to_string(),
+    );
+    assert_eq!(status, 0, "{err}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&out).unwrap(),
+        records
+    );
+}
+
+#[test]
+fn csv_import_reads_logical_records_and_keeps_exact_integer_types() {
+    let csv = concat!(
+        "\u{feff}id,description\r\n",
+        "1,  \"first\r\nsecond\"  \r\n",
+        "9223372036854775807, trailing "
+    );
+    for command in ["from-csv | to-json", "builtin from-csv"] {
+        let (out, err, status) = run(command, csv);
+        assert_eq!(status, 0, "{command}: {err}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&out).unwrap(),
+            serde_json::json!([
+                {"id": 1, "description": "first\r\nsecond"},
+                {"id": i64::MAX, "description": "trailing"}
+            ])
+        );
+    }
+}
+
+#[test]
+fn csv_import_does_not_publish_partial_records_after_a_quote_error() {
+    for (csv, error) in [
+        ("a\ncorrect\n\"missing\nquote", "unterminated quoted field"),
+        ("a\ncorrect\n\"finished\"junk", "expected a delimiter"),
+        (
+            "a\ncorrect\nunquoted\"misplaced\"",
+            "quote inside an unquoted field",
+        ),
+    ] {
+        for command in ["from-csv | to-json", "builtin from-csv"] {
+            let (out, err, status) = run(command, csv);
+            assert_eq!(status, 1);
+            assert!(out.is_empty(), "{out}");
+            assert!(err.contains(&format!("record 3: {error}")), "{err}");
+        }
+    }
+}
+
+#[test]
+fn csv_import_rejects_columns_that_cannot_be_represented_in_records() {
+    for (csv, message) in [
+        (
+            "id,  \"id\" ,name\r\n1,2,target\r\n",
+            "record 1: duplicate column \"id\"",
+        ),
+        (
+            "id,name\r\n1,\"line\r\ncontinued\"\r\n2,kept,lost\r\n",
+            "record 3: expected at most 2 fields, found 3",
+        ),
+    ] {
+        for command in ["from-csv | to-json", "cat | from-csv | to-json"] {
+            let (out, err, code) = run(command, csv);
+            assert_eq!(code, 1, "{command}: {err}");
+            assert!(out.is_empty(), "{out}");
+            assert!(err.contains(message), "{err}");
+        }
+    }
+
+    let (out, err, code) = run("from-csv | to-json", "id,name\r\n7\r\n");
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&out).unwrap(),
+        serde_json::json!([{"id": 7, "name": ""}])
+    );
+}
+
+#[test]
 fn chunks_size_3() {
     let (out, _, _) = run("from-json | chunks 3 | to-json", "[1,2,3,4,5,6,7]");
     assert_eq!(squash(&out), "[[1,2,3],[4,5,6],[7]]");

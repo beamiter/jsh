@@ -1,8 +1,12 @@
 /// Job control: process groups, fg/bg, job table, async notifications.
-use nix::sys::signal::{kill, Signal};
+use nix::errno::Errno;
+use nix::sys::signal::{kill, killpg, Signal};
+use nix::sys::termios::{tcgetattr, tcsetattr, SetArg, Termios};
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::{tcsetpgrp, Pid};
 use std::fmt;
+use std::fs::File;
+use std::io::IsTerminal;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -25,10 +29,267 @@ impl fmt::Display for JobStatus {
 #[derive(Debug, Clone)]
 pub struct Job {
     pub id: usize,
+    /// Process group leader, used by job specs and `jobs -p`.
     pub pid: Pid,
     pub command: String,
     pub status: JobStatus,
     pub start_time: Instant,
+    processes: Vec<(Pid, ProcessStatus)>,
+    pipefail: bool,
+    owns_group: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ProcessStatus {
+    Running,
+    Stopped(Signal),
+    Exited(i32),
+    Signaled(Signal),
+}
+
+impl ProcessStatus {
+    fn exit_code(self) -> Option<i32> {
+        match self {
+            Self::Exited(code) => Some(code),
+            Self::Signaled(signal) => Some(128 + signal as i32),
+            _ => None,
+        }
+    }
+}
+
+impl Job {
+    pub(crate) fn new(pid: Pid, children: Vec<Pid>, command: String, pipefail: bool) -> Self {
+        Self {
+            id: 0,
+            pid,
+            command,
+            status: JobStatus::Running,
+            start_time: Instant::now(),
+            processes: children
+                .into_iter()
+                .map(|child| (child, ProcessStatus::Running))
+                .collect(),
+            pipefail,
+            owns_group: true,
+        }
+    }
+
+    pub(crate) fn contains_pid(&self, pid: Pid) -> bool {
+        self.processes.iter().any(|(member, _)| *member == pid)
+    }
+
+    pub(crate) fn member_pids(&self) -> impl Iterator<Item = Pid> + '_ {
+        self.processes.iter().map(|(pid, _)| *pid)
+    }
+
+    pub(crate) fn last_pid(&self) -> Pid {
+        self.processes.last().map_or(self.pid, |(pid, _)| *pid)
+    }
+
+    pub(crate) fn next_wait_pid(&self, observe_stop: bool) -> Option<Pid> {
+        self.processes
+            .iter()
+            .find_map(|&(pid, status)| match status {
+                ProcessStatus::Running => Some(pid),
+                ProcessStatus::Stopped(_) if !observe_stop => Some(pid),
+                _ => None,
+            })
+    }
+
+    pub(crate) fn signal_target(&self) -> (i32, bool) {
+        (self.pid.as_raw(), self.owns_group)
+    }
+
+    pub(crate) fn record(&mut self, event: WaitStatus) {
+        let (pid, next) = match event {
+            WaitStatus::Stopped(pid, sig) => (pid, ProcessStatus::Stopped(sig)),
+            WaitStatus::Continued(pid) => (pid, ProcessStatus::Running),
+            WaitStatus::Exited(pid, code) => (pid, ProcessStatus::Exited(code)),
+            WaitStatus::Signaled(pid, sig, _) => (pid, ProcessStatus::Signaled(sig)),
+            _ => return,
+        };
+        let Some((_, status)) = self.processes.iter_mut().find(|(member, _)| *member == pid) else {
+            return;
+        };
+        *status = next;
+
+        self.status = JobStatus::Stopped;
+        let mut done = true;
+        let mut code = 0;
+        for (_, status) in &self.processes {
+            match *status {
+                ProcessStatus::Running => {
+                    self.status = JobStatus::Running;
+                    return;
+                }
+                ProcessStatus::Stopped(_) => done = false,
+                exited => {
+                    if let Some(exit) = exited
+                        .exit_code()
+                        .filter(|&exit| !self.pipefail || exit != 0)
+                    {
+                        code = exit;
+                    }
+                }
+            }
+        }
+        if done {
+            self.status = JobStatus::Done(code);
+        }
+    }
+
+    pub(crate) fn stop_status(&self) -> Option<i32> {
+        if self.status != JobStatus::Stopped {
+            return None;
+        }
+        self.processes
+            .iter()
+            .rev()
+            .find_map(|(_, status)| match status {
+                ProcessStatus::Stopped(sig) => Some(128 + *sig as i32),
+                _ => None,
+            })
+    }
+
+    pub(crate) fn pipeline_statuses(&self) -> Vec<i32> {
+        self.processes
+            .iter()
+            .filter_map(|(_, status)| status.exit_code())
+            .collect()
+    }
+
+    fn finished_without_signals(&self) -> bool {
+        matches!(self.status, JobStatus::Done(_))
+            && self
+                .processes
+                .iter()
+                .all(|(_, status)| matches!(status, ProcessStatus::Exited(_)))
+    }
+
+    pub(crate) fn wait_foreground(&mut self) -> i32 {
+        loop {
+            if self.status == JobStatus::Stopped {
+                // A member can receive SIGCONT independently while another
+                // member is stopping. Recheck their states before returning.
+                self.poll();
+            }
+            let Some(pid) = self.next_wait_pid(true) else {
+                break;
+            };
+            // Wait by PID so a stage that calls setsid(2) is still reaped by
+            // the shell that started it.
+            match waitpid(pid, Some(JOB_EVENTS)) {
+                Ok(event) => self.record(event),
+                Err(Errno::EINTR) => continue,
+                Err(_) => return 1,
+            }
+        }
+        match self.status {
+            JobStatus::Done(code) => code,
+            _ => self.stop_status().unwrap_or(1),
+        }
+    }
+
+    pub(crate) fn poll(&mut self) {
+        for index in 0..self.processes.len() {
+            loop {
+                let (pid, status) = self.processes[index];
+                if status.exit_code().is_some() {
+                    break;
+                }
+                match waitpid(pid, Some(JOB_EVENTS | WaitPidFlag::WNOHANG)) {
+                    Ok(WaitStatus::StillAlive) => break,
+                    Ok(event) => self.record(event),
+                    Err(Errno::EINTR) => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    fn resume(&mut self) -> nix::Result<()> {
+        if self.owns_group {
+            killpg(self.pid, Signal::SIGCONT)?;
+        } else {
+            kill(self.pid, Signal::SIGCONT)?;
+        }
+        for (_, status) in &mut self.processes {
+            if matches!(status, ProcessStatus::Stopped(_)) {
+                *status = ProcessStatus::Running;
+            }
+        }
+        self.status = JobStatus::Running;
+        Ok(())
+    }
+
+    fn print_stopped(&self) {
+        eprintln!(
+            "\n[{}]+  Stopped                    {}",
+            self.id, self.command
+        );
+    }
+}
+
+pub(crate) const JOB_EVENTS: WaitPidFlag = WaitPidFlag::WUNTRACED.union(WaitPidFlag::WCONTINUED);
+
+/// Reclaim the terminal and restore its previous modes after a stopped or
+/// signaled job. A normal exit can intentionally change modes (for example stty).
+pub(crate) struct ForegroundJob {
+    terminal: Option<File>,
+    shell_modes: Option<Termios>,
+}
+
+impl ForegroundJob {
+    pub(crate) fn claim(pgid: Pid, interactive: bool) -> Self {
+        let terminal = interactive.then(|| File::open("/dev/tty").ok()).flatten();
+        let shell_modes = terminal
+            .as_ref()
+            .and_then(|tty| retry_eintr(|| tcgetattr(tty)).ok());
+        let terminal = terminal.filter(|tty| retry_eintr(|| tcsetpgrp(tty, pgid)).is_ok());
+        crate::signal::set_foreground_pgid(Some(pgid.as_raw()));
+        Self {
+            terminal,
+            shell_modes,
+        }
+    }
+
+    pub(crate) fn finish(mut self, job: &Job) {
+        if job.finished_without_signals() {
+            self.shell_modes = None;
+        }
+    }
+}
+
+impl Drop for ForegroundJob {
+    fn drop(&mut self) {
+        crate::signal::set_foreground_pgid(None);
+        if let Some(tty) = &self.terminal {
+            let _ = retry_eintr(|| tcsetpgrp(tty, nix::unistd::getpgrp()));
+            if let Some(modes) = &self.shell_modes {
+                let _ = retry_eintr(|| tcsetattr(tty, SetArg::TCSANOW, modes));
+            }
+        }
+    }
+}
+
+pub(crate) fn capture_terminal_modes() -> Option<Termios> {
+    let tty = File::open("/dev/tty").ok()?;
+    retry_eintr(|| tcgetattr(&tty)).ok()
+}
+
+pub(crate) fn restore_terminal_modes(modes: &Termios) {
+    if let Ok(tty) = File::open("/dev/tty") {
+        let _ = retry_eintr(|| tcsetattr(&tty, SetArg::TCSANOW, modes));
+    }
+}
+
+fn retry_eintr<T>(mut operation: impl FnMut() -> nix::Result<T>) -> nix::Result<T> {
+    loop {
+        match operation() {
+            Err(Errno::EINTR) => continue,
+            result => return result,
+        }
+    }
 }
 
 pub struct JobTable {
@@ -51,16 +312,26 @@ impl JobTable {
     }
 
     pub fn add(&mut self, pid: Pid, command: String) -> usize {
+        self.add_background(pid, command, true)
+    }
+
+    pub(crate) fn add_background(&mut self, pid: Pid, command: String, owns_group: bool) -> usize {
+        let mut job = Job::new(pid, vec![pid], command, false);
+        job.owns_group = owns_group;
+        self.insert(job)
+    }
+
+    fn insert(&mut self, mut job: Job) -> usize {
         let id = self.next_id;
         self.next_id += 1;
-        self.jobs.push(Job {
-            id,
-            pid,
-            command,
-            status: JobStatus::Running,
-            start_time: Instant::now(),
-        });
+        job.id = id;
+        self.jobs.push(job);
         id
+    }
+
+    pub(crate) fn save_stopped(&mut self, job: Job) {
+        let id = self.insert(job);
+        self.get_by_id(id).expect("inserted job").print_stopped();
     }
 
     pub fn get_by_id(&mut self, id: usize) -> Option<&mut Job> {
@@ -169,20 +440,7 @@ impl JobTable {
 
     pub fn check_background(&mut self) {
         for job in &mut self.jobs {
-            if job.status == JobStatus::Running {
-                match waitpid(job.pid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::WUNTRACED)) {
-                    Ok(WaitStatus::Exited(_, code)) => {
-                        job.status = JobStatus::Done(code);
-                    }
-                    Ok(WaitStatus::Signaled(_, sig, _)) => {
-                        job.status = JobStatus::Done(128 + sig as i32);
-                    }
-                    Ok(WaitStatus::Stopped(_, _)) => {
-                        job.status = JobStatus::Stopped;
-                    }
-                    _ => {}
-                }
-            }
+            job.poll();
         }
     }
 
@@ -234,44 +492,45 @@ impl JobTable {
     }
 
     pub fn wait_fg(&mut self, pid: Pid) -> i32 {
-        let code = loop {
-            match waitpid(pid, Some(WaitPidFlag::WUNTRACED)) {
-                Ok(WaitStatus::Exited(_, code)) => break code,
-                Ok(WaitStatus::Signaled(_, sig, _)) => break 128 + sig as i32,
-                Ok(WaitStatus::Stopped(_, sig)) => {
-                    if let Some(job) = self.jobs.iter_mut().find(|j| j.pid == pid) {
-                        job.status = JobStatus::Stopped;
-                        eprintln!(
-                            "\n[{}]+  Stopped                    {}",
-                            job.id, job.command
-                        );
-                    }
-                    return 128 + sig as i32;
-                }
-                Err(_) => return 1,
-                _ => continue,
-            }
+        let Some(job) = self.jobs.iter_mut().find(|job| job.pid == pid) else {
+            return Job::new(pid, vec![pid], String::new(), false).wait_foreground();
         };
-        // This wait reaped the foreground job; background polling can no
-        // longer observe its completion. Remove it without a done notification.
-        self.jobs.retain(|job| job.pid != pid);
-        code
+        let status = job.wait_foreground();
+        if job.status == JobStatus::Stopped {
+            job.print_stopped();
+        } else {
+            self.jobs.retain(|job| job.pid != pid);
+        }
+        status
     }
 
     pub fn continue_fg(&mut self, id: usize) -> i32 {
+        self.continue_fg_on_terminal(id, std::io::stdin().is_terminal())
+    }
+
+    pub(crate) fn continue_fg_on_terminal(&mut self, id: usize, interactive: bool) -> i32 {
         if let Some(job) = self.get_by_id(id) {
             if !Self::is_active(&job.status) {
                 eprintln!("jsh: fg: {}: no such job", id);
                 return 1;
             }
-            let pid = job.pid;
-            job.status = JobStatus::Running;
             eprintln!("{}", job.command);
-            let shell_pgid = nix::unistd::getpgrp();
-            tcsetpgrp(std::io::stdin(), pid).ok();
-            kill(pid, Signal::SIGCONT).ok();
-            let code = self.wait_fg(pid);
-            tcsetpgrp(std::io::stdin(), shell_pgid).ok();
+            job.poll();
+            let foreground = ForegroundJob::claim(job.pid, interactive);
+            if job.status == JobStatus::Stopped {
+                if let Err(error) = job.resume() {
+                    eprintln!("jsh: fg: {error}");
+                    return 1;
+                }
+            }
+            let code = job.wait_foreground();
+            foreground.finish(job);
+            if job.status == JobStatus::Stopped {
+                job.print_stopped();
+            } else {
+                // Foreground completions have already been reaped and reported.
+                self.jobs.retain(|job| job.id != id);
+            }
             code
         } else {
             eprintln!("jsh: fg: {}: no such job", id);
@@ -285,9 +544,11 @@ impl JobTable {
                 eprintln!("jsh: bg: {}: no such job", id);
                 return 1;
             }
-            job.status = JobStatus::Running;
+            if let Err(error) = job.resume() {
+                eprintln!("jsh: bg: {error}");
+                return 1;
+            }
             eprintln!("[{}]+ {} &", job.id, job.command);
-            kill(job.pid, Signal::SIGCONT).ok();
             0
         } else {
             eprintln!("jsh: bg: {}: no such job", id);
@@ -397,10 +658,16 @@ mod tests {
             let other = table.add(Pid::from_raw(i32::MAX), "other job".into());
             let id = table.add(pid, "resumed child".into());
 
-            assert_eq!(table.wait_fg(pid), 128 + Signal::SIGSTOP as i32);
-            assert_eq!(table.continue_fg(id), 128 + Signal::SIGSTOP as i32);
+            assert_eq!(
+                table.get_by_id(id).unwrap().wait_foreground(),
+                128 + Signal::SIGSTOP as i32
+            );
+            assert_eq!(
+                table.continue_fg_on_terminal(id, false),
+                128 + Signal::SIGSTOP as i32
+            );
             assert_eq!(table.get_by_id(id).unwrap().status, JobStatus::Stopped);
-            let status = table.continue_fg(id);
+            let status = table.continue_fg_on_terminal(id, false);
             let _ = child.wait();
 
             assert_eq!(status, expected);
@@ -414,12 +681,13 @@ mod tests {
     fn foreground_stop_status_preserves_the_actual_signal() {
         let mut child = std::process::Command::new("/bin/sh")
             .args(["-c", "kill -STOP $$"])
+            .process_group(0)
             .spawn()
             .expect("spawn stopping child");
         let pid = Pid::from_raw(child.id() as i32);
         let mut table = JobTable::new();
         let id = table.add(pid, "stopping child".into());
-        let status = table.wait_fg(pid);
+        let status = table.get_by_id(id).unwrap().wait_foreground();
         let stopped = table.get_by_id(id).unwrap().status.clone();
         let _ = child.kill();
         let _ = child.wait();
@@ -433,6 +701,7 @@ mod tests {
         for signal in [Signal::SIGTERM, Signal::SIGKILL] {
             let mut child = std::process::Command::new("/bin/sleep")
                 .arg("30")
+                .process_group(0)
                 .spawn()
                 .expect("spawn background child");
             let pid = Pid::from_raw(child.id() as i32);
@@ -665,7 +934,7 @@ mod tests {
         let id = table.add(Pid::from_raw(1001), "sleep 1".into());
         table.get_by_id(id).unwrap().status = JobStatus::Done(0);
 
-        assert_eq!(table.continue_fg(id), 1);
+        assert_eq!(table.continue_fg_on_terminal(id, false), 1);
         assert_eq!(table.continue_bg(id), 1);
     }
 

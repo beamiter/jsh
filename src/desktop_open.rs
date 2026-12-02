@@ -60,7 +60,7 @@ pub(crate) fn path_to_open(
             .words
             .iter()
             .flatten()
-            .all(|part| matches!(part, WordPart::Literal(_)))
+            .all(|part| matches!(part, WordPart::Literal(_) | WordPart::Escaped(_)))
         {
             return None;
         }
@@ -81,7 +81,10 @@ pub(crate) fn path_to_open(
 
 fn is_path_word(word: &Word, state: &ShellState) -> bool {
     word.iter().all(|part| match part {
-        WordPart::Literal(_) | WordPart::SingleQuoted(_) | WordPart::Tilde(_) => true,
+        WordPart::Literal(_)
+        | WordPart::Escaped(_)
+        | WordPart::SingleQuoted(_)
+        | WordPart::Tilde(_) => true,
         WordPart::DoubleQuoted(parts) => is_path_word(parts, state),
         // Parameter operators can hide substitutions or assignments. Only
         // ordinary, set scalar names are safe to inspect before execution.

@@ -266,11 +266,15 @@ pub enum AbortKind {
     /// Skip the rest of the line; under `set -e` exit. Bad substitutions,
     /// failglob, refused assignment statements.
     Line,
-    /// Skip the rest of the line, even under `set -e`: an arithmetic error in
-    /// `$((...))` or a substring offset.
+    /// Parameter expansion could not assign its default value.
+    AssignmentExpansion,
+    /// Skip the rest of the line, even under `set -e`: an arithmetic error
+    /// during expansion or certain invalid compound assignment targets.
     Arithmetic,
-    /// End the program: an arithmetic error in an array subscript or an
-    /// integer variable's value.
+    /// An assignment or index calculation stopped. A command string ends;
+    /// file input skips to its next line after unwinding nested execution.
+    AssignmentArithmetic,
+    /// End the program.
     Fatal,
     /// End the program, with status 127 for a `-c` string: an unset
     /// parameter under `set -u`, or `${x:?}`.
@@ -328,10 +332,19 @@ pub struct ShellState {
     /// The abort ends the whole program (a script, a `-c` string) rather
     /// than just the rest of its line. See [`ShellState::abort_program`].
     pub abort_fatal: bool,
+    /// Recover from this abort at the outer input line, past eval/source
+    /// and trap actions.
+    pub(crate) abort_to_outer_line: bool,
+    /// Number of active calls to the program executor.
+    pub(crate) program_depth: usize,
     /// This process is a subshell (`( )`, a pipeline stage, a command
     /// substitution, ...). An error that would skip one line of the main
     /// shell's input ends a subshell instead.
     pub in_subshell: bool,
+    /// A pipeline stage forked directly by the outer shell keeps its input mode.
+    pub(crate) outer_pipeline_stage: bool,
+    /// Process group inherited by commands running inside a shell job.
+    pub(crate) job_pgid: Option<nix::unistd::Pid>,
     /// The refused assignment was a malformed `-i` value, which bash treats
     /// as fatal rather than skipping the rest of the line.
     pub assignment_failure_fatal: bool,
@@ -499,7 +512,11 @@ impl ShellState {
             expansion_error_kind: None,
             abort_current_program: false,
             abort_fatal: false,
+            abort_to_outer_line: false,
+            program_depth: 0,
             in_subshell: false,
+            outer_pipeline_stage: false,
+            job_pgid: None,
             assignment_failure_fatal: false,
             command_string: false,
             errexit_suppression_depth: 0,
@@ -580,11 +597,23 @@ impl ShellState {
     /// `-c` command string exits with 127; a script file, standard input, a
     /// subshell and an interactive shell use 1.
     pub fn unbound_status(&self) -> i32 {
-        if self.command_string && !self.in_subshell && !self.interactive {
+        if self.in_command_string_input() && !self.interactive && !self.shell_opts.errexit {
             127
         } else {
             1
         }
+    }
+
+    pub(crate) fn assignment_expansion_status(&self) -> i32 {
+        if self.shell_opts.errexit || self.program_depth > 1 || self.in_command_string_input() {
+            1
+        } else {
+            2
+        }
+    }
+
+    fn in_command_string_input(&self) -> bool {
+        self.command_string && (!self.in_subshell || self.outer_pipeline_stage)
     }
 
     /// Stop the rest of the current command line after an error, the way
@@ -594,8 +623,12 @@ impl ShellState {
         self.abort_current_program = true;
         let fatal = match kind {
             AbortKind::Fatal | AbortKind::Unbound => true,
-            AbortKind::Line => self.shell_opts.errexit,
+            AbortKind::Line | AbortKind::AssignmentExpansion => self.shell_opts.errexit,
             AbortKind::Arithmetic => false,
+            AbortKind::AssignmentArithmetic => {
+                self.abort_to_outer_line = true;
+                self.command_string
+            }
         };
         self.abort_fatal |= fatal;
     }

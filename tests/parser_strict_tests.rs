@@ -22,6 +22,7 @@ fn strict_parser_rejects_unclosed_quotes_and_substitutions() {
         "echo >(printf hi",
         "echo `printf hi",
         "echo $(printf 'unterminated",
+        "a=(\"unterminated)",
     ] {
         assert_incomplete(source);
     }
@@ -39,6 +40,29 @@ fn command_and_process_substitutions_respect_quoted_delimiters() {
         assert!(!is_incomplete(source), "input was incomplete: {source:?}");
         parse(source).unwrap_or_else(|error| panic!("{source:?}: {error}"));
     }
+}
+
+#[test]
+fn standalone_braces_are_words_outside_reserved_positions() {
+    let source = r#"
+        printf 'argument:%s\n' { }
+        { printf 'group:%s\n' }; }
+        for item in { }; do printf 'loop:%s\n' "$item"; done
+        case } in }) printf 'case:}\n';; esac
+        [[ { == '{' ]] && printf 'conditional:{\n'
+        read -r brace <<< }
+        printf 'redirect:%s\n' "$brace"
+    "#;
+    let output = Command::new(env!("CARGO_BIN_EXE_jsh"))
+        .args(["--norc", "-c", source])
+        .output()
+        .expect("run jsh");
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "argument:{\nargument:}\ngroup:}\nloop:{\nloop:}\ncase:}\nconditional:{\nredirect:}\n"
+    );
 }
 
 #[test]
@@ -112,8 +136,18 @@ fn empty_compound_bodies_are_syntax_errors() {
 
 #[test]
 fn unfinished_compound_bodies_stay_incomplete() {
-    for source in ["while true; do", "if true; then", "{", "(", "f() {"] {
+    for source in [
+        "while true; do",
+        "if true; then",
+        "{",
+        "(",
+        "f() {",
+        "{ printf '%s' }",
+    ] {
         assert_incomplete(source);
+    }
+    for source in ["}", "! }", ": | }"] {
+        assert!(parse(source).is_err(), "parser accepted {source:?}");
     }
     // An empty case arm is still valid.
     parse("case x in a) ;; esac").expect("empty case arm");

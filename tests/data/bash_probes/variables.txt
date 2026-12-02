@@ -78,6 +78,46 @@ arr=(x y z); ref='arr[1]'; echo ${!ref}
 v=abcdef; echo ${v: -2} ${v:1:2} ${v: -3:2} ${v:2}
 ### param_substr_neglen
 v=abcdef; echo ${v:1:-2}
+### pattern_operands_skip_missing_parameters
+unset missing; n=0
+printf '<%s>' X "${missing#$((++n))}" "${missing%%$((++n))}" "${missing/$((++n))/$((++n))}" "${missing^^$((++n))}" "$n"; echo
+a=(); set --
+printf '<%s>' X "${a[@]#$((++n))}" "${a[@]/$((++n))/$((++n))}" "${a[@],$((++n))}" "${@^^$((++n))}" "$n"; echo
+v=
+printf '<%s>' X "${v#$((++n))}" "${v%$((++n))}" "$n"; echo
+printf '<%s>' X "${v/$((++n))/$((++n))}" "${v^$((++n))}" "$n"; echo
+a=(''); printf '<%s>' X "${a[@]#$((++n))}" "$n"; echo
+printf '<%s>\n' "${missing#$((1/0))}"
+### substring_skips_length_outside_parameter
+v=abcd; n=0
+printf '<%s>' "${v:9:n++}" "${v: -9:n++}" "$n"; echo
+printf '<%s>' "${v:4:++n}" "${v:1:n++}" "$n"; echo
+a=([4]=u [7]=v); n=0
+printf '<%s>' "${a[@]:8:n++}" "${a[@]: -9:n++}" "$n"; echo
+printf '<%s>' "${a[@]:5:++n}" "$n"; echo
+a=()
+printf '<%s>' "${a[@]:n++:n++}" "$n"; echo
+declare -A assoc=([x]=one)
+: "${assoc[@]:1:n++}"
+printf '<%s>\n' "$n"
+scalar=abc
+printf '<%s>' "${scalar[@]:1:n++}" "${scalar[@]:3:n++}" "${scalar[@]:4:n++}" "$n"; echo
+set -- p q; n=0
+printf '<%s>' "${@:4:n++}" "${@: -4:n++}" "${@:3:++n}" "$n"; echo
+printf '<%s>\n' "${v:9:1/0}"
+### associative_array_substring_offsets
+declare -A a=([x]=one)
+printf '<%s>' "${a[@]:0}" "${a[@]:1}" "${a[@]: -2}" "${a[@]:1:0}"; echo
+declare -A b=([x]=one [y]=two [z]='three four')
+set -- "${b[@]}"
+IFS=,
+[[ "${b[*]:1}" == "$1,$2,$3" ]] && echo first
+[[ "${b[*]:2:2}" == "$2,$3" ]] && echo second
+[[ "${b[*]: -4:2}" == "$1,$2" ]] && echo negative
+[[ "${b[*]: -2:0}" == "$2" ]] && echo zero
+[[ "${b[*]:3}" == "$3" ]] && echo last
+n=0; set -- "${b[@]:4:n++}" "${b[@]: -5:n++}"
+printf '<%s><%s>\n' "$#" "$n"
 ### param_positional_slice
 set -- a b c d; echo ${@:2} ${@:2:2} ${@: -1} ${*:1:1}
 ### param_positional_pattern
@@ -198,6 +238,22 @@ cd /tmp; cd /; echo ~-
 [[ ~root == /root ]] && echo root-home
 ### nocaseglob
 touch ABC.txt; shopt -s nocaseglob; echo abc.*
+### glob_unclosed_bracket_with_failglob
+: > '[a'; : > '[apple'; : > a
+shopt -s failglob
+printf '<%s>\n' [missing [a* [ab]
+### glob_unclosed_bracket_with_nullglob
+shopt -s nullglob
+set -- [missing [n* []
+printf '%s|<%s>\n' "$#" "$1"
+### pathname_class_caret_negation
+: > a; : > b; : > c; : > '^'; : > '!'; : > p-a; : > p-b
+mkdir a-dir b-dir c-dir
+: > a-dir/file; : > b-dir/file; : > c-dir/file
+printf '<%s>\n' [^ab] [!ab] [a^] [^^] [^ab]-dir/file
+shopt -s nullglob
+set -- p-[^ab]
+printf '%s\n' "$#"
 ### nocasematch
 shopt -s nocasematch; [[ ABC == abc ]] && echo nocase; case ABC in abc) echo case-nocase;; esac
 ### string_index_arith
@@ -642,6 +698,77 @@ set -- "a b" c; IFS=; printf '[%s]' $@; echo; printf '[%s]' $*; echo
 set -- a b; unset IFS; echo "$*"
 ### z_default_assign_array_elem
 a=(); : ${a[2]:=z}; echo ${!a[@]} ${a[2]}
+### scalar_default_assignment_readonly_recovers_next_line
+readonly unset_value; readonly empty_value=; readonly present_value=kept
+printf '%s' "${unset_value=value}"; echo skipped
+printf '<%s>\n' "$?"
+printf '%s' "${empty_value:=value}"; echo skipped
+printf '<%s><%s><%s>\n' "$?" "$empty_value" "${present_value:=value}"
+### scalar_default_assignment_readonly_in_nested_eval
+readonly unset_value
+eval 'printf "%s" "${unset_value:=v}"; echo skipped
+printf "<%s>\\n" "$?"'
+echo outer
+### scalar_default_assignment_readonly_in_subshell
+( readonly unset_value; printf '%s' "${unset_value:=value}"; echo skipped )
+printf '<%s>\n' "$?"
+### scalar_default_assignment_malformed_integer_aborts
+declare -i number
+printf '%s' "${number:=1/0}"; echo skipped
+echo skipped
+### scalar_default_assignment_integer_nounset_aborts
+set -u; unset unset_number; declare -i number
+printf '%s' "${number:=unset_number}"; echo skipped
+echo skipped
+### scalar_default_assignment_integer_nounset_under_errexit
+set -eu; unset unset_number; declare -i number
+if printf '%s' "${number:=unset_number}"; then echo skipped; fi
+echo skipped
+### array_default_assignment_returns_stored_element
+i=0; a=()
+printf '<%s>' "${a[i++]:=indexed}" "$i" "${!a[@]}" "${a[@]}"; echo
+i=0; declare -Ai m=()
+printf '<%s>' "${m[key$((i++))]=2+3}" "$i" "${!m[@]}" "${m[@]}"; echo
+i=0; declare -au u=(); declare -n alias=u
+printf '<%s>' "${alias[i++]:=mixed}" "$i" "${!u[@]}" "${u[@]}"; echo
+i=1; printf '<%s>' "${alias[i++]:=ignored}" "$i" "${!u[@]}" "${u[@]}"; echo
+### array_default_assignment_readonly_recovers_next_line
+i=0; readonly -a a=()
+printf '%s' "${a[i++]:=value}"; echo skipped
+j=0; readonly -A b=()
+printf '%s' "${b[$((j++))]:=value}"; echo skipped
+printf '<%s>' "$i" "$j" "${#a[@]}" "${#b[@]}"; echo
+### array_default_assignment_invalid_subscript_recovers_next_line
+a=(); printf '%s' "${a[-1]:=value}"; echo skipped
+declare -A b=(); unset missing_key
+printf '%s' "${b[$missing_key]:=value}"; echo skipped
+printf '<%s>' "${#a[@]}" "${#b[@]}"; echo
+### array_default_assignment_readonly_obeys_errexit
+set -e; readonly -a a=()
+printf '%s' "${a[1]:=value}"; echo skipped
+echo skipped
+### array_default_assignment_malformed_integer_aborts
+declare -Ai a=()
+printf '%s' "${a[key]:=1/0}"; echo skipped
+echo skipped
+### array_default_assignment_malformed_second_index_aborts
+i=0; a=()
+printf '%s' "${a[1/(1-i++)]:=value}"; echo skipped
+echo skipped
+### array_default_assignment_integer_nounset_aborts
+set -u; unset missing_integer; declare -ai a=()
+printf '%s' "${a[1]:=missing_integer}"; echo skipped
+echo skipped
+### array_default_assignment_index_nounset_aborts
+set -u; unset missing_index; a=(old)
+printf '%s' "${a[missing_index]:=value}"; echo skipped
+echo skipped
+### array_default_assignment_failed_expansion_leaves_arrays_unchanged
+a=(); printf '%s' "${a[$((1/0))]:=value}"; echo skipped
+printf '%s' "${a[1]:=$((1/0))}"; echo skipped
+i=0; declare -A b=()
+printf '%s' "${b[$((1/(1-i++)))]:=value}"; echo skipped
+printf '<%s>' "${#a[@]}" "${#b[@]}" "$i"; echo
 ### z_seconds_integer_math
 SECONDS=10; echo $((SECONDS >= 10))
 ### z_declare_p_function_local_array
