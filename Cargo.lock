@@ -575,7 +575,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 [[package]]
 name = "jagent"
 version = "0.7.0"
-source = "git+https://github.com/beamiter/jagent.git?rev=6d4b1b180314a775affe957b167fba3c2a0b80f8#6d4b1b180314a775affe957b167fba3c2a0b80f8"
+source = "git+https://github.com/beamiter/jagent.git?rev=b6ecae39a901f4836543541b0147a15a76ecbc4e#b6ecae39a901f4836543541b0147a15a76ecbc4e"
 dependencies = [
  "regex",
  "serde",

@@ -3067,8 +3067,18 @@ mod tests {
                     && message.contains("no normal exit status")
                     && !message.contains("Output (exit=1)")
         ));
-        let restored = AgentSession::restore(session.snapshot().unwrap()).unwrap();
+        let mut restored = AgentSession::restore(session.snapshot().unwrap()).unwrap();
+        assert_eq!(restored.state(), jagent::AgentState::Ready);
+        assert!(restored.model_request_token().is_none());
+        assert!(restored.transcript().iter().any(|turn| matches!(
+            turn,
+            Turn::ProtocolError(message)
+                if message.contains("failed to start")
+                    && message.contains("no normal exit status")
+        )));
+        restored.retry_model().unwrap();
         assert_eq!(restored.state(), jagent::AgentState::AwaitingModel);
+        assert!(restored.model_request_token().is_some());
     }
 
     #[test]

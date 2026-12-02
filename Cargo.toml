@@ -35,7 +35,7 @@ ureq = { version = "3", optional = true }
 # Pin the shared policy/wire validator so a branch move cannot silently change
 # journal uniqueness semantics. This remains baseline even without AI; its
 # normal dependencies (regex, serde, serde_json) are already always present.
-jagent = { git = "https://github.com/beamiter/jagent.git", rev = "6d4b1b180314a775affe957b167fba3c2a0b80f8" }
+jagent = { git = "https://github.com/beamiter/jagent.git", rev = "b6ecae39a901f4836543541b0147a15a76ecbc4e" }
 # serde_yaml_ng still depends on the unmaintained unsafe-libyaml parser
 # (RUSTSEC-2024-0449). Keep YAML on the maintained Rust implementation and
 # enable only data conversion, without optional include/property expansion.
