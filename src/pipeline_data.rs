@@ -666,7 +666,7 @@ impl ValuePipeEnd<'_> {
 
 fn digest_words(digest: &[u8; 32]) -> impl Iterator<Item = u64> + '_ {
     digest
-        .chunks_exact(size_of::<u64>())
+        .chunks(size_of::<u64>())
         .map(|bytes| u64::from_ne_bytes(bytes.try_into().expect("eight-byte chunk")))
 }
 
