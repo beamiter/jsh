@@ -115,17 +115,40 @@ pub fn parse_env() -> Result<ParseResult, CliError> {
 
 /// Parse the process command line, dispatch it, and return the process status.
 pub fn entrypoint() -> i32 {
+    let workspace = match workspace_execution() {
+        Ok(workspace) => workspace,
+        Err(status) => return status,
+    };
+    if workspace.is_none()
+        && std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("research"))
+    {
+        return crate::research::entrypoint();
+    }
+    let parsed = parse_env();
+    if workspace.is_some()
+        && !matches!(
+            &parsed,
+            Ok(ParseResult::Run(Invocation {
+                input: Input::Command { .. },
+                noexec: false,
+                ..
+            }))
+        )
+    {
+        eprintln!("jsh: Workspace execution requires an executing -c command");
+        return 74;
+    }
     #[cfg(feature = "ai")]
     if let Some(status) = crate::agent::internal_child_entrypoint() {
         return status;
     }
 
-    match parse_env() {
+    match parsed {
         Ok(ParseResult::Help) => write_immediate(HELP.as_bytes()),
         Ok(ParseResult::Version) => write_immediate(format!("{}\n", version()).as_bytes()),
         Ok(ParseResult::Context(args)) => crate::execution_context::run_args(&args),
         Ok(ParseResult::Doctor(args)) => crate::doctor::run_args(&args),
-        Ok(ParseResult::Run(invocation)) => run(invocation),
+        Ok(ParseResult::Run(invocation)) => run_with_workspace(invocation, workspace.as_ref()),
         Err(error) => {
             eprintln!("jsh: {error}");
             eprintln!("Try 'jsh --help' for more information.");
@@ -147,8 +170,31 @@ fn write_immediate(bytes: &[u8]) -> i32 {
 
 /// Execute a previously parsed invocation.
 pub fn run(invocation: Invocation) -> i32 {
+    run_with_workspace(invocation, None)
+}
+
+fn workspace_execution() -> Result<Option<crate::execution::WorkspaceExecution>, i32> {
+    crate::execution::WorkspaceExecution::take_from_environment().map_err(|error| {
+        eprintln!(
+            "jsh: invalid Workspace execution configuration ({:?})",
+            error.kind()
+        );
+        74
+    })
+}
+
+fn run_with_workspace(
+    invocation: Invocation,
+    workspace: Option<&crate::execution::WorkspaceExecution>,
+) -> i32 {
     install_terminal_panic_hook();
 
+    if workspace.is_some()
+        && (invocation.noexec || !matches!(&invocation.input, Input::Command { .. }))
+    {
+        eprintln!("jsh: Workspace execution requires an executing -c command");
+        return 74;
+    }
     if invocation.noexec {
         return check_input(&invocation.input);
     }
@@ -158,7 +204,10 @@ pub fn run(invocation: Invocation) -> i32 {
             command,
             arg0,
             args,
-        } => crate::shell::run_command(&command, &arg0, &args),
+        } => match workspace {
+            Some(binding) => crate::shell::run_workspace_command(&command, &arg0, &args, binding),
+            None => crate::shell::run_command(&command, &arg0, &args),
+        },
         Input::Script { path, args } => crate::shell::run_script(&path, &args),
         Input::Stdin { args } => crate::shell::run_stdin("jsh", &args),
         Input::Auto => {

@@ -43,6 +43,199 @@ fn help_and_version_are_real_cli_actions() {
     assert_eq!(text(&version.stdout).trim(), "jsh 0.2.0");
 }
 
+fn workspace_command(directory: &std::path::Path) -> Command {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = jsh();
+    command
+        .current_dir(directory)
+        .env(
+            "JSH_WORKSPACE_JOURNAL_PATH",
+            directory.join("validation.jsonl"),
+        )
+        .env("JSH_WORKSPACE_EXECUTION_ID", "validation-fixture")
+        .env("JSH_WORKSPACE_SESSION_ID", "validation-fixture");
+    command
+}
+
+#[test]
+fn ordinary_command_does_not_record_an_execution() {
+    let directory = tempfile::tempdir().unwrap();
+    let journal = directory.path().join("ordinary.jsonl");
+    let output = jsh()
+        .env("JSH_EXECUTION_JOURNAL_PATH", &journal)
+        .args(["-c", "printf ordinary"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"ordinary");
+    assert!(!journal.exists());
+}
+
+#[test]
+fn workspace_command_records_exact_digest_and_clears_binding_before_nested_shells() {
+    use sha2::{Digest, Sha256};
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::create_dir(directory.path().join("after")).unwrap();
+    let source = "printf '%s,%s,%s|' \"$JSH_WORKSPACE_JOURNAL_PATH\" \"$JSH_WORKSPACE_EXECUTION_ID\" \"$JSH_WORKSPACE_SESSION_ID\"; \"$1\" -c 'printf nested'; cd after; exit 7";
+    let output = workspace_command(directory.path())
+        .env("JSH_EXECUTION_JOURNAL", "off")
+        .args(["-c", source, "fixture", env!("CARGO_BIN_EXE_jsh")])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(7), "{}", text(&output.stderr));
+    assert_eq!(output.stdout, b",,|nested");
+    let raw = std::fs::read_to_string(directory.path().join("validation.jsonl")).unwrap();
+    assert!(!raw.contains("printf"));
+    assert!(!raw.contains("nested"));
+    let rows: Vec<serde_json::Value> = raw
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["event"], "start");
+    assert_eq!(rows[0]["id"], "validation-fixture");
+    assert_eq!(rows[0]["session_id"], "validation-fixture");
+    assert_eq!(rows[0]["seq"], 1);
+    assert_eq!(
+        rows[0]["command"],
+        format!("sha256:{:x}", Sha256::digest(source.as_bytes()))
+    );
+    assert_eq!(rows[0]["command_truncated"], false);
+    assert_eq!(rows[0]["cwd"], directory.path().to_str().unwrap());
+    assert_eq!(rows[1]["event"], "finish");
+    assert_eq!(rows[1]["id"], "validation-fixture");
+    assert_eq!(rows[1]["exit_code"], 7);
+    assert_eq!(
+        rows[1]["cwd_after"],
+        directory.path().join("after").to_str().unwrap()
+    );
+}
+
+#[test]
+fn workspace_journal_reservation_rejects_replay_and_concurrent_execution() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = "printf x >> marker";
+    let mut first = workspace_command(directory.path())
+        .args(["-c", source])
+        .spawn()
+        .unwrap();
+    let mut second = workspace_command(directory.path())
+        .args(["-c", source])
+        .spawn()
+        .unwrap();
+    let mut statuses = [
+        first.wait().unwrap().code().unwrap(),
+        second.wait().unwrap().code().unwrap(),
+    ];
+    statuses.sort();
+    assert_eq!(statuses, [0, 74]);
+    let journal = directory.path().join("validation.jsonl");
+    let before = std::fs::read(&journal).unwrap();
+    let replay = workspace_command(directory.path())
+        .args(["-c", source])
+        .output()
+        .unwrap();
+    assert_eq!(replay.status.code(), Some(74));
+    assert_eq!(std::fs::read(journal).unwrap(), before);
+    assert_eq!(
+        std::fs::read(directory.path().join("marker")).unwrap(),
+        b"x"
+    );
+}
+
+#[test]
+fn invalid_workspace_binding_and_nonexecuting_modes_cannot_execute() {
+    let directory = tempfile::tempdir().unwrap();
+    for mode in [
+        vec!["-n", "-c", "printf x > marker"],
+        vec!["--help"],
+        vec!["research", "--help"],
+    ] {
+        let output = workspace_command(directory.path())
+            .args(mode)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(74));
+    }
+    let incomplete = workspace_command(directory.path())
+        .env_remove("JSH_WORKSPACE_SESSION_ID")
+        .args(["-c", "printf x > marker"])
+        .output()
+        .unwrap();
+    assert_eq!(incomplete.status.code(), Some(74));
+    for (key, value) in [
+        ("JSH_WORKSPACE_JOURNAL_PATH", "relative.jsonl"),
+        ("JSH_WORKSPACE_SESSION_ID", "different"),
+        (
+            "JSH_WORKSPACE_EXECUTION_ID",
+            "sensitive-invalid\nidentifier",
+        ),
+    ] {
+        let output = workspace_command(directory.path())
+            .env(key, value)
+            .args(["-c", "printf x > marker"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(74));
+        assert!(!text(&output.stderr).contains(value));
+    }
+    assert!(!directory.path().join("marker").exists());
+    assert!(!directory.path().join("validation.jsonl").exists());
+}
+
+#[test]
+fn replacing_workspace_shell_with_exec_leaves_only_start_evidence() {
+    let directory = tempfile::tempdir().unwrap();
+    let output = workspace_command(directory.path())
+        .args(["-c", "exec /bin/sh -c 'exit 0'"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let raw = std::fs::read_to_string(directory.path().join("validation.jsonl")).unwrap();
+    let rows: Vec<serde_json::Value> = raw
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["event"], "start");
+}
+
+#[test]
+fn workspace_journal_rejects_a_preexisting_symlink_without_running_the_command() {
+    use std::os::unix::fs::symlink;
+    let directory = tempfile::tempdir().unwrap();
+    let victim = directory.path().join("victim");
+    std::fs::write(&victim, b"keep this file").unwrap();
+    symlink(&victim, directory.path().join("validation.jsonl")).unwrap();
+    let output = workspace_command(directory.path())
+        .args(["-c", "printf x > marker"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(74));
+    assert_eq!(std::fs::read(victim).unwrap(), b"keep this file");
+    assert!(!directory.path().join("marker").exists());
+}
+
+#[test]
+fn workspace_finish_write_failure_returns_74_and_keeps_the_recipe_private() {
+    let directory = tempfile::tempdir().unwrap();
+    let journal = directory.path().join("validation.jsonl");
+    let source = "printf private-fixture-output; chmod 777 \"$1\"";
+    let output = workspace_command(directory.path())
+        .args(["-c", source, "fixture", journal.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(74));
+    assert_eq!(output.stdout, b"private-fixture-output");
+    assert!(text(&output.stderr).contains("Workspace Finish"));
+    assert!(!text(&output.stderr).contains(journal.to_str().unwrap()));
+    let raw = std::fs::read_to_string(journal).unwrap();
+    assert_eq!(raw.lines().count(), 1);
+    assert!(!raw.contains("private-fixture-output"));
+    assert!(!raw.contains("chmod"));
+}
+
 #[test]
 fn doctor_supports_human_and_machine_readable_diagnostics() {
     let human = run(&["doctor"]);

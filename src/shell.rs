@@ -156,6 +156,65 @@ pub fn run_command(command: &str, arg0: &str, args: &[String]) -> i32 {
     finish_noninteractive(state, status)
 }
 
+/// Record one supervised command without exposing the recipe in its journal.
+/// The supervisor approves execution independently and checks this private
+/// evidence against the process exit. A missing Finish remains unresolved.
+pub(crate) fn run_workspace_command(
+    command: &str,
+    arg0: &str,
+    args: &[String],
+    binding: &execution::WorkspaceExecution,
+) -> i32 {
+    use sha2::{Digest, Sha256};
+
+    let start = || -> io::Result<_> {
+        let cwd = std::env::current_dir()?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "unrepresentable Workspace cwd")
+            })?;
+        binding.journal.reserve_new()?;
+        binding.journal.record_start_reconciled(
+            &binding.id,
+            Some(&binding.session_id),
+            1,
+            &format!("sha256:{:x}", Sha256::digest(command.as_bytes())),
+            &cwd,
+            execution::unix_time_ms(),
+        )
+    };
+    let lifecycle = match start() {
+        Ok(lifecycle) => lifecycle,
+        Err(error) => {
+            eprintln!("{}", execution_journal_warning("Workspace Start", &error));
+            return 74;
+        }
+    };
+    let started = std::time::Instant::now();
+    let status = run_command(command, arg0, args);
+    let finish = || -> io::Result<()> {
+        let cwd = std::env::current_dir()?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "unrepresentable Workspace cwd")
+            })?;
+        binding.journal.record_finish_reconciled(
+            &lifecycle,
+            status,
+            started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+            &cwd,
+            execution::unix_time_ms(),
+        )
+    };
+    if let Err(error) = finish() {
+        eprintln!("{}", execution_journal_warning("Workspace Finish", &error));
+        return 74;
+    }
+    status
+}
+
 /// Resolve the script named on the command line the way bash does: a bare name
 /// (no slash) that is not a file in the cwd is looked up in `$PATH`. Bash only
 /// needs the file to be readable there, not executable. Anything else — a

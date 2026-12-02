@@ -767,6 +767,21 @@ spells the default path; jsh never repairs that explicit namespace in place.
 Relative paths and locations containing controls, terminal-invisible text, or
 other unsafe bytes are rejected.
 
+A supervising Workspace can opt an executing `jsh -c` invocation into a private
+attempt journal by setting `JSH_WORKSPACE_JOURNAL_PATH`,
+`JSH_WORKSPACE_EXECUTION_ID`, and `JSH_WORKSPACE_SESSION_ID` together. The absolute
+journal filename must be new, under the supervisor's private directory. Both IDs
+must match the supervisor-assigned run ID and satisfy the session-ID grammar.
+jsh consumes these variables before constructing the command's environment and
+reserves the filename atomically. It writes the existing v1 Start and Finish
+events with sequence 1, exact working directories, and actual exit status. The
+Start command field contains `sha256:` followed by the lowercase SHA-256 of the
+exact command UTF-8 bytes. The journal contains no recipe text or output. Invalid
+bindings or unconfirmed journal writes return status 74. A process replacement
+through `exec` can leave a Start without a Finish. The supervisor must compare
+its approved run, private journal, and supervised process result before accepting
+evidence.
+
 ## AI, explicitly opt-in
 
 AI integration is opt-in. Select a provider when starting jsh:

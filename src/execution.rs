@@ -312,6 +312,58 @@ pub struct ExecutionJournal {
     harden_existing_parent: bool,
 }
 
+/// Correlation supplied by a supervising Workspace process, never permission
+/// inferred from a journal record. Only an executing `-c` invocation uses it.
+pub(crate) struct WorkspaceExecution {
+    pub journal: ExecutionJournal,
+    pub id: String,
+    pub session_id: String,
+}
+
+impl WorkspaceExecution {
+    pub(crate) fn take_from_environment() -> io::Result<Option<Self>> {
+        let names = [
+            "JSH_WORKSPACE_JOURNAL_PATH",
+            "JSH_WORKSPACE_EXECUTION_ID",
+            "JSH_WORKSPACE_SESSION_ID",
+        ];
+        let values = names.map(std::env::var_os);
+        if values.iter().all(Option::is_none) {
+            return Ok(None);
+        }
+        // Remove before constructing a ShellState or spawning the approved
+        // program, so nested shells cannot inherit this attempt's binding.
+        for name in names {
+            std::env::remove_var(name);
+        }
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid Workspace execution binding",
+            )
+        };
+        let [Some(path), Some(id), Some(session_id)] = values else {
+            return Err(invalid());
+        };
+        let path = PathBuf::from(path);
+        let id = id.into_string().map_err(|_| invalid())?;
+        let session_id = session_id.into_string().map_err(|_| invalid())?;
+        if !path.is_absolute()
+            || !is_valid_journal_path(&path)
+            || !is_valid_execution_id(&id)
+            || !is_valid_session_id(&session_id)
+            || id != session_id
+        {
+            return Err(invalid());
+        }
+        Ok(Some(Self {
+            journal: ExecutionJournal::with_path(path),
+            id,
+            session_id,
+        }))
+    }
+}
+
 /// Filters for [`ExecutionJournal::query`].
 ///
 /// Chronological records are filtered first, then the newest `limit` are kept.
@@ -394,6 +446,21 @@ impl ExecutionJournal {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Reserve a single supervised attempt under the ordinary journal locks.
+    /// A crash leaves this pathname consumed, preventing a silent re-execution.
+    pub(crate) fn reserve_new(&self) -> io::Result<()> {
+        let lock = self.lock(FlockArg::LockExclusive)?;
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(SAFE_FILE_OPEN_FLAGS)
+            .mode(0o600)
+            .open(&self.path)?;
+        ensure_regular_file(&file, &self.path)?;
+        file.sync_all()?;
+        lock._directory.sync_all()
     }
 
     #[allow(clippy::too_many_arguments)]
