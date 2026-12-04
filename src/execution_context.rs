@@ -575,6 +575,23 @@ struct SearchExecution {
     #[serde(flatten)]
     execution: ExecutionSummary,
     category: Option<search::CommandCategory>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    review_ref: Option<String>,
+}
+
+fn execution_review_ref(record: &ExecutionRecord) -> Option<String> {
+    let session = record.session_id.as_deref()?;
+    if !crate::execution::is_valid_session_id(session)
+        || !crate::execution::is_valid_execution_id(&record.id)
+        || record.seq == 0
+        || record.started_at_ms == 0
+    {
+        return None;
+    }
+    Some(format!(
+        "jsh-exec-v1/{session}/{}/{}/{}",
+        record.id, record.seq, record.started_at_ms
+    ))
 }
 
 fn query(
@@ -684,6 +701,7 @@ fn query(
                     Some(SearchExecution {
                         execution,
                         category: matched.category,
+                        review_ref: execution_review_ref(record),
                     })
                 })
                 .take(*limit)
@@ -974,6 +992,9 @@ fn render(result: QueryResult, json: bool) -> Result<String, serde_json::Error> 
                     let _ = write!(output, "{}  ", category.label());
                 }
                 render_execution_summary(&mut output, &hit.execution);
+                if let Some(reference) = &hit.review_ref {
+                    let _ = writeln!(output, "Review {reference}");
+                }
             }
         }
     }
@@ -1346,6 +1367,91 @@ mod tests {
 
         let unknown = parse_args(&strings(&["unknown"])).unwrap_err();
         assert!(unknown.message.contains("summary"));
+    }
+
+    #[test]
+    fn search_review_reference_binds_only_complete_recorded_identity() {
+        let original = record(Some(9), Some("SECRET\n"));
+        assert_eq!(
+            execution_review_ref(&original).as_deref(),
+            Some("jsh-exec-v1/tab-1/jsh-test-1/7/100")
+        );
+        let mut other = original.clone();
+        other.session_id = Some("tab-2".into());
+        assert_ne!(
+            execution_review_ref(&original),
+            execution_review_ref(&other)
+        );
+        for change in 0..6 {
+            let mut incomplete = original.clone();
+            match change {
+                0 => incomplete.session_id = None,
+                1 => incomplete.session_id = Some("bad/session".into()),
+                2 => incomplete.session_id = Some(String::new()),
+                3 => incomplete.id = "bad/id".into(),
+                4 => incomplete.seq = 0,
+                _ => incomplete.started_at_ms = 0,
+            }
+            assert_eq!(execution_review_ref(&incomplete), None);
+        }
+        let search = |record: &ExecutionRecord| QueryResult::Search {
+            scope: SearchResultScope {
+                kind: "all",
+                root: None,
+            },
+            executions: vec![SearchExecution {
+                execution: ExecutionSummary::from_record(record),
+                category: None,
+                review_ref: execution_review_ref(record),
+            }],
+        };
+        let json: serde_json::Value =
+            serde_json::from_str(&render(search(&original), true).unwrap()).unwrap();
+        assert_eq!(
+            json["executions"][0]["review_ref"],
+            "jsh-exec-v1/tab-1/jsh-test-1/7/100"
+        );
+        assert!(json["executions"][0].get("output").is_none());
+        assert!(render(search(&original), false)
+            .unwrap()
+            .contains("Review jsh-exec-v1/tab-1/jsh-test-1/7/100\n"));
+        let mut legacy = original.clone();
+        legacy.session_id = None;
+        let legacy_json: serde_json::Value =
+            serde_json::from_str(&render(search(&legacy), true).unwrap()).unwrap();
+        assert_eq!(legacy_json["count"], 1);
+        assert!(legacy_json["executions"][0].get("review_ref").is_none());
+        assert!(!render(search(&legacy), false).unwrap().contains("Review "));
+        for result in [
+            QueryResult::List(vec![original.clone()]),
+            QueryResult::Show(original.clone()),
+            QueryResult::Summary {
+                recent: vec![original.clone()],
+                failed: vec![original],
+            },
+        ] {
+            assert!(!render(result, true).unwrap().contains("review_ref"));
+        }
+    }
+
+    #[test]
+    fn sessionless_legacy_search_result_stays_searchable_without_a_review_reference() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let journal = ExecutionJournal::with_path(temp.path().join("legacy.jsonl"));
+        journal
+            .record_start("jsh-legacy", None, 2, "cargo check", "/archived", 100)
+            .unwrap();
+        journal
+            .record_finish("jsh-legacy", 7, 3, "/archived", 103)
+            .unwrap();
+        let request =
+            parse_args(&strings(&["search", "--all", "--json", "failed builds"])).unwrap();
+        let result = query(Some(&journal), &request).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&render(result, true).unwrap()).unwrap();
+        assert_eq!(json["count"], 1);
+        assert_eq!(json["executions"][0]["id"], "jsh-legacy");
+        assert!(json["executions"][0].get("review_ref").is_none());
     }
 
     #[test]

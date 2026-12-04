@@ -99,6 +99,16 @@ impl Fixture {
             assert_eq!(row["category"], "build");
             assert_eq!(row["exit_code"], 42);
             assert_eq!(row["state"], "failed");
+            assert_eq!(
+                row["review_ref"].as_str().unwrap(),
+                format!(
+                    "jsh-exec-v1/{}/{}/{}/{}",
+                    row["session_id"].as_str().unwrap(),
+                    row["id"].as_str().unwrap(),
+                    row["seq"].as_u64().unwrap(),
+                    row["started_at_ms"].as_u64().unwrap()
+                )
+            );
             assert!(!row["id"].as_str().unwrap().is_empty());
             assert!(row["command_preview"]
                 .as_str()
@@ -300,6 +310,27 @@ fn failed_build_search_reads_real_pty_history_with_physical_scope_and_never_reex
         .iter()
         .all(|row| row["session_id"] == "search-session-a"));
     let all = fixture.search(&project, &["--json", "--all", "failed builds"]);
+    let distinct_references: std::collections::HashSet<_> = rows(&all)
+        .iter()
+        .map(|row| row["review_ref"].as_str().unwrap())
+        .collect();
+    assert_eq!(distinct_references.len(), 4);
+    assert!(distinct_references
+        .iter()
+        .any(|reference| reference.starts_with("jsh-exec-v1/search-session-a/")));
+    assert!(distinct_references
+        .iter()
+        .any(|reference| reference.starts_with("jsh-exec-v1/search-session-b/")));
+    let human = fixture
+        .command(&project)
+        .args(["context", "search", "--all", "failed builds"])
+        .output()
+        .unwrap();
+    assert!(human.status.success());
+    let human = String::from_utf8(human.stdout).unwrap();
+    for reference in &distinct_references {
+        assert!(human.contains(&format!("Review {reference}\n")));
+    }
     assert_eq!(all["scope"]["kind"], "all");
     assert_eq!(rows(&all).len(), 4);
     let limited = fixture.search(&project, &["--json", "--all", "-n", "1", "failed builds"]);

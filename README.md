@@ -692,7 +692,12 @@ within the same project. A directory outside Git searches its own working
 directory. `--cwd PATH` selects one exact recorded directory, including a known
 archived path. `--all` searches across projects. Results are newest first and
 contain execution IDs and command previews. Use `context show ID` to inspect
-captured output for an individual result.
+captured output for an individual result. A result with a complete recorded
+session identity also includes `review_ref` in JSON and a `Review` line in text:
+`jsh-exec-v1/SESSION/EXECUTION_ID/SEQUENCE/STARTED_AT_MS`. This reference carries
+only the recorded identity, for explicit review by a compatible terminal host;
+it does not encode a command, output, or file path and does not run anything.
+Legacy sessionless results remain searchable and omit the reference.
 
 Execution context is separate from `~/.jsh_history`. Its append-only JSONL
 journal defaults to `$XDG_STATE_HOME/jsh/executions.jsonl`, falling back to
