@@ -837,6 +837,24 @@ by the anvil, ember, forge, and frost Shell Agent integrations):
 agent find the largest files under target and free some space
 ```
 
+To opt into private local checkpoints, choose a session ID:
+
+```sh
+agent --save build-review inspect the failing build
+agent --resume build-review
+agent --forget build-review
+```
+
+IDs contain up to 64 ASCII letters, digits, `-` or `_`. Up to 32 saved sessions
+live in `~/.jsh/agents`, with private files and exclusive ownership while open.
+Resume from the same starting directory; the Agent's own last working directory
+is restored and shown without changing the interactive shell's directory.
+A pending proposal is shown again for explicit approval. A provider request or
+command interrupted by a crash has an unknown outcome: resume does not repeat
+it or infer success, and waits for a new deliberate user action. Checkpoint
+failures stop further dispatch. Plain `agent GOAL` remains ephemeral. Saved
+sessions contain local conversation data; `--forget` removes that checkpoint.
+
 The model may only *propose* one command per turn. Every proposal shows a
 `[y] run  [e] edit  [i] insert  [n] reject  [q] quit` review prompt; recognized
 dangerous commands additionally require typing `RUN`. `[i]` moves the command

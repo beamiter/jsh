@@ -222,7 +222,7 @@ pub struct SessionSnapshot {
 ///
 /// Every default-location save/load/list funnels through here, which makes it
 /// the one place that has to copy pre-rename ~/.rsh/sessions snapshots across.
-fn sessions_dir() -> PathBuf {
+pub(crate) fn sessions_dir() -> PathBuf {
     crate::config::migrate_legacy_rsh_data();
     dirs::home_dir()
         .unwrap_or_else(|| {
@@ -260,7 +260,7 @@ fn session_file_in(dir: &Path, session_id: &str) -> io::Result<PathBuf> {
     Ok(dir.join(format!("{}.json", safe_id)))
 }
 
-fn ensure_private_directory(dir: &Path) -> io::Result<()> {
+pub(crate) fn ensure_private_directory(dir: &Path) -> io::Result<()> {
     if !dir.try_exists()? {
         fs::DirBuilder::new()
             .recursive(true)
@@ -289,7 +289,7 @@ fn ensure_private_directory(dir: &Path) -> io::Result<()> {
     directory.set_permissions(fs::Permissions::from_mode(0o700))
 }
 
-fn open_private_file(path: &Path) -> io::Result<File> {
+pub(crate) fn open_private_file(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::MetadataExt;
 
     let file = OpenOptions::new()

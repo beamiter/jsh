@@ -16,6 +16,8 @@
 //! - `JSH_AGENT_AUTO_APPROVE_READONLY` — retired compatibility switch; when
 //!   set, jsh warns and continues to require explicit approval
 
+mod resume;
+
 use crate::ai::AiConfig;
 use crate::environment::ShellState;
 use jagent::provider::{ChatConfig, HttpRequest, Message, Provider};
@@ -859,6 +861,26 @@ fn agent_child_cwd_nonce_channel(
 }
 
 pub fn builtin_agent(args: &[String], state: &mut ShellState) -> i32 {
+    let entry = match resume::parse(args) {
+        Ok(entry) => entry,
+        Err(error) => {
+            eprintln!("agent: {error}");
+            return 2;
+        }
+    };
+    if matches!(entry, resume::Entry::Help) {
+        println!("agent [GOAL]\nagent --save ID GOAL\nagent --resume ID\nagent --forget ID\nSaved sessions are private local transcripts. Unknown outcomes never replay automatically.");
+        return 0;
+    }
+    if let resume::Entry::Forget(id) = &entry {
+        return match resume::Store::open(id, false).and_then(resume::Store::forget) {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("agent: {error}");
+                1
+            }
+        };
+    }
     let Some(ai_config) = AiConfig::from_env() else {
         eprintln!(
             "agent: AI is not configured. Set JSH_AI_PROVIDER=anthropic|openai|ollama \
@@ -876,20 +898,64 @@ pub fn builtin_agent(args: &[String], state: &mut ShellState) -> i32 {
         }
     };
 
-    let goal = if args.is_empty() {
-        match read_line("agent goal> ") {
-            Some(line) if !line.trim().is_empty() => line,
-            _ => return 0,
+    let mut store = None;
+    let mut agent_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let mut session = match entry {
+        resume::Entry::Resume(id) => {
+            let mut saved = match resume::Store::open(&id, false) {
+                Ok(saved) => saved,
+                Err(error) => {
+                    eprintln!("agent: {error}");
+                    return 1;
+                }
+            };
+            let (restored, cwd) = match saved.load() {
+                Ok(restored) => restored,
+                Err(error) => {
+                    eprintln!("agent: {error}");
+                    return 1;
+                }
+            };
+            agent_cwd = cwd;
+            store = Some(saved);
+            eprintln!(
+                "agent: resumed {id} in {}; unknown previous outcomes will not be replayed",
+                terminal_safe_inline_text(&agent_cwd.to_string_lossy(), MAX_AGENT_DISPLAY_BYTES)
+            );
+            restored
         }
-    } else {
-        args.join(" ")
+        entry => {
+            let (save, words) = match entry {
+                resume::Entry::Save { id, goal } => (Some(id), goal),
+                resume::Entry::Ordinary(words) => (None, words),
+                _ => unreachable!(),
+            };
+            let goal = if words.is_empty() {
+                match read_line("agent goal> ") {
+                    Some(line) if !line.trim().is_empty() => line,
+                    _ => return 0,
+                }
+            } else {
+                words.join(" ")
+            };
+            let mut fresh = AgentSession::new(max_turns());
+            if let Err(error) = fresh.submit_user(goal) {
+                eprintln!("agent: {error}");
+                return 1;
+            }
+            if let Some(id) = save {
+                store = match resume::Store::open(&id, true) {
+                    Ok(saved) => Some(saved),
+                    Err(error) => {
+                        eprintln!("agent: {error}");
+                        return 1;
+                    }
+                };
+                eprintln!("agent: saved session {id}; continue with agent --resume {id}");
+            }
+            fresh
+        }
     };
-
-    let mut session = AgentSession::new(max_turns());
-    if let Err(error) = session.submit_user(goal) {
-        eprintln!("agent: {error}");
-        return 1;
-    }
 
     if env_truthy("JSH_AGENT_AUTO_APPROVE_READONLY") {
         eprintln!(
@@ -900,180 +966,202 @@ pub fn builtin_agent(args: &[String], state: &mut ShellState) -> i32 {
     // The agent's working directory persists across its own turns (each
     // approved command starts here, and a command's `cd` carries forward)
     // without ever changing the interactive shell's cwd.
-    let mut agent_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-
-    loop {
-        if let Some(status) = take_agent_interrupt(&mut session, state) {
-            return status;
-        }
-        match session.state() {
-            AgentState::AwaitingModel => {
-                status_line(&format!(
-                    "thinking… (turn {}/{})",
-                    session.turns_used() + 1,
-                    session.max_turns()
-                ));
-                let Some(request) = session.model_request_token() else {
-                    return 1;
-                };
-                let reply = match request_model(&chat, &session, share_context, &agent_cwd, wire) {
-                    Ok(reply) => reply,
-                    Err(error) => {
-                        if let Some(status) = take_agent_interrupt(&mut session, state) {
-                            return status;
-                        }
-                        if let Err(jagent::session::ModelRequestError::StaleRequest) =
-                            session.model_failed_for(&request, &error)
-                        {
-                            continue;
-                        }
-                        let error = crate::ai::redact_sensitive_text(&error);
-                        eprintln!(
-                            "{}",
-                            terminal_safe_message(
-                                "agent: model request failed: ",
-                                &error,
-                                MAX_AGENT_DISPLAY_BYTES
-                            )
-                        );
-                        if session.can_retry_model() && confirm("retry? [y/N] ") {
-                            let _ = session.retry_model();
-                            continue;
-                        }
+    let result = (|| {
+        loop {
+            if let Some(status) = take_agent_interrupt(&mut session, state) {
+                return status;
+            }
+            if !checkpoint_agent(&store, &session, &agent_cwd) {
+                return 1;
+            }
+            match session.state() {
+                AgentState::AwaitingModel => {
+                    status_line(&format!(
+                        "thinking… (turn {}/{})",
+                        session.turns_used() + 1,
+                        session.max_turns()
+                    ));
+                    let Some(request) = session.model_request_token() else {
                         return 1;
-                    }
-                };
-                if let Some(status) = take_agent_interrupt(&mut session, state) {
-                    return status;
-                }
-                match session.accept_agent_response_for(&request, &reply) {
-                    Err(jagent::session::ModelRequestError::StaleRequest) => continue,
-                    Ok(ModelOutcome::Proposal {
-                        id,
-                        command,
-                        danger: _,
-                    }) => {
-                        let danger = jagent::is_dangerous(&command);
-                        protocol_retries = 0;
-                        let approved = match review_proposal(&mut session, id, &command, danger) {
-                            ReviewOutcome::Approved(approved) => approved,
-                            ReviewOutcome::Rejected => continue,
-                            ReviewOutcome::Insert(command) => {
-                                state.pending_editor_insert = Some(command);
-                                println!(
-                                    "agent: command moved to your next prompt for manual \
-                                     review; it was not executed."
+                    };
+                    let reply =
+                        match request_model(&chat, &session, share_context, &agent_cwd, wire) {
+                            Ok(reply) => reply,
+                            Err(error) => {
+                                if let Some(status) = take_agent_interrupt(&mut session, state) {
+                                    return status;
+                                }
+                                if let Err(jagent::session::ModelRequestError::StaleRequest) =
+                                    session.model_failed_for(&request, &error)
+                                {
+                                    continue;
+                                }
+                                let error = crate::ai::redact_sensitive_text(&error);
+                                eprintln!(
+                                    "{}",
+                                    terminal_safe_message(
+                                        "agent: model request failed: ",
+                                        &error,
+                                        MAX_AGENT_DISPLAY_BYTES
+                                    )
                                 );
-                                return 0;
+                                if session.can_retry_model() && confirm("retry? [y/N] ") {
+                                    let _ = session.retry_model();
+                                    continue;
+                                }
+                                return 1;
                             }
-                            ReviewOutcome::Quit => return 0,
                         };
-                        let execution = run_captured(&approved.command, state, &mut agent_cwd);
-                        if let Some(status) = take_agent_interrupt(&mut session, state) {
-                            return status;
+                    if let Some(status) = take_agent_interrupt(&mut session, state) {
+                        return status;
+                    }
+                    match session.accept_agent_response_for(&request, &reply) {
+                        Err(jagent::session::ModelRequestError::StaleRequest) => continue,
+                        Ok(ModelOutcome::Proposal { .. }) => {
+                            protocol_retries = 0;
                         }
-                        if let Err(error) =
-                            session.observe_execution(approved.proposal_id, execution)
-                        {
+                        Ok(ModelOutcome::Said(message)) => {
+                            protocol_retries = 0;
+                            let message = crate::ai::redact_sensitive_text(&message);
+                            println!(
+                                "{}",
+                                terminal_safe_message("agent: ", &message, MAX_AGENT_DISPLAY_BYTES)
+                            );
+                        }
+                        Ok(ModelOutcome::Completed(message)) => {
+                            protocol_retries = 0;
+                            let message = crate::ai::redact_sensitive_text(&message);
+                            println!(
+                                "{}",
+                                terminal_safe_message(
+                                    "agent done: ",
+                                    &message,
+                                    MAX_AGENT_DISPLAY_BYTES
+                                )
+                            );
+                        }
+                        Err(jagent::session::ModelRequestError::Session(
+                            SessionError::Protocol(error),
+                        )) => {
+                            let error = crate::ai::redact_sensitive_text(&error.to_string());
+                            eprintln!(
+                                "{}",
+                                terminal_safe_message(
+                                    "agent: model reply violated the protocol: ",
+                                    &error,
+                                    MAX_AGENT_DISPLAY_BYTES
+                                )
+                            );
+                            if protocol_retries < MAX_CONSECUTIVE_PROTOCOL_RETRIES
+                                && session.can_retry_model()
+                            {
+                                protocol_retries += 1;
+                                let _ = session.retry_model();
+                            }
+                        }
+                        Err(error) => {
                             eprintln!("agent: {error}");
                             return 1;
                         }
                     }
-                    Ok(ModelOutcome::Said(message)) => {
-                        protocol_retries = 0;
-                        let message = crate::ai::redact_sensitive_text(&message);
-                        println!(
-                            "{}",
-                            terminal_safe_message("agent: ", &message, MAX_AGENT_DISPLAY_BYTES)
-                        );
+                }
+                AgentState::Ready => {
+                    let Some(line) = read_line("you> ") else {
+                        return 0;
+                    };
+                    let line = line.trim().to_string();
+                    if line.is_empty() || line == "q" || line == "quit" {
+                        return 0;
                     }
-                    Ok(ModelOutcome::Completed(message)) => {
-                        protocol_retries = 0;
-                        let message = crate::ai::redact_sensitive_text(&message);
-                        println!(
-                            "{}",
-                            terminal_safe_message(
-                                "agent done: ",
-                                &message,
-                                MAX_AGENT_DISPLAY_BYTES
-                            )
-                        );
-                    }
-                    Err(jagent::session::ModelRequestError::Session(SessionError::Protocol(
-                        error,
-                    ))) => {
-                        let error = crate::ai::redact_sensitive_text(&error.to_string());
-                        eprintln!(
-                            "{}",
-                            terminal_safe_message(
-                                "agent: model reply violated the protocol: ",
-                                &error,
-                                MAX_AGENT_DISPLAY_BYTES
-                            )
-                        );
-                        if protocol_retries < MAX_CONSECUTIVE_PROTOCOL_RETRIES
-                            && session.can_retry_model()
-                        {
-                            protocol_retries += 1;
-                            let _ = session.retry_model();
+                    if let Err(error) = session.submit_user(line) {
+                        eprintln!("agent: {error}");
+                        if matches!(error, SessionError::TurnLimitReached) {
+                            return 1;
                         }
                     }
-                    Err(error) => {
+                }
+                AgentState::Completed => {
+                    if !session.can_continue_after_completion() {
+                        return 0;
+                    }
+                    let Some(line) = read_line("follow-up (Enter to finish)> ") else {
+                        return 0;
+                    };
+                    let line = line.trim().to_string();
+                    if line.is_empty() {
+                        return 0;
+                    }
+                    if session.continue_after_completion().is_err() {
+                        return 0;
+                    }
+                    if let Err(error) = session.submit_user(line) {
                         eprintln!("agent: {error}");
                         return 1;
                     }
                 }
-            }
-            AgentState::Ready => {
-                let Some(line) = read_line("you> ") else {
-                    return 0;
-                };
-                let line = line.trim().to_string();
-                if line.is_empty() || line == "q" || line == "quit" {
-                    return 0;
+                AgentState::TurnLimitReached => {
+                    eprintln!(
+                        "agent: turn budget of {} reached (JSH_AGENT_MAX_TURNS to raise)",
+                        session.max_turns()
+                    );
+                    return 1;
                 }
-                if let Err(error) = session.submit_user(line) {
-                    eprintln!("agent: {error}");
-                    if matches!(error, SessionError::TurnLimitReached) {
+                AgentState::Cancelled => return 0,
+                AgentState::AwaitingApproval { .. } => {
+                    let Some(pending) = session.pending_proposal() else {
+                        return 1;
+                    };
+                    let id = pending.id;
+                    let command = pending.command.to_owned();
+                    let danger = jagent::is_dangerous(&command);
+                    let approved = match review_proposal(&mut session, id, &command, danger) {
+                        ReviewOutcome::Approved(approved) => approved,
+                        ReviewOutcome::Rejected => continue,
+                        ReviewOutcome::Insert(command) => {
+                            state.pending_editor_insert = Some(command);
+                            println!(
+                                "agent: command moved to your next prompt for manual \
+                                     review; it was not executed."
+                            );
+                            return 0;
+                        }
+                        ReviewOutcome::Quit => return 0,
+                    };
+                    if !checkpoint_agent(&store, &session, &agent_cwd) {
+                        return 1;
+                    }
+                    let execution = run_captured(&approved.command, state, &mut agent_cwd);
+                    if let Some(status) = take_agent_interrupt(&mut session, state) {
+                        return status;
+                    }
+                    if let Err(error) = session.observe_execution(approved.proposal_id, execution) {
+                        eprintln!("agent: {error}");
                         return 1;
                     }
                 }
-            }
-            AgentState::Completed => {
-                if !session.can_continue_after_completion() {
-                    return 0;
-                }
-                let Some(line) = read_line("follow-up (Enter to finish)> ") else {
-                    return 0;
-                };
-                let line = line.trim().to_string();
-                if line.is_empty() {
-                    return 0;
-                }
-                if session.continue_after_completion().is_err() {
-                    return 0;
-                }
-                if let Err(error) = session.submit_user(line) {
-                    eprintln!("agent: {error}");
+                AgentState::AwaitingObservation { .. } => {
+                    // Restore normalizes uncertain execution to Ready. Reaching
+                    // this state outside the synchronous runner is an error.
+                    eprintln!("agent: internal state error");
                     return 1;
                 }
             }
-            AgentState::TurnLimitReached => {
-                eprintln!(
-                    "agent: turn budget of {} reached (JSH_AGENT_MAX_TURNS to raise)",
-                    session.max_turns()
-                );
-                return 1;
-            }
-            AgentState::Cancelled => return 0,
-            AgentState::AwaitingApproval { .. } | AgentState::AwaitingObservation { .. } => {
-                // Both are resolved inline in the proposal arm; reaching here
-                // means an internal bug, so fail instead of spinning.
-                eprintln!("agent: internal state error");
-                return 1;
-            }
+        }
+    })();
+    if !checkpoint_agent(&store, &session, &agent_cwd) {
+        return 1;
+    }
+    result
+}
+
+fn checkpoint_agent(store: &Option<resume::Store>, session: &AgentSession, cwd: &Path) -> bool {
+    if let Some(store) = store {
+        if let Err(error) = store.save(session, cwd) {
+            eprintln!("agent: checkpoint failed; no further action will be dispatched: {error}");
+            return false;
         }
     }
+    true
 }
 
 enum ReviewOutcome {
