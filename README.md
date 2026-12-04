@@ -841,6 +841,7 @@ To opt into private local checkpoints, choose a session ID:
 
 ```sh
 agent --save build-review inspect the failing build
+agent --list --json
 agent --resume build-review
 agent --forget build-review
 ```
@@ -854,6 +855,12 @@ command interrupted by a crash has an unknown outcome: resume does not repeat
 it or infer success, and waits for a new deliberate user action. Checkpoint
 failures stop further dispatch. Plain `agent GOAL` remains ephemeral. Saved
 sessions contain local conversation data; `--forget` removes that checkpoint.
+`agent --list [--json]` discovers private checkpoints for the current starting
+directory without AI configuration. It shows IDs and saved states. The saved
+state describes the checkpoint at its last write. An interrupted
+`awaiting_model` or `awaiting_observation` has an unknown outcome. Listing leaves
+ownership checks and restoration to explicit resume. Missing directories remain
+absent. Unsafe, malformed and other-directory records are omitted.
 
 The model may only *propose* one command per turn. Every proposal shows a
 `[y] run  [e] edit  [i] insert  [n] reject  [q] quit` review prompt; recognized

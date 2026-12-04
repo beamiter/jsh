@@ -224,6 +224,11 @@ pub struct SessionSnapshot {
 /// the one place that has to copy pre-rename ~/.rsh/sessions snapshots across.
 pub(crate) fn sessions_dir() -> PathBuf {
     crate::config::migrate_legacy_rsh_data();
+    sessions_dir_read_only()
+}
+
+/// Locate saved state without performing the normal legacy-data migration.
+pub(crate) fn sessions_dir_read_only() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| {
             // Do not make the first user without a discoverable home own a

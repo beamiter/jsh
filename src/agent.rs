@@ -869,8 +869,30 @@ pub fn builtin_agent(args: &[String], state: &mut ShellState) -> i32 {
         }
     };
     if matches!(entry, resume::Entry::Help) {
-        println!("agent [GOAL]\nagent --save ID GOAL\nagent --resume ID\nagent --forget ID\nSaved sessions are private local transcripts. Unknown outcomes never replay automatically.");
+        println!("agent [GOAL]\nagent --save ID GOAL\nagent --resume ID\nagent --forget ID\nagent --list [--json]\nSaved sessions are private local transcripts. Unknown outcomes never replay automatically.");
         return 0;
+    }
+    if let resume::Entry::List { json } = &entry {
+        return match resume::list() {
+            Ok(sessions) => {
+                if *json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"snapshot_only":true,"sessions":sessions})
+                    );
+                } else {
+                    println!("Saved Agent checkpoints in this starting directory (snapshot only):");
+                    for row in sessions {
+                        println!("{}\t{}", row.id, row.state);
+                    }
+                }
+                0
+            }
+            Err(_) => {
+                eprintln!("agent: saved checkpoints could not be listed privately");
+                1
+            }
+        };
     }
     if let resume::Entry::Forget(id) = &entry {
         return match resume::Store::open(id, false).and_then(resume::Store::forget) {

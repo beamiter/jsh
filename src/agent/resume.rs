@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 const MAX_RECORDS: usize = 32;
@@ -17,11 +17,14 @@ pub(super) enum Entry {
     Save { id: String, goal: Vec<String> },
     Resume(String),
     Forget(String),
+    List { json: bool },
     Help,
 }
 pub(super) fn parse(args: &[String]) -> Result<Entry, &'static str> {
     match args.first().map(String::as_str) {
         Some("--help") if args.len() == 1 => Ok(Entry::Help),
+        Some("--list") if args.len() == 1 => Ok(Entry::List { json: false }),
+        Some("--list") if args.len() == 2 && args[1] == "--json" => Ok(Entry::List { json: true }),
         Some("--resume") | Some("--forget") if args.len() == 2 && valid_id(&args[1]) => {
             if args[0] == "--resume" {
                 Ok(Entry::Resume(args[1].clone()))
@@ -33,8 +36,8 @@ pub(super) fn parse(args: &[String]) -> Result<Entry, &'static str> {
             id: args[1].clone(),
             goal: args[2..].to_vec(),
         }),
-        Some("--save" | "--resume" | "--forget" | "--help") => {
-            Err("use agent --save ID GOAL, --resume ID, or --forget ID")
+        Some("--save" | "--resume" | "--forget" | "--help" | "--list") => {
+            Err("use agent --save ID GOAL, --resume ID, --forget ID, or --list [--json]")
         }
         Some("--") => Ok(Entry::Ordinary(args[1..].to_vec())),
         _ => Ok(Entry::Ordinary(args.to_vec())),
@@ -79,6 +82,128 @@ struct Saved {
     /// Inner parsing uses jagent's bounded structural snapshot decoder.
     snapshot: Option<String>,
 }
+/// Saved factual state only. This is not an active-owner or resume-availability
+/// claim: listing never probes a lock or restores/rearms an Agent session.
+#[derive(Serialize)]
+pub(super) struct CheckpointSummary {
+    pub id: String,
+    pub state: &'static str,
+}
+
+fn private_metadata(metadata: &fs::Metadata, directory: bool) -> bool {
+    // SAFETY: geteuid has no preconditions and only reads process identity.
+    metadata.uid() == unsafe { nix::libc::geteuid() }
+        && metadata.mode() & 0o077 == 0
+        && if directory {
+            metadata.is_dir()
+        } else {
+            metadata.is_file() && metadata.nlink() == 1
+        }
+}
+
+pub(super) fn list() -> io::Result<Vec<CheckpointSummary>> {
+    let directory = crate::session::sessions_dir_read_only()
+        .parent()
+        .ok_or_else(|| invalid("no Agent state parent"))?
+        .join("agents");
+    list_in(&directory, &std::env::current_dir()?)
+}
+
+fn read_saved(file: &mut File) -> io::Result<Saved> {
+    let mut bytes = Vec::new();
+    Read::by_ref(file)
+        .take(MAX_FILE + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE {
+        return Err(invalid("Agent checkpoint grew past its byte limit"));
+    }
+    serde_json::from_slice(&bytes).map_err(io::Error::other)
+}
+
+fn list_in(directory: &Path, origin: &Path) -> io::Result<Vec<CheckpointSummary>> {
+    let metadata = match fs::symlink_metadata(directory) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    if metadata.file_type().is_symlink() || !private_metadata(&metadata, true) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Saved Agent directory is not private",
+        ));
+    }
+    let origin = fs::canonicalize(origin)?;
+    let mut sessions = Vec::new();
+    let mut records = 0;
+    for (index, entry) in fs::read_dir(directory)?.enumerate() {
+        if index >= MAX_RECORDS * 3 + 8 {
+            return Err(invalid("Agent state directory exceeds its entry limit"));
+        }
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(id) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".json"))
+            .filter(|id| valid_id(id))
+        else {
+            continue;
+        };
+        records += 1;
+        if records > MAX_RECORDS {
+            return Err(invalid("Agent checkpoint count exceeds its limit"));
+        }
+        let row = (|| -> io::Result<CheckpointSummary> {
+            let mut file = OpenOptions::new()
+                .read(true)
+                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC)
+                .open(entry.path())?;
+            let metadata = file.metadata()?;
+            if !private_metadata(&metadata, false) || metadata.len() > MAX_FILE {
+                return Err(invalid("checkpoint is not a bounded private file"));
+            }
+            let saved = read_saved(&mut file)?;
+            if saved.version != 1
+                || saved.id != id
+                || !saved.cwd.is_absolute()
+                || !saved.origin_cwd.is_absolute()
+                || fs::canonicalize(&saved.origin_cwd)? != origin
+            {
+                return Err(invalid("checkpoint is outside this starting directory"));
+            }
+            let state = match saved.snapshot {
+                None => "closed",
+                Some(snapshot) => {
+                    let snapshot =
+                        AgentSessionSnapshot::from_json(&snapshot).map_err(io::Error::other)?;
+                    if snapshot.version() != 1 {
+                        return Err(invalid("unsupported checkpoint snapshot version"));
+                    }
+                    use jagent::AgentState;
+                    match snapshot.state() {
+                        AgentState::Ready => "ready",
+                        AgentState::AwaitingModel => "awaiting_model",
+                        AgentState::AwaitingApproval { .. } => "awaiting_approval",
+                        AgentState::AwaitingObservation { .. } => "awaiting_observation",
+                        AgentState::Completed => "completed",
+                        AgentState::Cancelled => "cancelled",
+                        AgentState::TurnLimitReached => "turn_limit_reached",
+                    }
+                }
+            };
+            Ok(CheckpointSummary {
+                id: id.into(),
+                state,
+            })
+        })();
+        // Unsafe/corrupt/other-project records are not disclosed or repaired.
+        if let Ok(row) = row {
+            sessions.push(row);
+        }
+    }
+    sessions.sort_by(|left, right| left.id.cmp(&right.id));
+    Ok(sessions)
+}
+
 pub(super) struct Store {
     id: String,
     directory: PathBuf,
@@ -169,14 +294,7 @@ impl Store {
         if file.metadata()?.len() > MAX_FILE {
             return Err(invalid("Agent checkpoint exceeds its byte limit"));
         }
-        let mut bytes = Vec::new();
-        Read::by_ref(&mut file)
-            .take(MAX_FILE + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_FILE {
-            return Err(invalid("Agent checkpoint grew past its byte limit"));
-        }
-        let saved: Saved = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        let saved = read_saved(&mut file)?;
         if saved.version != 1
             || saved.id != self.id
             || !saved.cwd.is_absolute()
@@ -381,5 +499,133 @@ mod tests {
             drop(Store::open_in(dir.path(), &format!("item-{index}"), true).unwrap());
         }
         assert!(Store::open_in(dir.path(), "extra", true).is_err());
+    }
+    #[test]
+    fn listing_is_a_read_only_scoped_snapshot_even_while_the_real_owner_is_locked() {
+        let dir = directory();
+        let origin = dir.path().join("project");
+        fs::create_dir(&origin).unwrap();
+        let states = dir.path().join("agents");
+        let mut held = Store::open_in(&states, "held", true).unwrap();
+        held.origin_cwd = origin.clone();
+        held.save(&session(), &origin).unwrap();
+        let before = fs::read(held.path()).unwrap();
+        let metadata = fs::metadata(held.path()).unwrap();
+        let listed = list_in(&states, &origin).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "held");
+        assert_eq!(listed[0].state, "awaiting_model");
+        let after = fs::metadata(held.path()).unwrap();
+        assert_eq!(fs::read(held.path()).unwrap(), before);
+        assert_eq!(
+            (
+                metadata.mode(),
+                metadata.mtime(),
+                metadata.mtime_nsec(),
+                metadata.ctime(),
+                metadata.ctime_nsec()
+            ),
+            (
+                after.mode(),
+                after.mtime(),
+                after.mtime_nsec(),
+                after.ctime(),
+                after.ctime_nsec()
+            )
+        );
+        assert!(
+            Store::open_in(&states, "held", false).is_err(),
+            "listing did not steal or release the owner's lease"
+        );
+        let other = dir.path().join("other");
+        fs::create_dir(&other).unwrap();
+        assert!(list_in(&states, &other).unwrap().is_empty());
+    }
+    #[test]
+    fn listing_never_repairs_missing_insecure_or_malformed_state() {
+        let dir = directory();
+        let origin = dir.path();
+        let absent = origin.join("absent");
+        assert!(list_in(&absent, origin).unwrap().is_empty());
+        assert!(!absent.exists());
+        let states = origin.join("agents");
+        let mut saved = Store::open_in(&states, "valid", true).unwrap();
+        saved.origin_cwd = origin.into();
+        saved.save(&session(), origin).unwrap();
+        drop(saved);
+        fs::write(states.join("corrupt.json"), b"{invalid secret-goal}").unwrap();
+        fs::set_permissions(
+            states.join("corrupt.json"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(states.join("valid.json"), states.join("linked.json")).unwrap();
+        let mut malformed: serde_json::Value =
+            serde_json::from_slice(&fs::read(states.join("valid.json")).unwrap()).unwrap();
+        malformed["id"] = "mismatch".into();
+        fs::write(
+            states.join("wrong.json"),
+            serde_json::to_vec(&malformed).unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(states.join("wrong.json"), fs::Permissions::from_mode(0o600)).unwrap();
+        let mut future: serde_json::Value =
+            serde_json::from_slice(&fs::read(states.join("valid.json")).unwrap()).unwrap();
+        future["id"] = "future".into();
+        let mut snapshot: serde_json::Value =
+            serde_json::from_str(future["snapshot"].as_str().unwrap()).unwrap();
+        snapshot["version"] = 999.into();
+        future["snapshot"] = serde_json::to_string(&snapshot).unwrap().into();
+        fs::write(
+            states.join("future.json"),
+            serde_json::to_vec(&future).unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(
+            states.join("future.json"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let listed = list_in(&states, origin).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "valid");
+        fs::set_permissions(states.join("valid.json"), fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(list_in(&states, origin).unwrap().is_empty());
+        assert_eq!(
+            fs::metadata(states.join("valid.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        fs::set_permissions(&states, fs::Permissions::from_mode(0o770)).unwrap();
+        assert_eq!(
+            list_in(&states, origin).err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            fs::metadata(&states).unwrap().permissions().mode() & 0o777,
+            0o770
+        );
+        let alias = origin.join("alias");
+        std::os::unix::fs::symlink(&states, &alias).unwrap();
+        assert!(list_in(&alias, origin).is_err());
+    }
+    #[test]
+    fn list_flags_are_explicit_and_never_reinterpret_ordinary_goals() {
+        assert!(matches!(
+            parse(&["--list".into()]).unwrap(),
+            Entry::List { json: false }
+        ));
+        assert!(matches!(
+            parse(&["--list".into(), "--json".into()]).unwrap(),
+            Entry::List { json: true }
+        ));
+        assert!(parse(&["--list".into(), "extra".into()]).is_err());
+        assert!(matches!(
+            parse(&["--".into(), "--list".into()]).unwrap(),
+            Entry::Ordinary(_)
+        ));
     }
 }
