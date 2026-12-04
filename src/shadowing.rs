@@ -257,7 +257,7 @@ static SHADOWS: &[Shadow] = &[
         typed_input: false,
         native_syntax: context_syntax,
         builtin_when: Some(
-            "the first argument is `list`, `show`, `last-failed`, `summary` or `help`",
+            "the first argument is `list`, `show`, `last-failed`, `summary`, `search` or `help`",
         ),
     },
     // coreutils `sum [OPTION]... [FILE]...` checksums files or stdin; jsh's
@@ -913,7 +913,7 @@ fn sum_syntax(args: &[String], _origin: InputOrigin) -> bool {
 fn context_syntax(args: &[String], _origin: InputOrigin) -> bool {
     matches!(
         first_arg(args),
-        Some("list" | "show" | "last-failed" | "summary" | "help" | "-h" | "--help")
+        Some("list" | "show" | "last-failed" | "summary" | "search" | "help" | "-h" | "--help")
     )
 }
 
@@ -1029,6 +1029,7 @@ mod tests {
         assert!(!selects("sum", &["-r"], Inherited));
 
         assert!(selects("context", &["last-failed"], Inherited));
+        assert!(selects("context", &["search", "failed builds"], Inherited));
         assert!(!selects("context", &[], Inherited));
         assert!(!selects("context", &["paper.tex"], Inherited));
 

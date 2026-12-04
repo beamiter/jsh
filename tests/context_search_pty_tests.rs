@@ -1,0 +1,319 @@
+//! Search the real persisted interactive journal without executing matches.
+#![cfg(target_os = "linux")]
+
+use nix::pty::{openpty, Winsize};
+use serde_json::Value;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const PROMPT: &str = "\x1b[?2004h";
+
+struct Fixture {
+    directory: tempfile::TempDir,
+    home: PathBuf,
+    journal: PathBuf,
+    marker: PathBuf,
+    path: String,
+}
+impl Fixture {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let home = directory.path().join("home");
+        let bin = directory.path().join("bin");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&bin).unwrap();
+        let cargo = bin.join("cargo");
+        fs::write(
+            &cargo,
+            "#!/bin/sh\nprintf 'started\\n' >> \"$JSH_CONTEXT_TEST_MARKER\"\nexit 42\n",
+        )
+        .unwrap();
+        fs::set_permissions(cargo, fs::Permissions::from_mode(0o700)).unwrap();
+        Self {
+            journal: directory.path().join("executions.jsonl"),
+            marker: directory.path().join("starts"),
+            path: format!("{}:/usr/bin:/bin", bin.display()),
+            home,
+            directory,
+        }
+    }
+    fn command(&self, cwd: &Path) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_jsh"));
+        command
+            .current_dir(cwd)
+            .env_clear()
+            .env("HOME", &self.home)
+            .env("PATH", &self.path)
+            .env("TERM", "xterm-256color")
+            .env("LC_ALL", "C.UTF-8")
+            .env("NO_COLOR", "1")
+            .env("JSH_EXECUTION_JOURNAL_PATH", &self.journal)
+            .env("JSH_CONTEXT_TEST_MARKER", &self.marker);
+        command
+    }
+    fn project(&self, name: &str) -> PathBuf {
+        let root = self.directory.path().join(name);
+        fs::create_dir(&root).unwrap();
+        assert!(Command::new("git")
+            .args(["init", "--quiet"])
+            .arg(&root)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &self.home)
+            .status()
+            .unwrap()
+            .success());
+        root.canonicalize().unwrap()
+    }
+    fn search(&self, cwd: &Path, arguments: &[&str]) -> Value {
+        let output = self
+            .command(cwd)
+            .args(["context", "search"])
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "search {arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+            panic!(
+                "search JSON: {e}; {:?}",
+                String::from_utf8_lossy(&output.stdout)
+            )
+        });
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["kind"], "search");
+        assert_eq!(
+            result["count"].as_u64().unwrap() as usize,
+            rows(&result).len()
+        );
+        for row in rows(&result) {
+            assert_eq!(row["category"], "build");
+            assert_eq!(row["exit_code"], 42);
+            assert_eq!(row["state"], "failed");
+            assert!(!row["id"].as_str().unwrap().is_empty());
+            assert!(row["command_preview"]
+                .as_str()
+                .unwrap()
+                .starts_with("cargo "));
+        }
+        result
+    }
+}
+
+fn rows(result: &Value) -> &[Value] {
+    result["executions"].as_array().unwrap()
+}
+fn ids(result: &Value) -> Vec<&str> {
+    rows(result)
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect()
+}
+fn quote(path: &Path) -> String {
+    format!("'{}'", path.to_str().unwrap().replace('\'', "'\\''"))
+}
+
+struct Shell {
+    child: Child,
+    master: File,
+    buffer: Vec<u8>,
+}
+impl Shell {
+    fn start(fixture: &Fixture, cwd: &Path, session: &str) -> Self {
+        let pty = openpty(
+            Some(&Winsize {
+                ws_row: 30,
+                ws_col: 160,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            }),
+            None,
+        )
+        .unwrap();
+        let mut command = fixture.command(cwd);
+        command
+            .arg("--norc")
+            .env("JSH_SESSION_ID", session)
+            .stdin(Stdio::from(pty.slave.try_clone().unwrap()))
+            .stdout(Stdio::from(pty.slave.try_clone().unwrap()))
+            .stderr(Stdio::from(pty.slave));
+        // SAFETY: the child only performs async-signal-safe session/TTY calls.
+        unsafe {
+            command.pre_exec(|| {
+                nix::unistd::setsid().map_err(io::Error::from)?;
+                if nix::libc::ioctl(0, nix::libc::TIOCSCTTY, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn().unwrap();
+        let master = File::from(pty.master);
+        // SAFETY: this live descriptor belongs to master for the test lifetime.
+        assert_eq!(
+            unsafe {
+                nix::libc::fcntl(
+                    master.as_raw_fd(),
+                    nix::libc::F_SETFL,
+                    nix::libc::O_NONBLOCK,
+                )
+            },
+            0
+        );
+        let mut shell = Self {
+            child,
+            master,
+            buffer: Vec::new(),
+        };
+        shell.prompt();
+        shell
+    }
+    fn prompt(&mut self) -> String {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut bytes = [0u8; 4096];
+        loop {
+            if let Some(index) = self
+                .buffer
+                .windows(PROMPT.len())
+                .position(|part| part == PROMPT.as_bytes())
+            {
+                let transcript = String::from_utf8_lossy(&self.buffer[..index]).into_owned();
+                self.buffer.drain(..index + PROMPT.len());
+                return transcript;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "PTY prompt timeout: {:?}",
+                String::from_utf8_lossy(&self.buffer)
+            );
+            match self.master.read(&mut bytes) {
+                Ok(0) => panic!("PTY closed"),
+                Ok(n) => self.buffer.extend_from_slice(&bytes[..n]),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(error) => panic!("PTY read: {error}"),
+            }
+        }
+    }
+    fn run(&mut self, command: &str) -> String {
+        self.master.write_all(command.as_bytes()).unwrap();
+        self.master.write_all(b"\r").unwrap();
+        self.prompt()
+    }
+    fn finish(mut self) {
+        self.master.write_all(b"exit 0\r").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                assert!(status.success());
+                return;
+            }
+            assert!(Instant::now() < deadline, "jsh exit timeout");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+impl Drop for Shell {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn failed_build_search_reads_real_pty_history_with_physical_scope_and_never_reexecutes() {
+    let fixture = Fixture::new();
+    let project = fixture.project("project-a");
+    let other = fixture.project("project-b");
+    let child = project.join("child");
+    fs::create_dir(&child).unwrap();
+    let alias = fixture.directory.path().join("project-alias");
+    std::os::unix::fs::symlink(&child, &alias).unwrap();
+    let mut shell = Shell::start(&fixture, &project, "search-session-a");
+    shell.run("cargo check");
+    shell.run("echo 'failed builds 构建失败'; false");
+    shell.run(&format!("cd {}", quote(&child)));
+    shell.run("cargo check --workspace");
+    shell.run(&format!("cd {}", quote(&other)));
+    shell.run("cargo check");
+    shell.run("true");
+    shell.finish();
+    let mut restarted = Shell::start(&fixture, &project, "search-session-b");
+    restarted.run("cargo build");
+    restarted.run("true");
+    let interactive = fixture.directory.path().join("interactive-search.json");
+    let transcript = restarted.run(&format!(
+        "context search --json 'failed builds' > {}",
+        quote(&interactive)
+    ));
+    restarted.finish();
+
+    let starts = fs::read(&fixture.marker).unwrap();
+    assert_eq!(starts, b"started\nstarted\nstarted\nstarted\n");
+    let journal_before_search = fs::read(&fixture.journal).unwrap_or_else(|error| {
+        panic!("cannot read the PTY execution journal: {error}, PTY output: {transcript:?}")
+    });
+    let english = fixture.search(&alias, &["--json", "failed builds"]);
+    assert_eq!(english["scope"]["kind"], "project");
+    assert_eq!(english["scope"]["root"], project.to_str().unwrap());
+    assert_eq!(rows(&english).len(), 3);
+    assert!(rows(&english)
+        .iter()
+        .all(|row| Path::new(row["cwd"].as_str().unwrap()).starts_with(&project)));
+    let chinese = fixture.search(&child, &["--json", "最近一次构建失败"]);
+    let words = fixture.search(&child, &["--json", "failed", "builds"]);
+    assert_eq!(ids(&english), ids(&chinese));
+    assert_eq!(ids(&english), ids(&words));
+    let builtin_output = fs::read(interactive).unwrap_or_else(|error| {
+        panic!("cannot read interactive search output: {error}, PTY output: {transcript:?}")
+    });
+    let from_builtin: Value = serde_json::from_slice(&builtin_output).unwrap();
+    assert_eq!(ids(&english), ids(&from_builtin));
+
+    let exact = fixture.search(
+        &project,
+        &["--json", "--cwd", child.to_str().unwrap(), "failed builds"],
+    );
+    assert_eq!(exact["scope"]["kind"], "cwd");
+    assert_eq!(rows(&exact).len(), 1);
+    assert_eq!(exact["scope"]["root"], child.to_str().unwrap());
+    assert_eq!(
+        rows(&exact)[0]["command_preview"],
+        "cargo check --workspace"
+    );
+    let session = fixture.search(
+        &project,
+        &["--json", "--session", "search-session-a", "failed builds"],
+    );
+    assert_eq!(rows(&session).len(), 2);
+    assert!(rows(&session)
+        .iter()
+        .all(|row| row["session_id"] == "search-session-a"));
+    let all = fixture.search(&project, &["--json", "--all", "failed builds"]);
+    assert_eq!(all["scope"]["kind"], "all");
+    assert_eq!(rows(&all).len(), 4);
+    let limited = fixture.search(&project, &["--json", "--all", "-n", "1", "failed builds"]);
+    assert_eq!(rows(&limited).len(), 1);
+    assert_eq!(rows(&limited)[0]["id"], rows(&all)[0]["id"]);
+    assert_eq!(rows(&limited)[0]["command_preview"], "cargo build");
+    assert_eq!(
+        fs::read(&fixture.journal).unwrap(),
+        journal_before_search,
+        "standalone search wrote to the execution journal"
+    );
+    assert_eq!(
+        fs::read(&fixture.marker).unwrap(),
+        starts,
+        "search reran a recorded executable"
+    );
+}

@@ -345,7 +345,7 @@ fn fallback_usage(name: &str) -> Option<&'static str> {
         "typeset" => "typeset [-aAfFgiIlnrtux] [-p] [name[=value] ...]",
         "readonly" => "readonly [-aAf] [name[=value] ...] or readonly -p",
         "history" => "history",
-        "context" => "context <list|show|last-failed> [options]",
+        "context" => "context <list|show|last-failed|summary|search> [options]",
         "pushd" => "pushd [-n] [+N | -N | dir]",
         "popd" => "popd [-n] [+N | -N]",
         "dirs" => "dirs [-clpv] [+N | -N]",

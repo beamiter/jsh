@@ -662,11 +662,13 @@ context list [-n N] [--session ID] [--cwd PATH] [--failed] [--json]
 context show EXECUTION_ID [--json]
 context last-failed [--session ID] [--cwd PATH] [--json]
 context summary [-n N] [--session ID] [--cwd PATH] [--json]
+context search [-n N] [--session ID] [--cwd PATH | --all] [--json] QUERY
 
 jsh context list [-n N] [--session ID] [--cwd PATH] [--failed] [--json]
 jsh context show EXECUTION_ID [--json]
 jsh context last-failed [--session ID] [--cwd PATH] [--json]
 jsh context summary [-n N] [--session ID] [--cwd PATH] [--json]
+jsh context search [-n N] [--session ID] [--cwd PATH | --all] [--json] QUERY
 ```
 
 `list` defaults to the newest 20 records and accepts a limit from 1 to 2,000.
@@ -675,6 +677,22 @@ nonzero exits. `summary` returns a bounded Agent-friendly digest of recent and
 failed executions without shipping captured output bodies. `list` reports only
 output availability, truncation, and byte-count metadata; `show` and
 `last-failed` include the captured output itself when available.
+
+`context search "latest failed builds" -n 1` finds the most recent matching
+execution in the current project. For example, a recorded nonzero `cargo check`
+matches that query even though the command has different words. Queries can
+combine a command category with an outcome such as `failed`, `succeeded`, or
+`unfinished`. Other words match the recorded command text. The search labels
+direct, recognizable commands such as build, test, lint, format, and Git
+operations. An unfinished execution has a recorded start and an unconfirmed
+exit.
+
+The default scope includes the current Git worktree and its subdirectories
+within the same project. A directory outside Git searches its own working
+directory. `--cwd PATH` selects one exact recorded directory, including a known
+archived path. `--all` searches across projects. Results are newest first and
+contain execution IDs and command previews. Use `context show ID` to inspect
+captured output for an individual result.
 
 Execution context is separate from `~/.jsh_history`. Its append-only JSONL
 journal defaults to `$XDG_STATE_HOME/jsh/executions.jsonl`, falling back to

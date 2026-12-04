@@ -75,7 +75,7 @@ pub const HELP: &str = concat!(
     "Usage:\n",
     "  jsh [OPTIONS] [SCRIPT [ARG ...]]\n",
     "  jsh [OPTIONS] -c COMMAND [NAME [ARG ...]]\n",
-    "  jsh context <list|show|last-failed> [OPTIONS]\n\n",
+    "  jsh context <list|show|last-failed|summary|search> [OPTIONS]\n\n",
     "  jsh doctor [--json] [--strict] [--rcfile FILE]\n",
     "  jsh research --help    Bounded experiments and jagent proposal bridge\n\n",
     "Input:\n",

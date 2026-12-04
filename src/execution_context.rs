@@ -8,6 +8,9 @@ use serde::Serialize;
 use std::fmt::Write as _;
 use std::io::{self, Write};
 
+mod search;
+mod search_scope;
+
 pub const DEFAULT_LIST_LIMIT: usize = 20;
 pub const MAX_LIST_LIMIT: usize = 2_000;
 pub const MAX_CWD_FILTER_BYTES: usize = 4_096;
@@ -23,16 +26,19 @@ pub const HELP: &str = concat!(
     "  context list [-n N] [--session ID] [--cwd PATH] [--failed] [--json]\n",
     "  context show ID [--json]\n",
     "  context last-failed [--session ID] [--cwd PATH] [--json]\n",
-    "  context summary [-n N] [--session ID] [--cwd PATH] [--json]\n\n",
+    "  context summary [-n N] [--session ID] [--cwd PATH] [--json]\n",
+    "  context search [-n N] [--session ID] [--cwd PATH | --all] [--json] QUERY\n\n",
     "Commands:\n",
     "  list         List execution summaries in chronological order\n",
     "  show         Show one execution, including captured output\n",
     "  last-failed  Show the most recent failed execution and its output\n",
-    "  summary      Show a bounded recent/failed digest for agents\n\n",
+    "  summary      Show a bounded recent/failed digest for agents\n",
+    "  search       Find executions by intent, exit status, or command words\n\n",
     "Options:\n",
     "  -n N          Return the latest N summaries (default 20, max 2000)\n",
     "  --session ID  Restrict results to one terminal session\n",
     "  --cwd PATH    Restrict results to one working directory\n",
+    "  --all         Search across projects (search defaults to the current project)\n",
     "  --failed      Restrict list to failed executions\n",
     "  --json        Emit an agent-friendly JSON envelope\n\n",
     "Exit status: 0 success, 1 no match, 2 usage, 74 I/O error,\n",
@@ -64,6 +70,20 @@ pub enum ContextRequest {
         cwd: Option<String>,
         json: bool,
     },
+    Search {
+        query: String,
+        limit: usize,
+        session_id: Option<String>,
+        scope: ContextSearchScope,
+        json: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContextSearchScope {
+    Project,
+    Cwd(String),
+    All,
 }
 
 impl ContextRequest {
@@ -73,7 +93,8 @@ impl ContextRequest {
             Self::List { json, .. }
             | Self::Show { json, .. }
             | Self::LastFailed { json, .. }
-            | Self::Summary { json, .. } => *json,
+            | Self::Summary { json, .. }
+            | Self::Search { json, .. } => *json,
         }
     }
 }
@@ -152,7 +173,7 @@ impl std::error::Error for ContextError {}
 pub fn parse_args(args: &[String]) -> Result<ContextRequest, ContextError> {
     let Some(command) = args.first().map(String::as_str) else {
         return Err(ContextError::usage(
-            "missing context command (expected list, show, last-failed, or summary)",
+            "missing context command (expected list, show, last-failed, summary, or search)",
         ));
     };
 
@@ -162,10 +183,81 @@ pub fn parse_args(args: &[String]) -> Result<ContextRequest, ContextError> {
         "show" => parse_show_args(&args[1..]),
         "last-failed" => parse_last_failed_args(&args[1..]),
         "summary" => parse_summary_args(&args[1..]),
+        "search" => parse_search_args(&args[1..]),
         other => Err(ContextError::usage(format!(
-            "unknown context command '{other}' (expected list, show, last-failed, or summary)"
+            "unknown context command '{other}' (expected list, show, last-failed, summary, or search)"
         ))),
     }
+}
+
+fn parse_search_args(args: &[String]) -> Result<ContextRequest, ContextError> {
+    let mut args = args.iter();
+    let mut words = Vec::new();
+    let mut limit = None;
+    let mut session_id = None;
+    let mut scope = ContextSearchScope::Project;
+    let mut json = false;
+    let mut options = true;
+    while let Some(arg) = args.next() {
+        if !options || !arg.starts_with('-') {
+            words.push(arg.as_str());
+            continue;
+        }
+        match arg.as_str() {
+            "--" => options = false,
+            "-n" if limit.is_none() => {
+                let count = args
+                    .next()
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .filter(|count| (1..=MAX_LIST_LIMIT).contains(count))
+                    .ok_or_else(|| {
+                        ContextError::usage(format!(
+                            "option '-n' requires a positive integer from 1 to {MAX_LIST_LIMIT}"
+                        ))
+                    })?;
+                limit = Some(count);
+            }
+            "--session" if session_id.is_none() => {
+                let id = args
+                    .next()
+                    .ok_or_else(|| ContextError::usage("option '--session' requires an ID"))?;
+                validate_session_id(id)?;
+                session_id = Some(id.clone());
+            }
+            "--cwd" if scope == ContextSearchScope::Project => {
+                let path = args
+                    .next()
+                    .ok_or_else(|| ContextError::usage("option '--cwd' requires a path"))?;
+                validate_cwd_path(path)?;
+                scope = ContextSearchScope::Cwd(path.clone());
+            }
+            "--all" if scope == ContextSearchScope::Project => scope = ContextSearchScope::All,
+            "--json" if !json => json = true,
+            "--cwd" | "--all" => {
+                return Err(ContextError::usage("choose either '--cwd' or '--all' once"));
+            }
+            "-n" | "--session" | "--json" => {
+                return Err(ContextError::usage(format!(
+                    "option '{arg}' may only be used once"
+                )));
+            }
+            option => {
+                return Err(ContextError::usage(format!(
+                    "unknown option '{}' for 'context search'",
+                    single_line_preview(option, 80).0
+                )));
+            }
+        }
+    }
+    let query = words.join(" ");
+    search::SearchIntent::parse(&query).map_err(ContextError::usage)?;
+    Ok(ContextRequest::Search {
+        query,
+        limit: limit.unwrap_or(DEFAULT_LIST_LIMIT),
+        session_id,
+        scope,
+        json,
+    })
 }
 
 fn parse_list_args(args: &[String]) -> Result<ContextRequest, ContextError> {
@@ -466,6 +558,23 @@ enum QueryResult {
         recent: Vec<ExecutionRecord>,
         failed: Vec<ExecutionRecord>,
     },
+    Search {
+        scope: SearchResultScope,
+        executions: Vec<SearchExecution>,
+    },
+}
+
+#[derive(Serialize)]
+struct SearchResultScope {
+    kind: &'static str,
+    root: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SearchExecution {
+    #[serde(flatten)]
+    execution: ExecutionSummary,
+    category: Option<search::CommandCategory>,
 }
 
 fn query(
@@ -538,6 +647,59 @@ fn query(
             } else {
                 Ok(QueryResult::Summary { recent, failed })
             }
+        }
+        ContextRequest::Search {
+            query,
+            limit,
+            session_id,
+            scope,
+            ..
+        } => {
+            let intent = search::SearchIntent::parse(query).map_err(ContextError::usage)?;
+            let mut scope =
+                search_scope::SearchScopeGuard::new(scope).map_err(|error| ContextError {
+                    kind: ContextErrorKind::Io,
+                    message: format!("cannot resolve the current search scope: {error}"),
+                })?;
+            let records = journal
+                .records()
+                .map_err(|error| ContextError::io(error, journal))?;
+            let executions: Vec<_> = records
+                .iter()
+                .rev()
+                .filter(|record| {
+                    session_id
+                        .as_ref()
+                        .is_none_or(|id| record.session_id.as_ref() == Some(id))
+                })
+                .filter_map(|record| {
+                    let matched = intent.match_record(record)?;
+                    if !scope.matches(&record.cwd) {
+                        return None;
+                    }
+                    let mut execution = ExecutionSummary::from_record(record);
+                    if execution.exit_code.is_none() {
+                        execution.state = "unfinished";
+                    }
+                    Some(SearchExecution {
+                        execution,
+                        category: matched.category,
+                    })
+                })
+                .take(*limit)
+                .collect();
+            if executions.is_empty() {
+                return Err(ContextError::not_found(
+                    "no execution matched the search in the selected scope",
+                ));
+            }
+            Ok(QueryResult::Search {
+                scope: SearchResultScope {
+                    kind: scope.kind(),
+                    root: scope.root().map(str::to_owned),
+                },
+                executions,
+            })
         }
     }
 }
@@ -715,6 +877,10 @@ fn append_human_safe(output: &mut String, value: &str) {
 
 fn render_summary_line(output: &mut String, record: &ExecutionRecord) {
     let summary = ExecutionSummary::from_record(record);
+    render_execution_summary(output, &summary);
+}
+
+fn render_execution_summary(output: &mut String, summary: &ExecutionSummary) {
     let exit = summary
         .exit_code
         .map_or_else(|| "-".to_string(), |code| code.to_string());
@@ -763,6 +929,13 @@ fn render(result: QueryResult, json: bool) -> Result<String, serde_json::Error> 
                 "execution": record,
             }),
             QueryResult::Summary { recent, failed } => summary_json_value(&recent, &failed),
+            QueryResult::Search { scope, executions } => serde_json::json!({
+                "ok": true,
+                "kind": "search",
+                "scope": scope,
+                "count": executions.len(),
+                "executions": executions,
+            }),
         };
         let mut output = serde_json::to_string(&value)?;
         output.push('\n');
@@ -788,6 +961,19 @@ fn render(result: QueryResult, json: bool) -> Result<String, serde_json::Error> 
             let _ = writeln!(output, "Failed: {}", failed.len());
             for record in &failed {
                 render_summary_line(&mut output, record);
+            }
+        }
+        QueryResult::Search { scope, executions } => {
+            let _ = write!(output, "Scope: {}", scope.kind);
+            if let Some(root) = scope.root {
+                let _ = write!(output, " {}", single_line_preview(&root, 240).0);
+            }
+            output.push('\n');
+            for hit in &executions {
+                if let Some(category) = &hit.category {
+                    let _ = write!(output, "{}  ", category.label());
+                }
+                render_execution_summary(&mut output, &hit.execution);
             }
         }
     }
@@ -1087,6 +1273,44 @@ mod tests {
     }
 
     #[test]
+    fn search_parses_quoted_or_separate_words_and_explicit_scope() {
+        let command = parse_args(&strings(&[
+            "search",
+            "latest",
+            "failed",
+            "builds",
+            "--session",
+            "tab-1",
+            "-n",
+            "1",
+            "--json",
+        ]))
+        .unwrap();
+        assert_eq!(
+            command,
+            ContextRequest::Search {
+                query: "latest failed builds".into(),
+                limit: 1,
+                session_id: Some("tab-1".into()),
+                scope: ContextSearchScope::Project,
+                json: true,
+            }
+        );
+        assert!(matches!(
+            parse_args(&strings(&["search", "--cwd", "/archived", "构建失败"])).unwrap(),
+            ContextRequest::Search {
+                scope: ContextSearchScope::Cwd(path), ..
+            } if path == "/archived"
+        ));
+        assert!(matches!(
+            parse_args(&strings(&["search", "--all", "--", "--release"])).unwrap(),
+            ContextRequest::Search {
+                scope: ContextSearchScope::All, query, ..
+            } if query == "--release"
+        ));
+    }
+
+    #[test]
     fn rejects_missing_invalid_and_duplicate_arguments() {
         for args in [
             strings(&[]),
@@ -1109,6 +1333,12 @@ mod tests {
             strings(&["summary", "--json", "--json"]),
             strings(&["summary", "--cwd", "/a", "--cwd", "/b"]),
             strings(&["summary", "-n", "0"]),
+            strings(&["search"]),
+            strings(&["search", "build", "-n", "0"]),
+            strings(&["search", "test", "--session", "../tab"]),
+            strings(&["search", "build", "--all", "--cwd", "/a"]),
+            strings(&["search", "test", "--cwd", "/a", "--all"]),
+            strings(&["search", "test", "--json", "--json"]),
         ] {
             let error = parse_args(&args).expect_err("arguments must be rejected");
             assert_eq!(error.status(), STATUS_USAGE, "args: {args:?}");
