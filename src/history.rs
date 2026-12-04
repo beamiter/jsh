@@ -10,8 +10,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-type ScoredHistoryMatch = (String, Vec<usize>, i32, u64, Option<String>);
-
 const HISTORY_RECORD_VERSION: u32 = 1;
 /// A command is useful only while it remains reviewable and cheaply
 /// serializable. This includes the JSONL newline so readers and writers agree
@@ -22,6 +20,7 @@ const MAX_HISTORY_RECORD_BYTES: usize = 1024 * 1024;
 const MAX_HISTORY_FILE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_HISTORY_ENTRIES: usize = 100_000;
 const MAX_HISTORY_CWD_BYTES: usize = 64 * 1024;
+const MAX_FUZZY_RESULTS: usize = 20;
 const HISTORY_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 const HISTORY_LOCK_RETRY: Duration = Duration::from_millis(10);
 const SAFE_FILE_OPEN_FLAGS: i32 =
@@ -492,30 +491,38 @@ impl History {
             return Vec::new();
         }
         let query_lower: Vec<char> = query.to_lowercase().chars().collect();
-        let mut results: Vec<ScoredHistoryMatch> = Vec::new();
+        let mut results: Vec<(i32, &HistoryEntry)> = Vec::with_capacity(MAX_FUZZY_RESULTS);
 
         for entry in self.iter().rev() {
-            let entry_lower: Vec<char> = entry.command.to_lowercase().chars().collect();
-            if let Some((indices, score)) = fuzzy_match_score(&query_lower, &entry_lower) {
-                if !results.iter().any(|(e, _, _, _, _)| e == &entry.command) {
-                    results.push((
-                        entry.command.clone(),
-                        indices,
-                        score,
-                        entry.timestamp,
-                        entry.cwd.clone(),
-                    ));
-                }
+            let Some(score) = fuzzy_match_score(&query_lower, &entry.command, |_| {}) else {
+                continue;
+            };
+            // Keep newer entries first within each score. An older duplicate
+            // of an evicted match cannot get past the same or higher cutoff.
+            let position = results.partition_point(|(kept_score, _)| *kept_score >= score);
+            if position == MAX_FUZZY_RESULTS
+                || results
+                    .iter()
+                    .any(|(_, kept)| kept.command == entry.command)
+            {
+                continue;
             }
-            if results.len() >= 20 {
-                break;
+            if results.len() == MAX_FUZZY_RESULTS {
+                results.pop();
             }
+            results.insert(position, (score, entry));
         }
 
-        results.sort_by_key(|entry| std::cmp::Reverse(entry.2));
         results
             .into_iter()
-            .map(|(cmd, idx, _, ts, cwd)| (cmd, idx, ts, cwd))
+            .map(|(_, entry)| {
+                (
+                    entry.command.clone(),
+                    fuzzy_match_indices(&query_lower, &entry.command),
+                    entry.timestamp,
+                    entry.cwd.clone(),
+                )
+            })
             .collect()
     }
 
@@ -930,41 +937,91 @@ fn set_private_open_file_permissions(file: &File) -> io::Result<()> {
     file.set_permissions(fs::Permissions::from_mode(0o600))
 }
 
-fn fuzzy_match_score(query: &[char], candidate: &[char]) -> Option<(Vec<usize>, i32)> {
-    let mut qi = 0;
+fn fuzzy_match_indices(query: &[char], command: &str) -> Vec<usize> {
     let mut indices = Vec::new();
-    let mut score: i32 = 0;
-    let mut prev_match_idx: Option<usize> = None;
+    let _ = fuzzy_match_score(query, command, |index| indices.push(index));
+    if command.is_ascii() {
+        return indices;
+    }
 
-    for (ci, &cc) in candidate.iter().enumerate() {
-        if qi < query.len() && cc == query[qi] {
-            indices.push(ci);
-            // Consecutive match bonus
-            if let Some(prev) = prev_match_idx {
-                if ci == prev + 1 {
-                    score += 5;
-                }
-            }
-            // Word boundary bonus
-            if ci == 0 || !candidate[ci - 1].is_alphanumeric() {
-                score += 3;
-            }
-            // Prefix bonus
-            if ci == qi {
-                score += 2;
-            }
-            prev_match_idx = Some(ci);
-            qi += 1;
+    // Lowercasing can expand a single source character, such as İ.
+    // The panel highlights positions in the original command.
+    let mut next_match = 0;
+    let mut lowercase_end = 0;
+    for (source_index, character) in command.chars().enumerate() {
+        lowercase_end += character.to_lowercase().count();
+        while let Some(index) = indices
+            .get_mut(next_match)
+            .filter(|index| **index < lowercase_end)
+        {
+            *index = source_index;
+            next_match += 1;
+        }
+        if next_match == indices.len() {
+            break;
         }
     }
+    indices.dedup();
+    indices
+}
 
-    if qi == query.len() {
-        // Shorter candidates score higher (more relevant)
-        score += (100i32).saturating_sub(candidate.len() as i32);
-        Some((indices, score))
-    } else {
-        None
+fn fuzzy_match_score(query: &[char], command: &str, on_match: impl FnMut(usize)) -> Option<i32> {
+    if command.is_ascii() {
+        return score_fuzzy_chars(
+            query,
+            command
+                .bytes()
+                .map(|byte| char::from(byte.to_ascii_lowercase())),
+            command.len(),
+            on_match,
+        );
     }
+
+    // Whole-string lowercasing preserves context-sensitive forms such as ς.
+    let lowercase = command.to_lowercase();
+    score_fuzzy_chars(
+        query,
+        lowercase.chars(),
+        lowercase.chars().count(),
+        on_match,
+    )
+}
+
+fn score_fuzzy_chars(
+    query: &[char],
+    candidate: impl Iterator<Item = char>,
+    candidate_len: usize,
+    mut on_match: impl FnMut(usize),
+) -> Option<i32> {
+    if query.is_empty() || candidate_len < query.len() {
+        return None;
+    }
+    let mut score = 100i32.saturating_sub(candidate_len as i32);
+    let mut query_index = 0;
+    let mut previous_match = None;
+    let mut previous_character = ' ';
+
+    for (index, character) in candidate.enumerate() {
+        if character == query[query_index] {
+            if previous_match.is_some_and(|previous| index == previous + 1) {
+                score += 5;
+            }
+            if !previous_character.is_alphanumeric() {
+                score += 3;
+            }
+            if index == query_index {
+                score += 2;
+            }
+            on_match(index);
+            previous_match = Some(index);
+            query_index += 1;
+            if query_index == query.len() {
+                return Some(score);
+            }
+        }
+        previous_character = character;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1037,6 +1094,44 @@ mod tests {
         assert_eq!(
             history.search_prefix_in_cwd("cargo t", "/project/unknown"),
             Some("cargo test --release")
+        );
+    }
+
+    #[test]
+    fn fuzzy_search_ranks_the_whole_history_and_keeps_recent_metadata() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut history = load_test_history(&dir.path().join("history"), 32);
+        history.add_with_cwd("cargo test", Some("/project/old"));
+        history.add("pwd");
+        history.add_with_cwd("cargo test", Some("/project/current"));
+        for index in 0..21 {
+            history.add(&format!("echo c-a-r-g-o t-e-s-t {index:02}"));
+        }
+
+        let results = history.search_fuzzy_rich("cargo test");
+        assert_eq!(results.len(), 20);
+        assert_eq!(results[0].0, "cargo test");
+        assert_eq!(results[0].1, (0..10).collect::<Vec<_>>());
+        assert_eq!(results[0].3.as_deref(), Some("/project/current"));
+        for (result, index) in results[1..].iter().zip((2..=20).rev()) {
+            assert_eq!(result.0, format!("echo c-a-r-g-o t-e-s-t {index:02}"));
+        }
+    }
+
+    #[test]
+    fn fuzzy_search_highlights_original_unicode_characters() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut history = load_test_history(&dir.path().join("history"), 8);
+        history.add("İX");
+        history.add("ΟΣ");
+
+        assert_eq!(
+            history.search_fuzzy("i\u{307}x"),
+            vec![("İX".to_owned(), vec![0, 1])]
+        );
+        assert_eq!(
+            history.search_fuzzy("ος"),
+            vec![("ΟΣ".to_owned(), vec![0, 1])]
         );
     }
 
