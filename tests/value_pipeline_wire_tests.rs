@@ -27,6 +27,43 @@ fn success(script: &str, stdin: &[u8]) -> Vec<u8> {
     output.stdout
 }
 
+// Raw producers may finish or receive SIGPIPE when no input row is demanded.
+// Record the original pipefail result before the recorder overwrites it.
+fn empty_raw_prefix(script: &str, stage_count: usize) {
+    const MARKER: &str = "\n__JSH_ZERO_DEMAND_STATUS__";
+    let captured =
+        format!("{script}; printf '\\n__JSH_ZERO_DEMAND_STATUS__%s' \"$?\" \"${{PIPESTATUS[@]}}\"");
+    let output = run(&captured, b"");
+    assert!(
+        output.status.success(),
+        "status recorder failed: {script:?}"
+    );
+    assert!(output.stderr.is_empty(), "{script:?}: {:?}", output.stderr);
+    let text = String::from_utf8(output.stdout).expect("empty JSON and numeric status record");
+    let mut pieces = text.split(MARKER);
+    let json = pieces.next().unwrap().as_bytes().to_vec();
+    assert_eq!(json, b"[]\n", "{script:?}");
+    let statuses = pieces
+        .map(|code| code.parse::<i32>().expect("numeric pipeline status"))
+        .collect::<Vec<_>>();
+    assert_eq!(statuses.len(), stage_count + 1, "{script:?}");
+    let aggregate = statuses[0];
+    let stages = &statuses[1..];
+    let sigpipe = 128 + nix::sys::signal::Signal::SIGPIPE as i32;
+    assert!(
+        stages[0] == 0 || stages[0] == sigpipe,
+        "{script:?}: {stages:?}"
+    );
+    assert!(
+        stages[1..].iter().all(|&code| code == 0),
+        "{script:?}: {stages:?}"
+    );
+    assert_eq!(
+        aggregate, stages[0],
+        "pipefail must retain the producer status: {script:?}"
+    );
+}
+
 #[test]
 fn field_predicates_work_in_value_and_mixed_pipelines() {
     let rows = b"{\"n\":-3}\n{\"n\":-2}\n{\"n\":1}\n";
@@ -518,10 +555,8 @@ fn zip_consumes_only_values_that_have_a_partner_in_the_literal() {
 
 #[test]
 fn forked_zip_limits_producer_rows_for_a_known_literal() {
-    for (input, list, expected) in [
-        ("1\\ninvalid\\n", "[7]", json!([[1, 7]])),
-        ("invalid\\n", "[]", json!([])),
-    ] {
+    {
+        let (input, list, expected) = ("1\\ninvalid\\n", "[7]", json!([[1, 7]]));
         let script = format!(
             "set -o pipefail; printf '{input}' | from-ndjson --strict | builtin zip '{list}' | to-json"
         );
@@ -530,6 +565,11 @@ fn forked_zip_limits_producer_rows_for_a_known_literal() {
             expected
         );
     }
+
+    empty_raw_prefix(
+        r#"set -o pipefail; printf 'invalid\n' | from-ndjson --strict | builtin zip '[]' | to-json"#,
+        4,
+    );
 
     let script = "set -o pipefail; printf '1\\ninvalid\\n' | from-ndjson --strict | builtin zip '[7,8]' | to-json";
     let result = run(script, b"");
@@ -557,10 +597,6 @@ fn forked_zip_passes_prefix_limits_through_connected_stages() {
             r#"shopt -s lastpipe; printf '1\ninvalid\n' | from-ndjson --strict | zip '[7,8]' | zip '[4,5]' | first 1 | to-json"#,
             json!([[[1, 7], 4]]),
         ),
-        (
-            r#"printf 'invalid\n' | from-ndjson --strict | zip '[7,8]' | take 0 | to-json"#,
-            json!([]),
-        ),
     ] {
         let script = format!("set -o pipefail; {pipeline}");
         let output = success(&script, b"");
@@ -570,6 +606,11 @@ fn forked_zip_passes_prefix_limits_through_connected_stages() {
             "{pipeline}"
         );
     }
+
+    empty_raw_prefix(
+        r#"set -o pipefail; printf 'invalid\n' | from-ndjson --strict | zip '[7,8]' | take 0 | to-json"#,
+        5,
+    );
 
     for (pipeline, diagnostic) in [
         (
