@@ -1043,8 +1043,18 @@ fn idle_interactive_term_returns_signal_status() {
     let input = script.stdin.take().expect("script stdin");
     let deadline = Instant::now() + Duration::from_secs(2);
     let shell_pid = loop {
-        if let Ok(pid) = std::fs::read_to_string(&pid_file) {
-            break pid.trim().parse::<i32>().expect("numeric jsh pid");
+        // The redirected write creates the file before it publishes the PID.
+        // Keep waiting for the complete line, not merely an openable file.
+        if let Some(line) = std::fs::read_to_string(&pid_file)
+            .ok()
+            .filter(|line| line.ends_with('\n'))
+        {
+            let pid = line.trim_end().parse::<i32>().expect("numeric jsh pid");
+            assert!(
+                pid > 0,
+                "must signal the dedicated shell, not a process group"
+            );
+            break pid;
         }
         if Instant::now() >= deadline {
             drop(input);
