@@ -23,14 +23,14 @@ regex = "1"
 # out so jsh puts the same bytes on the wire as the rest of the family.
 serde_json = { version = "1", features = ["preserve_order"] }
 serde = { version = "1", features = ["derive"] }
-sha2 = { version = "0.10", default-features = false }
+sha2 = { version = "0.11", default-features = false }
 indexmap = { version = "2", features = ["serde"] }
 once_cell = "1"
 unicode-width = "0.2.3"
 unicode-segmentation = "1.12"
 crossterm = "0.29.0"
 dirs = "7.0.0"
-nix = { version = "0.31.3", features = ["process", "fs", "signal", "term", "user"] }
+nix = { version = "0.32.0", features = ["process", "fs", "signal", "term", "user"] }
 ureq = { version = "3", optional = true }
 # Pin the shared policy/wire validator so a branch move cannot silently change
 # journal uniqueness semantics. This remains baseline even without AI; its
