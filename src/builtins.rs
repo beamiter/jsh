@@ -2603,7 +2603,7 @@ fn evaluate_test(args: &[&str], state: &mut ShellState) -> TestResult {
         ["(", inner @ .., ")"] if args.len() == 4 => return evaluate_test(inner, state),
         _ => {}
     }
-    let (result, consumed) = parse_test_expr(args, 0, state);
+    let (result, consumed) = parse_or_expr(args, 0, state);
     if consumed == args.len() || matches!(result, TestResult::Error(_)) {
         result
     } else {
@@ -2628,10 +2628,6 @@ fn is_test_binary_op(op: &str) -> bool {
             | "-ot"
             | "-ef"
     )
-}
-
-fn parse_test_expr(args: &[&str], idx: usize, state: &mut ShellState) -> (TestResult, usize) {
-    parse_or_expr(args, idx, state)
 }
 
 fn parse_or_expr(args: &[&str], idx: usize, state: &mut ShellState) -> (TestResult, usize) {
@@ -5094,69 +5090,6 @@ fn print_shopt_options(state: &ShellState, setting: Option<bool>, reusable: bool
 }
 
 // ============================================================
-// Structured data pipeline builtins (Phase 9)
-// ============================================================
-
-fn builtin_from_json() -> i32 {
-    let records = crate::structured::read_json_stdin();
-    crate::structured::write_json_stdout(&records);
-    0
-}
-
-fn builtin_to_json() -> i32 {
-    // Read JSON from stdin and re-serialize (identity, but normalizes)
-    let records = crate::structured::read_json_stdin();
-    crate::structured::write_json_stdout(&records);
-    0
-}
-
-fn builtin_to_table() -> i32 {
-    let records = crate::structured::read_json_stdin();
-    let table = crate::structured::to_table(&records);
-    print!("{}", table);
-    0
-}
-
-fn builtin_where(args: &[String]) -> i32 {
-    if args.len() < 3 {
-        eprintln!("Usage: where <field> <op> <value>");
-        return 1;
-    }
-    let field = &args[0];
-    let op = &args[1];
-    let value = &args[2];
-    let records = crate::structured::read_json_stdin();
-    let filtered = crate::structured::filter_where(&records, field, op, value);
-    crate::structured::write_json_stdout(&filtered);
-    0
-}
-
-fn builtin_sort_by(args: &[String]) -> i32 {
-    if args.is_empty() {
-        eprintln!("Usage: sort-by <field> [-r]");
-        return 1;
-    }
-    let field = &args[0];
-    let reverse = args.get(1).map(|s| s == "-r").unwrap_or(false);
-    let mut records = crate::structured::read_json_stdin();
-    crate::structured::sort_by(&mut records, field, reverse);
-    crate::structured::write_json_stdout(&records);
-    0
-}
-
-fn builtin_select(args: &[String]) -> i32 {
-    if args.is_empty() {
-        eprintln!("Usage: select <field1> [field2] ...");
-        return 1;
-    }
-    let fields: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    let records = crate::structured::read_json_stdin();
-    let projected = crate::structured::select_fields(&records, &fields);
-    crate::structured::write_json_stdout(&projected);
-    0
-}
-
-// ============================================================
 // bookmark (Feature 10)
 // ============================================================
 
@@ -5412,62 +5345,6 @@ fn builtin_workflow(args: &[String], state: &ShellState) -> i32 {
             eprintln!("jsh: workflow: unknown subcommand or workflow '{subcommand}'");
             eprintln!("{USAGE}");
             2
-        }
-    }
-}
-
-// ============================================================
-// Enhanced structured data pipeline builtins (Feature 13)
-// ============================================================
-
-fn builtin_from_csv() -> i32 {
-    let records = crate::structured::read_csv_stdin();
-    crate::structured::write_json_stdout(&records);
-    0
-}
-
-fn builtin_group_by(args: &[String]) -> i32 {
-    if args.is_empty() {
-        eprintln!("Usage: group-by <field>");
-        return 1;
-    }
-    let records = crate::structured::read_json_stdin();
-    let grouped = crate::structured::group_by(&records, &args[0]);
-    let out = serde_json::to_string_pretty(&grouped).unwrap_or_default();
-    println!("{}", out);
-    0
-}
-
-fn builtin_unique(args: &[String]) -> i32 {
-    let field = args.first().map(|s| s.as_str());
-    let records = crate::structured::read_json_stdin();
-    let unique = crate::structured::unique(&records, field);
-    crate::structured::write_json_stdout(&unique);
-    0
-}
-
-fn builtin_count() -> i32 {
-    let records = crate::structured::read_json_stdin();
-    println!("{}", crate::structured::count(&records));
-    0
-}
-
-fn builtin_math(args: &[String]) -> i32 {
-    if args.len() < 2 {
-        eprintln!("Usage: math <sum|avg|min|max> <field>");
-        return 1;
-    }
-    let op = &args[0];
-    let field = &args[1];
-    let records = crate::structured::read_json_stdin();
-    match crate::structured::math_op(&records, op, field) {
-        Some(result) => {
-            println!("{}", result);
-            0
-        }
-        None => {
-            eprintln!("math: no numeric values for field '{}'", field);
-            1
         }
     }
 }

@@ -633,7 +633,8 @@ fn helper_check(
 #[cfg(feature = "ai")]
 fn ai_check(checks: &mut Vec<Check>) {
     let opted_in = std::env::var("JSH_AI_PROVIDER").is_ok_and(|value| !value.trim().is_empty())
-        || std::env::var("JSH_AI_ENABLED").is_ok_and(|value| truthy(&value));
+        || std::env::var("JSH_AI_ENABLED")
+            .is_ok_and(|value| crate::ai::env_value_is_truthy(&value));
     match AiConfig::from_env() {
         Some(config) => {
             let provider = match config.provider {
@@ -782,13 +783,6 @@ fn safe_path(path: &Path) -> String {
 fn locale_is_utf8(value: &str) -> bool {
     let normalized = value.to_ascii_lowercase().replace('-', "");
     normalized.contains("utf8")
-}
-
-fn truthy(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
 }
 
 fn falsey(value: &str) -> bool {

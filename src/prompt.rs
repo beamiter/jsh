@@ -2,6 +2,7 @@
 use crate::environment::{PromptStyle, ShellState};
 use crossterm::style::{Color, Stylize};
 use std::env;
+use std::fmt::Write;
 use std::path::Path;
 
 const GIT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -37,184 +38,77 @@ pub fn render_prompt(state: &ShellState) -> String {
         other => other,
     };
 
-    match style {
-        PromptStyle::Full => render_prompt_full(state),
-        PromptStyle::Compact => render_prompt_compact(state),
-        PromptStyle::Minimal => render_prompt_minimal(state),
-        PromptStyle::Auto => unreachable!(), // Already resolved above
-    }
-}
-
-/// Full prompt, two lines so the input never starts mid-line under a long path:
-///   user@host ~/path (branch) took duration
-///   ❯
-fn render_prompt_full(state: &ShellState) -> String {
-    let user = crate::terminal_text::escape_inline(
-        &env::var("USER").unwrap_or_else(|_| String::from("user")),
-        256,
-    );
-    let hostname = crate::terminal_text::escape_inline(&state.hostname, 256);
-    let cwd = get_short_cwd(state);
-    let git_branch = state
-        .cached_git_branch
-        .as_deref()
-        .map(|branch| crate::terminal_text::escape_inline(branch, 1024));
-    let env_hint = get_env_hint().map(|hint| crate::terminal_text::escape_inline(&hint, 1024));
-    let exit_indicator = if state.last_exit_code == 0 {
-        "❯".green().bold().to_string()
-    } else {
-        "❯".red().bold().to_string()
-    };
-
     let mut prompt = String::new();
-
-    if let Some(hint) = env_hint {
-        prompt.push_str(&format!("{} ", hint.with(Color::Yellow).bold()));
+    if let Some(hint) = get_env_hint() {
+        let hint = crate::terminal_text::escape_inline(&hint, 1024);
+        write!(prompt, "{} ", hint.with(Color::Yellow).bold()).unwrap();
     }
 
-    // User@host
-    prompt.push_str(&format!(
+    if style != PromptStyle::Minimal {
+        let user = crate::terminal_text::escape_inline(
+            &env::var("USER").unwrap_or_else(|_| String::from("user")),
+            256,
+        );
+        let identity = if style == PromptStyle::Full {
+            let hostname = crate::terminal_text::escape_inline(&state.hostname, 256);
+            format!("{}@{}", user, hostname)
+        } else {
+            user
+        };
+        write!(
+            prompt,
+            "{} ",
+            identity
+                .with(Color::Rgb {
+                    r: 0,
+                    g: 210,
+                    b: 210
+                })
+                .bold()
+        )
+        .unwrap();
+    }
+
+    write!(
+        prompt,
         "{}",
-        format!("{}@{}", user, hostname)
+        get_short_cwd(state)
             .with(Color::Rgb {
-                r: 0,
-                g: 210,
-                b: 210
+                r: 80,
+                g: 255,
+                b: 120
             })
             .bold()
-    ));
-    prompt.push(' ');
+    )
+    .unwrap();
 
-    // CWD
-    prompt.push_str(&format!(
-        "{}",
-        cwd.with(Color::Rgb {
-            r: 80,
-            g: 255,
-            b: 120
-        })
-        .bold()
-    ));
-
-    // Git branch in magenta
-    if let Some(branch) = git_branch.as_deref() {
-        prompt.push_str(&format!(" {}", format!("({})", branch).magenta()));
+    if style != PromptStyle::Minimal {
+        if let Some(branch) = state.cached_git_branch.as_deref() {
+            let branch = crate::terminal_text::escape_inline(branch, 1024);
+            write!(prompt, " {}", format!("({})", branch).magenta()).unwrap();
+        }
     }
-
-    // Command duration
-    if let Some(d) = &state.last_command_duration {
-        let dur_str = format_duration(*d);
-        if !dur_str.is_empty() {
-            prompt.push_str(&format!(
-                " {}",
-                format!("took {}", dur_str).with(Color::Yellow)
-            ));
+    if style == PromptStyle::Full {
+        if let Some(d) = state.last_command_duration {
+            let duration = format_duration(d);
+            if !duration.is_empty() {
+                write!(
+                    prompt,
+                    " {}",
+                    format!("took {}", duration).with(Color::Yellow)
+                )
+                .unwrap();
+            }
         }
     }
 
-    // CRLF, not LF: the editor reprints this string during repaints in raw
-    // mode, where a bare LF does not return the carriage.
-    prompt.push_str("\r\n");
-    prompt.push_str(&exit_indicator);
-    prompt.push(' ');
-
-    prompt
-}
-
-/// Compact prompt, two lines like the full style:
-///   user ~/path (branch)
-///   ❯
-fn render_prompt_compact(state: &ShellState) -> String {
-    let user = crate::terminal_text::escape_inline(
-        &env::var("USER").unwrap_or_else(|_| String::from("user")),
-        256,
-    );
-    let cwd = get_short_cwd(state);
-    let git_branch = state
-        .cached_git_branch
-        .as_deref()
-        .map(|branch| crate::terminal_text::escape_inline(branch, 1024));
-    let env_hint = get_env_hint().map(|hint| crate::terminal_text::escape_inline(&hint, 1024));
+    // Raw-mode repaints require CRLF to return the carriage before the marker.
     let exit_indicator = if state.last_exit_code == 0 {
-        "❯".green().bold().to_string()
+        "❯".green().bold()
     } else {
-        "❯".red().bold().to_string()
+        "❯".red().bold()
     };
-
-    let mut prompt = String::new();
-
-    if let Some(hint) = env_hint {
-        prompt.push_str(&format!("{} ", hint.with(Color::Yellow).bold()));
-    }
-
-    // User only (no hostname)
-    prompt.push_str(&format!(
-        "{}",
-        user.with(Color::Rgb {
-            r: 0,
-            g: 210,
-            b: 210
-        })
-        .bold()
-    ));
-    prompt.push(' ');
-
-    // CWD
-    prompt.push_str(&format!(
-        "{}",
-        cwd.with(Color::Rgb {
-            r: 80,
-            g: 255,
-            b: 120
-        })
-        .bold()
-    ));
-
-    // Git branch in magenta
-    if let Some(branch) = git_branch.as_deref() {
-        prompt.push_str(&format!(" {}", format!("({})", branch).magenta()));
-    }
-
-    prompt.push_str("\r\n");
-    prompt.push_str(&exit_indicator);
-    prompt.push(' ');
-
-    prompt
-}
-
-/// Minimal prompt, two lines — narrow panes are where a long path hurts most:
-///   ~/path
-///   ❯
-fn render_prompt_minimal(state: &ShellState) -> String {
-    let cwd = get_short_cwd(state);
-    let env_hint = get_env_hint().map(|hint| crate::terminal_text::escape_inline(&hint, 1024));
-    let exit_indicator = if state.last_exit_code == 0 {
-        "❯".green().bold().to_string()
-    } else {
-        "❯".red().bold().to_string()
-    };
-
-    let mut prompt = String::new();
-
-    if let Some(hint) = env_hint {
-        prompt.push_str(&format!("{} ", hint.with(Color::Yellow).bold()));
-    }
-
-    // CWD only
-    prompt.push_str(&format!(
-        "{}",
-        cwd.with(Color::Rgb {
-            r: 80,
-            g: 255,
-            b: 120
-        })
-        .bold()
-    ));
-
-    prompt.push_str("\r\n");
-    prompt.push_str(&exit_indicator);
-    prompt.push(' ');
-
+    write!(prompt, "\r\n{} ", exit_indicator).unwrap();
     prompt
 }
 

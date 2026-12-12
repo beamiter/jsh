@@ -783,7 +783,7 @@ fn write_entries_atomically(path: &Path, entries: &VecDeque<StoredHistoryEntry>)
 
 struct HistoryFileLock {
     _directory: Flock<File>,
-    file: Flock<File>,
+    _file: Flock<File>,
 }
 
 fn lock_history_file(path: &Path) -> io::Result<HistoryFileLock> {
@@ -834,7 +834,7 @@ fn lock_history_file_with_timeout(path: &Path, timeout: Duration) -> io::Result<
     let file = flock_exclusive_with_timeout(file, timeout)?;
     Ok(HistoryFileLock {
         _directory: directory,
-        file,
+        _file: file,
     })
 }
 
@@ -1573,7 +1573,7 @@ mod tests {
         let path = dir.path().join("history");
         let lock = lock_history_file(&path).expect("history lock");
 
-        let flags = unsafe { nix::libc::fcntl(lock.file.as_raw_fd(), nix::libc::F_GETFD) };
+        let flags = unsafe { nix::libc::fcntl(lock._file.as_raw_fd(), nix::libc::F_GETFD) };
 
         assert!(flags >= 0, "F_GETFD failed");
         assert_ne!(flags & nix::libc::FD_CLOEXEC, 0);

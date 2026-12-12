@@ -2007,6 +2007,7 @@ fn read_bounded_line(
     }
 }
 
+#[cfg(test)]
 fn compact_unlocked(path: &Path) -> io::Result<()> {
     compact_unlocked_with_line_limit(path, MAX_JOURNAL_EVENT_LINES)
 }

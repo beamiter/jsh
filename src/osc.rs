@@ -15,7 +15,6 @@ use std::env;
 use std::io::IsTerminal;
 
 const MAX_OSC_COMMAND_BYTES: usize = 16 * 1024;
-const MAX_OSC_CWD_BYTES: usize = crate::execution::MAX_CWD_BYTES;
 /// Titles are display-only and terminals truncate them anyway, so keep the
 /// packet small: a pathological $PWD or command line must not flood the tty.
 const MAX_OSC_TITLE_BYTES: usize = 1024;
@@ -393,6 +392,7 @@ fn notify_osc777_packet(summary: &str, body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::execution::MAX_CWD_BYTES as MAX_OSC_CWD_BYTES;
 
     fn start_packet(execution_id: &str, command: &str, cwd: &str) -> String {
         command_output_start_packet(execution_id, Some("session-1"), 7, 11, command, cwd)

@@ -73,6 +73,7 @@ pub(super) fn alias_expanded_segment(segment: &str, aliases: &HashMap<String, St
     expanded
 }
 
+#[cfg(test)]
 pub(super) fn first_command(buf: &str) -> String {
     command_words(active_command_segment(buf))
         .next()

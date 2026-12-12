@@ -2792,10 +2792,6 @@ fn render_terminal_safe_text(
     output
 }
 
-fn terminal_safe_text(value: &str, max_bytes: usize) -> String {
-    render_terminal_safe_text(value, max_bytes, "", None, true)
-}
-
 fn terminal_safe_inline_text(value: &str, max_bytes: usize) -> String {
     render_terminal_safe_text(value, max_bytes, "", None, false)
 }
@@ -2810,13 +2806,13 @@ mod tests {
         agent_child_command, agent_child_cwd_nonce_channel, agent_http_client, bounded_git_stdout,
         capture_pipe_cloexec, configured_agent_protocol, configured_max_turns,
         decode_agent_child_cwd_frame, drain_agent_child_readiness, encode_agent_child_cwd_frame,
-        git_meta, git_worktree_dirty, read_model_response_bounded, run_captured, run_captured_to,
-        run_captured_with_transport, run_internal_agent_child, run_internal_model_request,
-        terminal_safe_inline_text, terminal_safe_message, terminal_safe_text, AgentChildReadiness,
-        AgentChildTransport, AgentProtocolConfigError, CapturedExecution, AGENT_CHILD_COMMAND_ENV,
-        AGENT_CHILD_READY, MAX_AGENT_CHILD_CWD_BYTES, MAX_AGENT_CHILD_CWD_FRAME_BYTES,
-        MAX_AGENT_COMMAND_DISPLAY_BYTES, MAX_AGENT_DISPLAY_BYTES, MAX_AGENT_RESPONSE_BYTES,
-        MAX_AGENT_SESSION_TURNS,
+        git_meta, git_worktree_dirty, read_model_response_bounded, render_terminal_safe_text,
+        run_captured, run_captured_to, run_captured_with_transport, run_internal_agent_child,
+        run_internal_model_request, terminal_safe_inline_text, terminal_safe_message,
+        AgentChildReadiness, AgentChildTransport, AgentProtocolConfigError, CapturedExecution,
+        AGENT_CHILD_COMMAND_ENV, AGENT_CHILD_READY, MAX_AGENT_CHILD_CWD_BYTES,
+        MAX_AGENT_CHILD_CWD_FRAME_BYTES, MAX_AGENT_COMMAND_DISPLAY_BYTES, MAX_AGENT_DISPLAY_BYTES,
+        MAX_AGENT_RESPONSE_BYTES, MAX_AGENT_SESSION_TURNS,
     };
     use super::{
         decode_model_child_reply, decode_model_request, encode_model_child_status,
@@ -3964,7 +3960,7 @@ mod tests {
             "界".repeat(MAX_AGENT_DISPLAY_BYTES)
         );
 
-        let rendered = terminal_safe_text(&hostile, MAX_AGENT_DISPLAY_BYTES);
+        let rendered = render_terminal_safe_text(&hostile, MAX_AGENT_DISPLAY_BYTES, "", None, true);
 
         assert!(rendered.len() <= MAX_AGENT_DISPLAY_BYTES);
         assert!(!rendered.contains('\x1b'));

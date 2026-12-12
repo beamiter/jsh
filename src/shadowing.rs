@@ -924,6 +924,7 @@ fn http_syntax(args: &[String], _origin: InputOrigin) -> bool {
 /// The one form jsh's `open` serves: a single operand naming something other
 /// than a directory or URL. A word not yet expanded counts as a file, which
 /// keeps `open "$file" | where ...` on the in-process route.
+#[cfg(any(target_os = "macos", test))]
 fn open_syntax(args: &[String], _origin: InputOrigin) -> bool {
     match args {
         [operand] => {
@@ -935,6 +936,7 @@ fn open_syntax(args: &[String], _origin: InputOrigin) -> bool {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn has_url_scheme(text: &str) -> bool {
     text.split_once("://").is_some_and(|(scheme, _)| {
         scheme.starts_with(|c: char| c.is_ascii_alphabetic())

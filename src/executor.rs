@@ -62,59 +62,18 @@ fn format_command_hint(suggestion: &str, color: bool) -> String {
 }
 
 pub fn suggest_command(cmd: &str, state: &mut ShellState) -> Option<String> {
-    let mut best: Option<(String, usize)> = None;
-    let consider = |best: &mut Option<(String, usize)>, candidate: &str| {
-        let dist = edit_distance(cmd, candidate);
-        if dist == 0 || dist > 2 || dist >= cmd.len() {
-            return;
-        }
-        match best {
-            Some((_, d)) if dist < *d => *best = Some((candidate.to_string(), dist)),
-            None => *best = Some((candidate.to_string(), dist)),
-            _ => {}
-        }
-    };
-    let cache = state.path_cache().clone();
-    for candidate in cache.iter() {
-        consider(&mut best, candidate);
-    }
-    for name in crate::command_catalog::builtin_names() {
-        consider(&mut best, name);
-    }
-    // Phase 15d: include user-defined `def` functions, aliases, and shell functions.
-    for name in state.user_signatures.keys() {
-        consider(&mut best, name);
-    }
-    for name in state.aliases.keys() {
-        consider(&mut best, name);
-    }
-    for name in state.functions.keys() {
-        consider(&mut best, name);
-    }
-    best.map(|(s, _)| s)
-}
-
-fn edit_distance(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    let (m, n) = (a.len(), b.len());
-    if m == 0 {
-        return n;
-    }
-    if n == 0 {
-        return m;
-    }
-    let mut prev: Vec<usize> = (0..=n).collect();
-    let mut curr = vec![0; n + 1];
-    for i in 1..=m {
-        curr[0] = i;
-        for j in 1..=n {
-            let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
-            curr[j] = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
-        }
-        std::mem::swap(&mut prev, &mut curr);
-    }
-    prev[n]
+    // Refresh PATH before borrowing the other candidate sets. Earlier sets
+    // win ties, so preserve their order without copying the entire cache.
+    state.path_cache();
+    let candidates = state
+        .path_cache_if_scanned()
+        .iter()
+        .map(String::as_str)
+        .chain(crate::command_catalog::builtin_names().iter().copied())
+        .chain(state.user_signatures.keys().map(String::as_str))
+        .chain(state.aliases.keys().map(String::as_str))
+        .chain(state.functions.keys().map(String::as_str));
+    crate::value_builtins::closest_name(cmd, candidates)
 }
 
 /// Give terminal foreground to `pgrp`, then wait for the process, then reclaim
@@ -1643,9 +1602,6 @@ fn is_simple_ident(w: &Word) -> bool {
 }
 
 fn execute_typed_let(words: &[Word], state: &mut ShellState) -> i32 {
-    use crate::value::{ClosureData, Value};
-    use std::sync::Arc;
-
     let name = match &words[1][0] {
         WordPart::Literal(s) => s.clone(),
         _ => return 1,
@@ -1653,11 +1609,7 @@ fn execute_typed_let(words: &[Word], state: &mut ShellState) -> i32 {
     let rhs = &words[3..];
     let value = build_let_value(rhs, state);
     state.let_vars.insert(name, value);
-    return 0;
-
-    // unused suppressed; type imports above
-    #[allow(dead_code)]
-    fn _refs(_: Value, _: Arc<ClosureData>) {}
+    0
 }
 
 fn build_let_value(rhs: &[Word], state: &mut ShellState) -> crate::value::Value {
@@ -1758,8 +1710,8 @@ pub fn apply_closure(
                         if let [crate::parser::ast::WordPart::VariablePath { name, path }] =
                             s.words[0].as_slice()
                         {
-                            if let Some(base) = state.let_vars.get(name).cloned() {
-                                return Ok(crate::expand::resolve_path(&base, path)
+                            if let Some(base) = state.let_vars.get(name) {
+                                return Ok(crate::expand::resolve_path(base, path)
                                     .cloned()
                                     .unwrap_or(Value::Null));
                             }
@@ -2867,49 +2819,13 @@ pub fn execute_compound(cmd: &CompoundCommand, state: &mut ShellState) -> i32 {
             condition,
             body,
             redirects,
-        } => with_redirects(redirects, state, |state| {
-            let mut code = 0;
-            let mut failure_exempt = false;
-            state.loop_depth += 1;
-            loop {
-                let cond = execute_condition(condition, state);
-                if execution_unwind_requested(state) {
-                    code = cond;
-                    break;
-                }
-                if cond != 0 {
-                    // The test ended the loop. A `break`/`continue` it ran is
-                    // used up at this level, as in bash.
-                    take_loop_control(state);
-                    break;
-                }
-                match take_loop_control(state) {
-                    LoopAction::Break => {
-                        code = cond;
-                        failure_exempt = false;
-                        break;
-                    }
-                    LoopAction::Continue => continue,
-                    LoopAction::Proceed => {}
-                }
-                code = execute_command_list(body, state);
-                failure_exempt = state.last_failure_exempt;
-                if execution_unwind_requested(state) {
-                    break;
-                }
-                if let LoopAction::Break = take_loop_control(state) {
-                    break;
-                }
-            }
-            state.loop_depth -= 1;
-            state.last_failure_exempt = failure_exempt;
-            code
-        }),
-        CompoundCommand::Until {
+        }
+        | CompoundCommand::Until {
             condition,
             body,
             redirects,
         } => with_redirects(redirects, state, |state| {
+            let until = matches!(cmd, CompoundCommand::Until { .. });
             let mut code = 0;
             let mut failure_exempt = false;
             state.loop_depth += 1;
@@ -2919,7 +2835,8 @@ pub fn execute_compound(cmd: &CompoundCommand, state: &mut ShellState) -> i32 {
                     code = cond;
                     break;
                 }
-                if cond == 0 {
+                let finished = if until { cond == 0 } else { cond != 0 };
+                if finished {
                     // The test ended the loop. A `break`/`continue` it ran is
                     // used up at this level, as in bash.
                     take_loop_control(state);

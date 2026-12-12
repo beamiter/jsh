@@ -31,8 +31,6 @@ pub struct DebugSession {
     config: DebugConfig,
     call_stack: Vec<String>,
     history: Vec<DebugInfo>,
-    start_time: Instant,
-    total_time: std::time::Duration,
 }
 
 impl DebugSession {
@@ -41,8 +39,6 @@ impl DebugSession {
             config,
             call_stack: Vec::new(),
             history: Vec::new(),
-            start_time: Instant::now(),
-            total_time: std::time::Duration::ZERO,
         }
     }
 

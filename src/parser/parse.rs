@@ -876,8 +876,7 @@ impl<'a> Parser<'a> {
                     "{" => self.parse_brace_group(),
                     "if" => self.parse_if(),
                     "for" => self.parse_for(),
-                    "while" => self.parse_while(),
-                    "until" => self.parse_until(),
+                    "while" | "until" => self.parse_conditional_loop(),
                     "case" => self.parse_case(),
                     "select" => {
                         // Phase 5a: `select` is also a value-aware projection
@@ -1066,8 +1065,9 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    fn parse_while(&mut self) -> Result<Command, ParseError> {
-        self.advance(); // consume "while"
+    fn parse_conditional_loop(&mut self) -> Result<Command, ParseError> {
+        let until = self.is_keyword("until");
+        self.advance();
         self.skip_newlines();
         let condition = self.parse_nonempty_list()?;
         self.expect_keyword("do")?;
@@ -1075,26 +1075,18 @@ impl<'a> Parser<'a> {
         let body = self.parse_nonempty_list()?;
         self.expect_keyword("done")?;
         let redirects = self.parse_optional_redirects()?;
-        Ok(Command::Compound(CompoundCommand::While {
-            condition,
-            body,
-            redirects,
-        }))
-    }
-
-    fn parse_until(&mut self) -> Result<Command, ParseError> {
-        self.advance(); // consume "until"
-        self.skip_newlines();
-        let condition = self.parse_nonempty_list()?;
-        self.expect_keyword("do")?;
-        self.skip_newlines();
-        let body = self.parse_nonempty_list()?;
-        self.expect_keyword("done")?;
-        let redirects = self.parse_optional_redirects()?;
-        Ok(Command::Compound(CompoundCommand::Until {
-            condition,
-            body,
-            redirects,
+        Ok(Command::Compound(if until {
+            CompoundCommand::Until {
+                condition,
+                body,
+                redirects,
+            }
+        } else {
+            CompoundCommand::While {
+                condition,
+                body,
+                redirects,
+            }
         }))
     }
 

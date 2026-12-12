@@ -216,6 +216,20 @@ impl Value {
         }
     }
 
+    pub(crate) fn is_truthy(&self) -> bool {
+        match self {
+            Self::Null => false,
+            Self::Bool(b) => *b,
+            Self::Int(i) => *i != 0,
+            Self::Float(f) => *f != 0.0,
+            Self::String(s) => !s.is_empty(),
+            Self::List(items) => !items.is_empty(),
+            Self::Record(map) => !map.is_empty(),
+            Self::Binary(b) => !b.is_empty(),
+            Self::Closure(_) => true,
+        }
+    }
+
     pub fn is_record(&self) -> bool {
         matches!(self, Value::Record(_))
     }

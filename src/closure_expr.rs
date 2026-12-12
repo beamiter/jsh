@@ -776,23 +776,23 @@ fn eval<'a>(
             Value::Float(f) => Ok(Value::Float(-f)),
             v => Err(format!("cannot negate {:?}", v)),
         },
-        Expr::Not(x) => Ok(Value::Bool(!is_truthy(&eval(x, vars, depth + 1)?))),
+        Expr::Not(x) => Ok(Value::Bool(!eval(x, vars, depth + 1)?.is_truthy())),
         Expr::And(a, b) => {
             let va = eval(a, vars, depth + 1)?;
-            if !is_truthy(&va) {
+            if !va.is_truthy() {
                 return Ok(Value::Bool(false));
             }
-            Ok(Value::Bool(is_truthy(&eval(b, vars, depth + 1)?)))
+            Ok(Value::Bool(eval(b, vars, depth + 1)?.is_truthy()))
         }
         Expr::Or(a, b) => {
             let va = eval(a, vars, depth + 1)?;
-            if is_truthy(&va) {
+            if va.is_truthy() {
                 return Ok(Value::Bool(true));
             }
-            Ok(Value::Bool(is_truthy(&eval(b, vars, depth + 1)?)))
+            Ok(Value::Bool(eval(b, vars, depth + 1)?.is_truthy()))
         }
         Expr::If(c, t, e) => {
-            if is_truthy(&eval(c, vars, depth + 1)?) {
+            if eval(c, vars, depth + 1)?.is_truthy() {
                 eval(t, vars, depth + 1)
             } else {
                 eval(e, vars, depth + 1)
@@ -890,20 +890,6 @@ fn eval<'a>(
                 }
             }))
         }
-    }
-}
-
-fn is_truthy(v: &Value) -> bool {
-    match v {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Int(i) => *i != 0,
-        Value::Float(f) => *f != 0.0,
-        Value::String(s) => !s.is_empty(),
-        Value::List(x) => !x.is_empty(),
-        Value::Record(m) => !m.is_empty(),
-        Value::Binary(b) => !b.is_empty(),
-        Value::Closure(_) => true,
     }
 }
 

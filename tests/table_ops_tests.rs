@@ -56,6 +56,26 @@ fn get_bracket_index() {
     assert_eq!(out.trim(), "20");
 }
 
+#[test]
+fn list_indices_and_numeric_record_fields_follow_the_command_semantics() {
+    let input = r#"[{"items":[],"info":{"x":42}},{"items":[3,4],"info":{"x":43}}]"#;
+    for (command, expected) in [
+        ("get '[-1].items[-1]'", serde_json::json!([4])),
+        ("get 'items[-1]'", serde_json::json!([null, 4])),
+        ("get -i '0.info.0'", serde_json::json!([null])),
+        ("format '{info[0]}'", serde_json::json!(["", ""])),
+        ("each {|r| $r.info[0]}", serde_json::json!([42, 43])),
+    ] {
+        let (out, err, code) = run(&format!("from-json | {command} | to-json"), input);
+        assert_eq!(code, 0, "{command}: {err}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&out).unwrap(),
+            expected,
+            "{command}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // update
 // ---------------------------------------------------------------------------
@@ -107,6 +127,22 @@ fn insert_new_column() {
 fn insert_existing_column_errors() {
     let (_, _, code) = run("from-json | insert a 9 | to-json", r#"[{"a":1}]"#);
     assert_ne!(code, 0);
+}
+
+#[test]
+fn column_writes_read_the_original_row_and_preserve_non_records() {
+    for command in ["update", "upsert"] {
+        let script = format!("from-json | {command} a {{|r| $r.a + 1}} | to-json");
+        let (out, err, code) = run(&script, r#"[{"a":1},null,42]"#);
+        assert_eq!(code, 0, "{command}: {err}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&out).unwrap(),
+            serde_json::json!([{"a":2}, null, 42])
+        );
+    }
+    let (_, err, code) = run("from-json | insert a {|r| 1 / 0}", r#"[{"a":1}]"#);
+    assert_eq!(code, 1);
+    assert_eq!(err.trim(), "insert: column 'a' already exists");
 }
 
 #[test]

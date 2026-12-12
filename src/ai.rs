@@ -175,7 +175,7 @@ fn nonempty(value: &str) -> bool {
     !value.trim().is_empty()
 }
 
-fn env_value_is_truthy(value: &str) -> bool {
+pub(crate) fn env_value_is_truthy(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),
         "1" | "true" | "yes" | "on"
@@ -283,6 +283,7 @@ const MAX_AI_CWD_BYTES: usize = 4 * 1024;
 const MAX_AI_OS_BYTES: usize = 128;
 const MAX_AI_ERROR_COMMAND_BYTES: usize = 16 * 1024;
 const MAX_AI_ERROR_OUTPUT_BYTES: usize = 32 * 1024;
+#[cfg(feature = "ai")]
 const MAX_AI_ERROR_BYTES: usize = 16 * 1024;
 #[cfg(feature = "ai")]
 const MAX_AI_HEADER_BYTES: usize = 32 * 1024;
@@ -291,7 +292,9 @@ pub(crate) const MAX_AI_RESPONSE_BODY_BYTES: u64 = jagent::provider::MAX_RESPONS
 /// Response *headers* are read into memory before any body limit applies, so
 /// they need bounds of their own. A provider answers with a couple of dozen
 /// short headers; a hostile or broken endpoint can answer with thousands.
+#[cfg(feature = "ai")]
 const MAX_AI_RESPONSE_HEADERS: usize = 64;
+#[cfg(feature = "ai")]
 const MAX_AI_RESPONSE_HEADER_BYTES: usize = 32 * 1024;
 
 /// Cancellation for the editor's in-flight AI request.
@@ -717,6 +720,7 @@ const MAX_HISTORY_LINE_BYTES: usize = 512;
 /// create in any repo the user clones, and system-role text is precisely where
 /// a model looks for its instructions. All of that lives in the user-role
 /// envelope built by [`build_user_message`].
+#[cfg(feature = "ai")]
 fn build_command_system_prompt(kind: AiRequestKind) -> String {
     let task = match kind {
         AiRequestKind::Generate => {
@@ -740,6 +744,7 @@ fn build_command_system_prompt(kind: AiRequestKind) -> String {
     )
 }
 
+#[cfg(feature = "ai")]
 fn build_explanation_system_prompt() -> String {
     "You are a read-only shell command explainer. Explain what the provided command and its \
      important flags/components do in concise plain text, using at most 12 short lines. Do not \
@@ -751,6 +756,7 @@ fn build_explanation_system_prompt() -> String {
         .to_string()
 }
 
+#[cfg(feature = "ai")]
 fn build_system_prompt(kind: AiRequestKind) -> String {
     match kind {
         AiRequestKind::Generate | AiRequestKind::Fix => build_command_system_prompt(kind),

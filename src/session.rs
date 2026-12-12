@@ -242,11 +242,6 @@ pub(crate) fn sessions_dir_read_only() -> PathBuf {
         .join("sessions")
 }
 
-/// Full path for a session snapshot file.
-fn session_file(session_id: &str) -> PathBuf {
-    sessions_dir().join(format!("{}.json", sanitize_session_id(session_id)))
-}
-
 fn sanitize_session_id(session_id: &str) -> String {
     session_id
         .chars()
@@ -2114,9 +2109,10 @@ mod tests {
 
     #[test]
     fn test_session_file_path_sanitization() {
-        let path = session_file("../../../etc/passwd");
-        assert!(!path.to_string_lossy().contains(".."));
-        assert!(path.to_string_lossy().contains("etcpasswd"));
+        let id = "../../../etc/passwd";
+        assert_eq!(sanitize_session_id(id), "etcpasswd");
+        let error = session_file_in(Path::new("sessions"), id).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]

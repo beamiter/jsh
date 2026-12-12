@@ -3,6 +3,8 @@
 /// Each fn takes `PipelineData` input and returns `PipelineData`, threading
 /// typed `Value`s through the pipeline without forking.
 use crate::environment::ShellState;
+use crate::expand::{list_item, resolve_cell_path};
+use crate::parser::ast::PathSeg;
 use crate::pipeline_data::{PipelineData, ValueStream};
 use crate::value::{render_table, ClosureData, NumericValue, SerializableValue, Value};
 use indexmap::IndexMap;
@@ -37,7 +39,7 @@ pub static VALUE_BUILTINS: Lazy<HashMap<&'static str, ValueBuiltin>> = Lazy::new
     m.insert("count", vb_count);
     m.insert("math", vb_math);
     m.insert("from-csv", vb_from_csv);
-    m.insert("length", vb_length);
+    m.insert("length", vb_count);
     m.insert("first", vb_first);
     m.insert("last", vb_last);
     m.insert("reverse", vb_reverse);
@@ -59,8 +61,12 @@ pub static VALUE_BUILTINS: Lazy<HashMap<&'static str, ValueBuiltin>> = Lazy::new
     m.insert("parse", vb_parse);
     m.insert("str", vb_str);
     m.insert("get", vb_get);
-    m.insert("update", vb_update);
-    m.insert("insert", vb_insert);
+    m.insert("update", |input, args, state| {
+        set_column("update", input, args, state)
+    });
+    m.insert("insert", |input, args, state| {
+        set_column("insert", input, args, state)
+    });
     m.insert("reject", vb_reject);
     m.insert("wrap", vb_wrap);
     m.insert("flatten", vb_flatten);
@@ -78,7 +84,9 @@ pub static VALUE_BUILTINS: Lazy<HashMap<&'static str, ValueBuiltin>> = Lazy::new
     m.insert("rename", vb_rename);
     m.insert("move", vb_move);
     m.insert("merge", vb_merge);
-    m.insert("upsert", vb_upsert);
+    m.insert("upsert", |input, args, state| {
+        set_column("upsert", input, args, state)
+    });
     m.insert("compact", vb_compact);
     // Phase 7c — predicates / reflection
     m.insert("any", vb_any);
@@ -408,7 +416,7 @@ fn vb_where(
         for v in vs {
             let result = crate::executor::apply_closure(&closure, std::slice::from_ref(&v), state)
                 .inspect_err(|_| report_closure_failure(state))?;
-            if is_truthy(&result) {
+            if result.is_truthy() {
                 out.push(v);
             }
         }
@@ -537,7 +545,7 @@ enum RowEffect {
 
 fn closure_effect(mode: ClosureStageMode, value: Value) -> RowEffect {
     match (mode, value) {
-        (ClosureStageMode::Filter, value) if is_truthy(&value) => RowEffect::Keep,
+        (ClosureStageMode::Filter, value) if value.is_truthy() => RowEffect::Keep,
         (ClosureStageMode::Filter, _) => RowEffect::Drop,
         (ClosureStageMode::Map { keep_empty: false }, Value::Null) => RowEffect::Drop,
         (ClosureStageMode::Map { .. }, value) => RowEffect::Replace(value),
@@ -1415,14 +1423,6 @@ fn vb_from_csv(
     Ok(PipelineData::Values(out))
 }
 
-fn vb_length(
-    input: PipelineData,
-    args: &[String],
-    state: &mut ShellState,
-) -> Result<PipelineData, i32> {
-    vb_count(input, args, state)
-}
-
 /// Row-count commands default to one row, but never silently reinterpret
 /// malformed or additional arguments as that default.
 pub(crate) fn row_count(args: &[String]) -> Option<usize> {
@@ -2007,20 +2007,6 @@ fn lookup_closure(arg: Option<&String>, state: &ShellState) -> Option<Arc<Closur
         return Some(c.clone());
     }
     None
-}
-
-fn is_truthy(v: &Value) -> bool {
-    match v {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Int(i) => *i != 0,
-        Value::Float(f) => *f != 0.0,
-        Value::String(s) => !s.is_empty(),
-        Value::List(items) => !items.is_empty(),
-        Value::Record(map) => !map.is_empty(),
-        Value::Binary(b) => !b.is_empty(),
-        Value::Closure(_) => true,
-    }
 }
 
 fn compare_opt(a: Option<&Value>, b: Option<&Value>) -> std::cmp::Ordering {
@@ -2621,8 +2607,7 @@ fn vb_str(
 // `wrap`, `flatten`)
 // ---------------------------------------------------------------------------
 
-fn parse_cell_path(s: &str) -> Vec<crate::parser::ast::PathSeg> {
-    use crate::parser::ast::PathSeg;
+fn parse_cell_path(s: &str) -> Vec<PathSeg> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_bracket = false;
@@ -2661,32 +2646,11 @@ fn parse_cell_path(s: &str) -> Vec<crate::parser::ast::PathSeg> {
     out
 }
 
-fn resolve_cell_path(v: &Value, path: &[crate::parser::ast::PathSeg]) -> Option<Value> {
-    use crate::parser::ast::PathSeg;
-    let mut cur = v.clone();
-    for seg in path {
-        cur = match (seg, &cur) {
-            (PathSeg::Field(k), Value::Record(r)) => r.get(k).cloned()?,
-            (PathSeg::Index(i), Value::List(items)) => {
-                let len = items.len() as i64;
-                let idx = if *i < 0 { len + *i } else { *i };
-                if idx < 0 || idx as usize >= items.len() {
-                    return None;
-                }
-                items[idx as usize].clone()
-            }
-            _ => return None,
-        };
-    }
-    Some(cur)
-}
-
 fn vb_get(
     input: PipelineData,
     args: &[String],
-    _state: &mut ShellState,
+    state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
-    use crate::parser::ast::PathSeg;
     // `get [-i|--ignore-errors] <path>` — with -i, missing path returns Null
     // instead of erroring (matches nushell's `get -i` / `get --optional`).
     let mut ignore = false;
@@ -2710,99 +2674,81 @@ fn vb_get(
     };
     let path = parse_cell_path(path_str);
     let vs = input.into_values()?;
-    // Path that begins with an Index treats the pipeline as a List(vs); other
-    // paths drill into a single Value or project a column from each row.
-    let starts_with_index = matches!(path.first(), Some(PathSeg::Index(_)));
-    let suggest_field = |state: &mut ShellState, vs: &[Value]| {
-        // Use only the first key in the path for the suggestion — that's the
-        // most useful signal when the user typo'd a top-level field.
-        let first_key = path.iter().find_map(|seg| match seg {
-            PathSeg::Field(s) => Some(s.as_str()),
-            _ => None,
-        });
-        if let Some(typed) = first_key {
-            let keys = record_keys_from_input(vs);
-            if let Some(sug) = closest_match(typed, keys.iter().map(|s| s.as_str())) {
-                let msg = format!(
-                    "get: path '{}' not found, did you mean '{}'?",
-                    path_str, sug
-                );
-                eprintln!("{}", msg);
-                state.set_error(msg, 1);
-                return;
-            }
+    // A leading index addresses the pipeline itself. Otherwise a single
+    // row is strict, while projecting a column keeps nulls for missing cells.
+    let found = match path.split_first() {
+        Some((PathSeg::Index(i), rest)) => {
+            list_item(&vs, *i).and_then(|row| resolve_cell_path(row, rest))
         }
-        let msg = format!("get: path '{}' not found", path_str);
-        eprintln!("{}", msg);
-        state.set_error(msg, 1);
+        _ if vs.len() == 1 => resolve_cell_path(&vs[0], &path),
+        _ => {
+            let out = vs
+                .into_iter()
+                .map(|row| {
+                    resolve_cell_path(&row, &path)
+                        .cloned()
+                        .unwrap_or(Value::Null)
+                })
+                .collect();
+            return Ok(PipelineData::Values(out));
+        }
     };
-    if starts_with_index {
-        let v = Value::List(vs.clone());
-        match resolve_cell_path(&v, &path) {
-            Some(r) => Ok(PipelineData::Values(vec![r])),
-            None => {
-                if ignore {
-                    Ok(PipelineData::Values(vec![Value::Null]))
-                } else {
-                    suggest_field(_state, &vs);
-                    Err(1)
-                }
-            }
-        }
-    } else if vs.len() == 1 {
-        match resolve_cell_path(&vs[0], &path) {
-            Some(v) => Ok(PipelineData::Values(vec![v])),
-            None => {
-                if ignore {
-                    Ok(PipelineData::Values(vec![Value::Null]))
-                } else {
-                    suggest_field(_state, &vs);
-                    Err(1)
-                }
-            }
-        }
-    } else {
-        let mut out = Vec::with_capacity(vs.len());
-        for v in vs {
-            match resolve_cell_path(&v, &path) {
-                Some(x) => out.push(x),
-                None => out.push(Value::Null),
-            }
-        }
-        Ok(PipelineData::Values(out))
+    if let Some(value) = found {
+        return Ok(PipelineData::Values(vec![value.clone()]));
     }
+    if ignore {
+        return Ok(PipelineData::Values(vec![Value::Null]));
+    }
+
+    // Suggest only the first field, even for a path starting with an index.
+    let first_key = path.iter().find_map(|seg| match seg {
+        PathSeg::Field(s) => Some(s.as_str()),
+        _ => None,
+    });
+    let suggestion = first_key.and_then(|typed| {
+        let keys = record_keys_from_input(&vs);
+        closest_match(typed, keys.iter().map(String::as_str))
+    });
+    let msg = match suggestion {
+        Some(key) => format!("get: path '{path_str}' not found, did you mean '{key}'?"),
+        None => format!("get: path '{path_str}' not found"),
+    };
+    eprintln!("{msg}");
+    state.set_error(msg, 1);
+    Err(1)
 }
 
-fn vb_update(
+/// `update` and `upsert` both replace or add a field. Only `insert` rejects
+/// an existing field, before evaluating the closure for that row.
+fn set_column(
+    command: &str,
     input: PipelineData,
     args: &[String],
     state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
-    if args.len() < 2 {
-        eprintln!("update: usage `update <col> <value-or-closure>`");
+    let [col, new_arg, ..] = args else {
+        eprintln!("{command}: usage `{command} <col> <value-or-closure>`");
         return Err(1);
-    }
-    let col = &args[0];
-    let new_arg = &args[1];
+    };
     let closure = lookup_closure(Some(new_arg), state);
-    let vs = input.into_values()?;
-    let mut out = Vec::with_capacity(vs.len());
-    for v in vs {
-        let updated = if let Value::Record(mut r) = v {
-            let new_val = if let Some(ref c) = closure {
-                let row = Value::Record(r.clone());
-                crate::executor::apply_closure(c, std::slice::from_ref(&row), state)?
-            } else {
-                parse_literal_value(new_arg)
-            };
-            r.insert(col.clone(), new_val);
-            Value::Record(r)
+    let mut rows = input.into_values()?;
+    let insert_only = command == "insert";
+    for row in &mut rows {
+        let Value::Record(record) = row else { continue };
+        if insert_only && record.contains_key(col) {
+            eprintln!("insert: column '{col}' already exists");
+            return Err(1);
+        }
+        let new_val = if let Some(c) = &closure {
+            crate::executor::apply_closure(c, std::slice::from_ref(row), state)?
         } else {
-            v
+            parse_literal_value(new_arg)
         };
-        out.push(updated);
+        if let Value::Record(record) = row {
+            record.insert(col.clone(), new_val);
+        }
     }
-    Ok(PipelineData::Values(out))
+    Ok(PipelineData::Values(rows))
 }
 
 fn parse_literal_value(s: &str) -> Value {
@@ -2818,43 +2764,6 @@ fn parse_literal_value(s: &str) -> Value {
         "null" => Value::Null,
         _ => Value::String(s.to_string()),
     }
-}
-
-fn vb_insert(
-    input: PipelineData,
-    args: &[String],
-    state: &mut ShellState,
-) -> Result<PipelineData, i32> {
-    // Same as update but errors if column already exists. Closure form supported.
-    if args.len() < 2 {
-        eprintln!("insert: usage `insert <col> <value-or-closure>`");
-        return Err(1);
-    }
-    let col = &args[0];
-    let new_arg = &args[1];
-    let closure = lookup_closure(Some(new_arg), state);
-    let vs = input.into_values()?;
-    let mut out = Vec::with_capacity(vs.len());
-    for v in vs {
-        let inserted = if let Value::Record(mut r) = v {
-            if r.contains_key(col) {
-                eprintln!("insert: column '{}' already exists", col);
-                return Err(1);
-            }
-            let new_val = if let Some(ref c) = closure {
-                let row = Value::Record(r.clone());
-                crate::executor::apply_closure(c, std::slice::from_ref(&row), state)?
-            } else {
-                parse_literal_value(new_arg)
-            };
-            r.insert(col.clone(), new_val);
-            Value::Record(r)
-        } else {
-            v
-        };
-        out.push(inserted);
-    }
-    Ok(PipelineData::Values(out))
 }
 
 fn vb_reject(
@@ -3327,38 +3236,6 @@ fn vb_merge(
     Ok(PipelineData::Values(out))
 }
 
-fn vb_upsert(
-    input: PipelineData,
-    args: &[String],
-    state: &mut ShellState,
-) -> Result<PipelineData, i32> {
-    if args.len() < 2 {
-        eprintln!("upsert: usage `upsert <col> <value-or-closure>`");
-        return Err(1);
-    }
-    let col = &args[0];
-    let new_arg = &args[1];
-    let closure = lookup_closure(Some(new_arg), state);
-    let vs = input.into_values()?;
-    let mut out = Vec::with_capacity(vs.len());
-    for v in vs {
-        let upserted = if let Value::Record(mut r) = v {
-            let new_val = if let Some(ref c) = closure {
-                let row = Value::Record(r.clone());
-                crate::executor::apply_closure(c, std::slice::from_ref(&row), state)?
-            } else {
-                parse_literal_value(new_arg)
-            };
-            r.insert(col.clone(), new_val);
-            Value::Record(r)
-        } else {
-            v
-        };
-        out.push(upserted);
-    }
-    Ok(PipelineData::Values(out))
-}
-
 fn vb_compact(
     input: PipelineData,
     args: &[String],
@@ -3400,7 +3277,7 @@ fn vb_any(
     };
     for v in input.into_value_iter()? {
         let r = crate::executor::apply_closure(&closure, std::slice::from_ref(&v), state)?;
-        if is_truthy(&r) {
+        if r.is_truthy() {
             return Ok(PipelineData::Values(vec![Value::Bool(true)]));
         }
     }
@@ -3421,7 +3298,7 @@ fn vb_all(
     };
     for v in input.into_value_iter()? {
         let r = crate::executor::apply_closure(&closure, std::slice::from_ref(&v), state)?;
-        if !is_truthy(&r) {
+        if !r.is_truthy() {
             return Ok(PipelineData::Values(vec![Value::Bool(false)]));
         }
     }
@@ -3747,7 +3624,7 @@ fn vb_format(
     _state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
     let tmpl = match args.first() {
-        Some(s) => s.clone(),
+        Some(s) => s,
         None => {
             eprintln!("format: missing template");
             return Err(1);
@@ -3774,7 +3651,7 @@ fn vb_format(
                     out.push_str(&v.to_display_string());
                 } else {
                     let path = parse_cell_path(key.trim_start_matches('$'));
-                    let r = resolve_cell_path(v, &path).unwrap_or(Value::Null);
+                    let r = resolve_cell_path(v, &path).unwrap_or(&Value::Null);
                     out.push_str(&r.to_display_string());
                 }
                 i = j + 1;
@@ -4774,30 +4651,30 @@ fn vb_histogram(
     Ok(PipelineData::Values(out))
 }
 
-/// Classic Levenshtein distance, char-level (no allocation per cell beyond the
-/// two rolling rows). Used by `str distance`.
-/// Phase 15d: return the best did-you-mean candidate (edit distance ≤ 2 and
-/// strictly smaller than the typed length) from a list of names.
+/// Find the nearest nonempty name for a did-you-mean hint.
 pub fn closest_match<'a, I>(typed: &str, candidates: I) -> Option<String>
 where
     I: IntoIterator<Item = &'a str>,
 {
-    let mut best: Option<(String, usize)> = None;
-    for c in candidates {
-        if c.is_empty() {
-            continue;
-        }
-        let d = levenshtein(typed, c);
-        if d == 0 || d > 2 || d >= typed.len() {
-            continue;
-        }
-        match &best {
-            Some((_, bd)) if d < *bd => best = Some((c.to_string(), d)),
-            None => best = Some((c.to_string(), d)),
-            _ => {}
-        }
-    }
-    best.map(|(s, _)| s)
+    closest_name(
+        typed,
+        candidates.into_iter().filter(|name| !name.is_empty()),
+    )
+}
+
+/// Equal distances keep the first candidate. The cutoff uses the typed
+/// byte length for compatibility, while edits count Unicode characters.
+pub(crate) fn closest_name<'a>(
+    typed: &str,
+    candidates: impl Iterator<Item = &'a str>,
+) -> Option<String> {
+    candidates
+        .filter_map(|name| {
+            let distance = levenshtein(typed, name);
+            (distance != 0 && distance <= 2 && distance < typed.len()).then_some((name, distance))
+        })
+        .min_by_key(|&(_, distance)| distance)
+        .map(|(name, _)| name.to_owned())
 }
 
 /// Collect candidate field/column names from a typical pipeline-input value
@@ -4816,6 +4693,7 @@ fn record_keys_from_input(vs: &[Value]) -> Vec<String> {
     keys
 }
 
+/// Character-level edit distance with two rolling rows.
 fn levenshtein(a: &str, b: &str) -> usize {
     let av: Vec<char> = a.chars().collect();
     let bv: Vec<char> = b.chars().collect();

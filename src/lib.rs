@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 pub mod accepted;
 #[cfg(feature = "ai")]
 pub mod agent;

@@ -349,10 +349,6 @@ pub fn validate_workflow(workflow: &Workflow) -> Result<(), WorkflowError> {
     Ok(())
 }
 
-fn workflow_is_safe_and_bounded(workflow: &Workflow) -> bool {
-    validate_workflow(workflow).is_ok()
-}
-
 /// Extract parameter placeholders from a workflow command template.
 /// Format: {{param_name}}
 pub fn extract_placeholders(command: &str) -> Result<Vec<String>, WorkflowError> {
@@ -542,15 +538,17 @@ mod tests {
             parameters: Vec::new(),
             tags: Vec::new(),
         };
-        assert!(workflow_is_safe_and_bounded(&safe));
-        assert!(!workflow_is_safe_and_bounded(&Workflow {
+        assert!(validate_workflow(&safe).is_ok());
+        assert!(validate_workflow(&Workflow {
             command: "git\u{202e} status".into(),
             ..safe.clone()
-        }));
-        assert!(!workflow_is_safe_and_bounded(&Workflow {
+        })
+        .is_err());
+        assert!(validate_workflow(&Workflow {
             description: "first\nsecond".into(),
             ..safe
-        }));
+        })
+        .is_err());
     }
 
     #[test]

@@ -446,6 +446,59 @@ impl Editor {
         }
     }
 
+    fn handle_enter(
+        &mut self,
+        state: &mut ShellState,
+        history: &mut History,
+        allow_ai: bool,
+    ) -> KeyAction {
+        // Accept completion if menu is open
+        if let Some(menu) = self.completion_menu.take() {
+            let completion = &menu.completions[menu.selected];
+            let text = &completion.text;
+            self.record_accepted_completion(menu.word_start, text, state);
+            self.buffer
+                .replace_range(menu.word_start..self.cursor, text);
+            self.cursor = menu.word_start + text.len();
+            if !completion.is_dir {
+                self.buffer.insert(self.cursor, ' ');
+                self.cursor += 1;
+            }
+            return KeyAction::Continue;
+        }
+        if allow_ai {
+            // AI natural language: "# describe what you want" → generate command.
+            // With AI disabled this remains an ordinary shell comment and is
+            // submitted normally.
+            if let Some(prompt_text) = self.ai_generation_prompt().map(str::to_string) {
+                if self.trigger_ai_generate(&prompt_text, state, history) {
+                    return KeyAction::Continue;
+                }
+                // A trigger that failed with a reportable reason must not
+                // fall through to submitting the text as an ordinary shell
+                // comment: the next prompt clears the message before the
+                // user could read it, which is the "keypress did nothing"
+                // symptom itself.
+                if self.ai_error.is_some() {
+                    return KeyAction::Continue;
+                }
+            }
+        }
+        // Check if input is incomplete (multiline)
+        if crate::parser::is_incomplete(&self.buffer) {
+            self.buffer.push('\n');
+            // Auto-indent based on nesting depth
+            let indent = compute_indent(&self.buffer);
+            let indent_str = "    ".repeat(indent);
+            self.buffer.push_str(&indent_str);
+            self.cursor = self.buffer.len();
+            return KeyAction::Continue;
+        }
+        // Clear suggestion before submitting to avoid ghost text on screen
+        self.suggestion = None;
+        KeyAction::Submit
+    }
+
     fn handle_emacs_key(
         &mut self,
         key: KeyEvent,
@@ -453,53 +506,7 @@ impl Editor {
         history: &mut History,
     ) -> io::Result<KeyAction> {
         match (key.code, key.modifiers) {
-            (KeyCode::Enter, _) => {
-                // Accept completion if menu is open
-                if let Some(menu) = self.completion_menu.take() {
-                    let completion = &menu.completions[menu.selected];
-                    let text = completion.text.clone();
-                    let is_dir = completion.is_dir;
-                    self.record_accepted_completion(menu.word_start, &text, state);
-                    self.buffer
-                        .replace_range(menu.word_start..self.cursor, &text);
-                    self.cursor = menu.word_start + text.len();
-                    if !is_dir {
-                        self.buffer.insert(self.cursor, ' ');
-                        self.cursor += 1;
-                    }
-                    return Ok(KeyAction::Continue);
-                }
-                // AI natural language: "# describe what you want" → generate command.
-                // With AI disabled this remains an ordinary shell comment and is
-                // submitted normally.
-                if let Some(prompt_text) = self.ai_generation_prompt().map(str::to_string) {
-                    if self.trigger_ai_generate(&prompt_text, state, history) {
-                        return Ok(KeyAction::Continue);
-                    }
-                    // A trigger that failed with a reportable reason must not
-                    // fall through to submitting the text as an ordinary shell
-                    // comment: the next prompt clears the message before the
-                    // user could read it, which is the "keypress did nothing"
-                    // symptom itself.
-                    if self.ai_error.is_some() {
-                        return Ok(KeyAction::Continue);
-                    }
-                }
-                // Check if input is incomplete (multiline)
-                if crate::parser::is_incomplete(&self.buffer) {
-                    self.buffer.push('\n');
-                    self.cursor = self.buffer.len();
-                    // Auto-indent based on nesting depth
-                    let indent = compute_indent(&self.buffer);
-                    let indent_str = "    ".repeat(indent);
-                    self.buffer.push_str(&indent_str);
-                    self.cursor = self.buffer.len();
-                    return Ok(KeyAction::Continue);
-                }
-                // Clear suggestion before submitting to avoid ghost text on screen
-                self.suggestion = None;
-                return Ok(KeyAction::Submit);
-            }
+            (KeyCode::Enter, _) => return Ok(self.handle_enter(state, history, true)),
             (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
                 return Ok(KeyAction::Eof);
             }
@@ -874,35 +881,7 @@ impl Editor {
             }
 
             // Enter submits in normal mode
-            (KeyCode::Enter, _) => {
-                // Accept completion if menu open
-                if let Some(menu) = self.completion_menu.take() {
-                    let completion = &menu.completions[menu.selected];
-                    let text = completion.text.clone();
-                    let is_dir = completion.is_dir;
-                    self.record_accepted_completion(menu.word_start, &text, state);
-                    self.buffer
-                        .replace_range(menu.word_start..self.cursor, &text);
-                    self.cursor = menu.word_start + text.len();
-                    if !is_dir {
-                        self.buffer.insert(self.cursor, ' ');
-                        self.cursor += 1;
-                    }
-                    return Ok(KeyAction::Continue);
-                }
-                if crate::parser::is_incomplete(&self.buffer) {
-                    self.buffer.push('\n');
-                    self.cursor = self.buffer.len();
-                    let indent = compute_indent(&self.buffer);
-                    let indent_str = "    ".repeat(indent);
-                    self.buffer.push_str(&indent_str);
-                    self.cursor = self.buffer.len();
-                    return Ok(KeyAction::Continue);
-                }
-                // Clear suggestion before submitting to avoid ghost text on screen
-                self.suggestion = None;
-                return Ok(KeyAction::Submit);
-            }
+            (KeyCode::Enter, _) => return Ok(self.handle_enter(state, history, false)),
 
             // Ctrl+C interrupt
             (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
@@ -3439,6 +3418,49 @@ mod tests {
         editor.cursor = cursor;
         editor.vi_mode = ViMode::Normal;
         (directory, editor, ShellState::new(false), history)
+    }
+
+    #[test]
+    fn enter_accepts_completions_indents_or_submits_in_each_editing_mode() {
+        use crate::environment::EditingMode;
+        for (mode, vi_mode) in [
+            (EditingMode::Emacs, ViMode::Insert),
+            (EditingMode::Vi, ViMode::Insert),
+            (EditingMode::Vi, ViMode::Normal),
+        ] {
+            let (_dir, mut editor, mut state, mut history) = vi_test_editor("", 0);
+            state.editing_mode = mode;
+            editor.vi_mode = vi_mode;
+            for (input, directory, expected, submits) in [
+                ("    中", Some(false), "    中文 ", false),
+                ("    中", Some(true), "    中文", false),
+                ("if true; then", None, "if true; then\n    ", false),
+                ("echo 中文", None, "echo 中文", true),
+            ] {
+                editor.buffer = input.into();
+                editor.cursor = input.len();
+                editor.suggestion = Some(" ghost".into());
+                editor.completion_menu = directory.map(|is_dir| {
+                    let mut menu = menu_of(&["中文"], "中");
+                    menu.completions[0].is_dir = is_dir;
+                    menu
+                });
+                let key = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+                let action = editor.handle_key(key, &mut state, &mut history).unwrap();
+                assert_eq!(matches!(action, KeyAction::Submit), submits);
+                assert_eq!(editor.buffer, expected);
+                assert!(editor.completion_menu.is_none());
+                assert_eq!(editor.suggestion.is_none(), submits);
+                let normal =
+                    state.editing_mode == EditingMode::Vi && editor.vi_mode == ViMode::Normal;
+                let cursor = if normal {
+                    expected.char_indices().next_back().unwrap().0
+                } else {
+                    expected.len()
+                };
+                assert_eq!(editor.cursor, cursor);
+            }
+        }
     }
 
     #[test]

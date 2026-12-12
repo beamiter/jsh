@@ -2522,13 +2522,6 @@ fn complete_ssh_hosts(prefix: &str, colon_suffix: bool, home: &Path) -> Vec<Comp
         .collect()
 }
 
-/// `Host` aliases from an ssh_config document. Patterns (`*`, `?`) and
-/// negations match rather than name, so they are not completions.
-fn parse_ssh_config_hosts(content: &str) -> Vec<String> {
-    let (hosts, _) = parse_ssh_config_directives(content);
-    hosts
-}
-
 /// `Host` aliases and the argument of every `Include`, in one pass.
 fn parse_ssh_config_directives(content: &str) -> (Vec<String>, Vec<String>) {
     let mut hosts = Vec::new();
@@ -5661,7 +5654,7 @@ mod tests {
             Match host other\n\
             Host !deny secret?\n";
         assert_eq!(
-            parse_ssh_config_hosts(config),
+            parse_ssh_config_directives(config).0,
             vec!["dev", "staging", "bastion"]
         );
     }

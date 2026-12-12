@@ -107,6 +107,62 @@ pub struct Signature {
     pub desc: &'static str,
 }
 
+fn is_flag(arg: &str) -> bool {
+    matches!(arg.as_bytes(), [b'-', second, ..] if !second.is_ascii_digit())
+}
+
+/// Both static and user-defined signatures defer to command-specific parsing
+/// as soon as any flag appears. A lone dash and negative numbers are positional.
+fn validate_arity<'a>(
+    command: &str,
+    args: &[String],
+    mut params: impl ExactSizeIterator<Item = (&'a str, bool, bool)> + Clone,
+) -> Result<(), String> {
+    if args.iter().any(|arg| is_flag(arg)) {
+        return Ok(());
+    }
+
+    let required = params
+        .clone()
+        .take_while(|&(_, optional, rest)| !optional && !rest)
+        .count();
+    if args.len() < required {
+        let names: Vec<_> = params.take(required).map(|(name, _, _)| name).collect();
+        return Err(format!(
+            "{command}: missing required arg `{}` (expected {required}: {})",
+            names[args.len()],
+            names.join(", "),
+        ));
+    }
+    let max = params.len();
+    if args.len() > max && !params.any(|(_, _, rest)| rest) {
+        return Err(format!(
+            "{command}: too many args (expected at most {max}, got {})",
+            args.len()
+        ));
+    }
+    Ok(())
+}
+
+fn param_tag(optional: bool, rest: bool) -> &'static str {
+    if rest {
+        "..."
+    } else if optional {
+        "?"
+    } else {
+        ""
+    }
+}
+
+fn param_record(name: &str, kind: Type, optional: bool, rest: bool) -> Value {
+    let mut record = IndexMap::new();
+    record.insert("name".to_string(), Value::String(name.to_owned()));
+    record.insert("type".to_string(), Value::String(kind.render()));
+    record.insert("optional".to_string(), Value::Bool(optional));
+    record.insert("rest".to_string(), Value::Bool(rest));
+    Value::Record(record)
+}
+
 impl Signature {
     /// Render the signature as a Record so it can flow through pipelines.
     pub fn to_record(&self) -> Value {
@@ -118,14 +174,7 @@ impl Signature {
         let params: Vec<Value> = self
             .params
             .iter()
-            .map(|p| {
-                let mut pm = IndexMap::new();
-                pm.insert("name".to_string(), Value::String(p.name.to_string()));
-                pm.insert("type".to_string(), Value::String(p.kind.render()));
-                pm.insert("optional".to_string(), Value::Bool(p.optional));
-                pm.insert("rest".to_string(), Value::Bool(p.rest));
-                Value::Record(pm)
-            })
+            .map(|p| param_record(p.name, p.kind, p.optional, p.rest))
             .collect();
         m.insert("params".to_string(), Value::List(params));
         Value::Record(m)
@@ -152,57 +201,11 @@ impl Signature {
             };
         }
 
-        // Walk left-to-right, skipping flags. We can't know which flags
-        // consume an argument without per-builtin schemas, so as soon as
-        // we see *any* short/long flag we stop enforcing the upper bound
-        // — the builtin itself owns flag parsing. The lower bound is
-        // counted only from leading positionals (before any flag).
-        let mut leading_positional = 0usize;
-        let mut saw_flag = false;
-        let mut total_positional = 0usize;
-        for a in args {
-            if a.starts_with('-') && a.len() > 1 && !a.chars().nth(1).unwrap().is_ascii_digit() {
-                saw_flag = true;
-            } else {
-                total_positional += 1;
-                if !saw_flag {
-                    leading_positional += 1;
-                }
-            }
-        }
-
-        let required = self
-            .params
-            .iter()
-            .take_while(|p| !p.optional && !p.rest)
-            .count();
-        let has_rest = self.params.iter().any(|p| p.rest);
-        let max = if has_rest {
-            usize::MAX
-        } else {
-            self.params.len()
-        };
-
-        // Lower bound: enough leading positionals OR the user gave a flag
-        // (in which case the builtin may be in a help/short-form mode).
-        if !saw_flag && leading_positional < required {
-            let names: Vec<&str> = self.params.iter().take(required).map(|p| p.name).collect();
-            return Err(format!(
-                "{}: missing required arg `{}` (expected {}: {})",
-                self.name,
-                names.get(leading_positional).copied().unwrap_or("?"),
-                required,
-                names.join(", "),
-            ));
-        }
-        // Upper bound: only enforce when there are no flags to confuse us.
-        if !saw_flag && total_positional > max {
-            return Err(format!(
-                "{}: too many args (expected at most {}, got {})",
-                self.name, max, total_positional
-            ));
-        }
-        Ok(())
+        validate_arity(
+            self.name,
+            args,
+            self.params.iter().map(|p| (p.name, p.optional, p.rest)),
+        )
     }
 
     pub fn render_help(&self) -> String {
@@ -217,13 +220,7 @@ impl Signature {
         if !self.params.is_empty() {
             out.push_str("\nParameters:\n");
             for p in self.params {
-                let tag = if p.rest {
-                    "..."
-                } else if p.optional {
-                    "?"
-                } else {
-                    ""
-                };
+                let tag = param_tag(p.optional, p.rest);
                 out.push_str(&format!("  {}{} : {}\n", tag, p.name, p.kind.render()));
             }
         }
@@ -934,14 +931,7 @@ impl RuntimeSignature {
         let params = self
             .params
             .iter()
-            .map(|param| {
-                let mut value = IndexMap::new();
-                value.insert("name".to_string(), Value::String(param.name.clone()));
-                value.insert("type".to_string(), Value::String(param.kind.render()));
-                value.insert("optional".to_string(), Value::Bool(param.optional));
-                value.insert("rest".to_string(), Value::Bool(param.rest));
-                Value::Record(value)
-            })
+            .map(|p| param_record(&p.name, p.kind, p.optional, p.rest))
             .collect();
         record.insert("params".to_string(), Value::List(params));
         Value::Record(record)
@@ -950,54 +940,13 @@ impl RuntimeSignature {
     /// Mirror Signature::validate_args for runtime sigs. Same flag/positional
     /// heuristic as static signatures.
     pub fn validate_args(&self, args: &[String]) -> Result<(), String> {
-        let mut leading_positional = 0usize;
-        let mut saw_flag = false;
-        let mut total_positional = 0usize;
-        for a in args {
-            if a.starts_with('-') && a.len() > 1 && !a.chars().nth(1).unwrap().is_ascii_digit() {
-                saw_flag = true;
-            } else {
-                total_positional += 1;
-                if !saw_flag {
-                    leading_positional += 1;
-                }
-            }
-        }
-
-        let required = self
-            .params
-            .iter()
-            .take_while(|p| !p.optional && !p.rest)
-            .count();
-        let has_rest = self.params.iter().any(|p| p.rest);
-        let max = if has_rest {
-            usize::MAX
-        } else {
-            self.params.len()
-        };
-
-        if !saw_flag && leading_positional < required {
-            let names: Vec<&str> = self
-                .params
+        validate_arity(
+            &self.name,
+            args,
+            self.params
                 .iter()
-                .take(required)
-                .map(|p| p.name.as_str())
-                .collect();
-            return Err(format!(
-                "{}: missing required arg `{}` (expected {}: {})",
-                self.name,
-                names.get(leading_positional).copied().unwrap_or("?"),
-                required,
-                names.join(", "),
-            ));
-        }
-        if !saw_flag && total_positional > max {
-            return Err(format!(
-                "{}: too many args (expected at most {}, got {})",
-                self.name, max, total_positional,
-            ));
-        }
-        Ok(())
+                .map(|p| (p.name.as_str(), p.optional, p.rest)),
+        )
     }
 
     /// Render help in the same shape as Signature::render_help.
@@ -1010,13 +959,7 @@ impl RuntimeSignature {
         if !self.params.is_empty() {
             out.push_str("\nParameters:\n");
             for p in &self.params {
-                let tag = if p.rest {
-                    "..."
-                } else if p.optional {
-                    "?"
-                } else {
-                    ""
-                };
+                let tag = param_tag(p.optional, p.rest);
                 out.push_str(&format!("  {}{} : {}\n", tag, p.name, p.kind.render()));
             }
         }
@@ -1196,22 +1139,12 @@ pub fn hint_for(
     // up to (but not including) the cursor's token.
     // If the cursor is inside a token, that token is the active one;
     // if between tokens (whitespace), the NEXT positional is active.
-    let positionals: Vec<&(usize, String)> = toks
+    let active = toks
         .iter()
         .skip(1)
-        .filter(|(_, t)| {
-            !(t.starts_with('-') && t.len() > 1 && !t.chars().nth(1).unwrap().is_ascii_digit())
-        })
-        .collect();
-
-    let mut active = positionals.len(); // default: pointing past last
-    for (i, (start, text)) in positionals.iter().enumerate() {
-        let end = start + text.len();
-        if cursor <= end {
-            active = i;
-            break;
-        }
-    }
+        .filter(|(_, token)| !is_flag(token))
+        .take_while(|(start, text)| cursor > start + text.len())
+        .count();
 
     // Pull params from runtime sig first, then static.
     let (params, desc): (Vec<(String, String, bool, bool)>, String) =
@@ -1240,13 +1173,7 @@ pub fn hint_for(
 
     let mut parts: Vec<String> = Vec::with_capacity(params.len());
     for (i, (name, kind, opt, rest)) in params.iter().enumerate() {
-        let tag = if *rest {
-            "..."
-        } else if *opt {
-            "?"
-        } else {
-            ""
-        };
+        let tag = param_tag(*opt, *rest);
         let is_active = if *rest { i <= active } else { i == active };
         let piece = format!("{}{}:{}", tag, name, kind);
         if is_active {

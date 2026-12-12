@@ -824,36 +824,6 @@ fn finish_pathname_matches(
     }
 }
 
-/// Split a `name[subscript]` body into its two halves, or `None` when the body
-/// is not a closed subscript reference at all. (Parameter expansion now takes
-/// bodies apart in `param::split_param`; this stays for its regression tests.)
-///
-/// Never slice a `${...}` body by hand: `${a[}` arrives here as the name `a[`,
-/// where the old `&name[bracket + 1..name.len() - 1]` is the reversed byte
-/// range `2..1` and panics — a typo at the prompt killed the whole shell.
-#[cfg(test)]
-fn split_subscript(name: &str) -> Option<(&str, &str)> {
-    let bracket = name.find('[')?;
-    let close = name.len().checked_sub(1)?;
-    if close <= bracket || name.as_bytes()[close] != b']' {
-        return None;
-    }
-    Some((&name[..bracket], &name[bracket + 1..close]))
-}
-
-/// Is `s` a plain parameter name (`[A-Za-z_][A-Za-z0-9_]*`)? Used to keep the
-/// subscript handling from claiming bodies like `v#[a-z]`, where the `[` opens a
-/// glob bracket expression inside a pattern operator instead of a subscript.
-#[cfg(test)]
-fn is_name(s: &str) -> bool {
-    let mut bytes = s.bytes();
-    match bytes.next() {
-        Some(b'_') | Some(b'A'..=b'Z') | Some(b'a'..=b'z') => {}
-        _ => return false,
-    }
-    bytes.all(|b| b == b'_' || b.is_ascii_alphanumeric())
-}
-
 /// Does bash reject this `${...}` body outright as a bad substitution? An array
 /// subscript that is never closed (`${a[}`, `${a[0}`) or is empty (`${a[]}`) is
 /// a fatal error with status 1, not a silently empty expansion — and the
@@ -1153,35 +1123,37 @@ fn render_path_as_literal(path: &[PathSeg]) -> String {
     out
 }
 
-/// Walk a path into a Value. Returns None if any segment doesn't exist.
-/// Negative indices count from the end (nushell-style).
+fn path_index(index: i64, len: usize) -> Option<usize> {
+    let index = if index < 0 { len as i64 + index } else { index };
+    usize::try_from(index).ok()
+}
+
+pub(crate) fn list_item(items: &[Value], index: i64) -> Option<&Value> {
+    items.get(path_index(index, items.len())?)
+}
+
+/// Variable paths allow numeric record access in insertion order.
 pub fn resolve_path<'a>(v: &'a Value, path: &[PathSeg]) -> Option<&'a Value> {
-    let mut cur = v;
+    walk_path(v, path, true)
+}
+
+/// `get` and `format` only interpret numeric segments as list indices.
+pub(crate) fn resolve_cell_path<'a>(v: &'a Value, path: &[PathSeg]) -> Option<&'a Value> {
+    walk_path(v, path, false)
+}
+
+fn walk_path<'a>(mut value: &'a Value, path: &[PathSeg], index_records: bool) -> Option<&'a Value> {
     for seg in path {
-        cur = match (cur, seg) {
+        value = match (value, seg) {
             (Value::Record(r), PathSeg::Field(name)) => r.get(name)?,
-            (Value::List(items), PathSeg::Index(i)) => {
-                let len = items.len() as i64;
-                let idx = if *i < 0 { len + *i } else { *i };
-                if idx < 0 || idx >= len {
-                    return None;
-                }
-                &items[idx as usize]
-            }
-            (Value::Record(r), PathSeg::Index(i)) => {
-                // Numeric index into a record selects the Nth entry (insertion order).
-                let len = r.len() as i64;
-                let idx = if *i < 0 { len + *i } else { *i };
-                if idx < 0 || idx >= len {
-                    return None;
-                }
-                let (_, v) = r.get_index(idx as usize)?;
-                v
+            (Value::List(items), PathSeg::Index(i)) => list_item(items, *i)?,
+            (Value::Record(r), PathSeg::Index(i)) if index_records => {
+                r.get_index(path_index(*i, r.len())?)?.1
             }
             _ => return None,
         };
     }
-    Some(cur)
+    Some(value)
 }
 
 fn expand_variable_path(name: &str, path: &[PathSeg], state: &mut ShellState) -> String {
@@ -1910,34 +1882,6 @@ pub fn evaluate_arithmetic_text(text: &str, state: &mut ShellState) -> Result<i6
         }
         message
     })
-}
-
-/// Resolve the subscript of `name[subscript]` written outside arithmetic — in
-/// `${name[...]}` or `name[...]=value` — to the key it addresses.
-///
-/// For an associative array the expanded subscript *is* the key. Any other
-/// name is (or becomes) an indexed array, whose subscript is an arithmetic
-/// expression: `${a[i+1]}`, `a[n-1]=x` and `${a[$((1+1))]}` all work, and the
-/// result is the index in decimal. Failures are expansion errors: the
-/// diagnostic is left in `state.expansion_error` and `None` is returned.
-pub(crate) fn resolve_array_subscript(
-    name: &str,
-    subscript: &str,
-    state: &mut ShellState,
-) -> Option<String> {
-    if state.is_assoc(name) {
-        let key = expand_subscript_text(subscript, state);
-        return state.expansion_error.is_none().then_some(key);
-    }
-    match eval_arithmetic(subscript, state) {
-        Ok(index) => Some(index.to_string()),
-        Err(ArithFailure::Expansion) => None,
-        // Unlike `$((...))`, a bad index ends a bash script.
-        Err(ArithFailure::Eval(message)) => {
-            state.raise_expansion_error(message, AbortKind::Fatal);
-            None
-        }
-    }
 }
 
 /// How deeply arithmetic evaluation may nest. Parenthesised groups, chains of
@@ -3079,25 +3023,6 @@ mod tests {
         }
     }
 
-    /// `${a[}` reaches `split_subscript` as the name `a[`, where the old
-    /// hand-rolled `&name[bracket + 1..len - 1]` is the reversed range 2..1 and
-    /// panics — a typo used to kill the whole shell process.
-    #[test]
-    fn split_subscript_rejects_unclosed_and_reversed_ranges() {
-        assert_eq!(split_subscript("a[0]"), Some(("a", "0")));
-        assert_eq!(split_subscript("a[@]"), Some(("a", "@")));
-        assert_eq!(split_subscript("a[]"), Some(("a", "")));
-        assert_eq!(split_subscript("a[${b[0]}]"), Some(("a", "${b[0]}")));
-        // None of these may panic, and none of them is a subscript reference.
-        assert_eq!(split_subscript("a["), None);
-        assert_eq!(split_subscript("a[}"), None);
-        assert_eq!(split_subscript("a[0}"), None);
-        assert_eq!(split_subscript("["), None);
-        assert_eq!(split_subscript("[]"), Some(("", "")));
-        assert_eq!(split_subscript(""), None);
-        assert_eq!(split_subscript("plain"), None);
-    }
-
     #[test]
     fn malformed_subscripts_are_bad_substitutions() {
         for body in ["a[", "a[}", "a[0", "a[]", "#a[", "!a[", "arr[0"] {
@@ -3129,13 +3054,13 @@ mod tests {
     }
 
     #[test]
-    fn is_name_matches_plain_parameter_names() {
-        assert!(is_name("a"));
-        assert!(is_name("_x9"));
-        assert!(!is_name(""));
-        assert!(!is_name("9a"));
-        assert!(!is_name("v#"));
-        assert!(!is_name("a-b"));
+    fn plain_parameter_names() {
+        use crate::environment::is_valid_identifier;
+        assert!(is_valid_identifier("a"));
+        assert!(is_valid_identifier("_x9"));
+        for name in ["", "9a", "v#", "a-b"] {
+            assert!(!is_valid_identifier(name));
+        }
     }
 
     /// `{9223372036854775806..9223372036854775807}` used to abort the shell with

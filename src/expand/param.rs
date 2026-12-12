@@ -100,10 +100,6 @@ fn split_param(body: &str) -> Option<(&str, Option<&str>, &str)> {
     Some((name, None, &body[end..]))
 }
 
-fn is_identifier_prefix(text: &str) -> bool {
-    crate::environment::is_valid_identifier(text)
-}
-
 fn parse_spec(body: &str) -> Option<Spec<'_>> {
     if body.len() > 1 {
         if let Some(rest) = body.strip_prefix('#') {
@@ -119,7 +115,7 @@ fn parse_spec(body: &str) -> Option<Spec<'_>> {
         }
         if let Some(rest) = body.strip_prefix('!') {
             if let Some(prefix) = rest.strip_suffix('@').or_else(|| rest.strip_suffix('*')) {
-                if is_identifier_prefix(prefix) {
+                if crate::environment::is_valid_identifier(prefix) {
                     return Some(Spec {
                         form: Form::Names { prefix },
                         name: "",
@@ -1437,4 +1433,22 @@ pub(super) fn keyed_element(word: &Word) -> Option<(String, bool, Word)> {
     }
     value.extend(tail.iter().cloned());
     Some((key.to_string(), append, value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_param;
+
+    // An unclosed subscript used to panic on a reversed byte range.
+    #[test]
+    fn split_param_handles_nested_and_unclosed_subscripts() {
+        for key in ["0", "@", "", "${b[0]}"] {
+            let body = format!("a[{key}]");
+            assert_eq!(split_param(&body), Some(("a", Some(key), "")));
+        }
+        for body in ["a[", "a[}", "a[0}", "[", "[]", ""] {
+            assert_eq!(split_param(body), None, "{body}");
+        }
+        assert_eq!(split_param("plain"), Some(("plain", None, "")));
+    }
 }
