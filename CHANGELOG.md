@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### 2026-12-13 — Agent replay and locked dependencies
+
+- Pin jagent to [`8385f46`](https://github.com/beamiter/jagent/commit/8385f462d18de61fca277f139fba9ac71bad8c9d).
+  Long Agent sessions prioritize user instructions, review feedback and
+  recent failures. Older verbose results can be replaced by an omission marker.
+- Update the locked Serde crates from the withdrawn 1.0.229 to 1.0.230.
+
 ### 2026-12-12 — large structured inputs, completion and Bash behavior
 
 - Read files directly with the six `from-*` readers. Stream NDJSON, CSV and

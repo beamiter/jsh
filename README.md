@@ -1017,6 +1017,12 @@ it is not claimed to be a normal shell exit. Malformed model replies fail
 closed and never become proposals; duplicate JSON object members are rejected
 recursively instead of being resolved by decoder order.
 
+When a long session exceeds the 32 KiB replay budget, the Agent prioritizes
+the current instruction, review feedback, recent results and the latest
+failure. Older commands can retain their exit status with a marker in place
+of verbose output. Repeated commands with matching outcomes can prompt the
+model to reconsider its next step. Each proposal still requires review.
+
 Agent requests use jagent 0.7's bound request/response path: the selected
 system prompt, provider schema, delivery protocol, secret redaction report,
 response decoder, and session ingestion cannot drift apart. The compatible
