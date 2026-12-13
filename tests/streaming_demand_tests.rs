@@ -388,3 +388,137 @@ fn command_line_grouped_stream_pipeline_preserves_values() {
         json!([[{"n": 3}, {"n": 4}, {"n": 5}], [{"n": 5}, {"n": 6}, {"n": 7}]])
     );
 }
+
+#[test]
+fn rowwise_text_numeric_and_table_transforms_are_lazy() {
+    let mut state = ShellState::new(false);
+    for (name, args, expected) in [
+        ("str", vec!["upcase"], json!(["0", "1"])),
+        ("parse", vec!["{n}"], json!([{"n":"0"},{"n":"1"}])),
+        ("format", vec!["第{}行"], json!(["第0行", "第1行"])),
+        ("lines", vec![], json!(["0", "1"])),
+        ("split", vec!["row", ","], json!(["0", "1"])),
+        (
+            "split",
+            vec!["column", ",", "n"],
+            json!([{"n":"0"},{"n":"1"}]),
+        ),
+        ("into", vec!["string"], json!(["0", "1"])),
+        ("unique", vec![], json!([0, 1])),
+        ("math", vec!["abs"], json!([0, 1])),
+        ("append", vec!["42"], json!([0, 1])),
+        ("prepend", vec!["42"], json!([42, 0])),
+    ] {
+        let n = if name == "prepend" { 1 } else { 2 };
+        let (input, count) = bounded_demand(n);
+        let stage = apply(name, input, &args, &mut state).unwrap();
+        assert!(stage.is_stream(), "{name}");
+        assert_eq!(count.load(Ordering::Relaxed), 0, "{name}");
+        let result = apply("take", stage, &["2"], &mut state).unwrap();
+        assert_eq!(json_values(result), expected, "{name}");
+        assert_eq!(count.load(Ordering::Relaxed), n, "{name}");
+    }
+    install_predicate(&mut state, "$it.n + 1");
+    let (mut input, count) = bounded_demand(2);
+    for (name, args) in [
+        ("wrap", vec!["n"]),
+        ("insert", vec!["a", "predicate"]),
+        ("upsert", vec!["b", "0"]),
+        ("update", vec!["a", "predicate"]),
+        ("move", vec!["b", "--before", "n"]),
+        ("rename", vec!["a", "x"]),
+        ("get", vec!["x"]),
+    ] {
+        input = apply(name, input, &args, &mut state).unwrap();
+        assert!(input.is_stream(), "{name}");
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+    }
+    assert_eq!(
+        json_values(apply("take", input, &["2"], &mut state).unwrap()),
+        json!([1, 2])
+    );
+    assert_eq!(count.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn stream_get_only_looks_ahead_for_an_initial_missing_cell() {
+    let mut state = ShellState::new(false);
+    for (args, pulls, expected) in [
+        (vec!["n"], 1, json!([0])),
+        (vec!["missing"], 2, json!([null])),
+        (vec!["-i", "missing"], 1, json!([null])),
+        (vec!["3.n"], 4, json!([3])),
+    ] {
+        let (input, count) = bounded_demand(pulls);
+        let rows = apply("wrap", input, &["n"], &mut state).unwrap();
+        let projected = apply("get", rows, &args, &mut state).unwrap();
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        let out = apply("take", projected, &["1"], &mut state).unwrap();
+        assert_eq!(json_values(out), expected);
+        assert_eq!(count.load(Ordering::Relaxed), pulls);
+    }
+    let (input, _) = counted((0..10).map(Value::Int).collect());
+    assert_eq!(
+        json_values(apply("get", input, &["-3"], &mut state).unwrap()),
+        json!([7])
+    );
+}
+
+#[test]
+fn drop_only_buffers_its_tail_and_unique_only_scans_to_the_requested_key() {
+    let mut state = ShellState::new(false);
+    for (drop, limit, pulls) in [(0, 2, 2), (4, 2, 6), (usize::MAX, 0, 0)] {
+        let (input, count) = bounded_demand(pulls);
+        let dropped = apply("drop", input, &[&drop.to_string()], &mut state).unwrap();
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        let out = apply("take", dropped, &[&limit.to_string()], &mut state).unwrap();
+        assert_eq!(out.into_values().unwrap().len(), limit);
+        assert_eq!(count.load(Ordering::Relaxed), pulls);
+    }
+    let (input, count) = counted([1, 1, 1, 2, 3].into_iter().map(Value::Int).collect());
+    let unique = apply("unique", input, &[], &mut state).unwrap();
+    assert_eq!(
+        json_values(apply("first", unique, &["2"], &mut state).unwrap()),
+        json!([1, 2])
+    );
+    assert_eq!(count.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn par_each_without_proven_full_demand_never_speculates() {
+    let mut state = ShellState::new(false);
+    install_predicate(&mut state, "if $it % 2 == 0 { $it * 10 } else { null }");
+    let (input, pulled) = bounded_demand(5);
+    let stream = apply(
+        "par-each",
+        input,
+        &["--threads", "4", "predicate"],
+        &mut state,
+    )
+    .unwrap();
+    assert!(stream.is_stream());
+    assert_eq!(pulled.load(Ordering::Relaxed), 0);
+    let rows = apply("take", stream, &["3"], &mut state).unwrap();
+    assert_eq!(json_values(rows), json!([0, 20, 40]));
+    assert_eq!(pulled.load(Ordering::Relaxed), 5);
+}
+
+#[test]
+fn par_each_rejects_bad_options_before_pulling_rows() {
+    let mut state = ShellState::new(false);
+    install_predicate(&mut state, "$it");
+    for args in [
+        vec!["-t", "0", "predicate"],
+        vec!["--threads", "NaN", "predicate"],
+        vec!["--threads=9999999", "predicate"],
+        vec!["predicate", "-t"],
+        vec!["predicate", "predicate"],
+        vec!["--typo", "predicate"],
+    ] {
+        let (input, _) = bounded_demand(0);
+        assert!(matches!(
+            apply("par-each", input, &args, &mut state),
+            Err(2)
+        ));
+    }
+}

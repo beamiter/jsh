@@ -24,21 +24,14 @@
 //! when jsh actually has a terminal to want.
 
 use std::fs;
-use std::io::Read;
-use std::os::unix::io::{FromRawFd, OwnedFd};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
 
 /// Rejected by jsh's own parser, so `source` falls through to the bash bridge.
 /// (Bash's brace-bodied `for` loop; jsh parses `coproc`, the old probe, itself.)
 const FORCE_BASH: &str = "for _ in 1; { :; }\n";
 
 const INTERACTIVE_GUARD: &str = "case $- in\n    *i*) ;;\n      *) return;;\nesac\n";
-
-/// What the shell prints once it has run the probe line — never what the
-/// terminal echoes while that line is being typed.
-const PROBE_MARKER: &str = "PROBE=[";
 
 fn jsh() -> Command {
     Command::new(env!("CARGO_BIN_EXE_jsh"))
@@ -128,7 +121,12 @@ fn startup_on_a_terminal(home: &Path, probe: &str) -> String {
 
 #[cfg(target_os = "linux")]
 fn startup_on_a_terminal_with(home: &Path, probe: &str, mut command: Command) -> String {
-    use std::io::Write;
+    use std::io::{Read, Write};
+    use std::os::unix::io::{FromRawFd, OwnedFd};
+    use std::time::{Duration, Instant};
+
+    // Match the evaluated result, never the terminal's echo of the probe.
+    const PROBE_MARKER: &str = "PROBE=[";
 
     let mut leader = 0;
     let mut follower = 0;
@@ -158,6 +156,11 @@ fn startup_on_a_terminal_with(home: &Path, probe: &str, mut command: Command) ->
         .env("HOME", home)
         .env("TERM", "dumb")
         .env("NO_COLOR", "1")
+        // A terminal running the suite may export its own session. Restoring
+        // it on the next launch with this HOME would replay a previous rc
+        // fixture (e.g. the alias from the first half of the function test).
+        // Explicit --session arguments still exercise the restore path.
+        .env_remove("JSH_SESSION_ID")
         .env_remove("CONDA_EXE")
         .env_remove("CONDA_PREFIX")
         .stdin(Stdio::from(follower.try_clone().expect("clone follower")))

@@ -1,0 +1,6 @@
+{"service":"api","ms":20,"status":200}
+{"service":"search","ms":35,"status":200}
+{"service":"api","ms":40,"status":503}
+{"service":"search","ms":15,"status":200}
+{"service":"web","ms":8,"status":200}
+{"service":"web","ms":8,"status":304}

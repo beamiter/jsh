@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+### 2026-12-12 — large structured inputs, completion and Bash behavior
+
+- Read files directly with the six `from-*` readers. Stream NDJSON, CSV and
+  top-level JSON arrays (`from-json --stream`). Write compact `to-ndjson`,
+  append typed CSV and JSON lines, and check upstream errors before `save`
+  opens its destination.
+- Add `summarize` for grouped counts, sums, averages, extrema and population
+  statistics in one pass. Bound memory for top-k sorts and ordered `par-each`.
+  Keep more row transforms lazy and attribute delayed errors in `PIPESTATUS`.
+- Keep grapheme clusters together in `str reverse`. Add length units and
+  terminal-width padding. Prepare format strings and regexes once per stage.
+- Complete projected and aggregated columns, command options and function
+  names. Pick up late PATH scans and same-size name replacements. Defer
+  loading completion rules and workflow definitions in noninteractive shells.
+- Preserve function context for `EXIT`, support `readonly -f`, `declare -ft`,
+  outbound `export -f` and legacy `$[expr]` arithmetic. Start with non-UTF-8
+  process environment entries and preserve them for child programs.
+- Restore `BASH_COMMAND` after nested `eval` and `source`. Count script
+  shebangs in line numbers. Reuse dense `PIPESTATUS` storage and share
+  parsed function bodies via the new Rust `FunctionTable` type.
+- **Behavior changes** include strict `open` decoding for `.jsonl` and
+  `.ndjson` (`--raw` keeps bytes), rejection of invalid UTF-8 in JSON and
+  CSV documents, row-by-row stream rendering, and version 2 session files
+  when functions have attributes. See the [upgrade notes](docs/UPGRADE_2026-12-12.md)
+  for compatibility details and reproducible measurements.
+
 ### 2026-10-28 — end-to-end auto-attempt deadlines
 
 - Keep one monotonic deadline across preparation, model IO, candidate admission

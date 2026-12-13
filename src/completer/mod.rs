@@ -2,6 +2,10 @@
 /// with configurable completion specs (Phase 7).
 use crate::environment::ShellState;
 
+mod fields;
+use fields::pipeline_field_completions;
+#[cfg(test)]
+use fields::structured_fields;
 mod ranking;
 mod syntax;
 mod tables;
@@ -27,8 +31,8 @@ use syntax::{
 };
 use tables::{
     command_file_extensions, option_value_choices, COMMON_FLAGS, COMPOSE_FILE_NAMES,
-    FIELD_TAKING_BUILTINS, GIT_CONFIG_KEYS, KILL_SIGNALS, SHELL_KEYWORDS, SSH_VALUE_OPTIONS,
-    TEST_OPERATORS, TRAP_SIGNALS, VENV_DIR_NAMES,
+    GIT_CONFIG_KEYS, KILL_SIGNALS, SHELL_KEYWORDS, SSH_VALUE_OPTIONS, TEST_OPERATORS, TRAP_SIGNALS,
+    VENV_DIR_NAMES,
 };
 
 const MAX_COMPLETION_ITEMS: usize = 4096;
@@ -228,8 +232,16 @@ pub fn complete(buffer: &str, cursor: usize, state: &mut ShellState) -> (usize, 
     } else if let Some(kind) = wrapper_value {
         format!("wrapval:{kind:?}:{word}")
     } else if is_cmd_pos {
+        // A repeated Tab must pick up the first completed PATH scan, even
+        // when the user has not edited the prefix since the initial timeout.
+        let revision = if word.starts_with(['!', '$']) || assignment_value_start(&word).is_some() {
+            0
+        } else {
+            command_candidate_generation(state)
+        };
+        let pipeline = if in_pipeline { &buf[..word_start] } else { "" };
         format!(
-            "cmd:{}:{standalone_path_completion}:{word}",
+            "cmd:{}:{standalone_path_completion}:{revision}:{pipeline}:{word}",
             if in_pipeline { "pipe" } else { "bare" }
         )
     } else if word.starts_with('$') && !word.contains('/') {
@@ -498,7 +510,7 @@ fn apply_completion_spec(
 
     // -F function
     if let Some(ref func_name) = spec.function {
-        if let Some(func_body) = state.functions.get(func_name).cloned() {
+        if let Some(func_body) = state.functions.resolve(func_name) {
             // Set completion variables - push a local scope for these variables
             state.push_local_scope();
             // Bash gives the function the whole command line, and the index
@@ -886,6 +898,28 @@ fn subcommand_completions(
     }
     let word_count = words.len();
 
+    let args = words.get(1..).unwrap_or_default();
+    let values = tables::value_choices(cmd, args, prefix.starts_with('-'));
+    if !values.is_empty()
+        && !state.functions.contains_key(cmd)
+        && !state.user_typed_fns.contains_key(cmd)
+        && crate::builtins::is_enabled_builtin(cmd, state)
+    {
+        let choices = values
+            .iter()
+            .filter(|(value, _)| !value.starts_with("--") || !args.contains(value))
+            .map(|(value, desc)| {
+                let kind = if value.starts_with('-') {
+                    CompletionKind::Flag
+                } else {
+                    CompletionKind::Subcommand
+                };
+                Completion::new(value.to_string(), kind).with_desc(desc)
+            })
+            .collect();
+        return Some(rank_prefix_then_fuzzy(choices, prefix));
+    }
+
     if cmd == "cargo" {
         if let Some((option, value)) = prefix.split_once('=') {
             let kind = match option {
@@ -996,7 +1030,12 @@ fn subcommand_completions(
     ) && !prefix.starts_with('-')
         && !prefix.contains('=')
     {
-        if cmd == "unset" && words.iter().skip(1).any(|w| *w == "-f") {
+        if cmd != "local"
+            && args.iter().any(|arg| {
+                arg.strip_prefix(['-', '+'])
+                    .is_some_and(|flags| flags.contains(['f', 'F']))
+            })
+        {
             let mut names: Vec<&String> = state.functions.keys().collect();
             names.sort();
             let completions = names
@@ -2264,191 +2303,6 @@ fn subcommand_completions(
     }
 
     None
-}
-
-/// Field names for a value-aware builtin, read from the structured file the
-/// pipeline started with.
-///
-/// This is the one completion that has to look left past the pipe: `where`
-/// alone says nothing, while `from-json orders.json | where <TAB>` knows
-/// exactly which fields exist. The file is parsed, never executed, and only
-/// when an earlier stage names one — a pipeline fed by a command's output
-/// would have to run that command to know, which a keystroke must not do.
-fn pipeline_field_completions(
-    cmd: &str,
-    prefix: &str,
-    buf: &str,
-    word_start: usize,
-    state: &ShellState,
-) -> Option<Vec<Completion>> {
-    if !FIELD_TAKING_BUILTINS.contains(&cmd) || prefix.starts_with('-') {
-        return None;
-    }
-    // Only the first argument of the builtin is a field name.
-    let segment_start = active_command_segment_start(&buf[..word_start]);
-    let words = buf[segment_start..word_start].split_whitespace().count();
-    if words > 1 {
-        return None;
-    }
-
-    let fields = structured_source_fields(&buf[..segment_start], state)?;
-    let completions: Vec<Completion> = fields
-        .into_iter()
-        .map(|(name, kind)| Completion::new(name, CompletionKind::Other).with_desc(&kind))
-        .collect();
-    let mut ranked = rank_prefix_then_fuzzy(completions, &unescape_shell_word(prefix));
-    for completion in &mut ranked {
-        completion.text = escape_shell_word(&completion.text);
-        if completion.text.starts_with('~') {
-            completion.text.insert(0, '\\');
-        }
-    }
-    (!ranked.is_empty()).then_some(ranked)
-}
-
-/// Find the structured file an earlier pipeline stage reads, and return its
-/// record fields with the type each holds.
-fn structured_source_fields(pipeline: &str, state: &ShellState) -> Option<Vec<(String, String)>> {
-    // The last reader wins: `from-json a.json | ... | from-csv b.csv |`.
-    let mut source: Option<(&str, String)> = None;
-    for stage in pipeline.split('|') {
-        let mut words = stage.split_whitespace();
-        let Some(reader) = words.next() else { continue };
-        if !matches!(
-            reader,
-            "from-json" | "from-csv" | "from-yaml" | "from-toml" | "from-ndjson" | "open"
-        ) {
-            continue;
-        }
-        // The argument may be a redirection or a flag; take the first plain
-        // word, which is where the file name goes.
-        let Some(argument) = words.find(|word| !word.starts_with('-')) else {
-            continue;
-        };
-        source = Some((reader, unescape_shell_word(argument)));
-    }
-    let (reader, argument) = source?;
-
-    let path = expand_completion_prefix(&argument, state)?;
-    let content =
-        crate::io_guard::read_regular_text(Path::new(&path), MAX_COMPLETION_PROJECT_FILE_BYTES)
-            .ok()?;
-    let format = if reader == "open" {
-        Path::new(&path).extension()?.to_str()?
-    } else {
-        reader.trim_start_matches("from-")
-    };
-    structured_fields(&content, format)
-}
-
-/// Field names and value types from one structured document.
-fn structured_fields(content: &str, format: &str) -> Option<Vec<(String, String)>> {
-    let value: serde_json::Value = match format {
-        "json" => serde_json::from_str(content).ok()?,
-        "ndjson" | "jsonl" => {
-            let first = content.lines().find(|line| !line.trim().is_empty())?;
-            serde_json::from_str(first).ok()?
-        }
-        "yaml" | "yml" => {
-            return native_field_types(crate::yaml::from_slice_value(content.as_bytes()).ok()?);
-        }
-        "toml" => {
-            let parsed: toml::Value = toml::from_str(content).ok()?;
-            return native_field_types(crate::value_builtins::value_from_toml(parsed));
-        }
-        "csv" => {
-            // Use the same logical header and row boundaries as CSV import.
-            // Only sample the first nonblank data record.
-            let (header, sample) = crate::structured::csv_header_and_sample(content).ok()??;
-            return Some(
-                header
-                    .fields
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(_, name)| !name.is_empty())
-                    .take(MAX_COMPLETION_ITEMS)
-                    .map(|(index, name)| {
-                        let kind = match &sample {
-                            Some(record) => csv_value_kind(
-                                record.fields.get(index).map_or("", |cell| cell.as_ref()),
-                            ),
-                            None => "column",
-                        };
-                        (name.into_owned(), kind.to_string())
-                    })
-                    .collect(),
-            );
-        }
-        _ => return None,
-    };
-
-    // A list of records is the common shape; a bare record works too.
-    let record = match &value {
-        serde_json::Value::Array(items) => items.iter().find(|item| item.is_object())?,
-        other => other,
-    };
-    let object = record.as_object()?;
-    Some(
-        object
-            .iter()
-            .map(|(name, value)| (name.clone(), json_value_kind(value).to_string()))
-            .take(MAX_COMPLETION_ITEMS)
-            .collect(),
-    )
-}
-
-fn native_field_types(value: crate::value::Value) -> Option<Vec<(String, String)>> {
-    use crate::value::Value;
-
-    let fields = match value {
-        Value::Record(fields) => fields,
-        Value::List(rows) => rows.into_iter().find_map(|row| match row {
-            Value::Record(fields) => Some(fields),
-            _ => None,
-        })?,
-        _ => return None,
-    };
-    Some(
-        fields
-            .into_iter()
-            .take(MAX_COMPLETION_ITEMS)
-            .map(|(name, value)| {
-                let kind = match value {
-                    Value::Null => "null",
-                    Value::Bool(_) => "bool",
-                    Value::Int(_) => "int",
-                    Value::Float(_) => "float",
-                    Value::String(_) => "string",
-                    Value::List(_) => "list",
-                    Value::Record(_) => "record",
-                    Value::Binary(_) => "binary",
-                    Value::Closure(_) => "closure",
-                };
-                (name, kind.to_owned())
-            })
-            .collect(),
-    )
-}
-
-fn json_value_kind(value: &serde_json::Value) -> &'static str {
-    match value {
-        serde_json::Value::Null => "null",
-        serde_json::Value::Bool(_) => "bool",
-        serde_json::Value::Number(number) if number.is_i64() => "int",
-        serde_json::Value::Number(_) => "float",
-        serde_json::Value::String(_) => "string",
-        serde_json::Value::Array(_) => "list",
-        serde_json::Value::Object(_) => "record",
-    }
-}
-
-fn csv_value_kind(value: &str) -> &'static str {
-    use crate::value::NumericValue;
-    match NumericValue::parse(value) {
-        Some(NumericValue::Int(_)) => "int",
-        Some(NumericValue::Float(_)) => "float",
-        None => "string",
-    }
 }
 
 /// Count destination-shaped words after an ssh-family command: everything
@@ -4117,19 +3971,26 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// What the candidate list is built from. When any of it changes the list is
-/// stale: a new alias, a `def`, a sourced file of functions, a different
-/// PATH. Counting is enough — names are only added or removed as a set, and
-/// a rename changes the count of neither more nor less than a swap would.
+/// Hash the names and descriptions that contribute to the command list.
+/// A rename or a replacement PATH can leave the number of entries unchanged.
+/// Use the scan's revision to avoid rehashing thousands of filesystem names.
 fn command_candidate_generation(state: &mut ShellState) -> u64 {
-    let path_commands = state.path_cache().len() as u64;
-    path_commands
-        .wrapping_mul(31)
-        .wrapping_add(state.aliases.len() as u64)
-        .wrapping_mul(31)
-        .wrapping_add(state.functions.len() as u64)
-        .wrapping_mul(31)
-        .wrapping_add(state.user_signatures.len() as u64)
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    state.path_cache_revision().hash(&mut hash);
+    state.aliases.len().hash(&mut hash);
+    for name in state.aliases.keys() {
+        name.hash(&mut hash);
+    }
+    state.functions.len().hash(&mut hash);
+    for name in state.functions.keys() {
+        name.hash(&mut hash);
+    }
+    for (name, signature) in &state.user_signatures {
+        name.hash(&mut hash);
+        signature.params.hash(&mut hash);
+    }
+    hash.finish()
 }
 
 fn command_candidates(state: &mut ShellState) -> std::rc::Rc<Vec<Completion>> {
@@ -4781,10 +4642,36 @@ fn complete_history_entries(
 /// Smart pipe completion: recommend pipe targets based on preceding command
 pub fn complete_pipe_targets(buf: &str, prefix: &str) -> Vec<Completion> {
     let before_pipe = buf.rsplit_once('|').map(|x| x.0).unwrap_or("").trim();
-    let prev_cmd = before_pipe.split_whitespace().next().unwrap_or("");
+    let parsed = fields::previous_command(before_pipe);
+    let prev_cmd = parsed
+        .as_deref()
+        .unwrap_or_else(|| before_pipe.split_whitespace().next().unwrap_or(""));
     let prev_cmd_base = prev_cmd.rsplit('/').next().unwrap_or(prev_cmd);
 
     let suggestions: &[(&str, &str)] = match prev_cmd_base {
+        "from-json" | "from-ndjson" | "from-yaml" | "from-csv" | "from-toml" | "from-xml"
+        | "open" | "where" | "select" | "reject" | "wrap" | "update" | "upsert" | "insert"
+        | "sort-by" | "summarize" | "unique" | "rename" | "enumerate" | "parse" => &[
+            ("where", "Filter records"),
+            ("select", "Choose columns"),
+            ("summarize", "Aggregate by one or more keys"),
+            ("sort-by", "Sort records by field"),
+            ("get", "Extract a field or cell"),
+            ("take", "Keep the first rows"),
+            ("to-table", "Render a table"),
+            ("to-ndjson", "Write one JSON value per line"),
+            ("to-json", "Write a JSON array"),
+            ("save", "Save data by file extension"),
+        ],
+        "range" | "each" | "par-each" | "get" => &[
+            ("each", "Map a closure over values"),
+            ("where", "Filter values"),
+            ("math", "Calculate a numeric result"),
+            ("unique", "Keep distinct values"),
+            ("wrap", "Name a column"),
+            ("take", "Keep the first rows"),
+            ("to-ndjson", "Write one JSON value per line"),
+        ],
         "cat" | "less" | "head" | "tail" => &[
             ("grep", "Filter lines by pattern"),
             ("wc", "Count lines/words/bytes"),
@@ -5607,6 +5494,18 @@ mod tests {
         assert!(completions.iter().any(|item| item.text == "src/"));
     }
 
+    // Keep command-name tests independent of the host's PATH and the
+    // background scan's delivery time on a busy build machine.
+    fn cargo_path(state: &mut ShellState) -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cargo = dir.path().join("cargo");
+        fs::write(&cargo, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(cargo, fs::Permissions::from_mode(0o700)).unwrap();
+        state.replace_path_for_test(dir.path().to_str().unwrap());
+        dir
+    }
+
     #[test]
     fn wrappers_assignments_and_simple_aliases_route_to_the_real_command() {
         assert_eq!(first_command("sudo git push"), "git");
@@ -5617,6 +5516,7 @@ mod tests {
         assert_eq!(first_command("time -p command git status"), "git");
 
         let mut state = ShellState::new(false);
+        let _cargo = cargo_path(&mut state);
         state.aliases.insert("g".into(), "git".into());
 
         clear_cache();
@@ -5732,10 +5632,20 @@ mod tests {
                 redirects: Vec::new(),
             },
         );
-        clear_cache();
-        let buffer = "unset -f deploy";
-        let (_, completions) = complete(buffer, buffer.len(), &mut state);
-        assert!(completions.iter().any(|item| item.text == "deploy_widgets"));
+        for buffer in [
+            "unset -f deploy",
+            "export -nf deploy",
+            "readonly -f deploy",
+            "declare -ft deploy",
+            "typeset -F deploy",
+        ] {
+            clear_cache();
+            let (_, completions) = complete(buffer, buffer.len(), &mut state);
+            assert!(
+                completions.iter().any(|item| item.text == "deploy_widgets"),
+                "{buffer}"
+            );
+        }
     }
 
     #[test]
@@ -7049,6 +6959,7 @@ mod tests {
     #[test]
     fn completion_uses_the_text_before_the_cursor_not_the_whole_line() {
         let mut state = ShellState::new(false);
+        let _cargo = cargo_path(&mut state);
         // The cursor sits after `pu`, with an old argument still to its
         // right: the completion is for the word being edited.
         let buffer = "git pu --force";
@@ -7346,6 +7257,40 @@ mod tests {
         let buffer = "ps aux | where cust";
         let (_, completions) = complete(buffer, buffer.len(), &mut state);
         assert!(!completions.iter().any(|item| item.text == "customer"));
+    }
+
+    #[test]
+    fn same_size_path_and_alias_replacements_reach_both_command_caches() {
+        let mut state = ShellState::new(false);
+        let dir = tempfile::tempdir().unwrap();
+        clear_cache();
+        let buffer = "jsh_command_swap";
+        for (old, new) in [("", "one"), ("one", "two")] {
+            if !old.is_empty() {
+                state.aliases.remove(&format!("{buffer}_{old}"));
+                fs::remove_file(dir.path().join(format!("{buffer}_bin_{old}"))).unwrap();
+            }
+            fs::write(dir.path().join(format!("{buffer}_bin_{new}")), "").unwrap();
+            state.replace_path_for_test(dir.path().to_str().unwrap());
+            state
+                .aliases
+                .insert(format!("{buffer}_{new}"), "echo".into());
+            let results = complete(buffer, buffer.len(), &mut state).1;
+            assert!(results.iter().any(|c| c.text == format!("{buffer}_{new}")));
+            assert!(results
+                .iter()
+                .any(|c| c.text == format!("{buffer}_bin_{new}")));
+            assert!(!results.iter().any(|c| c.text == format!("{buffer}_{old}")));
+            assert!(!results
+                .iter()
+                .any(|c| c.text == format!("{buffer}_bin_{old}")));
+        }
+        state.aliases.remove(&format!("{buffer}_two"));
+        state
+            .aliases
+            .insert(format!("{buffer}_three"), "echo".into());
+        let results = complete(buffer, buffer.len(), &mut state).1;
+        assert!(results.iter().any(|c| c.text == format!("{buffer}_three")));
     }
 
     #[test]

@@ -12,6 +12,26 @@ use once_cell::sync::Lazy;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+mod aggregate;
+pub(crate) use aggregate::{math_reduces, summary_expects_field, summary_fields};
+mod csv_output;
+mod json_array;
+pub(crate) use json_array::first_json_member;
+mod order;
+mod parallel;
+use parallel::vb_par_each;
+pub(crate) use parallel::{par_each, parallel_options};
+mod readers;
+mod text;
+mod writers;
+pub(crate) use order::{sort, SortLimit};
+use order::{vb_sort, vb_sort_by};
+pub(crate) use readers::{ignores_input_with_args, reader_args, stream_from_stdin, streams_stdin};
+use readers::{read_document, vb_from_csv, vb_from_json, vb_from_ndjson};
+use text::{vb_fill, vb_format, vb_lines, vb_parse, vb_split, vb_str};
+pub(crate) use writers::{document_output, ndjson_output};
+use writers::{vb_save, vb_to_csv, vb_to_ndjson};
+
 const MAX_OPEN_FILE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_MODULE_FILE_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(feature = "ai")]
@@ -30,6 +50,7 @@ pub static VALUE_BUILTINS: Lazy<HashMap<&'static str, ValueBuiltin>> = Lazy::new
     m.insert("from-json", vb_from_json);
     m.insert("from-ndjson", vb_from_ndjson);
     m.insert("to-json", vb_to_json);
+    m.insert("to-ndjson", vb_to_ndjson);
     m.insert("to-table", vb_to_table);
     m.insert("where", vb_where);
     m.insert("sort-by", vb_sort_by);
@@ -37,7 +58,8 @@ pub static VALUE_BUILTINS: Lazy<HashMap<&'static str, ValueBuiltin>> = Lazy::new
     m.insert("group-by", vb_group_by);
     m.insert("unique", vb_unique);
     m.insert("count", vb_count);
-    m.insert("math", vb_math);
+    m.insert("math", aggregate::vb_math);
+    m.insert("summarize", aggregate::vb_summarize);
     m.insert("from-csv", vb_from_csv);
     m.insert("length", vb_count);
     m.insert("first", vb_first);
@@ -186,194 +208,6 @@ fn is_context_only(name: &str) -> bool {
 // ---------------------------------------------------------------------------
 // Individual builtins
 // ---------------------------------------------------------------------------
-
-fn vb_from_json(
-    input: PipelineData,
-    _args: &[String],
-    _state: &mut ShellState,
-) -> Result<PipelineData, i32> {
-    let vs = input.into_values()?;
-    Ok(PipelineData::Values(vs))
-}
-
-/// Phase 15b — streaming NDJSON parser. Parses one JSON value per line
-/// lazily, so `from-ndjson big.jsonl | take 5 | ...` doesn't need to
-/// touch every line of the file.
-///
-/// Blank lines are skipped. By default a malformed line is skipped too, which
-/// suits log files with occasional junk; `--strict` instead ends the stream
-/// at that line and fails the pipeline, naming the line number, so a damaged
-/// export cannot pass as a shorter, complete one.
-fn vb_from_ndjson(
-    input: PipelineData,
-    args: &[String],
-    _state: &mut ShellState,
-) -> Result<PipelineData, i32> {
-    let parser = ndjson_parser(args)?;
-    let (bytes, values): (_, Option<ValueStream>) = match input.materialize_deferred_values()? {
-        PipelineData::Empty => (Vec::new(), None),
-        PipelineData::Bytes(bytes) => (bytes, None),
-        PipelineData::Values(values) => (Vec::new(), Some(Box::new(values.into_iter()))),
-        PipelineData::Stream(values) => (Vec::new(), Some(values)),
-        PipelineData::DeferredValues(_) => unreachable!("materialized above"),
-    };
-    Ok(PipelineData::Stream(Box::new(
-        NdjsonLines {
-            bytes,
-            offset: 0,
-            values,
-            final_segment: false,
-            parser,
-        }
-        .fuse(),
-    )))
-}
-
-fn ndjson_parser(args: &[String]) -> Result<NdjsonParser, i32> {
-    let mut strict = false;
-    for arg in args {
-        match arg.as_str() {
-            "--strict" => strict = true,
-            other => {
-                eprintln!("from-ndjson: unknown option '{other}' (usage: from-ndjson [--strict])");
-                return Err(2);
-            }
-        }
-    }
-    Ok(NdjsonParser {
-        line_number: 0,
-        strict,
-        finished: false,
-    })
-}
-
-pub(crate) fn ndjson_from_stdin(args: &[String], read_ahead: bool) -> Result<PipelineData, i32> {
-    use crate::pipeline_data::{record_stream_failure, MAX_VALUE_PIPE_INPUT_BYTES};
-    use crate::stream::{RecordReadError, RecordReader};
-
-    let mut parser = ndjson_parser(args)?;
-    let mut reader = RecordReader::new(0, read_ahead, MAX_VALUE_PIPE_INPUT_BYTES);
-    let mut remaining = MAX_VALUE_PIPE_INPUT_BYTES;
-    let records = std::iter::from_fn(move || {
-        while !parser.finished {
-            let line = match reader.next_record_bounded(b'\n', remaining) {
-                Ok(Some(line)) => line,
-                Ok(None) | Err(RecordReadError::Signal(_)) => return None,
-                Err(RecordReadError::Io(error)) => {
-                    if error.raw_os_error() != Some(nix::libc::EBADF) {
-                        record_stream_failure(format!("value pipeline stdin: {error}"));
-                    }
-                    return None;
-                }
-                Err(RecordReadError::Limit) => {
-                    record_stream_failure(format!(
-                        "value pipeline stdin: input exceeds the {MAX_VALUE_PIPE_INPUT_BYTES} byte limit"
-                    ));
-                    return None;
-                }
-            };
-            remaining -= line.len();
-            if let Some(value) = parser.parse_line(line.strip_suffix(b"\n").unwrap_or(line)) {
-                return Some(value);
-            }
-        }
-        None
-    });
-    Ok(PipelineData::Stream(Box::new(records.fuse())))
-}
-
-/// Parse an owned byte buffer, or refill it with one typed value at a time.
-struct NdjsonLines {
-    bytes: Vec<u8>,
-    offset: usize,
-    values: Option<ValueStream>,
-    final_segment: bool,
-    parser: NdjsonParser,
-}
-
-struct NdjsonParser {
-    line_number: usize,
-    strict: bool,
-    finished: bool,
-}
-
-impl NdjsonParser {
-    fn fail(&mut self, column: usize, detail: impl std::fmt::Display) {
-        if self.strict {
-            self.finished = true;
-            crate::pipeline_data::record_stream_failure(format!(
-                "from-ndjson: line {}, column {column}: {detail}",
-                self.line_number
-            ));
-        }
-    }
-
-    fn parse_line(&mut self, bytes: &[u8]) -> Option<Value> {
-        self.line_number += 1;
-        let line = match std::str::from_utf8(bytes) {
-            Ok(line) => line,
-            Err(error) => {
-                self.fail(error.valid_up_to() + 1, "invalid UTF-8");
-                return None;
-            }
-        };
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        if line.trim().is_empty() {
-            return None;
-        }
-        match serde_json::from_str::<serde_json::Value>(line) {
-            Ok(value) => Some(Value::from_json(value)),
-            Err(error) if self.strict => {
-                let detail = error.to_string();
-                let detail = detail
-                    .rsplit_once(" at line ")
-                    .map_or(detail.as_str(), |(detail, _)| detail);
-                self.fail(error.column(), format_args!("invalid JSON: {detail}"));
-                None
-            }
-            Err(_) => None,
-        }
-    }
-}
-
-impl Iterator for NdjsonLines {
-    type Item = Value;
-
-    fn next(&mut self) -> Option<Value> {
-        while !self.parser.finished && crate::signal::pending_status().is_none() {
-            if self.offset == self.bytes.len() {
-                // A typed value represents one display string before join's
-                // separator. Count its trailing empty segment without
-                // growing the buffer just to add a newline.
-                if std::mem::take(&mut self.final_segment) {
-                    self.parser.parse_line(b"");
-                }
-                let values = self.values.as_mut()?;
-                self.bytes = Vec::new();
-                let value = values.next()?;
-                self.bytes = match value {
-                    Value::String(text) => text.into_bytes(),
-                    value => value.to_display_string().into_bytes(),
-                };
-                self.offset = 0;
-                self.final_segment = true;
-            }
-            let rest = &self.bytes[self.offset..];
-            let (line, advance) = match rest.iter().position(|&byte| byte == b'\n') {
-                Some(end) => (&rest[..end], end + 1),
-                None => {
-                    self.final_segment = false;
-                    (rest, rest.len())
-                }
-            };
-            self.offset += advance;
-            if let Some(value) = self.parser.parse_line(line) {
-                return Some(value);
-            }
-        }
-        None
-    }
-}
 
 fn vb_to_json(
     input: PipelineData,
@@ -684,6 +518,15 @@ pub(crate) fn bound_closure_stage_is_lazy(name: &str, args: &[String], state: &S
     let closure_arg = match (name, args) {
         ("where", [arg] | [arg, _, _]) => Some(arg),
         ("each", args) => each_closure_options(args).0,
+        ("par-each", args) => parallel_options(args)
+            .ok()
+            .map(|options| &args[options.closure]),
+        ("insert" | "upsert" | "update", [_, value]) => {
+            if lookup_closure(Some(value), state).is_none() {
+                return true;
+            }
+            Some(value)
+        }
         _ => return false,
     };
     lookup_closure(closure_arg, state).is_some_and(|closure| {
@@ -774,201 +617,6 @@ impl Iterator for ClosureStage {
     }
 }
 
-/// Phase 16b — parallel `each`. Runs the closure body on a worker pool while
-/// preserving input order. Restricted to *pure-expression* closures (the same
-/// fast path used by closure_expr::try_eval) so the workers never touch
-/// ShellState. Non-pure bodies fall back to sequential `each` for correctness.
-fn vb_par_each(
-    input: PipelineData,
-    args: &[String],
-    state: &mut ShellState,
-) -> Result<PipelineData, i32> {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let mut keep_empty = false;
-    let mut closure_arg: Option<&String> = None;
-    let mut threads_override: Option<usize> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-k" | "--keep-empty" => keep_empty = true,
-            "-t" | "--threads" => {
-                threads_override = args.get(i + 1).and_then(|s| s.parse().ok());
-                i += 1;
-            }
-            _ => {
-                if closure_arg.is_none() {
-                    closure_arg = Some(&args[i]);
-                }
-            }
-        }
-        i += 1;
-    }
-
-    let closure = match lookup_closure(closure_arg, state) {
-        Some(c) => c,
-        None => {
-            eprintln!("Usage: par-each [-k] [-t N] {{|x| ...}}");
-            return Err(1);
-        }
-    };
-    // Compile once, without evaluating against a fabricated binding scope.
-    // Unsupported shell bodies retain sequential each's full semantics.
-    let prepared = match crate::closure_expr::compile(&closure.body_src) {
-        Ok(Some(expression)) => Ok(expression),
-        Ok(None) => {
-            // Worker flags are not each arguments. Forward only the closure
-            // and the shared keep-empty option when taking this fallback.
-            let mut sequential_args = Vec::new();
-            if keep_empty {
-                sequential_args.push("--keep-empty".to_owned());
-            }
-            sequential_args.extend(closure_arg.cloned());
-            return vb_each(input, &sequential_args, state);
-        }
-        Err(message) => Err(message),
-    };
-    let values = input.into_values()?;
-    let n = values.len();
-    if n == 0 {
-        return Ok(PipelineData::Values(Vec::new()));
-    }
-    let prepared = prepared.map_err(|message| {
-        eprintln!("jsh: {message}");
-        state.set_error(message, 1);
-        1
-    })?;
-    let workers = threads_override
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(|parallelism| parallelism.get())
-                .unwrap_or(4)
-        })
-        .max(1)
-        .min(n);
-
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let chunk_size = n.div_ceil(workers);
-    let mut source = values.into_iter();
-    let mut handles = Vec::with_capacity(workers);
-    let mut error = None;
-    for worker_index in 0..workers {
-        if cancelled.load(Ordering::Relaxed) {
-            break;
-        }
-        // Move input records into each chunk, avoiding a second copy of their
-        // nested payloads. Workers return local output in their input order.
-        let chunk: Vec<Value> = source.by_ref().take(chunk_size).collect();
-        if chunk.is_empty() {
-            break;
-        }
-        let cancellation = Arc::clone(&cancelled);
-        let expression = prepared.clone();
-        let closure = Arc::clone(&closure);
-        let worker = std::thread::Builder::new()
-            .name(format!("jsh-par-each-{worker_index}"))
-            .spawn(move || {
-                let mut output = Vec::with_capacity(chunk.len());
-                for value in chunk {
-                    if cancellation.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    match expression
-                        .evaluate_with(|name| closure.lookup(std::slice::from_ref(&value), name))
-                    {
-                        Ok(result) => {
-                            if keep_empty || !matches!(result, Value::Null) {
-                                output.push(result);
-                            }
-                        }
-                        Err(message) => {
-                            cancellation.store(true, Ordering::Relaxed);
-                            return Err(message);
-                        }
-                    }
-                }
-                Ok(output)
-            });
-        match worker {
-            Ok(handle) => handles.push(handle),
-            Err(failure) => {
-                cancelled.store(true, Ordering::Relaxed);
-                error = Some(format!(
-                    "par-each: could not start worker thread: {failure}"
-                ));
-                break;
-            }
-        }
-    }
-    drop(source);
-
-    let mut output = Vec::new();
-    // Joining in chunk order preserves global order without per-row locks.
-    // Even after failure, join every worker before returning to the shell.
-    for handle in handles {
-        match handle.join() {
-            Ok(Ok(values)) => {
-                if error.is_none() {
-                    output.extend(values);
-                }
-            }
-            Ok(Err(message)) => {
-                error.get_or_insert(message);
-            }
-            Err(_) => {
-                cancelled.store(true, Ordering::Relaxed);
-                error.get_or_insert_with(|| "par-each: worker thread panicked".to_owned());
-            }
-        }
-    }
-    if let Some(message) = error {
-        eprintln!("jsh: {message}");
-        state.set_error(message, 1);
-        return Err(1);
-    }
-    Ok(PipelineData::Values(output))
-}
-
-fn vb_sort_by(
-    input: PipelineData,
-    args: &[String],
-    _state: &mut ShellState,
-) -> Result<PipelineData, i32> {
-    let mut fields = Vec::new();
-    let mut reverse = false;
-    let mut options = true;
-    for arg in args {
-        if options {
-            match arg.as_str() {
-                "-r" | "--reverse" => {
-                    reverse = true;
-                    continue;
-                }
-                "--" => {
-                    options = false;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        fields.push(arg);
-    }
-    if fields.is_empty() {
-        eprintln!("Usage: sort-by [-r|--reverse] [--] <field> [field ...]");
-        return Err(1);
-    }
-    let mut vs = input.into_values()?;
-    vs.sort_by(|a, b| {
-        for field in &fields {
-            let order = compare_opt(a.get(field), b.get(field));
-            if !order.is_eq() {
-                return if reverse { order.reverse() } else { order };
-            }
-        }
-        std::cmp::Ordering::Equal
-    });
-    Ok(PipelineData::Values(vs))
-}
-
 fn vb_select(
     input: PipelineData,
     args: &[String],
@@ -1003,20 +651,39 @@ fn vb_group_by(
         return Err(1);
     }
     let field = &args[0];
-    let vs = input.into_values()?;
     let mut groups: IndexMap<String, Vec<Value>> = IndexMap::new();
-    for v in vs {
+    for v in input.into_value_iter()? {
         let key = v
             .get(field)
             .map(|fv| fv.to_display_string())
             .unwrap_or_else(|| "null".to_string());
         groups.entry(key).or_default().push(v);
     }
+    crate::pipeline_data::check_stream_completion()?;
     let mut rec = IndexMap::new();
     for (k, items) in groups {
         rec.insert(k, Value::List(items));
     }
     Ok(PipelineData::Values(vec![Value::Record(rec)]))
+}
+
+// A lazy consumer may drop an emitted closure before the next row is
+// generated. Keep its allocation alive so a new closure cannot reuse its
+// address and accidentally compare equal to the old one.
+struct ClosureKey(Arc<ClosureData>);
+
+impl PartialEq for ClosureKey {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ClosureKey {}
+
+impl std::hash::Hash for ClosureKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::ptr::hash(Arc::as_ptr(&self.0), state);
+    }
 }
 
 /// Hashable identity for grouping values without confusing their display text.
@@ -1031,7 +698,7 @@ enum ValueKey {
     List(Vec<ValueKey>),
     Record(Vec<(String, ValueKey)>),
     Binary(Vec<u8>),
-    Closure(usize),
+    Closure(ClosureKey),
 }
 
 impl From<&Value> for ValueKey {
@@ -1048,7 +715,7 @@ impl From<&Value> for ValueKey {
                 Self::Record(v.iter().map(|(k, v)| (k.clone(), Self::from(v))).collect())
             }
             Value::Binary(v) => Self::Binary(v.clone()),
-            Value::Closure(v) => Self::Closure(Arc::as_ptr(v) as usize),
+            Value::Closure(v) => Self::Closure(ClosureKey(Arc::clone(v))),
         }
     }
 }
@@ -1075,39 +742,29 @@ fn vb_unique(
             _ => field = Some(a.as_str()),
         }
     }
-    let vs = input.into_values()?;
-    if count_mode {
-        let mut counts: IndexMap<Option<ValueKey>, (Value, i64)> = IndexMap::new();
-        for v in vs {
-            let key = unique_key(&v, field);
-            let entry = counts.entry(key).or_insert((v, 0));
-            entry.1 += 1;
-        }
-        let mut rows: Vec<Value> = counts
-            .into_values()
-            .map(|(val, n)| {
-                let mut rec = IndexMap::new();
-                rec.insert("value".to_string(), val);
-                rec.insert("count".to_string(), Value::Int(n));
-                Value::Record(rec)
-            })
-            .collect();
-        rows.sort_by(|a, b| {
-            let ac = a.get("count").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let bc = b.get("count").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            bc.partial_cmp(&ac).unwrap_or(std::cmp::Ordering::Equal)
-        });
-        return Ok(PipelineData::Values(rows));
+    if !count_mode {
+        let field = field.map(str::to_owned);
+        let mut seen = std::collections::HashSet::new();
+        return input.filter_values(move |v| seen.insert(unique_key(v, field.as_deref())));
     }
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
-    for v in vs {
+
+    let mut counts: IndexMap<Option<ValueKey>, (Value, i64)> = IndexMap::new();
+    for v in input.into_value_iter()? {
         let key = unique_key(&v, field);
-        if seen.insert(key) {
-            out.push(v);
-        }
+        counts.entry(key).or_insert((v, 0)).1 += 1;
     }
-    Ok(PipelineData::Values(out))
+    crate::pipeline_data::check_stream_completion()?;
+    counts.sort_by_cached_key(|_, (_, n)| std::cmp::Reverse(*n));
+    let rows = counts
+        .into_values()
+        .map(|(value, count)| {
+            Value::Record(indexmap::indexmap! {
+                "value".into() => value,
+                "count".into() => Value::Int(count),
+            })
+        })
+        .collect();
+    Ok(PipelineData::Values(rows))
 }
 
 fn vb_count(
@@ -1120,307 +777,6 @@ fn vb_count(
         other => other.into_values()?.len(),
     };
     Ok(PipelineData::Values(vec![Value::Int(count as i64)]))
-}
-
-fn vb_math(
-    input: PipelineData,
-    args: &[String],
-    state: &mut ShellState,
-) -> Result<PipelineData, i32> {
-    if args.is_empty() {
-        eprintln!("Usage: math <op> [field]  (aggregations: sum|avg|min|max|stddev|median|product;  per-element: abs|ceil|floor|round|sqrt|log|log2|log10)");
-        return Err(1);
-    }
-    let op = args[0].as_str();
-    let field = args.get(1);
-
-    // Per-element scalar operations: map over the input rather than aggregate.
-    let elementwise = matches!(
-        op,
-        "abs" | "ceil" | "floor" | "round" | "sqrt" | "log" | "log2" | "log10"
-    );
-    if elementwise {
-        let apply = |x: f64| -> f64 {
-            match op {
-                "abs" => x.abs(),
-                "ceil" => x.ceil(),
-                "floor" => x.floor(),
-                "round" => x.round(),
-                "sqrt" => x.sqrt(),
-                "log" => x.ln(),
-                "log2" => x.log2(),
-                "log10" => x.log10(),
-                _ => x,
-            }
-        };
-        let to_value = |x: f64| -> Value {
-            if x.fract() == 0.0 && x.is_finite() && x.abs() < 1e16 {
-                Value::Int(x as i64)
-            } else {
-                Value::Float(x)
-            }
-        };
-        let vs = input.into_values()?;
-        let mut out = Vec::with_capacity(vs.len());
-        for v in vs {
-            if let Some(x) = v.as_f64() {
-                out.push(to_value(apply(x)));
-            } else {
-                out.push(v);
-            }
-        }
-        return Ok(PipelineData::Values(out));
-    }
-
-    // Extract numeric values one at a time. Simple folds retain no input rows;
-    // order-dependent statistics still collect only the numeric projection.
-    let mut nums = input
-        .into_value_iter()?
-        .filter_map(|value| match field {
-            Some(field) => value.get(field).and_then(Value::as_number),
-            None => value.as_number(),
-        })
-        .peekable();
-    if nums.peek().is_none() {
-        eprintln!("math: no numeric values");
-        return Err(1);
-    }
-    if matches!(op, "sum" | "min" | "max" | "product" | "avg" | "mean") {
-        let result = if !matches!(op, "min" | "max") {
-            let exact = match op {
-                "sum" => numeric_sum(nums),
-                "product" => numeric_product(nums),
-                _ => Ok(numeric_mean(nums)),
-            };
-            exact.map_err(|message| {
-                eprintln!("{message}");
-                state.set_error(message.to_owned(), 1);
-                1
-            })?
-        } else {
-            // Keep the established treatment of NaN as absent in extrema and
-            // retain the infinity seed when every numeric value is NaN.
-            let mut selected = NumericValue::Float(if op == "min" {
-                f64::INFINITY
-            } else {
-                f64::NEG_INFINITY
-            });
-            for value in nums {
-                if value.compare(selected).is_some_and(|order| {
-                    if op == "min" {
-                        order.is_lt()
-                    } else {
-                        order.is_gt()
-                    }
-                }) {
-                    selected = value;
-                }
-            }
-            selected
-        };
-        return Ok(PipelineData::Values(vec![numeric_math_result(result)]));
-    }
-    // The remaining statistics keep their established floating-point
-    // algorithms. Exact summation/extrema above do not force that projection.
-    let nums = nums.map(NumericValue::as_f64);
-    let r = match op {
-        "median" => {
-            let mut sorted: Vec<f64> = nums.collect();
-            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            let n = sorted.len();
-            if n.is_multiple_of(2) {
-                (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
-            } else {
-                sorted[n / 2]
-            }
-        }
-        "stddev" | "std" | "variance" | "var" => {
-            // Keep the established two-pass floating-point calculation.
-            let nums: Vec<f64> = nums.collect();
-            let mean = nums.iter().sum::<f64>() / nums.len() as f64;
-            let variance = nums.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / nums.len() as f64;
-            if matches!(op, "stddev" | "std") {
-                variance.sqrt()
-            } else {
-                variance
-            }
-        }
-        _ => {
-            eprintln!("math: unknown op '{}'", op);
-            return Err(1);
-        }
-    };
-    let out = numeric_math_result(NumericValue::Float(r));
-    Ok(PipelineData::Values(vec![out]))
-}
-
-fn numeric_sum(values: impl Iterator<Item = NumericValue>) -> Result<NumericValue, &'static str> {
-    let mut integer_total = 0_i128;
-    let mut float_total = None;
-    for value in values {
-        if let Some(total) = &mut float_total {
-            *total += value.as_f64();
-            continue;
-        }
-        match value {
-            NumericValue::Int(number) => {
-                integer_total = integer_total
-                    .checked_add(i128::from(number))
-                    .ok_or("math sum: integer accumulator overflow")?;
-            }
-            NumericValue::Float(number) => {
-                float_total = Some(integer_total as f64 + number);
-            }
-        }
-    }
-    match float_total {
-        Some(total) => Ok(NumericValue::Float(total)),
-        // A wider integer accumulator permits cancellation of intermediate
-        // out-of-i64 totals. Only the final exact result must fit Value::Int.
-        None => i64::try_from(integer_total)
-            .map(NumericValue::Int)
-            .map_err(|_| "math sum: integer result is outside the i64 range"),
-    }
-}
-
-/// Multiply exactly while every input is an integer, like `numeric_sum`.
-///
-/// The f64 fold this replaces rounded every intermediate product, so
-/// `[9007199254740993, 1]` came back as 9007199254740992 and an out-of-range
-/// product printed as an inexact number. An integer result must fit i64;
-/// a zero anywhere makes it exactly 0, even after an intermediate product
-/// has left the i128 accumulator. A float switches to f64 for the rest.
-fn numeric_product(
-    values: impl Iterator<Item = NumericValue>,
-) -> Result<NumericValue, &'static str> {
-    // None once the exact integer product no longer fits in i128.
-    let mut integer_product = Some(1_i128);
-    let mut saw_zero = false;
-    // Rounded shadow of the integer prefix, used only if a float appears
-    // after the exact accumulator overflowed.
-    let mut rounded_prefix = 1.0_f64;
-    let mut float_product = None;
-    for value in values {
-        if let Some(product) = &mut float_product {
-            *product *= value.as_f64();
-            continue;
-        }
-        match value {
-            NumericValue::Int(number) => {
-                saw_zero |= number == 0;
-                rounded_prefix *= number as f64;
-                integer_product =
-                    integer_product.and_then(|product| product.checked_mul(i128::from(number)));
-            }
-            NumericValue::Float(number) => {
-                let prefix = if saw_zero {
-                    0.0
-                } else {
-                    integer_product.map_or(rounded_prefix, |product| product as f64)
-                };
-                float_product = Some(prefix * number);
-            }
-        }
-    }
-    if let Some(product) = float_product {
-        return Ok(NumericValue::Float(product));
-    }
-    if saw_zero {
-        return Ok(NumericValue::Int(0));
-    }
-    integer_product
-        .and_then(|product| i64::try_from(product).ok())
-        .map(NumericValue::Int)
-        .ok_or("math product: integer result is outside the i64 range")
-}
-
-/// Average with an exact integer total: one rounding at the final division
-/// instead of one per addition, and an exact integer when the mean is whole.
-/// Mixed input keeps the established floating-point accumulation.
-fn numeric_mean(values: impl Iterator<Item = NumericValue>) -> NumericValue {
-    let mut integer_total = Some(0_i128);
-    let mut float_total = 0.0_f64;
-    let mut all_integers = true;
-    let mut count = 0_u64;
-    for value in values {
-        count += 1;
-        float_total += value.as_f64();
-        match value {
-            NumericValue::Int(number) if all_integers => {
-                integer_total = integer_total.and_then(|total| total.checked_add(number.into()));
-            }
-            _ => all_integers = false,
-        }
-    }
-    if all_integers {
-        if let Some(total) = integer_total {
-            let divisor = i128::from(count.max(1));
-            if total % divisor == 0 {
-                if let Ok(mean) = i64::try_from(total / divisor) {
-                    return NumericValue::Int(mean);
-                }
-            }
-            let (quotient, remainder) = (total / divisor, total % divisor);
-            return NumericValue::Float(quotient as f64 + remainder as f64 / divisor as f64);
-        }
-    }
-    NumericValue::Float(float_total / count.max(1) as f64)
-}
-
-fn numeric_math_result(value: NumericValue) -> Value {
-    match value {
-        NumericValue::Int(number) => Value::Int(number),
-        NumericValue::Float(number)
-            if number.fract() == 0.0 && number.is_finite() && number.abs() < 1e16 =>
-        {
-            Value::Int(number as i64)
-        }
-        NumericValue::Float(number) => Value::Float(number),
-    }
-}
-
-fn vb_from_csv(
-    input: PipelineData,
-    _args: &[String],
-    _state: &mut ShellState,
-) -> Result<PipelineData, i32> {
-    let bytes = match input.materialize_deferred_values()? {
-        PipelineData::Empty => Vec::new(),
-        PipelineData::Bytes(b) => b,
-        PipelineData::Values(_) | PipelineData::Stream(_) | PipelineData::DeferredValues(_) => {
-            eprintln!("from-csv: expected text input");
-            return Err(1);
-        }
-    };
-    let s = String::from_utf8_lossy(&bytes);
-    let mut rows = crate::structured::csv_records(&s);
-    let report_error = |error| {
-        eprintln!("from-csv: {error}");
-        1
-    };
-    let Some(headers) = rows.next().transpose().map_err(report_error)? else {
-        return Ok(PipelineData::Values(Vec::new()));
-    };
-    let mut out = Vec::new();
-    for row in rows {
-        let row = row.map_err(report_error)?;
-        if row.blank {
-            continue;
-        }
-        let mut cells = row.fields.into_iter();
-        let mut rec = IndexMap::with_capacity(headers.fields.len());
-        for header in &headers.fields {
-            let cell = cells.next().unwrap_or_default();
-            let val = match NumericValue::parse(&cell) {
-                Some(NumericValue::Int(number)) => Value::Int(number),
-                Some(NumericValue::Float(number)) => Value::Float(number),
-                None => Value::String(cell.into_owned()),
-            };
-            rec.insert(header.to_string(), val);
-        }
-        out.push(Value::Record(rec));
-    }
-    Ok(PipelineData::Values(out))
 }
 
 /// Row-count commands default to one row, but never silently reinterpret
@@ -1480,8 +836,14 @@ fn vb_last(
     }
     // Preserve consumption of the whole input, but retain only the requested
     // tail. Do not allocate from an unchecked user count before seeing rows.
+    let tail = last_rows(input.into_value_iter()?, n);
+    crate::pipeline_data::check_stream_completion()?;
+    Ok(PipelineData::Values(tail.into_iter().collect()))
+}
+
+fn last_rows(values: ValueStream, n: usize) -> std::collections::VecDeque<Value> {
     let mut tail = std::collections::VecDeque::new();
-    for value in input.into_value_iter()? {
+    for value in values {
         if n == 0 {
             continue;
         }
@@ -1490,7 +852,7 @@ fn vb_last(
         }
         tail.push_back(value);
     }
-    Ok(PipelineData::Values(tail.into_iter().collect()))
+    tail
 }
 
 fn vb_reverse(
@@ -1509,17 +871,10 @@ fn vb_reverse(
 
 fn vb_from_yaml(
     input: PipelineData,
-    _args: &[String],
+    args: &[String],
     _state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
-    let bytes = match input.materialize_deferred_values()? {
-        PipelineData::Empty => Vec::new(),
-        PipelineData::Bytes(b) => b,
-        PipelineData::Values(_) | PipelineData::Stream(_) | PipelineData::DeferredValues(_) => {
-            eprintln!("from-yaml: expected text input");
-            return Err(1);
-        }
-    };
+    let bytes = readers::document_bytes("from-yaml", input, args)?;
     let value = crate::yaml::from_slice_value(&bytes).map_err(|e| {
         eprintln!("from-yaml: {}", e);
         1
@@ -1551,17 +906,10 @@ fn vb_to_yaml(
 
 fn vb_from_toml(
     input: PipelineData,
-    _args: &[String],
+    args: &[String],
     _state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
-    let bytes = match input.materialize_deferred_values()? {
-        PipelineData::Empty => Vec::new(),
-        PipelineData::Bytes(b) => b,
-        PipelineData::Values(_) | PipelineData::Stream(_) | PipelineData::DeferredValues(_) => {
-            eprintln!("from-toml: expected text input");
-            return Err(1);
-        }
-    };
+    let bytes = readers::document_bytes("from-toml", input, args)?;
     let text = std::str::from_utf8(&bytes).map_err(|error| {
         eprintln!(
             "from-toml: invalid UTF-8 at byte {}",
@@ -1595,17 +943,10 @@ fn vb_to_toml(
 
 fn vb_from_xml(
     input: PipelineData,
-    _args: &[String],
+    args: &[String],
     _state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
-    let bytes = match input.materialize_deferred_values()? {
-        PipelineData::Empty => Vec::new(),
-        PipelineData::Bytes(b) => b,
-        PipelineData::Values(_) | PipelineData::Stream(_) | PipelineData::DeferredValues(_) => {
-            eprintln!("from-xml: expected text input");
-            return Err(1);
-        }
-    };
+    let bytes = readers::document_bytes("from-xml", input, args)?;
     parse_xml(&bytes)
         .map(PipelineData::Values)
         .map_err(|error| {
@@ -2009,16 +1350,6 @@ fn lookup_closure(arg: Option<&String>, state: &ShellState) -> Option<Arc<Closur
     None
 }
 
-fn compare_opt(a: Option<&Value>, b: Option<&Value>) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    match (a, b) {
-        (None, None) => Ordering::Equal,
-        (None, Some(_)) => Ordering::Less,
-        (Some(_), None) => Ordering::Greater,
-        (Some(va), Some(vb)) => va.compare_for_sort(vb),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Phase 6a — `open` / `save` (file I/O bridges to converters)
 // ---------------------------------------------------------------------------
@@ -2027,6 +1358,8 @@ pub(crate) fn detect_format(path: &str) -> &'static str {
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".json") {
         "json"
+    } else if lower.ends_with(".ndjson") || lower.ends_with(".jsonl") {
+        "ndjson"
     } else if lower.ends_with(".yaml") || lower.ends_with(".yml") {
         "yaml"
     } else if lower.ends_with(".toml") {
@@ -2042,29 +1375,30 @@ pub(crate) fn detect_format(path: &str) -> &'static str {
     }
 }
 
+pub(crate) fn open_operand(args: &[String]) -> Option<(&str, bool)> {
+    match args {
+        [path] if path != "--" && path != "--raw" => Some((path, false)),
+        [flag, path] if flag == "--raw" => Some((path, true)),
+        [flag, path] if flag == "--" => Some((path, false)),
+        [raw, end, path] if raw == "--raw" && end == "--" => Some((path, true)),
+        _ => None,
+    }
+}
+
 fn vb_open(
     _input: PipelineData,
     args: &[String],
     state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
-    let path = match args.first() {
-        Some(p) => p,
-        None => {
-            eprintln!("open: missing path");
-            return Err(1);
-        }
+    let Some((path, raw)) = open_operand(args) else {
+        eprintln!("open: expected [--raw] [--] FILE");
+        return Err(2);
     };
-    let bytes = match crate::io_guard::read_regular_file_following(
-        std::path::Path::new(path),
-        MAX_OPEN_FILE_BYTES,
-    ) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("open: {}: {}", path, e);
-            return Err(1);
-        }
-    };
-    let fmt = detect_format(path);
+    let fmt = if raw { "raw" } else { detect_format(path) };
+    if fmt == "ndjson" {
+        return readers::ndjson_file("open", path, true);
+    }
+    let bytes = read_document("open", path)?;
     let input = PipelineData::Bytes(bytes);
     match fmt {
         "json" => vb_from_json(input, &[], state),
@@ -2084,119 +1418,6 @@ fn vb_open(
         // Unknown extension: passthrough bytes — external commands keep working.
         _ => Ok(input),
     }
-}
-
-fn vb_save(
-    input: PipelineData,
-    args: &[String],
-    state: &mut ShellState,
-) -> Result<PipelineData, i32> {
-    let mut append = false;
-    let mut path: Option<&str> = None;
-    for a in args {
-        if a == "--append" || a == "-a" {
-            append = true;
-        } else if path.is_none() {
-            path = Some(a.as_str());
-        }
-    }
-    let path = match path {
-        Some(p) => p,
-        None => {
-            eprintln!("save: missing path");
-            return Err(1);
-        }
-    };
-    let fmt = detect_format(path);
-    // Serialize input into bytes via the matching converter, then write.
-    let bytes_data = match fmt {
-        "json" => vb_to_json(input, &[], state)?,
-        "yaml" => vb_to_yaml(input, &[], state)?,
-        "toml" => vb_to_toml(input, &[], state)?,
-        "xml" => vb_to_xml(input, &[], state)?,
-        // text/raw/csv-fallback: write Bytes as-is; for Values, render Display.
-        _ => match input {
-            PipelineData::Bytes(b) => PipelineData::Bytes(b),
-            values => {
-                let mut s = String::new();
-                for (i, v) in values.into_value_iter()?.enumerate() {
-                    if i > 0 {
-                        s.push('\n');
-                    }
-                    s.push_str(&v.to_display_string());
-                }
-                PipelineData::Bytes(s.into_bytes())
-            }
-        },
-    };
-    let bytes = match bytes_data {
-        PipelineData::Bytes(b) => b,
-        _ => Vec::new(),
-    };
-    // An earlier stage may have already materialized a truncated stream.
-    // Check again here before opening, truncating or appending to the file.
-    crate::pipeline_data::check_stream_completion()?;
-    if let Err(error) = write_save_file(std::path::Path::new(path), &bytes, append) {
-        eprintln!("save: {path}: {error}");
-        return Err(1);
-    }
-    Ok(PipelineData::Empty)
-}
-
-fn write_save_file(path: &std::path::Path, bytes: &[u8], append: bool) -> std::io::Result<()> {
-    use nix::libc;
-    use std::fs::OpenOptions;
-    use std::io::{self, Write};
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).append(append);
-    let limit = if bytes.is_empty() {
-        libc::RLIM_INFINITY
-    } else {
-        let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
-        // SAFETY: getrlimit initializes the result on success.
-        if unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, limit.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        unsafe { limit.assume_init() }.rlim_cur
-    };
-    if limit == libc::RLIM_INFINITY {
-        return opts
-            .create(true)
-            .truncate(!append)
-            .open(path)?
-            .write_all(bytes);
-    }
-
-    // Avoid truncating an existing file, or creating a missing target, until
-    // a write that cannot fit has been ruled out. Opening follows symlinks and
-    // preserves an existing inode. A finite size limit does not apply to
-    // devices or pipes, so check the opened descriptor's file type.
-    let mut file = match opts.open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            check_save_size(0, bytes.len(), limit)?;
-            opts.create(true).open(path)?
-        }
-        Err(error) => return Err(error),
-    };
-    let metadata = file.metadata()?;
-    if metadata.is_file() {
-        let offset = if append { metadata.len() } else { 0 };
-        check_save_size(offset, bytes.len(), limit)?;
-        if !append {
-            file.set_len(0)?;
-        }
-    }
-    // Other writers can still grow an append target after the size check.
-    file.write_all(bytes)
-}
-
-fn check_save_size(offset: u64, len: usize, limit: nix::libc::rlim_t) -> std::io::Result<()> {
-    if u128::from(offset) + len as u128 > limit as u128 {
-        return Err(std::io::Error::from_raw_os_error(nix::libc::EFBIG));
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -2228,376 +1449,6 @@ fn input_as_string(input: PipelineData) -> Result<String, i32> {
         }
         PipelineData::Stream(_) | PipelineData::DeferredValues(_) => {
             unreachable!("normalized above")
-        }
-    }
-}
-
-fn vb_lines(
-    input: PipelineData,
-    _args: &[String],
-    _state: &mut ShellState,
-) -> Result<PipelineData, i32> {
-    let s = input_as_string(input)?;
-    // Drop trailing empty line so `echo "a\nb\n"` yields ["a","b"], not ["a","b",""].
-    let mut out: Vec<Value> = s
-        .split('\n')
-        .map(|l| Value::String(l.to_string()))
-        .collect();
-    if let Some(Value::String(last)) = out.last() {
-        if last.is_empty() {
-            out.pop();
-        }
-    }
-    Ok(PipelineData::Values(out))
-}
-
-fn vb_split(
-    input: PipelineData,
-    args: &[String],
-    _state: &mut ShellState,
-) -> Result<PipelineData, i32> {
-    let sub = match args.first().map(|s| s.as_str()) {
-        Some("row") => "row",
-        Some("column") => "column",
-        _ => {
-            eprintln!("split: expected 'row' or 'column' subcommand");
-            return Err(1);
-        }
-    };
-    let rest = &args[1..];
-    let sep = match rest.first() {
-        Some(s) => s.clone(),
-        None => {
-            eprintln!("split {}: missing separator", sub);
-            return Err(1);
-        }
-    };
-    let input = match input.materialize_deferred_values()? {
-        PipelineData::Stream(it) => PipelineData::Values(it.collect()),
-        other => other,
-    };
-    if sub == "row" {
-        match input {
-            PipelineData::Empty => Ok(PipelineData::Values(Vec::new())),
-            PipelineData::Bytes(b) => {
-                let s = String::from_utf8_lossy(&b);
-                Ok(PipelineData::Values(
-                    s.split(sep.as_str())
-                        .map(|x| Value::String(x.to_string()))
-                        .collect(),
-                ))
-            }
-            PipelineData::Values(vs) => {
-                let mut out = Vec::new();
-                for v in vs {
-                    let s = v.to_display_string();
-                    for piece in s.split(sep.as_str()) {
-                        out.push(Value::String(piece.to_string()));
-                    }
-                }
-                Ok(PipelineData::Values(out))
-            }
-            PipelineData::Stream(_) | PipelineData::DeferredValues(_) => {
-                unreachable!("normalized above")
-            }
-        }
-    } else {
-        // split column SEP NAME...
-        let names: Vec<String> = rest[1..].to_vec();
-        let process = |line: &str| -> Value {
-            let parts: Vec<&str> = line.split(sep.as_str()).collect();
-            let mut rec = IndexMap::new();
-            for (i, p) in parts.iter().enumerate() {
-                let key = names
-                    .get(i)
-                    .cloned()
-                    .unwrap_or_else(|| format!("column{}", i + 1));
-                rec.insert(key, Value::String(p.to_string()));
-            }
-            Value::Record(rec)
-        };
-        match input {
-            PipelineData::Empty => Ok(PipelineData::Values(Vec::new())),
-            PipelineData::Bytes(b) => {
-                let s = String::from_utf8_lossy(&b).into_owned();
-                Ok(PipelineData::Values(vec![process(&s)]))
-            }
-            PipelineData::Values(vs) => {
-                let out: Vec<Value> = vs.iter().map(|v| process(&v.to_display_string())).collect();
-                Ok(PipelineData::Values(out))
-            }
-            PipelineData::Stream(_) | PipelineData::DeferredValues(_) => {
-                unreachable!("normalized above")
-            }
-        }
-    }
-}
-
-fn vb_parse(
-    input: PipelineData,
-    args: &[String],
-    _state: &mut ShellState,
-) -> Result<PipelineData, i32> {
-    // `parse [-r|--regex] <pattern>`. With -r the pattern is a raw regex with
-    // named captures; without -r the pattern uses `{field}` templates.
-    let mut use_regex = false;
-    let mut positional: Vec<&String> = Vec::new();
-    for a in args {
-        match a.as_str() {
-            "-r" | "--regex" => use_regex = true,
-            _ => positional.push(a),
-        }
-    }
-    let pat = match positional.first() {
-        Some(p) => *p,
-        None => {
-            eprintln!("parse: missing pattern");
-            return Err(1);
-        }
-    };
-    let (rx, names) = if use_regex {
-        let rx = match regex::Regex::new(pat) {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("parse: bad regex: {}", e);
-                return Err(1);
-            }
-        };
-        let names: Vec<String> = rx
-            .capture_names()
-            .enumerate()
-            .filter_map(|(i, n)| {
-                n.map(|s| s.to_string()).or_else(|| {
-                    if i > 0 {
-                        Some(format!("capture{}", i))
-                    } else {
-                        None
-                    }
-                })
-            })
-            .collect();
-        (rx, names)
-    } else {
-        match template_to_regex(pat) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("parse: bad template: {}", e);
-                return Err(1);
-            }
-        }
-    };
-    let lines: Vec<String> = match input.materialize_deferred_values()? {
-        PipelineData::Empty => Vec::new(),
-        PipelineData::Bytes(b) => String::from_utf8_lossy(&b)
-            .lines()
-            .map(|s| s.to_string())
-            .collect(),
-        PipelineData::Values(vs) => vs.iter().map(|v| v.to_display_string()).collect(),
-        PipelineData::Stream(it) | PipelineData::DeferredValues(it) => {
-            it.map(|v| v.to_display_string()).collect()
-        }
-    };
-    let mut out = Vec::new();
-    for line in &lines {
-        if let Some(caps) = rx.captures(line) {
-            let mut rec = IndexMap::new();
-            for (i, name) in names.iter().enumerate() {
-                // Prefer named-capture lookup; fall back to positional index for
-                // anonymous capture groups produced by `-r` mode.
-                let val = caps
-                    .name(name)
-                    .or_else(|| caps.get(i + 1))
-                    .map(|m| m.as_str().to_string())
-                    .unwrap_or_default();
-                rec.insert(name.clone(), Value::String(val));
-            }
-            out.push(Value::Record(rec));
-        }
-    }
-    Ok(PipelineData::Values(out))
-}
-
-fn template_to_regex(template: &str) -> Result<(regex::Regex, Vec<String>), String> {
-    let mut rx = String::from("^");
-    let mut names = Vec::new();
-    let mut chars = template.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '{' {
-            let mut name = String::new();
-            while let Some(&nc) = chars.peek() {
-                chars.next();
-                if nc == '}' {
-                    break;
-                }
-                name.push(nc);
-            }
-            if name.is_empty() {
-                return Err("empty {} capture".into());
-            }
-            rx.push_str(&format!("(?P<{}>.*?)", name));
-            names.push(name);
-        } else {
-            // Escape regex metachars
-            if "\\.+*?^$()[]|".contains(c) {
-                rx.push('\\');
-            }
-            rx.push(c);
-        }
-    }
-    rx.push('$');
-    regex::Regex::new(&rx)
-        .map(|r| (r, names))
-        .map_err(|e| e.to_string())
-}
-
-fn vb_str(
-    input: PipelineData,
-    args: &[String],
-    _state: &mut ShellState,
-) -> Result<PipelineData, i32> {
-    let sub = match args.first().map(|s| s.as_str()) {
-        Some(s) => s,
-        None => {
-            eprintln!("str: missing subcommand");
-            return Err(1);
-        }
-    };
-    let rest = &args[1..];
-    let map_str = |s: &str| -> Result<String, i32> {
-        Ok(match sub {
-            "trim" => s.trim().to_string(),
-            "upcase" | "upper" => s.to_uppercase(),
-            "downcase" | "lower" => s.to_lowercase(),
-            "length" => return Ok(s.chars().count().to_string()),
-            "contains" => {
-                let needle = rest.first().map(|x| x.as_str()).unwrap_or("");
-                return Ok(s.contains(needle).to_string());
-            }
-            "replace" => {
-                // Optional flags: `-r`/`--regex` for regex mode, `-a`/`--all`
-                // for replace-all (default is first occurrence only in regex
-                // mode; literal `replace` always replaces all to preserve
-                // backwards compatibility).
-                let mut use_regex = false;
-                let mut all = false;
-                let mut positional: Vec<&String> = Vec::new();
-                for a in rest {
-                    match a.as_str() {
-                        "-r" | "--regex" => use_regex = true,
-                        "-a" | "--all" => all = true,
-                        _ => positional.push(a),
-                    }
-                }
-                if positional.len() < 2 {
-                    eprintln!("str replace: need <from> <to>");
-                    return Err(1);
-                }
-                if use_regex {
-                    let rx = match regex::Regex::new(positional[0]) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            eprintln!("str replace: bad regex: {}", e);
-                            return Err(1);
-                        }
-                    };
-                    if all {
-                        rx.replace_all(s, positional[1].as_str()).into_owned()
-                    } else {
-                        rx.replace(s, positional[1].as_str()).into_owned()
-                    }
-                } else {
-                    s.replace(positional[0].as_str(), positional[1].as_str())
-                }
-            }
-            "split" => {
-                let sep = rest.first().map(|x| x.as_str()).unwrap_or(" ");
-                return Ok(format!(
-                    "__jsh_split__{}",
-                    s.split(sep).collect::<Vec<_>>().join("\x1f")
-                ));
-            }
-            "starts-with" => {
-                let p = rest.first().map(|x| x.as_str()).unwrap_or("");
-                return Ok(s.starts_with(p).to_string());
-            }
-            "ends-with" => {
-                let p = rest.first().map(|x| x.as_str()).unwrap_or("");
-                return Ok(s.ends_with(p).to_string());
-            }
-            "index-of" => {
-                let needle = rest.first().map(|x| x.as_str()).unwrap_or("");
-                return Ok(s.find(needle).map(|i| i as i64).unwrap_or(-1).to_string());
-            }
-            "pad-left" | "pad-right" => {
-                let width: usize = rest.first().and_then(|x| x.parse().ok()).unwrap_or(0);
-                let ch = rest.get(1).and_then(|x| x.chars().next()).unwrap_or(' ');
-                let need = width.saturating_sub(s.chars().count());
-                let pad: String = std::iter::repeat_n(ch, need).collect();
-                if sub == "pad-left" {
-                    format!("{}{}", pad, s)
-                } else {
-                    format!("{}{}", s, pad)
-                }
-            }
-            "reverse" => s.chars().rev().collect(),
-            "distance" => {
-                let other = rest.first().map(|x| x.as_str()).unwrap_or("");
-                return Ok(levenshtein(s, other).to_string());
-            }
-            _ => {
-                eprintln!("str: unknown subcommand '{}'", sub);
-                return Err(1);
-            }
-        })
-    };
-    // Apply per-Value. For Bytes, treat as single string.
-    let coerce = |r: String| -> Value {
-        if let Some(rest_s) = r.strip_prefix("__jsh_split__") {
-            Value::List(
-                rest_s
-                    .split('\x1f')
-                    .map(|p| Value::String(p.to_string()))
-                    .collect(),
-            )
-        } else if matches!(sub, "length" | "index-of" | "distance") {
-            Value::Int(r.parse().unwrap_or(0))
-        } else if matches!(sub, "contains" | "starts-with" | "ends-with") {
-            Value::Bool(r == "true")
-        } else {
-            Value::String(r)
-        }
-    };
-    let convert = |v: Value| -> Result<Value, i32> {
-        let s = match v {
-            Value::String(s) => s,
-            other => other.to_display_string(),
-        };
-        Ok(coerce(map_str(&s)?))
-    };
-    match input.materialize_deferred_values()? {
-        PipelineData::Empty => Ok(PipelineData::Empty),
-        PipelineData::Bytes(b) => {
-            // Bytes from upstream commands typically carry a trailing newline
-            // (`echo foo` → "foo\n"). Strip it so `str length`/`str ends-with`
-            // line up with nushell semantics.
-            let s = String::from_utf8_lossy(&b);
-            let trimmed = s.strip_suffix('\n').unwrap_or(&s).to_string();
-            let v = Value::String(trimmed);
-            Ok(PipelineData::Values(vec![convert(v)?]))
-        }
-        PipelineData::Values(vs) => {
-            let mut out = Vec::with_capacity(vs.len());
-            for v in vs {
-                out.push(convert(v)?);
-            }
-            Ok(PipelineData::Values(out))
-        }
-        PipelineData::Stream(it) | PipelineData::DeferredValues(it) => {
-            let mut out = Vec::new();
-            for v in it {
-                out.push(convert(v)?);
-            }
-            Ok(PipelineData::Values(out))
         }
     }
 }
@@ -2646,33 +1497,42 @@ fn parse_cell_path(s: &str) -> Vec<PathSeg> {
     out
 }
 
+fn get_arguments(args: &[String]) -> Option<(&str, bool)> {
+    let mut ignore = false;
+    let mut path_arg = None;
+    let mut options = true;
+    for a in args {
+        match a.as_str() {
+            "--" if options => options = false,
+            "-i" | "--ignore-errors" | "--optional" if options => ignore = true,
+            path if path_arg.is_none() => path_arg = Some(path),
+            _ => return None,
+        }
+    }
+    Some((path_arg?, ignore))
+}
+
+pub(crate) fn get_index(args: &[String]) -> Option<i64> {
+    let (path, _) = get_arguments(args)?;
+    match parse_cell_path(path).first()? {
+        PathSeg::Index(i) => Some(*i),
+        _ => None,
+    }
+}
+
 fn vb_get(
     input: PipelineData,
     args: &[String],
     state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
-    // `get [-i|--ignore-errors] <path>` — with -i, missing path returns Null
-    // instead of erroring (matches nushell's `get -i` / `get --optional`).
-    let mut ignore = false;
-    let mut path_arg: Option<&String> = None;
-    for a in args {
-        match a.as_str() {
-            "-i" | "--ignore-errors" | "--optional" => ignore = true,
-            _ => {
-                if path_arg.is_none() {
-                    path_arg = Some(a);
-                }
-            }
-        }
-    }
-    let path_str = match path_arg {
-        Some(p) => p,
-        None => {
-            eprintln!("get: missing cell-path");
-            return Err(1);
-        }
+    let Some((path_str, ignore)) = get_arguments(args) else {
+        eprintln!("get: expected one cell-path");
+        return Err(1);
     };
     let path = parse_cell_path(path_str);
+    if let PipelineData::Stream(values) = input {
+        return Ok(stream_get(values, path, path_str.to_owned(), ignore));
+    }
     let vs = input.into_values()?;
     // A leading index addresses the pipeline itself. Otherwise a single
     // row is strict, while projecting a column keeps nulls for missing cells.
@@ -2700,55 +1560,187 @@ fn vb_get(
         return Ok(PipelineData::Values(vec![Value::Null]));
     }
 
+    let msg = missing_path(&vs, &path, path_str);
+    eprintln!("{msg}");
+    state.set_error(msg, 1);
+    Err(1)
+}
+
+fn missing_path(rows: &[Value], path: &[PathSeg], path_str: &str) -> String {
     // Suggest only the first field, even for a path starting with an index.
     let first_key = path.iter().find_map(|seg| match seg {
         PathSeg::Field(s) => Some(s.as_str()),
         _ => None,
     });
     let suggestion = first_key.and_then(|typed| {
-        let keys = record_keys_from_input(&vs);
+        let keys = record_keys_from_input(rows);
         closest_match(typed, keys.iter().map(String::as_str))
     });
-    let msg = match suggestion {
+    match suggestion {
         Some(key) => format!("get: path '{path_str}' not found, did you mean '{key}'?"),
         None => format!("get: path '{path_str}' not found"),
-    };
-    eprintln!("{msg}");
-    state.set_error(msg, 1);
-    Err(1)
+    }
 }
 
-/// `update` and `upsert` both replace or add a field. Only `insert` rejects
-/// an existing field, before evaluating the closure for that row.
+fn stream_get(
+    mut values: ValueStream,
+    path: Vec<PathSeg>,
+    name: String,
+    ignore: bool,
+) -> PipelineData {
+    if let Some(PathSeg::Index(i)) = path.first() {
+        let index = *i;
+        // An indexed lookup has at most one result. Preserve ordinary scalar
+        // rendering, while allowing an immediate take 0 to skip it entirely.
+        let result = std::iter::once_with(move || {
+            let row = if index < 0 {
+                let n = usize::try_from(index.unsigned_abs()).unwrap_or(usize::MAX);
+                let mut tail = last_rows(values, n);
+                if tail.len() == n {
+                    tail.pop_front()
+                } else {
+                    None
+                }
+            } else {
+                values.nth(usize::try_from(index).unwrap_or(usize::MAX))
+            };
+            crate::pipeline_data::check_stream_completion().ok()?;
+            if let Some(value) = row
+                .as_ref()
+                .and_then(|row| resolve_cell_path(row, &path[1..]))
+            {
+                return Some(value.clone());
+            }
+            if ignore {
+                return Some(Value::Null);
+            }
+            crate::pipeline_data::record_stream_failure(missing_path(row.as_slice(), &path, &name));
+            None
+        });
+        return PipelineData::DeferredValues(Box::new(result.flatten()));
+    }
+
+    // One missing field on a singleton is an error. For a table it is a
+    // null cell. Only a missing first field needs to inspect a second row.
+    let mut rows = values.peekable();
+    let mut first = true;
+    PipelineData::Stream(Box::new(
+        std::iter::from_fn(move || {
+            let row = rows.next()?;
+            let initial = std::mem::take(&mut first);
+            if let Some(cell) = resolve_cell_path(&row, &path) {
+                return Some(cell.clone());
+            }
+            if initial && !ignore && rows.peek().is_none() {
+                crate::pipeline_data::record_stream_failure(missing_path(
+                    std::slice::from_ref(&row),
+                    &path,
+                    &name,
+                ));
+                return None;
+            }
+            Some(Value::Null)
+        })
+        .fuse(),
+    ))
+}
+
+/// Evaluate against the original record. In particular a conflicting
+/// insert must not run a shell closure that could have side effects.
+fn edit_column(
+    row: &mut Value,
+    column: &str,
+    insert_only: bool,
+    streaming: bool,
+    evaluate: impl FnOnce(&Value) -> Result<Value, i32>,
+) -> Result<(), i32> {
+    if !row.is_record() {
+        return Ok(());
+    }
+    if insert_only && row.get(column).is_some() {
+        let message = format!("insert: column '{column}' already exists");
+        if streaming {
+            crate::pipeline_data::record_stream_failure(message);
+        } else {
+            eprintln!("{message}");
+        }
+        return Err(1);
+    }
+    let value = evaluate(row)?;
+    if let Value::Record(record) = row {
+        record.insert(column.to_owned(), value);
+    }
+    Ok(())
+}
+
 fn set_column(
     command: &str,
     input: PipelineData,
     args: &[String],
     state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
-    let [col, new_arg, ..] = args else {
-        eprintln!("{command}: usage `{command} <col> <value-or-closure>`");
+    let [column, argument] = args else {
+        eprintln!("{command}: expected a column and a value or closure");
         return Err(1);
     };
-    let closure = lookup_closure(Some(new_arg), state);
-    let mut rows = input.into_values()?;
     let insert_only = command == "insert";
-    for row in &mut rows {
-        let Value::Record(record) = row else { continue };
-        if insert_only && record.contains_key(col) {
-            eprintln!("insert: column '{col}' already exists");
-            return Err(1);
-        }
-        let new_val = if let Some(c) = &closure {
-            crate::executor::apply_closure(c, std::slice::from_ref(row), state)?
-        } else {
-            parse_literal_value(new_arg)
-        };
-        if let Value::Record(record) = row {
-            record.insert(col.clone(), new_val);
-        }
+    enum Change {
+        Literal(Value),
+        Expression(Arc<ClosureData>, crate::closure_expr::CompiledExpr),
     }
-    Ok(PipelineData::Values(rows))
+    let change = match lookup_closure(Some(argument), state) {
+        None => Change::Literal(parse_literal_value(argument)),
+        Some(closure) => {
+            let Ok(Some(expression)) = crate::closure_expr::compile(&closure.body_src) else {
+                // A shell body runs eagerly in the foreground with the
+                // original bindings, even in front of a prefix consumer.
+                let mut rows = input.into_values()?;
+                state.last_error = None;
+                for row in &mut rows {
+                    edit_column(row, column, insert_only, false, |row| {
+                        crate::executor::apply_closure(&closure, std::slice::from_ref(row), state)
+                            .inspect_err(|_| report_closure_failure(state))
+                    })?;
+                }
+                return Ok(PipelineData::Values(rows));
+            };
+            Change::Expression(closure, expression)
+        }
+    };
+    let column = column.clone();
+    let streaming = input.is_stream();
+    let edit = move |mut row: Value| {
+        if let Some(status) = crate::signal::pending_status() {
+            return Err(status);
+        }
+        edit_column(
+            &mut row,
+            &column,
+            insert_only,
+            streaming,
+            |row| match &change {
+                Change::Literal(value) => Ok(value.clone()),
+                Change::Expression(closure, expression) => expression
+                    .evaluate_with(|name| closure.lookup(std::slice::from_ref(row), name))
+                    .map_err(|message| {
+                        crate::pipeline_data::record_stream_failure(message);
+                        1
+                    }),
+            },
+        )?;
+        Ok(row)
+    };
+    match input {
+        PipelineData::Stream(values) => Ok(PipelineData::Stream(Box::new(
+            values.map_while(move |row| edit(row).ok()).fuse(),
+        ))),
+        other => other
+            .into_values()?
+            .into_iter()
+            .map(edit)
+            .collect::<Result<_, _>>()
+            .map(PipelineData::Values),
+    }
 }
 
 fn parse_literal_value(s: &str) -> Value {
@@ -2842,9 +1834,10 @@ fn vb_into(
             return Err(1);
         }
     };
-    let col = args.get(1).map(|s| s.as_str());
-    let convert = |v: &Value| -> Value {
-        match target {
+    let col = args.get(1).cloned();
+    let target = target.to_owned();
+    let convert = move |v: &Value| -> Value {
+        match target.as_str() {
             "int" => match v {
                 Value::Int(n) => Value::Int(*n),
                 Value::Float(f) => Value::Int(*f as i64),
@@ -2881,21 +1874,16 @@ fn vb_into(
             _ => v.clone(),
         }
     };
-    let vs = input.into_values()?;
-    let out: Vec<Value> = vs
-        .into_iter()
-        .map(|v| match (col, &v) {
-            (Some(c), Value::Record(r)) => {
-                let mut new_r = r.clone();
-                if let Some(cell) = r.get(c) {
-                    new_r.insert(c.to_string(), convert(cell));
-                }
-                Value::Record(new_r)
+    input.map_values(move |mut v| {
+        if let (Some(c), Value::Record(r)) = (&col, &mut v) {
+            if let Some(cell) = r.get_mut(c) {
+                *cell = convert(cell);
             }
-            _ => convert(&v),
-        })
-        .collect();
-    Ok(PipelineData::Values(out))
+            v
+        } else {
+            convert(&v)
+        }
+    })
 }
 
 fn vb_range(
@@ -3109,27 +2097,16 @@ fn vb_rename(
         eprintln!("rename: usage `rename <old> <new>`");
         return Err(1);
     }
-    let old = &args[0];
-    let new = &args[1];
-    let vs = input.into_values()?;
-    let out: Vec<Value> = vs
-        .into_iter()
-        .map(|v| match v {
-            Value::Record(m) => {
-                let mut nm = IndexMap::new();
-                for (k, val) in m {
-                    if &k == old {
-                        nm.insert(new.clone(), val);
-                    } else {
-                        nm.insert(k, val);
-                    }
-                }
-                Value::Record(nm)
-            }
-            other => other,
-        })
-        .collect();
-    Ok(PipelineData::Values(out))
+    let old = args[0].clone();
+    let new = args[1].clone();
+    input.map_values(move |v| match v {
+        Value::Record(m) if m.contains_key(&old) => Value::Record(
+            m.into_iter()
+                .map(|(k, val)| (if k == old { new.clone() } else { k }, val))
+                .collect(),
+        ),
+        other => other,
+    })
 }
 
 fn vb_move(
@@ -3142,49 +2119,27 @@ fn vb_move(
         eprintln!("move: usage `move <col> --before|--after <other>`");
         return Err(1);
     }
-    let col = &args[0];
-    let mode = &args[1];
-    let anchor = &args[2];
-    let before = match mode.as_str() {
-        "--before" => true,
-        "--after" => false,
+    let col = args[0].clone();
+    let anchor = args[2].clone();
+    let after = match args[1].as_str() {
+        "--before" => false,
+        "--after" => true,
         _ => {
             eprintln!("move: expected --before or --after");
             return Err(1);
         }
     };
-    let vs = input.into_values()?;
-    let out: Vec<Value> = vs
-        .into_iter()
-        .map(|v| match v {
-            Value::Record(mut m) => {
-                let val = match m.shift_remove(col) {
-                    Some(v) => v,
-                    None => return Value::Record(m),
-                };
-                let mut nm = IndexMap::new();
-                let mut inserted = false;
-                for (k, v) in m {
-                    if !inserted && &k == anchor && before {
-                        nm.insert(col.clone(), val.clone());
-                        inserted = true;
-                    }
-                    let is_anchor = &k == anchor;
-                    nm.insert(k, v);
-                    if !inserted && is_anchor && !before {
-                        nm.insert(col.clone(), val.clone());
-                        inserted = true;
-                    }
-                }
-                if !inserted {
-                    nm.insert(col.clone(), val);
-                }
-                Value::Record(nm)
+    input.map_values(move |mut v| {
+        if let Value::Record(m) = &mut v {
+            if let Some((key, val)) = m.shift_remove_entry(&col) {
+                let position = m
+                    .get_index_of(&anchor)
+                    .map_or(m.len(), |i| i + usize::from(after));
+                m.shift_insert(position, key, val);
             }
-            other => other,
-        })
-        .collect();
-    Ok(PipelineData::Values(out))
+        }
+        v
+    })
 }
 
 fn vb_merge(
@@ -3612,61 +2567,6 @@ fn epoch_to_ymdhms(secs: i64) -> (i32, u32, u32, u32, u32, u32) {
 }
 
 // ---------------------------------------------------------------------------
-// Phase 9b — format template
-// ---------------------------------------------------------------------------
-
-/// `format "{name}: {age}"` — for each record, replace each `{field}` token
-/// (with optional dotted/indexed path) with that field's display value.
-/// For a non-record value, `{}` (or `{$it}`) refers to the value itself.
-fn vb_format(
-    input: PipelineData,
-    args: &[String],
-    _state: &mut ShellState,
-) -> Result<PipelineData, i32> {
-    let tmpl = match args.first() {
-        Some(s) => s,
-        None => {
-            eprintln!("format: missing template");
-            return Err(1);
-        }
-    };
-    let vs = input.into_values()?;
-    let render = |v: &Value| -> String {
-        let mut out = String::with_capacity(tmpl.len());
-        let bytes = tmpl.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'{' {
-                let mut j = i + 1;
-                while j < bytes.len() && bytes[j] != b'}' {
-                    j += 1;
-                }
-                if j >= bytes.len() {
-                    out.push('{');
-                    i += 1;
-                    continue;
-                }
-                let key = std::str::from_utf8(&bytes[i + 1..j]).unwrap_or("");
-                if key.is_empty() || key == "$it" {
-                    out.push_str(&v.to_display_string());
-                } else {
-                    let path = parse_cell_path(key.trim_start_matches('$'));
-                    let r = resolve_cell_path(v, &path).unwrap_or(&Value::Null);
-                    out.push_str(&r.to_display_string());
-                }
-                i = j + 1;
-            } else {
-                out.push(bytes[i] as char);
-                i += 1;
-            }
-        }
-        out
-    };
-    let out: Vec<Value> = vs.iter().map(|v| Value::String(render(v))).collect();
-    Ok(PipelineData::Values(out))
-}
-
-// ---------------------------------------------------------------------------
 // Phase 9c — do (execute closure inline)
 // ---------------------------------------------------------------------------
 
@@ -3864,79 +2764,6 @@ fn vb_shuffle(
 // Phase 11a — sort / to-csv / chunks / window / split-by
 // ---------------------------------------------------------------------------
 
-/// `sort [-r|--reverse]` — sort the pipeline values. Use `sort-by <field>`
-/// for record-keyed sorting (already exists).
-fn vb_sort(
-    input: PipelineData,
-    args: &[String],
-    _state: &mut ShellState,
-) -> Result<PipelineData, i32> {
-    let reverse = args.iter().any(|a| a == "-r" || a == "--reverse");
-    let mut vs = input.into_values()?;
-    vs.sort_by(|a, b| {
-        let order = a.compare_for_sort(b);
-        if reverse {
-            order.reverse()
-        } else {
-            order
-        }
-    });
-    Ok(PipelineData::Values(vs))
-}
-
-/// `to-csv` — serialize a list of records to CSV bytes. Column order is
-/// taken from the first record; later records contribute any new keys at
-/// the end.
-fn vb_to_csv(
-    input: PipelineData,
-    _args: &[String],
-    _state: &mut ShellState,
-) -> Result<PipelineData, i32> {
-    let vs = input.into_values()?;
-    let mut cols: Vec<String> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for v in &vs {
-        if let Value::Record(rec) = v {
-            for k in rec.keys() {
-                if seen.insert(k.clone()) {
-                    cols.push(k.clone());
-                }
-            }
-        }
-    }
-    let escape = |s: &str| -> String {
-        // Distinguish a one-column empty record from an ignored blank line.
-        // Quoting also preserves whitespace and a leading BOM as cell data.
-        if (cols.len() == 1 && s.is_empty())
-            || s.trim() != s
-            || s.starts_with('\u{feff}')
-            || s.contains([',', '"', '\r', '\n'])
-        {
-            format!("\"{}\"", s.replace('"', "\"\""))
-        } else {
-            s.to_string()
-        }
-    };
-    let mut out = String::new();
-    out.push_str(&cols.iter().map(|c| escape(c)).collect::<Vec<_>>().join(","));
-    out.push('\n');
-    for v in &vs {
-        let row: Vec<String> = cols
-            .iter()
-            .map(|c| {
-                let cell = v
-                    .get(c)
-                    .map(|fv| fv.to_display_string())
-                    .unwrap_or_default();
-                escape(&cell)
-            })
-            .collect();
-        out.push_str(&row.join(","));
-        out.push('\n');
-    }
-    Ok(PipelineData::Bytes(out.into_bytes()))
-}
-
 /// `chunks <size>` — split the pipeline list into fixed-size chunks. The
 /// last chunk may be shorter.
 fn vb_chunks(
@@ -4079,15 +2906,15 @@ fn vb_split_by(
             return Err(1);
         }
     };
-    let vs = input.into_values()?;
     let mut groups: IndexMap<String, Vec<Value>> = IndexMap::new();
-    for v in vs {
+    for v in input.into_value_iter()? {
         let key = v
             .get(field)
             .map(|fv| fv.to_display_string())
             .unwrap_or_default();
         groups.entry(key).or_default().push(v);
     }
+    crate::pipeline_data::check_stream_completion()?;
     let mut rec = IndexMap::new();
     for (k, items) in groups {
         rec.insert(k, Value::List(items));
@@ -4525,6 +3352,11 @@ fn vb_prepend(
     _state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
     let v = arg_to_value(args)?;
+    if let PipelineData::Stream(values) = input {
+        return Ok(PipelineData::Stream(Box::new(
+            std::iter::once(v).chain(values),
+        )));
+    }
     let mut vs = input.into_values()?;
     vs.insert(0, v);
     Ok(PipelineData::Values(vs))
@@ -4537,6 +3369,16 @@ fn vb_append(
     _state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
     let v = arg_to_value(args)?;
+    if let PipelineData::Stream(values) = input {
+        // Do not append a synthetic final row after a failed stream.
+        let tail = std::iter::once_with(move || {
+            crate::pipeline_data::check_stream_completion()
+                .ok()
+                .map(|_| v)
+        })
+        .flatten();
+        return Ok(PipelineData::Stream(Box::new(values.chain(tail))));
+    }
     let mut vs = input.into_values()?;
     vs.push(v);
     Ok(PipelineData::Values(vs))
@@ -4564,6 +3406,24 @@ fn vb_drop(
     _state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
     let n = parse_row_count("drop", args)?;
+    if let PipelineData::Stream(mut values) = input {
+        if n == 0 {
+            return Ok(PipelineData::Stream(values));
+        }
+        let mut tail = std::collections::VecDeque::new();
+        return Ok(PipelineData::Stream(Box::new(
+            std::iter::from_fn(move || {
+                while tail.len() < n {
+                    tail.push_back(values.next()?);
+                }
+                let next = values.next()?;
+                let first = tail.pop_front();
+                tail.push_back(next);
+                first
+            })
+            .fuse(),
+        )));
+    }
     let mut vs = input.into_values()?;
     let keep = vs.len().saturating_sub(n);
     vs.truncate(keep);
@@ -4615,22 +3475,19 @@ fn vb_histogram(
     args: &[String],
     _state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
-    let field = args.first().cloned();
-    let vs = input.into_values()?;
-    let total = vs.len();
-    if total == 0 {
-        return Ok(PipelineData::Values(vec![]));
-    }
+    let mut total = 0usize;
     let mut buckets: IndexMap<ValueKey, (Value, usize)> = IndexMap::new();
-    for v in vs {
-        let key_val = match &field {
-            Some(f) => v.get(f).cloned().unwrap_or(Value::Null),
-            None => v.clone(),
+    for v in input.into_value_iter()? {
+        let key_val = match (args.first(), v) {
+            (None, v) => v,
+            (Some(f), Value::Record(mut record)) => record.swap_remove(f).unwrap_or(Value::Null),
+            _ => Value::Null,
         };
         let key = ValueKey::from(&key_val);
-        let entry = buckets.entry(key).or_insert((key_val, 0));
-        entry.1 += 1;
+        buckets.entry(key).or_insert((key_val, 0)).1 += 1;
+        total += 1;
     }
+    crate::pipeline_data::check_stream_completion()?;
     let mut rows: Vec<(Value, usize)> = buckets.into_iter().map(|(_, v)| v).collect();
     rows.sort_by_key(|row| std::cmp::Reverse(row.1));
     let max = rows.iter().map(|r| r.1).max().unwrap_or(1).max(1);
@@ -4815,94 +3672,6 @@ fn vb_ansi(
         "\x1b[{}m",
         code
     ))]))
-}
-
-/// `fill -c <char> -w <width> [-a left|right|center]` — pad each input value
-/// to `width` using `char` (default space). Alignment defaults to `left`
-/// (pad on the right, matches nushell).
-fn vb_fill(
-    input: PipelineData,
-    args: &[String],
-    _state: &mut ShellState,
-) -> Result<PipelineData, i32> {
-    let mut ch = ' ';
-    let mut width: usize = 0;
-    let mut align = "left".to_string();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-c" | "--character" => {
-                if let Some(v) = args.get(i + 1) {
-                    ch = v.chars().next().unwrap_or(' ');
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            "-w" | "--width" => {
-                if let Some(v) = args.get(i + 1) {
-                    width = v.parse().unwrap_or(0);
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            "-a" | "--alignment" => {
-                if let Some(v) = args.get(i + 1) {
-                    align = v.clone();
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            _ => i += 1,
-        }
-    }
-    let pad_one = |s: &str| -> String {
-        let n = s.chars().count();
-        if n >= width {
-            return s.to_string();
-        }
-        let need = width - n;
-        match align.as_str() {
-            "right" | "r" => {
-                let pad: String = std::iter::repeat_n(ch, need).collect();
-                format!("{}{}", pad, s)
-            }
-            "center" | "c" => {
-                let l = need / 2;
-                let r = need - l;
-                let lp: String = std::iter::repeat_n(ch, l).collect();
-                let rp: String = std::iter::repeat_n(ch, r).collect();
-                format!("{}{}{}", lp, s, rp)
-            }
-            _ => {
-                let pad: String = std::iter::repeat_n(ch, need).collect();
-                format!("{}{}", s, pad)
-            }
-        }
-    };
-    match input.materialize_deferred_values()? {
-        PipelineData::Empty => Ok(PipelineData::Empty),
-        PipelineData::Bytes(b) => {
-            let s = String::from_utf8_lossy(&b);
-            let trimmed = s.strip_suffix('\n').unwrap_or(&s);
-            Ok(PipelineData::Values(vec![Value::String(pad_one(trimmed))]))
-        }
-        PipelineData::Values(vs) => {
-            let out: Vec<Value> = vs
-                .into_iter()
-                .map(|v| Value::String(pad_one(&v.to_display_string())))
-                .collect();
-            Ok(PipelineData::Values(out))
-        }
-        PipelineData::Stream(it) | PipelineData::DeferredValues(it) => {
-            let out: Vec<Value> = it
-                .map(|v| Value::String(pad_one(&v.to_display_string())))
-                .collect();
-            Ok(PipelineData::Values(out))
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------

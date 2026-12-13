@@ -21,6 +21,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::rc::{Rc, Weak};
+use std::sync::{Arc, Mutex};
 
 fn shell_error(msg: &str) {
     eprintln!("{}", format_shell_error(msg, stderr_supports_color()));
@@ -172,6 +173,74 @@ pub fn execute_program(commands: &[CompleteCommand], state: &mut ShellState) -> 
     status
 }
 
+/// Inside `eval` or `source`, DEBUG and ERR see the individual commands.
+/// Once the nested list ends, RETURN, ERR and EXIT see the caller again.
+/// Save the outermost command separately for an explicit exit in a function.
+pub(crate) fn execute_nested_program(commands: &[CompleteCommand], state: &mut ShellState) -> i32 {
+    let caller = state
+        .call_stack
+        .dynamic_var("BASH_COMMAND")
+        .unwrap_or_default()
+        .to_owned();
+    // At the outermost string evaluation, remember the script or subshell
+    // scope that survives it. A -c invocation is itself a command string.
+    let outermost = state.trap_runtime.nested_program.is_none();
+    let context = state
+        .trap_runtime
+        .nested_program
+        .get_or_insert_with(|| traps::NestedProgram {
+            command: caller.clone(),
+            base_depth: if state.command_string && !state.in_subshell {
+                0
+            } else {
+                state.return_depth
+            },
+            unwind: 0,
+        });
+    let previous = context.unwind;
+    context.unwind = state.return_depth.saturating_sub(context.base_depth);
+    let status = execute_program(commands, state);
+    state.call_stack.set_bash_command(&caller);
+    if state.errexit_status.is_some() && keep_exit_frame(state) {
+        state.trap_runtime.errexit_frame = Some(crate::callstack::ExitFrame::capture(state));
+    }
+    if outermost {
+        state.trap_runtime.nested_program = None;
+        // A script or subshell can leave the nested list before its
+        // source frame or the redirect on the builtin is unwound.
+        return finish_explicit_exit(state, status);
+    }
+    if let Some(context) = &mut state.trap_runtime.nested_program {
+        context.unwind = previous;
+    }
+    status
+}
+
+fn keep_exit_frame(state: &ShellState) -> bool {
+    !state.trap_runtime.redirected_call
+        && state.trap_runtime.errexit_frame.is_none()
+        && has_exit_trap(state)
+}
+
+/// A top-level exit from `-c` unwinds the command string's redirections
+/// before running EXIT. In a function the current scope and redirects
+/// remain visible. A nested program has its own unwind point above.
+fn finish_explicit_exit(state: &mut ShellState, status: i32) -> i32 {
+    if !state.trap_runtime.explicit_exit
+        || ((state.command_string && !state.in_subshell
+            || state.trap_runtime.nested_program.is_some())
+            && state.call_stack.function_depth() == 0)
+    {
+        return status;
+    }
+    state.trap_runtime.explicit_exit = false;
+    if has_exit_trap(state) {
+        state.last_exit_code = builtins::EXIT_CODE.load(std::sync::atomic::Ordering::SeqCst);
+        return crate::shell::run_exit_trap(state);
+    }
+    status
+}
+
 fn execute_program_body(commands: &[CompleteCommand], state: &mut ShellState) -> i32 {
     // An error that stops a command (a failed expansion, a refused
     // assignment) unwinds nested compound lists and function calls back to
@@ -180,6 +249,7 @@ fn execute_program_body(commands: &[CompleteCommand], state: &mut ShellState) ->
     state.abort_fatal = false;
     state.abort_to_outer_line = false;
     state.errexit_status = None;
+    state.trap_runtime.errexit_frame = None;
     state.last_failure_exempt = false;
     if exit_requested() {
         let status = builtins::EXIT_CODE.load(std::sync::atomic::Ordering::SeqCst);
@@ -336,6 +406,13 @@ fn begin_command(state: &mut ShellState, line: usize, text: &str) {
 /// Leave a forked subshell: run the EXIT trap it set for itself (traps are
 /// reset on entry), then exit with the resulting status.
 pub(crate) fn exit_subshell(state: &mut ShellState, status: i32) -> ! {
+    // A nested list may have run EXIT already and replaced the status
+    // of the command that caused it to unwind.
+    let status = if exit_requested() {
+        builtins::EXIT_CODE.load(std::sync::atomic::Ordering::SeqCst)
+    } else {
+        state.errexit_status.unwrap_or(status)
+    };
     state.last_exit_code = status;
     let status = if state.traps.get("EXIT").is_some_and(|a| !a.is_empty()) {
         crate::shell::run_exit_trap(state)
@@ -423,13 +500,7 @@ fn execute_pipeline_in_context(
 fn report_nounset(state: &mut ShellState, param: &str) -> i32 {
     let message = format!("{}: unbound variable", param);
     eprintln!("jsh: {}", message);
-    let status = state.unbound_status();
-    state.set_error(message, status);
-    state.last_exit_code = status;
-    if !state.interactive {
-        state.abort_program(AbortKind::Unbound);
-    }
-    status
+    handle_expansion_failure(state, message, AbortKind::Unbound)
 }
 
 /// The first parameter reference in `words` that `set -u` should reject, spelled
@@ -541,16 +612,36 @@ fn run_arith_clause(expr: &str, state: &mut ShellState) -> Result<i64, i32> {
 pub(crate) fn report_expansion_error(state: &mut ShellState) -> Option<i32> {
     state.take_expansion_failure().map(|(message, kind)| {
         eprintln!("jsh: {}", message);
-        let status = match kind {
-            AbortKind::Unbound => state.unbound_status(),
-            AbortKind::AssignmentExpansion => state.assignment_expansion_status(),
-            _ => 1,
-        };
-        state.set_error(message, status);
-        state.last_exit_code = status;
-        state.abort_program(kind);
-        status
+        handle_expansion_failure(state, message, kind)
     })
+}
+
+fn handle_expansion_failure(state: &mut ShellState, message: String, kind: AbortKind) -> i32 {
+    let status = match kind {
+        AbortKind::Unbound => state.unbound_status(),
+        AbortKind::AssignmentExpansion => state.assignment_expansion_status(),
+        _ => 1,
+    };
+    state.set_error(message, status);
+    state.last_exit_code = status;
+    if kind == AbortKind::Unbound && state.interactive {
+        return status;
+    }
+    state.abort_program(kind);
+    // Under -e an unbound expansion invokes EXIT in the failing scope,
+    // even in a conditional context where a nonzero command would not.
+    if kind == AbortKind::Unbound && state.shell_opts.errexit && has_exit_trap(state) {
+        return crate::shell::run_exit_trap(state);
+    }
+    status
+}
+
+fn has_exit_trap(state: &ShellState) -> bool {
+    state.trap_runtime.exit_status.is_none()
+        && state
+            .traps
+            .get("EXIT")
+            .is_some_and(|action| !action.is_empty())
 }
 
 pub fn execute_complete_command(cmd: &CompleteCommand, state: &mut ShellState) -> i32 {
@@ -752,6 +843,9 @@ fn prepare_deferred_for_next_stage(
 ) -> Result<crate::pipeline_data::PipelineData, i32> {
     use crate::pipeline_data::PipelineData;
 
+    // Eager reducers must not hand a partial result to a subsequent
+    // command, which might have side effects or start another pipeline.
+    crate::pipeline_data::check_stream_completion()?;
     if !matches!(&output, PipelineData::DeferredValues(_)) {
         return Ok(output);
     }
@@ -760,7 +854,7 @@ fn prepare_deferred_for_next_stage(
             next.words.first().map(Vec::as_slice),
             Some([WordPart::Literal(name)]) if matches!(name.as_str(), "take" | "first" | "zip")
         );
-        // The inherited NDJSON iterator owns stdin until it is drained or
+        // The inherited input iterator owns stdin until it is drained or
         // dropped. Materialize before a command substitution can read it.
         if prefix_consumer
             && (!borrowed_stdin
@@ -774,56 +868,53 @@ fn prepare_deferred_for_next_stage(
     output.materialize_deferred_values()
 }
 
+/// The slice commands still execute normally. Keeping them in the pipeline
+/// preserves their argument validation, expansion order, and rendering.
+fn run_value_stage(
+    run: crate::value_builtins::ValueBuiltin,
+    name: &str,
+    input: crate::pipeline_data::PipelineData,
+    args: &[String],
+    downstream: &[Command],
+    live_stdin: bool,
+    state: &mut ShellState,
+) -> Result<crate::pipeline_data::PipelineData, i32> {
+    if name == "par-each" && input.is_stream() {
+        let batch = (downstream.is_empty() && !live_stdin)
+            || crate::shadowing::in_process_stream_demand(downstream, state)
+                == Some(crate::shadowing::StreamDemand::Drain);
+        return crate::value_builtins::par_each(input, args, state, batch);
+    }
+    if matches!(name, "sort" | "sort-by") {
+        if let Some(limit) = crate::shadowing::sort_limit(downstream, state) {
+            return crate::value_builtins::sort(input, name, args, Some(limit));
+        }
+    }
+    run(input, args, state)
+}
+
 /// Run a pipeline composed entirely of value-aware builtins in-process.
-fn execute_value_pipeline(cmds: &[Command], state: &mut ShellState) -> i32 {
+/// On error report both the originating stage and its status.
+fn execute_value_pipeline(cmds: &[Command], state: &mut ShellState) -> Result<(), (usize, i32)> {
     use crate::pipeline_data::{PipelineData, MAX_VALUE_PIPE_INPUT_BYTES};
     crate::pipeline_data::clear_stream_failure();
 
-    let Command::Simple(first) = &cmds[0] else {
-        unreachable!("is_value_aware_command gate");
-    };
-    let [WordPart::Literal(first_name)] = first.words[0].as_slice() else {
-        unreachable!("is_value_aware_command gate");
-    };
-    let skip_stdin =
-        crate::value_builtins::ignores_input(first_name) || std::io::stdin().is_terminal();
-    // The proven prefix ends at a materializing take/first. Its intervening
-    // stages cannot run shell commands while the source borrows descriptor 0.
-    let read_ndjson_prefix = !skip_stdin
-        && first_name == "from-ndjson"
-        && first.words[1..]
-            .iter()
-            .all(|word| crate::expand::preview_word(word, state).is_some())
-        && crate::shadowing::in_process_prefix_has_limit(&cmds[1..], state);
-    let mut data = if skip_stdin || read_ndjson_prefix {
-        PipelineData::Empty
-    } else {
-        let buf = match crate::io_guard::read_to_end_bounded(
-            std::io::stdin().lock(),
-            MAX_VALUE_PIPE_INPUT_BYTES,
-        ) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                eprintln!("jsh: value pipeline stdin: {error}");
-                state.last_exit_code = 1;
-                return 1;
-            }
-        };
-        if buf.is_empty() {
-            PipelineData::Empty
-        } else {
-            PipelineData::Bytes(buf)
-        }
-    };
+    let mut stdin_demand = None;
+    let mut data = PipelineData::Empty;
     for (i, cmd) in cmds.iter().enumerate() {
         let simple = match cmd {
             Command::Simple(s) => s,
             _ => unreachable!("is_value_aware_command gate"),
         };
+        if state.shell_opts.nounset {
+            if let Some(param) = nounset_violation(&simple.words, state) {
+                return Err((i, report_nounset(state, &param)));
+            }
+        }
         // Expand the args (the head is known to be a literal, so expand_words is fine).
         let expanded = expand_words(&simple.words, state);
         if let Some(code) = report_expansion_error(state) {
-            return code;
+            return Err((i, code));
         }
         if expanded.is_empty() {
             continue;
@@ -834,27 +925,68 @@ fn execute_value_pipeline(cmds: &[Command], state: &mut ShellState) -> i32 {
             Some(f) => *f,
             None => {
                 eprintln!("jsh: {}: not value-aware (shouldn't happen)", name);
-                return 1;
+                return Err((i, 1));
             }
         };
         if let Some(sig) = crate::signature::SIGNATURES.get(name.as_str()) {
             if let Err(msg) = sig.validate_args(args) {
                 eprintln!("jsh: {}", msg);
                 state.set_error(msg, 2);
-                return 2;
+                return Err((i, 2));
             }
         }
-        let result = if i == 0 && read_ndjson_prefix {
-            crate::value_builtins::ndjson_from_stdin(args, false)
+        // A file operand can be dynamic. Expand it once before deciding
+        // whether this pipeline borrows stdin from the enclosing shell.
+        if i == 0
+            && !crate::value_builtins::ignores_input_with_args(name, args)
+            && !std::io::stdin().is_terminal()
+        {
+            if crate::value_builtins::streams_stdin(name, args) {
+                stdin_demand = crate::shadowing::in_process_stream_demand(&cmds[1..], state);
+            }
+            if stdin_demand.is_none() {
+                match crate::io_guard::read_to_end_bounded(
+                    std::io::stdin().lock(),
+                    MAX_VALUE_PIPE_INPUT_BYTES,
+                ) {
+                    Ok(bytes) if !bytes.is_empty() => data = PipelineData::Bytes(bytes),
+                    Ok(_) => {}
+                    Err(error) => {
+                        eprintln!("jsh: value pipeline stdin: {error}");
+                        state.last_exit_code = 1;
+                        return Err((i, 1));
+                    }
+                }
+            }
+        }
+        let result = if i == 0 && stdin_demand.is_some() {
+            crate::value_builtins::stream_from_stdin(
+                name,
+                args,
+                stdin_demand != Some(crate::shadowing::StreamDemand::Prefix),
+            )
+        } else if i + 1 == cmds.len() && name == "to-ndjson" && simple.redirects.is_empty() {
+            crate::value_builtins::ndjson_output(data, args)
+        } else if i + 1 == cmds.len() && matches!(name.as_str(), "to-json" | "to-csv" | "to-ndjson")
+        {
+            crate::value_builtins::document_output(name, data)
         } else {
-            f(data, args, state)
+            run_value_stage(
+                f,
+                name,
+                data,
+                args,
+                &cmds[i + 1..],
+                stdin_demand == Some(crate::shadowing::StreamDemand::Live),
+                state,
+            )
         }
         .and_then(|out| {
             prepare_deferred_for_next_stage(
-                out.interruptible(),
+                out.interruptible_at(Some(i)),
                 cmds.get(i + 1),
                 state,
-                read_ndjson_prefix,
+                stdin_demand.is_some(),
             )
         });
         match result {
@@ -862,11 +994,12 @@ fn execute_value_pipeline(cmds: &[Command], state: &mut ShellState) -> i32 {
             Err(code) => {
                 // A lazy upstream stage that failed explains why this stage
                 // saw a truncated input; nothing else has reported it.
-                if let Some(message) = crate::pipeline_data::take_stream_failure() {
-                    eprintln!("jsh: {message}");
-                    state.set_error(message, code);
+                if let Some(error) = crate::pipeline_data::take_stream_error() {
+                    eprintln!("jsh: {error}");
+                    state.set_error(error.message, code);
+                    return Err((error.stage.unwrap_or(i), code));
                 }
-                return code;
+                return Err((i, code));
             }
         }
         // Last command should print to stdout
@@ -875,15 +1008,21 @@ fn execute_value_pipeline(cmds: &[Command], state: &mut ShellState) -> i32 {
                 // An interrupt or termination request cut the output short;
                 // the executor reports the signal's status, not an error.
                 if e.kind() == std::io::ErrorKind::Interrupted {
-                    return crate::signal::pending_status().unwrap_or(1);
+                    return Err((i, crate::signal::pending_status().unwrap_or(1)));
                 }
                 eprintln!("jsh: {}", e);
-                return 1;
+                let stage = e
+                    .get_ref()
+                    .and_then(|error| error.downcast_ref::<crate::pipeline_data::StreamFailure>())
+                    .and_then(|failure| failure.stage)
+                    .unwrap_or(i);
+                state.set_error(e.to_string(), 1);
+                return Err((stage, 1));
             }
             data = PipelineData::Empty;
         }
     }
-    0
+    Ok(())
 }
 
 fn execute_pipeline(
@@ -1058,8 +1197,7 @@ fn execute_untimed_pipeline(
 
     if cmds.len() == 1 {
         let code = execute_command_with_pipe(&cmds[0], state, true, value_stage);
-        state.pipestatus = vec![code];
-        state.set_shell_array("PIPESTATUS", vec![code.to_string()]);
+        state.set_pipeline_statuses(&[code]);
         return if pipeline.negated {
             if code == 0 {
                 1
@@ -1071,16 +1209,33 @@ fn execute_untimed_pipeline(
         };
     }
 
-    // Phase 5a: if every command is a value-aware builtin with no redirects /
-    // assignments / etc., run the whole pipeline in-process without forking.
-    // A stage that would run the system program of the same name (`date +%s |
-    // ...`) needs a process, so such a pipeline takes the forked route.
-    if cmds.iter().all(is_value_aware_command)
-        && crate::shadowing::value_pipeline_runs_builtins(cmds, state)
+    // Keep typed stages together. A simple file destination for the final
+    // serializer can use the same path if every upstream stage is pure.
+    // Always check for a system program or user-defined command override.
+    let output_redirects = if cmds.iter().all(is_value_aware_command) {
+        Some(&[][..])
+    } else {
+        crate::shadowing::redirected_value_output(cmds, state)
+    };
+    if let Some(redirects) =
+        output_redirects.filter(|_| crate::shadowing::value_pipeline_runs_builtins(cmds, state))
     {
-        let code = execute_value_pipeline(cmds, state);
-        state.pipestatus = vec![code];
-        state.set_shell_array("PIPESTATUS", vec![code.to_string()]);
+        // A failed producer invalidates every dependent stage. Preserve
+        // the original status as the pipeline's answer, including when a
+        // lazy failure only becomes visible during final serialization.
+        let mut statuses = vec![0; cmds.len()];
+        let result = match setup_redirects(redirects, state) {
+            Ok(_guard) => execute_value_pipeline(cmds, state),
+            Err(status) => Err((cmds.len() - 1, status)),
+        };
+        let code = match result {
+            Ok(()) => 0,
+            Err((index, status)) => {
+                statuses[index..].fill(status);
+                status
+            }
+        };
+        state.set_pipeline_statuses(&statuses);
         return if pipeline.negated {
             if code == 0 {
                 1
@@ -1353,11 +1508,7 @@ fn execute_untimed_pipeline(
             .unwrap_or(0);
         (status, pipestatus)
     };
-    state.pipestatus = pipestatus.clone();
-    state.set_shell_array(
-        "PIPESTATUS",
-        pipestatus.iter().map(|c| c.to_string()).collect(),
-    );
+    state.set_pipeline_statuses(&pipestatus);
     // A pipeline reports its aggregate status as a new command boundary.
     state.last_failure_exempt = false;
 
@@ -1480,8 +1631,16 @@ fn execute_command_with_pipe(
         }
         Command::Compound(compound) => execute_compound(compound, state),
         Command::FunctionDef { name, body } => {
+            if state
+                .function_attributes(name)
+                .contains(crate::variables::VarAttrs::READONLY)
+            {
+                eprintln!("jsh: {name}: readonly function");
+                return 1;
+            }
             state.note_function_definition(name);
             state.functions.insert(name.clone(), *body.clone());
+            state.refresh_function_export(name);
             0
         }
     }
@@ -1759,7 +1918,16 @@ pub fn apply_closure(
                             return Err(2);
                         }
                     }
-                    let result = f(data, extra_args, state).and_then(|out| {
+                    let result = run_value_stage(
+                        *f,
+                        name,
+                        data,
+                        extra_args,
+                        &pipeline.commands[index + 1..],
+                        false,
+                        state,
+                    )
+                    .and_then(|out| {
                         prepare_deferred_for_next_stage(
                             out,
                             pipeline.commands.get(index + 1),
@@ -2179,7 +2347,7 @@ fn execute_simple_body(
     }
 
     // Check for function
-    if let Some(func_body) = state.functions.get(cmd_name).cloned() {
+    if let Some(func_body) = state.functions.resolve(cmd_name) {
         value_stage.byte_output();
         value_stage.discard_files();
         // A function call carries its redirections and its assignment prefix
@@ -2192,9 +2360,17 @@ fn execute_simple_body(
         // Prefix assignments live in a scope of their own between the caller
         // and the function: visible (and exported) inside it, assignable by
         // it, and gone when it returns. call_function adds the locals scope.
-        push_prefix_assignments(&cmd.assignments, state);
-        let return_code = call_function(cmd_name, &func_body, args, state);
-        state.pop_local_scope();
+        if cmd.assignments.is_empty() {
+            state.assignment_failed = false;
+        } else {
+            push_prefix_assignments(&cmd.assignments, state);
+        }
+        let return_code = with_call_redirect(&cmd.redirects, state, |state| {
+            call_function(cmd_name, &func_body, args, state)
+        });
+        if !cmd.assignments.is_empty() {
+            state.pop_local_scope();
+        }
 
         return return_code;
     }
@@ -2405,7 +2581,9 @@ fn execute_expanded_simple(
                 {
                     value_stage.byte_output();
                 }
-                builtins::run_builtin_in_pipeline(cmd_name, args, state, value_stage)
+                with_call_redirect(&cmd.redirects, state, |state| {
+                    builtins::run_builtin_in_pipeline(cmd_name, args, state, value_stage)
+                })
             }
         };
         // A builtin that assigns (`read`, `printf -v`, `getopts`, ...) fails
@@ -2417,6 +2595,9 @@ fn execute_expanded_simple(
         if temp_scope {
             state.pop_local_scope();
         }
+        // The temporary assignment prefix has ended, but the caller's
+        // variables, arguments and all redirects are still in scope.
+        code = finish_explicit_exit(state, code);
         if commits_exec_redirects(cmd_name, args) && code == 0 {
             redirects.commit();
         }
@@ -2516,6 +2697,22 @@ fn execute_expanded_simple(
     }
 }
 
+/// Track the lifetime of a call's already installed redirects. Only the
+/// innermost redirect needs to unwind before EXIT can observe its caller.
+fn with_call_redirect(
+    redirects: &[Redirect],
+    state: &mut ShellState,
+    run: impl FnOnce(&mut ShellState) -> i32,
+) -> i32 {
+    if redirects.is_empty() {
+        return run(state);
+    }
+    let previous = std::mem::replace(&mut state.trap_runtime.redirected_call, true);
+    let result = run(state);
+    state.trap_runtime.redirected_call = previous && state.errexit_status.is_none();
+    result
+}
+
 /// Call shell function `name` in the current shell: positional parameters,
 /// local scope, a call-stack frame, bash's trap inheritance rules, and
 /// `return`. The caller owns the call's redirections and prefix assignments.
@@ -2540,6 +2737,19 @@ pub(crate) fn call_function(
     }
     state.return_depth += 1;
     let code = execute_compound(body, state);
+    if let Some(status) = state.errexit_status {
+        if keep_exit_frame(state) {
+            let nested = state.trap_runtime.nested_program.is_some();
+            if state.in_subshell && !nested {
+                // A subshell runs its own EXIT action before popping locals.
+                state.last_exit_code = status;
+                state.errexit_status = Some(crate::shell::run_exit_trap(state));
+            } else if !state.interactive && (state.program_depth == 1 || nested) {
+                state.trap_runtime.errexit_frame =
+                    Some(crate::callstack::ExitFrame::capture(state));
+            }
+        }
+    }
     state.return_depth -= 1;
 
     let status = if state.return_requested {
@@ -2571,7 +2781,7 @@ fn command_not_found_handler(argv: &[String], state: &mut ShellState) -> Option<
     if Errno::last() != Errno::ENOENT || argv.first()?.contains('/') {
         return None;
     }
-    let body = state.functions.get(COMMAND_NOT_FOUND_HANDLE)?.clone();
+    let body = state.functions.resolve(COMMAND_NOT_FOUND_HANDLE)?;
     // This child is the handler's subshell: no parent traps run in it.
     traps::enter_subshell(state);
     Some(call_function(COMMAND_NOT_FOUND_HANDLE, &body, argv, state))
@@ -3109,11 +3319,7 @@ fn open_value_pipe_file() -> io::Result<PrivateFd> {
     };
     #[cfg(not(target_os = "linux"))]
     let file = tempfile::tempfile()?;
-    let fd = OwnedFd::from(file);
-    if fd.as_raw_fd() <= 2 {
-        return move_fd_at_least(fd, 3).map(PrivateFd::register);
-    }
-    Ok(PrivateFd::register(fd))
+    PrivateFd::from_file(file)
 }
 
 fn prepare_pipeline_fd<T>(
@@ -3287,21 +3493,37 @@ struct SavedFd {
     original_flags: i32,
 }
 
-pub(crate) struct PrivateFd(Rc<RefCell<OwnedFd>>);
+// ValueStream is Send. A stream that owns a file must still participate in
+// descriptor relocation when a nested shell command redirects the same fd.
+pub(crate) struct PrivateFd(Arc<Mutex<OwnedFd>>);
 
 impl PrivateFd {
     fn register(fd: OwnedFd) -> Self {
-        let fd = Rc::new(RefCell::new(fd));
+        let fd = Arc::new(Mutex::new(fd));
         PRIVATE_FDS.with(|registry| {
             let mut registry = registry.borrow_mut();
             registry.retain(|entry| entry.strong_count() > 0);
-            registry.push(Rc::downgrade(&fd));
+            registry.push(Arc::downgrade(&fd));
         });
         Self(fd)
     }
 
+    pub(crate) fn from_file(file: File) -> io::Result<Self> {
+        let fd = OwnedFd::from(file);
+        if fd.as_raw_fd() <= 2 {
+            return move_fd_at_least(fd, 3).map(Self::register);
+        }
+        Ok(Self::register(fd))
+    }
+
     pub(crate) fn raw_fd(&self) -> RawFd {
-        self.0.borrow().as_raw_fd()
+        self.0.lock().unwrap().as_raw_fd()
+    }
+}
+
+impl io::Read for PrivateFd {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        nix::unistd::read(&*self.0.lock().unwrap(), buf).map_err(Into::into)
     }
 }
 
@@ -3317,7 +3539,7 @@ thread_local! {
     static REDIRECT_BACKUPS: RefCell<Vec<Weak<RefCell<SavedFd>>>> = const { RefCell::new(Vec::new()) };
     // Internal descriptors are relocated if a user command references their
     // current number, even when a DEBUG trap runs during pipeline assembly.
-    static PRIVATE_FDS: RefCell<Vec<Weak<RefCell<OwnedFd>>>> = const { RefCell::new(Vec::new()) };
+    static PRIVATE_FDS: RefCell<Vec<std::sync::Weak<Mutex<OwnedFd>>>> = const { RefCell::new(Vec::new()) };
 }
 
 fn protected_fd_reservations(reserved: &HashSet<RawFd>) -> HashSet<RawFd> {
@@ -3343,7 +3565,7 @@ fn reserve_user_fd(fd: RawFd, reserved: &HashSet<RawFd>) -> io::Result<()> {
         registry.retain(|entry| entry.strong_count() > 0);
         for entry in registry.iter() {
             if let Some(slot) = entry.upgrade() {
-                let mut owned = slot.borrow_mut();
+                let mut owned = slot.lock().unwrap();
                 if owned.as_raw_fd() == fd {
                     *owned = duplicate_private_fd(fd, &all)?;
                 }

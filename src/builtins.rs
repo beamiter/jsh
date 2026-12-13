@@ -584,40 +584,43 @@ fn run_value_builtin_in_fork(
             return run_forked_range(args, stage, demand.map(|demand| demand.count));
         }
     }
-    let output = if name == "from-ndjson" && stage.reads_raw_prefix() {
-        crate::value_builtins::ndjson_from_stdin(args, true)
+    let skip_stdin = crate::value_builtins::ignores_input_with_args(name, args);
+    let output = if !skip_stdin
+        && stage.reads_raw_prefix()
+        && crate::value_builtins::streams_stdin(name, args)
+    {
+        crate::value_builtins::stream_from_stdin(name, args, true)
     } else {
         // A source such as `range` must leave the shell's stdin to whatever
         // reads it next (see value_builtins::ignores_input).
-        let input =
-            if !crate::value_builtins::ignores_input(name) && !std::io::stdin().is_terminal() {
-                let row_limit = crate::value_builtins::input_row_limit(name, args).map(|count| {
-                    if name == "zip" {
-                        if let Some(demand) = stage
-                            .prefix_demand()
-                            .filter(|demand| demand.transforms.is_empty())
-                        {
-                            return count.min(demand.count);
-                        }
+        let input = if !skip_stdin && !std::io::stdin().is_terminal() {
+            let row_limit = crate::value_builtins::input_row_limit(name, args).map(|count| {
+                if name == "zip" {
+                    if let Some(demand) = stage
+                        .prefix_demand()
+                        .filter(|demand| demand.transforms.is_empty())
+                    {
+                        return count.min(demand.count);
                     }
-                    count
-                });
-                let input = if stage.stdin_switched() {
-                    stage.read_input(StdinFd, MAX_VALUE_PIPE_INPUT_BYTES, row_limit)
-                } else {
-                    stage.read_input(
-                        std::io::stdin().lock(),
-                        MAX_VALUE_PIPE_INPUT_BYTES,
-                        row_limit,
-                    )
-                };
-                match input {
-                    Ok(data) => data,
-                    Err(status) => return status,
                 }
+                count
+            });
+            let input = if stage.stdin_switched() {
+                stage.read_input(StdinFd, MAX_VALUE_PIPE_INPUT_BYTES, row_limit)
             } else {
-                PipelineData::Empty
+                stage.read_input(
+                    std::io::stdin().lock(),
+                    MAX_VALUE_PIPE_INPUT_BYTES,
+                    row_limit,
+                )
             };
+            match input {
+                Ok(data) => data,
+                Err(status) => return status,
+            }
+        } else {
+            PipelineData::Empty
+        };
         vfn(input, args, state)
     };
     match output {
@@ -974,72 +977,68 @@ fn update_directory_vars(
     }
 }
 
-fn builtin_exit(args: &[String], state: &ShellState) -> i32 {
-    let code = match args.first() {
-        Some(value) => match value.parse::<i32>() {
-            Ok(code) => code,
-            Err(_) => {
-                eprintln!("jsh: exit: {}: numeric argument required", value);
-                EXIT_CODE.store(2, Ordering::SeqCst);
-                EXIT_REQUESTED.store(true, Ordering::SeqCst);
-                return 2;
-            }
-        },
-        None => state.last_exit_code,
+/// Bash accepts a signed long and exposes its low byte both to the caller
+/// and to traps. A bare exit/return in EXIT uses the incoming trap status.
+fn status_operand(name: &str, args: &[String], state: &ShellState) -> Result<i32, i32> {
+    let args = match args.split_first() {
+        Some((flag, rest)) if flag == "--" => rest,
+        _ => args,
     };
-
+    let Some(value) = args.first() else {
+        return Ok(state
+            .trap_runtime
+            .exit_status
+            .unwrap_or(state.last_exit_code)
+            & 255);
+    };
+    let Ok(number) = value
+        .trim_matches(|c: char| c.is_ascii_whitespace())
+        .parse::<i64>()
+    else {
+        eprintln!("jsh: {name}: {value}: numeric argument required");
+        return Err(2);
+    };
     if args.len() > 1 {
-        eprintln!("jsh: exit: too many arguments");
+        eprintln!("jsh: {name}: too many arguments");
         if !state.interactive {
             EXIT_CODE.store(1, Ordering::SeqCst);
             EXIT_REQUESTED.store(true, Ordering::SeqCst);
         }
-        return 1;
+        return Err(1);
     }
+    Ok((number & 255) as i32)
+}
 
+fn builtin_exit(args: &[String], state: &mut ShellState) -> i32 {
+    let code = match status_operand("exit", args, state) {
+        Ok(code) => code,
+        Err(1) => return 1,
+        Err(code) => code,
+    };
     EXIT_CODE.store(code, Ordering::SeqCst);
     EXIT_REQUESTED.store(true, Ordering::SeqCst);
+    state.trap_runtime.explicit_exit = state.trap_runtime.exit_status.is_none();
     code
 }
 
 fn builtin_return(args: &[String], state: &mut ShellState) -> i32 {
-    let code = match args.first() {
-        Some(value) => match value.parse::<i32>() {
-            Ok(code) => code,
-            Err(_) => {
-                eprintln!("jsh: return: {}: numeric argument required", value);
-                if state.return_depth > 0 {
-                    state.return_requested = true;
-                    state.return_value = 2;
-                } else {
-                    eprintln!("jsh: return: can only return from a function or sourced script");
-                }
-                return 2;
-            }
-        },
-        None => state.last_exit_code,
-    };
-
-    if args.len() > 1 {
-        eprintln!("jsh: return: too many arguments");
-        if state.return_depth > 0 {
-            state.return_requested = true;
-            state.return_value = 1;
-        }
+    let status = status_operand("return", args, state);
+    if status == Err(1) {
         return 1;
     }
-
     if state.return_depth == 0 {
         eprintln!("jsh: return: can only return from a function or sourced script");
         return 2;
     }
-
     state.return_requested = true;
-    state.return_value = code;
-    // The function's status travels in `return_value`. `$?` itself keeps the
-    // previous command's status until the function has returned, which is
-    // what a RETURN trap sees in bash.
-    state.last_exit_code
+    state.return_value = status.unwrap_or(2);
+    // The function's status travels in return_value. A RETURN trap sees
+    // the previous command's status, except for an invalid operand.
+    if status.is_ok() {
+        state.last_exit_code
+    } else {
+        2
+    }
 }
 
 /// `break [N]` / `continue [N]`.
@@ -1951,15 +1950,12 @@ fn builtin_source(args: &[String], state: &mut ShellState) -> i32 {
 
     // Bash preserves `$0` while sourcing. Explicit source arguments temporarily
     // replace `$1..`; without arguments, the caller's parameters stay visible.
-    let old_params = state.positional_params.clone();
     let source_params = if additional_args.is_empty() {
-        old_params.clone()
+        state.positional_params.clone()
     } else {
         additional_args.to_vec()
     };
-    if !additional_args.is_empty() {
-        state.positional_params = source_params.clone();
-    }
+    state.push_positional_params(source_params.clone());
 
     // Bash exposes the file being sourced as `${BASH_SOURCE[0]}`, with outer
     // frames following it. Setup scripts use it to locate their own directory,
@@ -1981,7 +1977,7 @@ fn builtin_source(args: &[String], state: &mut ShellState) -> i32 {
             match parser::parse(&content) {
                 Ok(commands) => {
                     // Parse succeeded, execute all commands in current shell context
-                    let last = crate::executor::execute_program(&commands, state);
+                    let last = crate::executor::execute_nested_program(&commands, state);
                     // `return` exits a sourced file but must not leak into the
                     // caller's command list.
                     let last = if state.return_requested {
@@ -2009,7 +2005,7 @@ fn builtin_source(args: &[String], state: &mut ShellState) -> i32 {
     state.return_depth -= 1;
 
     // Restore state
-    state.positional_params = old_params;
+    state.pop_positional_params();
     state.pop_call_frame();
     state.call_stack.line_offset = saved_offset;
     state.call_stack.set_lineno(call_line);
@@ -2031,7 +2027,7 @@ fn builtin_eval(args: &[String], state: &mut ShellState) -> i32 {
             let line = state.call_stack.lineno();
             let nested_offset = state.call_stack.nested_line_offset();
             let saved_offset = std::mem::replace(&mut state.call_stack.line_offset, nested_offset);
-            let status = crate::executor::execute_program(&commands, state);
+            let status = crate::executor::execute_nested_program(&commands, state);
             state.call_stack.line_offset = saved_offset;
             state.call_stack.set_lineno(line);
             status

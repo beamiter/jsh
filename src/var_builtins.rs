@@ -47,6 +47,7 @@ struct DeclOptions {
     global: bool,
     functions: bool,
     function_names: bool,
+    plus_function: bool,
     /// `local -I` / `declare -I`: a new local inherits the shadowed
     /// variable's value and attributes.
     inherit: bool,
@@ -141,7 +142,10 @@ fn parse_options(kind: DeclKind, args: &[String]) -> Result<(DeclOptions, usize)
                     opts.functions = true;
                     opts.function_names = true;
                 }
-                (_, 'f') => opts.functions = true,
+                (_, 'f') => {
+                    opts.functions = true;
+                    opts.plus_function = !turn_on;
+                }
                 // `export -n` removes the export attribute.
                 (DeclKind::Export, 'n') => opts.off.insert(VarAttrs::EXPORT),
                 (_, letter) => {
@@ -215,45 +219,119 @@ fn declaration(kind: DeclKind, args: &[String], compound: &[usize], state: &mut 
     status
 }
 
-/// `declare -f` / `-F`: print function definitions (through the same AST
-/// printer as `type`) or just their names. `export -f` and `readonly -f`
-/// accept existing names without printing; jsh does not export or protect
-/// function definitions.
+pub(crate) const FUNCTION_ATTRIBUTES: VarAttrs = VarAttrs::READONLY
+    .union(VarAttrs::TRACE)
+    .union(VarAttrs::EXPORT);
+
+impl ShellState {
+    pub(crate) fn function_attributes(&self, name: &str) -> VarAttrs {
+        self.function_attrs.get(name).copied().unwrap_or_default()
+    }
+
+    /// The environment is an outbound format only. Never parse inherited
+    /// environment entries as shell programs during initialization.
+    pub(crate) fn refresh_function_export(&self, name: &str) {
+        if self.function_attributes(name).contains(VarAttrs::EXPORT) {
+            if let Some(body) = self.functions.get(name) {
+                let value = crate::parser::unparse::exported_function(body);
+                crate::environment::set_env_checked(&format!("BASH_FUNC_{name}%%"), &value);
+            }
+        }
+    }
+
+    pub(crate) fn set_function_attributes(&mut self, name: &str, attrs: VarAttrs) {
+        let was_exported = self.function_attributes(name).contains(VarAttrs::EXPORT);
+        if attrs.is_empty() {
+            self.function_attrs.remove(name);
+        } else {
+            self.function_attrs.insert(name.to_owned(), attrs);
+        }
+        if was_exported && !attrs.contains(VarAttrs::EXPORT) {
+            crate::environment::remove_env_checked(&format!("BASH_FUNC_{name}%%"));
+        } else if !was_exported {
+            self.refresh_function_export(name);
+        }
+    }
+
+    fn unset_function(&mut self, name: &str) -> bool {
+        if self.function_attributes(name).contains(VarAttrs::READONLY) {
+            eprintln!("jsh: unset: {name}: cannot unset: readonly function");
+            return false;
+        }
+        self.set_function_attributes(name, VarAttrs::NONE);
+        self.functions.remove(name);
+        self.call_stack.forget_function(name);
+        true
+    }
+}
+
+fn print_function(state: &ShellState, name: &str, names_only: bool, show_attrs: bool) {
+    if !names_only {
+        println!(
+            "{}",
+            crate::parser::unparse::format_function(name, &state.functions[name])
+        );
+    }
+    let attrs = state.function_attributes(name);
+    if names_only && !show_attrs {
+        println!("{name}");
+    } else if show_attrs && (names_only || !attrs.is_empty()) {
+        println!("declare -f{} {name}", attrs.letters());
+    }
+}
+
+/// A listing with no operands selects functions by attribute. With operands
+/// an attribute flag changes that function, unless declare -p was requested.
 fn declare_functions(
     kind: DeclKind,
     opts: &DeclOptions,
     operands: &[String],
     state: &mut ShellState,
 ) -> i32 {
-    let prints = matches!(kind, DeclKind::Declare);
-    let show = |name: &str, body: &crate::parser::ast::CompoundCommand| {
-        if opts.function_names {
-            println!("{name}");
-        } else {
-            println!("{}", crate::parser::unparse::format_function(name, body));
-        }
-    };
+    let changes = opts.on.union(opts.off);
+    if !FUNCTION_ATTRIBUTES.contains(changes) {
+        eprintln!("jsh: {}: invalid function attributes", kind.name());
+        return 1;
+    }
     if operands.is_empty() {
-        if prints || opts.function_names {
-            let mut names: Vec<&String> = state.functions.keys().collect();
-            names.sort();
-            for name in names {
-                if opts.function_names {
-                    println!("declare -f {name}");
-                } else {
-                    show(name, &state.functions[name]);
-                }
+        let mut names: Vec<_> = state.functions.keys().collect();
+        names.sort_unstable();
+        for name in names {
+            if opts.on.is_empty() || state.function_attributes(name).intersects(opts.on) {
+                print_function(state, name, opts.function_names, true);
             }
         }
         return 0;
     }
     let mut status = 0;
     for name in operands {
-        match state.functions.get(name) {
-            Some(body) if prints => show(name, body),
-            Some(_) => {}
-            None => status = 1,
+        if !state.functions.contains_key(name) {
+            if matches!(kind, DeclKind::Readonly | DeclKind::Export) {
+                eprintln!("jsh: {}: {name}: not a function", kind.name());
+            }
+            status = 1;
+            continue;
         }
+        if kind == DeclKind::Declare && (opts.print || changes.is_empty()) {
+            if !opts.plus_function {
+                print_function(state, name, opts.function_names, opts.print);
+            }
+            continue;
+        }
+        let mut attrs = state.function_attributes(name);
+        if attrs.contains(VarAttrs::READONLY) && opts.off.contains(VarAttrs::READONLY) {
+            eprintln!("jsh: {}: {name}: readonly function", kind.name());
+            status = 1;
+            continue;
+        }
+        if opts.on.contains(VarAttrs::EXPORT) && name.contains(['/', '=', '\0']) {
+            eprintln!("jsh: {}: {name}: cannot export", kind.name());
+            status = 1;
+            continue;
+        }
+        attrs.remove(opts.off);
+        attrs.insert(opts.on);
+        state.set_function_attributes(name, attrs);
     }
     status
 }
@@ -780,10 +858,16 @@ pub fn unset(args: &[String], state: &mut ShellState) -> i32 {
         i += 1;
     }
 
+    if functions && variables {
+        eprintln!("jsh: unset: cannot simultaneously unset a function and a variable");
+        return 1;
+    }
     let mut status = 0;
     for name in &args[i..] {
-        if functions && !variables {
-            state.functions.remove(name);
+        if functions {
+            if !state.unset_function(name) {
+                status = 1;
+            }
             continue;
         }
         let (base, subscript) = match split_subscripted(name) {
@@ -814,7 +898,9 @@ pub fn unset(args: &[String], state: &mut ShellState) -> i32 {
                 if !exists && !variables && state.functions.contains_key(base) {
                     // With neither -v nor -f, a name that is no variable
                     // unsets the function of that name.
-                    state.functions.remove(base);
+                    if !state.unset_function(base) {
+                        status = 1;
+                    }
                     continue;
                 }
                 if nameref {

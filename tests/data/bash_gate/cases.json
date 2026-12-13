@@ -72,5 +72,73 @@
     "name": "getopts_explicit_same_index_reset",
     "script": "set -- -ab; getopts ab o; printf \"%s:%s\\n\" \"$o\" \"$OPTIND\"; OPTIND=1; getopts ab o; printf \"%s:%s\\n\" \"$o\" \"$OPTIND\"; getopts ab o; printf \"%s:%s\\n\" \"$o\" \"$OPTIND\"",
     "files": []
+  },
+  {
+    "name": "legacy_bracket_arithmetic",
+    "script": "n=4; a=(5 6); echo \"$[a[1] + $[n*2]]\" $[n++] \"$n\"",
+    "files": []
+  },
+  {
+    "name": "exit_function_redirect",
+    "script": "trap 'printf \"%s %s %s %s\\n\" \"$?\" \"$x\" \"$1\" \"${FUNCNAME[*]}\"; exit 7' EXIT; f() { local x=abc; exit 4 >inner; }; f A >outer",
+    "files": [
+      "inner",
+      "outer"
+    ]
+  },
+  {
+    "name": "errexit_function_stack",
+    "script": "set -eT; trap 'echo \"exit $? $x ${FUNCNAME[*]} $# $* ${BASH_SOURCE[*]} ${BASH_LINENO[*]} $BASH_COMMAND\"' EXIT; trap 'echo returned' RETURN; x=top; f(){ local x=f; g B C; }; g(){ local x=g; false; }; f aa",
+    "files": []
+  },
+  {
+    "name": "errexit_subshell",
+    "script": "(set -e; trap 'echo \"exit $? $x ${FUNCNAME[*]} $# $*\"; return 12' EXIT; x=top; f(){ local x=f; g B C; }; g(){ local x=g; false; }; f aa)",
+    "files": []
+  },
+  {
+    "name": "function_trace",
+    "script": "f() { echo hi; }; declare -ft f; trap 'echo \"ret ${FUNCNAME[*]}\"' RETURN; f; declare +t -f f; f",
+    "files": []
+  },
+  {
+    "name": "function_readonly",
+    "script": "f() { echo ok; }; readonly -f f; declare -F; f",
+    "files": []
+  },
+  {
+    "name": "function_export_to_bash",
+    "script": "f() { printf '%s\\n' \"$1\"; }; export -f f; bash --noprofile --norc -c 'f \"two words\"'; export -nf f; declare -F",
+    "files": []
+  },
+  {
+    "name": "status_operands",
+    "script": "f() { return -- '  -1  '; }; f; echo status=$?; trap 'echo exit=$?' EXIT; exit -- 9223372036854775807",
+    "files": []
+  },
+  {
+    "name": "exit_command_eval_redirect",
+    "script": "trap 'echo \"$? <$BASH_COMMAND>\"' EXIT; eval 'exit 3 >inner' >outer",
+    "files": [
+      "inner",
+      "outer"
+    ]
+  },
+  {
+    "name": "eval_error_in_function",
+    "script": "set -e; trap 'echo \"end $? $x [$*] [${FUNCNAME[*]}] <$BASH_COMMAND>\"' EXIT; x=top; f(){ local x=f; false; }; eval 'f arg'",
+    "files": []
+  },
+  {
+    "name": "source_return_and_err",
+    "script": "echo false >part; trap 'echo \"err $? <$BASH_COMMAND>\"' ERR; trap 'echo \"ret $? <$BASH_COMMAND>\"' RETURN; trap 'echo \"end $? <$BASH_COMMAND>\"' EXIT; source ./part arg",
+    "files": [
+      "part"
+    ]
+  },
+  {
+    "name": "errexit_two_redirected_calls",
+    "script": "set -e; trap 'echo \"end $? $x [$*] [${FUNCNAME[*]}] <$BASH_COMMAND>\"' EXIT; x=top; f(){ local x=f; g b 2>/dev/null; }; g(){ local x=g; false; }; f a 2>/dev/null",
+    "files": []
   }
 ]

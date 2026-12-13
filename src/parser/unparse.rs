@@ -44,6 +44,15 @@ pub fn format_function(name: &str, body: &CompoundCommand) -> String {
     printer.out
 }
 
+/// Bash accepts a function body in the environment without its name.
+/// Only explicit function exports use this representation.
+pub(crate) fn exported_function(body: &CompoundCommand) -> String {
+    let mut printer = Printer::default();
+    printer.out.push_str("() ");
+    printer.function_body(body);
+    printer.out
+}
+
 pub(crate) fn format_pipeline(pipeline: &Pipeline) -> String {
     let mut printer = Printer::default();
     printer.pipeline(pipeline);

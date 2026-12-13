@@ -10,6 +10,9 @@ use std::fmt;
 use std::sync::Arc;
 use unicode_width::UnicodeWidthStr;
 
+mod json;
+pub(crate) use json::JsonValueInput;
+
 #[derive(Debug, Clone)]
 pub enum Value {
     Null,
@@ -29,6 +32,9 @@ pub(crate) struct SerializableValue<T>(pub(crate) T);
 impl<T: Borrow<Value>> serde::Serialize for SerializableValue<T> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self.0.borrow() {
+            Value::Null | Value::Closure(_) => serializer.serialize_unit(),
+            Value::Bool(flag) => serializer.serialize_bool(*flag),
+            Value::Int(number) => serializer.serialize_i64(*number),
             Value::Float(number) => serializer.serialize_f64(*number),
             Value::String(text) => serializer.serialize_str(text),
             Value::List(items) => serializer.collect_seq(items.iter().map(SerializableValue)),
@@ -37,7 +43,9 @@ impl<T: Borrow<Value>> serde::Serialize for SerializableValue<T> {
                     .iter()
                     .map(|(key, value)| (key, SerializableValue(value))),
             ),
-            other => serde::Serialize::serialize(&other.to_json(), serializer),
+            Value::Binary(data) => {
+                serializer.serialize_str(&format!("<binary {} bytes>", data.len()))
+            }
         }
     }
 }
@@ -156,7 +164,7 @@ impl NumericValue {
         }
     }
 
-    fn sort_order(self, other: Self) -> std::cmp::Ordering {
+    pub(crate) fn sort_order(self, other: Self) -> std::cmp::Ordering {
         // Relational comparisons remain unordered for NaN. Sorting needs a
         // total order, so all NaNs form a stable group after other numbers.
         self.compare(other)
@@ -165,6 +173,24 @@ impl NumericValue {
 }
 
 impl Value {
+    /// Approximate retained bytes when a value is cloned. Used for soft
+    /// batching limits, including nested data. Closures share their Arc.
+    pub(crate) fn estimated_size(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + match self {
+                Self::String(s) => s.capacity(),
+                Self::Binary(b) => b.capacity(),
+                Self::Record(fields) => fields
+                    .iter()
+                    .map(|(key, value)| {
+                        std::mem::size_of::<String>() + key.capacity() + value.estimated_size()
+                    })
+                    .sum(),
+                Self::List(items) => items.iter().map(Self::estimated_size).sum(),
+                _ => 0,
+            }
+    }
+
     /// Best-effort string projection for comparison/display.
     pub fn to_display_string(&self) -> String {
         self.display_text().to_string()

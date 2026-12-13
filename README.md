@@ -16,8 +16,8 @@ local workflows, and optional AI-assisted command generation.
 - Structured JSON, YAML, TOML, XML, CSV, and NDJSON pipelines.
 - Typed values, `let` bindings, closures, typed `def` functions, and reusable
   modules through `use`.
-- Lazy streams (`range`, `from-ndjson`, `take`) and ordered parallel mapping
-  with `par-each`.
+- Streaming CSV, NDJSON and JSON arrays, single-pass grouped summaries,
+  stable top-k queries and ordered parallel mapping with `par-each`.
 - Interactive Emacs/Vi editing, fuzzy history search, Git-aware prompts,
   completions for common developer tools, bookmarks, directory frecency, and
   parameterized workflows.
@@ -127,10 +127,33 @@ that also contain external commands. External stages still receive the
 ordinary stdout bytes. Byte-oriented operations such as `save file.bin` keep
 byte input as received, including text that happens to look like JSON.
 
-Files are decoded from their extension and can be converted on save:
+`open` decodes files by extension. `save` can convert to another format.
 
 ```sh
 jsh -c 'open users.json | where {|row| [ $row.active = true ]} | save active.yaml'
+```
+
+Try ranking services by total request latency from the repository root.
+The [example](examples/pipelines/request-summary.jsh) also accepts stdin.
+
+```sh
+jsh examples/pipelines/request-summary.jsh examples/pipelines/requests.jsonl
+```
+
+```text
+service  count  sum_ms  avg_ms  max_ms  stddev_ms
+-------  -----  ------  ------  ------  ---------
+api      2      60      30      40      10
+search   2      50      25      35      10
+web      2      16      8       8       0
+```
+
+The same query runs directly at the jsh prompt.
+
+```sh
+from-ndjson --strict examples/pipelines/requests.jsonl \
+  | summarize --by service count sum ms avg ms max ms stddev ms \
+  | sort-by -r sum_ms | take 5 | to-table
 ```
 
 Typed functions and lazy pipelines extend the shell language:
@@ -148,7 +171,65 @@ help where
 help --record where
 ```
 
-Structured deduplication keeps value types and nested structure intact:
+## Structured pipelines
+
+### Reading and writing files
+
+Each `from-*` reader accepts a single optional file. Omit it or use `-` to
+read the pipeline input. Use `--` before filenames starting with a dash,
+including `-- -` for a literal file named `-`. A named file leaves stdin
+available to the next command. Use a regular file for a file operand.
+
+```sh
+from-csv sales.csv | summarize --by region count sum amount | save totals.csv
+from-json --stream orders.json | where total -gt 100 | take 10 | to-ndjson
+from-ndjson --strict events.jsonl | sort-by -r duration | take 5 | to-table
+from-yaml settings.yaml | to-json
+open --raw events.jsonl | save copy.bin
+```
+
+| Reader | Input and validation |
+|---|---|
+| `from-ndjson [--strict]` | One JSON value per nonblank line. Skip malformed lines by default. `--strict` stops at the first one with its line and column. |
+| `from-json --stream` | A single top-level array. Read one member at a time, keeping nested arrays and objects intact. |
+| `from-csv` | A header and logical records, including quoted commas, quotes and newlines. Duplicate headers and extra cells fail. Missing cells become empty strings. |
+| `from-json` | Decode a complete JSON document or fall back to newline-delimited JSON. A top-level array supplies its members as rows. |
+| `from-yaml`, `from-toml`, `from-xml` | Decode a complete document. |
+
+`from-csv FILE`, `from-ndjson FILE` and `from-json --stream FILE` can
+process files larger than 64 MiB. Individual records or array members are
+limited to 64 MiB. Complete documents and input read from stdin have a
+64 MiB total budget. With a streaming reader, `take` can finish before EOF
+and leaves the tail unvalidated. Drain the stream with `count`, `summarize`
+or `save` to check every record. Use `--strict` when validating NDJSON.
+`open` reads `.csv` as a complete document. It now streams `.jsonl` and
+`.ndjson` in strict mode. Use `open --raw` to keep the original bytes.
+
+`to-ndjson` writes one compact JSON value per line. A final in-process
+stage can publish rows to a pipe or terminal as they arrive. A later error
+still fails the command. Regular file output, `to-json` and `to-csv` stage
+the result before publication. `save` checks the upstream result before
+opening its destination, so an input error leaves the destination intact.
+Shell redirection (`>`) can truncate a file before the pipeline runs.
+Destination write errors can still leave partial data.
+
+Use `save --append events.jsonl` or `save -a rows.csv` to append typed rows.
+CSV appends to a nonempty regular file require the same ordered header and
+write it only once. Both formats supply a missing line separator. Preformatted
+byte input to these two formats passes through unchanged.
+
+### Transforming and summarizing rows
+
+`summarize` accepts repeated `--by FIELD` keys and any combination of `count`,
+`sum FIELD`, `avg FIELD`, `min FIELD`, `max FIELD`, `variance FIELD` and
+`stddev FIELD`. With no measures it counts rows. Output names are `count`
+and `OP_FIELD`. Groups appear in first-seen order and retain typed keys.
+A missing group key shares the null bucket. Numeric measures skip missing
+or nonnumeric values and yield null when they have no numeric samples.
+Variance and standard deviation use the population convention.
+Memory grows with the number of groups and measures.
+
+Structured deduplication keeps value types and nested structure intact.
 `1`, `1.0`, `"1"`, `null`, and `""` remain distinct. `unique`,
 `unique --count`, and `histogram` preserve the first representative of each
 value. Record field order is part of that identity; floating positive and
@@ -157,9 +238,9 @@ distinguishes a missing field from `null`, while `histogram field` counts
 missing fields in the `null` bucket.
 
 `range`, `skip`, `enumerate`, `wrap`, `flatten`, `select`, `reject`, `compact`,
-and `default` preserve lazy stream input, so a chain ending in `take` does not
-need to fit its entire source in memory. Streamed records display one per line;
-append `to-table` for an aligned table or `to-json` for JSON. Table output aligns
+`default`, `unique` without counts, `rename`, `into`, `format` and `str` can
+preserve lazy input. Streamed records display one per line.
+Append `to-table` for an aligned table or `to-json` for JSON. Table output aligns
 Chinese, emoji, and combining characters by their terminal display width.
 
 `first`, `last`, `take`, `skip`, and `drop` default to one item and reject
@@ -169,7 +250,12 @@ preserving existing values including `false` and zero.
 
 `count`, `length`, `reduce`, and the simple `math` aggregates consume streams
 without retaining every input row. `last N` retains only the final N rows.
-`median`, `variance`, and `stddev` still collect numeric samples.
+`math variance` and `math stddev` update running moments in constant space.
+`math median` retains the projected numeric samples and selects the middle
+value or pair. A global `sort` or `sort-by` followed by `take N`, `first N`
+or `last N` can keep just the requested rows when N is known safely in
+advance. `skip M | take N` can bound this to M + N. Sorting still reads
+the whole source, including for `take 0`.
 
 Field predicates (`where field op value`), `chunks N`, and
 `window N [--stride S]` also preserve streams. Chunk and window iterators retain
@@ -180,7 +266,7 @@ complete groups. Sizes and strides must be positive integers.
 `is-empty` needs at most two input items to preserve its singleton-empty rules.
 
 Integer `math sum` uses an exact i128 accumulator and requires the final result
-to fit in i64. Once a floating-point input is encountered, summation uses f64.
+to fit in i64. Floating-point inputs switch to compensated summation.
 `math min`/`max`, relational predicates, and sorting compare integers and floats
 without first rounding the integer to f64. By default (ascending),
 `sort`/`sort-by` order nulls first,
@@ -197,8 +283,18 @@ stays exact within `i64`; overflow reports an error. Division returns an integer
 when exact and a float otherwise. This differs from the wrapping arithmetic of
 the Bash-style `$((...))` syntax. Expression bodies are limited to 1,024 tokens
 and 128 nesting/evaluation levels.
-`par-each` shares that parsed expression across workers and preserves input
-order and the same parameter/capture binding rules as `each`.
+`par-each` shares that parsed expression across workers, preserves input
+order and uses the same parameter bindings as `each`. Use `-t N` to cap the
+workers (1–64). Full consumers can process bounded batches. Prefix and live
+consumers use one row at a time to avoid speculative reads. Shell-command
+bodies run sequentially in the foreground. In a pure in-process pipeline,
+`PIPESTATUS` contains one status per stage. A failure marks its originating
+stage and every stage depending on it.
+
+`str length` counts Unicode scalar values. Choose `--bytes`, `--graphemes`
+or `--width` for UTF-8 bytes, grapheme clusters or terminal columns.
+`str reverse` keeps grapheme clusters intact. `fill --display-width -w 20`
+pads to 20 terminal columns even for wide emoji or combining marks.
 
 Text pipelines also support zero-based field templates, and the line-based
 `uniq` builtin preserves blank lines when collapsing adjacent duplicates (an
@@ -417,8 +513,17 @@ but still show the parent's traps to `trap -p` until they set their own; a
 subshell runs its own `EXIT` trap when it ends. `ERR` fires after each failing
 command outside a conditional context, `DEBUG` before each simple command and
 `for`/`case`/`select`/`((` header, and `RETURN` when a function or sourced file
-finishes. Functions inherit `ERR` only under `set -E`, and `DEBUG`/`RETURN` only
-under `set -T`; a trap a function sets for itself survives its return.
+finishes. Functions inherit `ERR` under `set -E` and `DEBUG`/`RETURN` under
+`set -T` or the per-function `declare -ft NAME`. A trap a function sets for
+itself survives its return. Explicit `exit` runs `EXIT` once with the
+function's arguments, locals and redirections in scope. Under `set -e` a
+failed command in a function can leave the call stack visible to `EXIT`
+after the main shell has unwound the local variables.
+At the top level of a `-c` string, the shell restores the command's
+redirections before running `EXIT`. After `eval` or `source`, an outer trap
+sees the invoking command in `BASH_COMMAND`. A script's shebang counts as
+line one.
+
 `$LINENO`, `BASH_COMMAND`, `$_`, `FUNCNAME`, `BASH_SOURCE`, `BASH_LINENO` and
 `caller` follow Bash's call stack, `local -` makes `set` options local to a
 function, and `command_not_found_handle` is honoured. The `time [-p]` reserved
@@ -452,6 +557,9 @@ History is stored at `~/.jsh_history`; named session snapshots live under
 a newline-safe JSONL format while retaining compatibility with the previous
 tab-separated format. Session snapshots exclude process-specific variables and
 names that look like credentials, tokens, passwords, or secrets.
+Snapshots with read-only, traced or exported functions use version 2 to
+preserve those attributes. Other snapshots retain version 1. This build
+reads both versions. Older readers reject version 2.
 
 Bookmarks (`~/.jsh_bookmarks`) and directory frecency (`~/.jsh_z`) coordinate
 updates across new jsh instances. Each mutation acquires a bounded-wait lock,
@@ -1008,9 +1116,13 @@ empty and multiline drafts, in both Emacs and Vi editing modes.
   environment.
 - **Project files**: npm scripts and dependencies, `make` targets, Cargo
   binaries, examples, features and packages, and Compose services.
-- **Typed pipelines**: `from-json data.json | where <TAB>` offers the fields
-  that file actually has, with the type each holds, across JSON, NDJSON, YAML,
-  TOML and CSV. A `def` function's parameters complete by their declared type.
+- **Typed pipelines** can suggest fields and types from a JSON, NDJSON, YAML,
+  TOML or CSV file. For example, `from-csv sales.csv | summarize --by region
+  sum amount | sort-by -r su<TAB>` suggests `sum_amount`. Tab follows known
+  projections and renames without executing the pipeline. It samples up to
+  256 KiB for CSV, NDJSON and streamed JSON arrays. Computed paths and unknown
+  transformations can leave the fields unknown. A `def` function's parameters
+  complete by their declared type.
 - **Flags and their values**: descriptions for everyday tools, and fixed value
   sets where they exist — `curl -X`, `git log --pretty=`, `find -type`,
   `journalctl -p`, `systemctl --state=`, `kubectl -o`, `test` operators,
@@ -1095,6 +1207,11 @@ as `{{.Id}}`.
 Use `workflow list` (or `wf list`) to inspect names and
 `workflow show NAME` to inspect a template without entering the picker.
 
+Noninteractive commands load completion and workflow definitions only
+when first requested. They remember the startup directory for each registry
+even if the script changes `HOME`. Interactive shells still load both on
+startup.
+
 ## Development
 
 The main verification commands are:
@@ -1121,23 +1238,53 @@ cargo bench --bench bench_value -- 'value/(each|where|reduce)/.*n1000$'
 cargo bench --bench bench_streaming
 ```
 
-The streaming benchmark compares bounded-retention implementations against
-the former materializing algorithms over identical generated inputs. Compare
-results on the same machine and build profile; these are core-operation
-measurements, not whole-shell startup or cross-shell rankings.
+The streaming benchmark compares individual operations on identical generated
+inputs. For whole-process measurements, see the [upgrade report](docs/UPGRADE_2026-12-12.md)
+and [raw samples](docs/performance/upgrade_2026-12-12.json).
+On Linux with GNU time, compare two local release binaries with
+
+```sh
+python3 scripts/bench_value_pipelines.py --baseline /path/to/old/jsh \
+  --candidate target/release/jsh --samples 6 --warmups 1 --output results.json
+```
+
+Add `--references` to include local Bash and jq commands. Add
+`--startup-samples 120` to time short invocations without GNU time.
+With `nu` on PATH, run the separate 15-query Nushell comparison using
+
+```sh
+python3 scripts/bench_value_pipelines.py --nushell --candidate target/release/jsh \
+  --samples 6 --warmups 1 --output results-nu.json
+```
+
+Each timed invocation must return the expected bytes and exit successfully.
+To check a single build against Python's JSON, CSV and statistics libraries, run
+
+```sh
+python3 scripts/check_value_pipelines.py --jsh target/release/jsh
+```
+
+The release build job runs the default 1,450 checks with a fixed seed
+and adds `--precision` to compare integer means with exact fractions
+and test mixed integer and floating-point values that nearly cancel.
+On Linux, `--large` also checks 1.1 million rows in each of three formats
+under a 96 MiB address space limit. Allow 1 GiB of temporary disk space.
 
 ## Current compatibility boundaries
 
-jsh's Bash compatibility is measured against bash 5.2 with a corpus of 1,114
+jsh's Bash compatibility is measured against Bash 5.2 with a corpus of 1,180
 small scripts (`tests/data/bash_probes/`) covering arithmetic, builtins,
 variables and parameter expansion, execution and traps, error recovery, and
-coreutils-style commands. Each script's stdout and exit status are compared;
-1,110 match, and the remaining four are listed with reasons in
-`known_differences.txt`.
-Run the comparison on a machine with bash 5.x:
+coreutils-style commands. The comparison checks stdout and exit status.
+1,177 scripts must match. Two deliberate syntax differences and one
+timing-dependent `SECONDS` probe are documented in
+[known_differences.txt](tests/data/bash_probes/known_differences.txt).
+A separate 26-case Linux gate checks Bash 5.2 stdout, stderr, status and
+selected output files with no exceptions. Run the comparisons with
 
 ```sh
 cargo test --test bash_differential_tests -- --ignored
+python3 scripts/bash_compat_gate.py --jsh target/debug/jsh
 ```
 
 Known differences and limits:
@@ -1154,22 +1301,22 @@ Known differences and limits:
   `set -u`, `${x:?}` and bad array indexes end it. A script is parsed whole
   before it runs, though, so a syntax error on any line stops it before its
   first line runs; Bash runs the lines before the error.
-- After `exit` inside a function, the EXIT trap sees an empty `FUNCNAME`.
-- `export -f` and `readonly -f` accept existing function names but do not
-  export or protect function definitions. The deprecated `$[expr]` arithmetic
-  syntax is not supported.
+- `readonly -f` protects a function from redefinition and removal.
+  `export -f` exports definitions to Bash children and `export -nf` removes
+  the attribute. jsh never evaluates inherited `BASH_FUNC_*` definitions
+  during startup. The legacy `$[expr]` arithmetic spelling uses jsh's
+  arithmetic evaluator. Prefer `$((expr))` for new scripts.
 - A trapped signal does not interrupt a blocking `read`; its action runs once
-  the read completes. `extdebug` (DEBUG-trap skipping) and `declare -t` are not
-  modelled.
+  the read completes. `extdebug` (DEBUG-trap skipping) is not modelled.
 - `shopt -s lastpipe` runs the final pipeline stage in the current shell when
   job control (`monitor`) is off. Interactive shells keep `monitor` on by
   default, matching Bash.
 - Structured pipeline commands are jsh extensions and are not portable to Bash.
   Closure forms of `where` and `each` stream lazily when their input is a
   stream and the body is a pure expression; shell-command bodies and
-  materialized input run eagerly, row by row. `math median`, `stddev`, and
-  `variance` use floating-point arithmetic; `sum`, `product`, `avg`, `min`, and
-  `max` keep integers exact.
+  materialized input run eagerly, row by row. `math median` compares integers
+  exactly. Fractional results, variance and standard deviation use floating
+  point. The integer forms of `sum` and `product` report overflow.
 - YAML conversion uses serde-saphyr with bounded parsing and optional
   include/property expansion disabled. YAML round trips preserve field order,
   ordinary `<<` keys, and non-finite floats. `to-json` writes non-finite floats

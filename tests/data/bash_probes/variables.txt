@@ -841,3 +841,15 @@ x=5; declare x; echo $x; f() { local x; echo "[${x-unset}]"; }; f
 f() { local a=1; local a; echo $a; local a=2; echo $a; }; f
 ### w_readonly_dash_f
 f() { :; }; readonly -f f; echo st=$?
+### function_readonly_rejects_rebinding
+f() { echo old; }; readonly -f f; echo ro=$?; f() { echo new; }; echo def=$?; f; unset -f f; echo us=$?; f; declare +r -f f; echo r=$?; f=5; unset f; echo var=$?; unset f; echo bare=$?; f
+### function_attribute_listing
+f() { :; }; g() { :; }; declare -fr f; declare -F; declare -F f; declare -fp f; readonly -f; declare -Fr; unset -fv g; echo status=$?; g
+### function_trace_return
+f() { :; }; declare -ft f; declare -F; trap 'echo ret' RETURN; f; declare +t -f f; f; declare -F
+### function_trace_debug
+f() { echo hi; }; declare -ft f; trap 'echo debug:${FUNCNAME[*]}' DEBUG; f; trap - DEBUG
+### function_export_listing
+f() { :; }; export -f f; declare -F; declare -f f; echo ==; export -pf; export -nf f; declare -F
+### function_export_child_bash
+f() { printf '<%s>\n' "$@"; }; export -f f; bash --noprofile --norc -c 'f "x y" z'; f() { echo second; }; bash --noprofile --norc -c f; export -nf f; bash --noprofile --norc -c 'type -t f || echo gone'; export -f f; unset -f f; bash --noprofile --norc -c 'type -t f || echo gone'

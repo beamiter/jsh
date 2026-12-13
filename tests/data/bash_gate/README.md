@@ -1,7 +1,8 @@
 # Bash 5.2 stable contract
 
-This small mandatory Linux CI gate is separate from the historical host-dependent
-1114-probe corpus. It does not measure language coverage and has no allowlist.
+This mandatory 26-case Linux CI gate is separate from the host-dependent
+1,180-probe corpus. It has no allowlist. It covers byte-level behavior,
+including function attributes, EXIT redirections, errexit and arithmetic.
 Bash must identify as 5.2.x or the gate fails (Ubuntu 24.04); its exact patch banner
 is printed. Both shells receive the same clean environment and isolated working
 directory. Raw stdout/stderr bytes and exit status are compared. Selected fixtures

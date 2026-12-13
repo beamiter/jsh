@@ -1,0 +1,644 @@
+//! Numeric reducers shared by math and grouped summaries. No reducer keeps
+//! an input row. Only the exact median needs all the projected numbers.
+use super::{NumericValue, PipelineData, ShellState, Value, ValueKey};
+use crate::pipeline_data::check_stream_completion;
+use indexmap::IndexMap;
+use std::collections::HashSet;
+
+#[derive(Clone, Copy)]
+enum Total {
+    Integer(i128),
+    Float(FloatTotal),
+}
+
+/// Neumaier compensated summation keeps small terms across cancellation.
+/// A power-of-two scale lets a finite average survive an overflowing sum.
+#[derive(Clone, Copy)]
+struct FloatTotal {
+    sum: f64,
+    correction: f64,
+    scale: f64,
+}
+
+impl FloatTotal {
+    fn from_integer(value: i128) -> Self {
+        let sum = value as f64;
+        Self {
+            sum,
+            correction: (value - sum as i128) as f64,
+            scale: 1.0,
+        }
+    }
+
+    fn add(&mut self, value: f64) {
+        let mut term = value / self.scale;
+        let mut next = self.sum + term;
+        if next.is_infinite() && self.sum.is_finite() && term.is_finite() {
+            self.scale *= 2.0;
+            self.sum *= 0.5;
+            self.correction *= 0.5;
+            term *= 0.5;
+            next = self.sum + term;
+        }
+        if next.is_finite() {
+            self.correction += if self.sum.abs() >= term.abs() {
+                (self.sum - next) + term
+            } else {
+                (term - next) + self.sum
+            };
+        }
+        self.sum = next;
+    }
+
+    fn result(self, divisor: u64) -> f64 {
+        ((self.sum + self.correction) / divisor as f64) * self.scale
+    }
+}
+
+impl Total {
+    fn add(&mut self, value: NumericValue) {
+        *self = match (*self, value) {
+            // The product of even u64::MAX rows and an i64 fits in i128.
+            (Self::Integer(sum), NumericValue::Int(n)) => Self::Integer(sum + i128::from(n)),
+            (total, x) => {
+                let mut sum = match total {
+                    Self::Integer(n) => FloatTotal::from_integer(n),
+                    Self::Float(f) => f,
+                };
+                let rounded = x.as_f64();
+                sum.add(rounded);
+                if let NumericValue::Int(n) = x {
+                    let remainder = i128::from(n) - rounded as i128;
+                    if remainder != 0 {
+                        sum.add(remainder as f64);
+                    }
+                }
+                Self::Float(sum)
+            }
+        };
+    }
+
+    fn mean(self, n: u64) -> NumericValue {
+        match self {
+            Self::Integer(sum) => {
+                let divisor = i128::from(n);
+                let (q, r) = (sum / divisor, sum % divisor);
+                if r == 0 {
+                    NumericValue::Int(q as i64)
+                } else {
+                    NumericValue::Float(fractional_mean(sum, n))
+                }
+            }
+            Self::Float(sum) => NumericValue::Float(sum.result(n)),
+        }
+    }
+}
+
+/// Round the exact integer ratio once. Converting the quotient or sum
+/// first can round down to a tie and lose the remainder above 2^53.
+fn fractional_mean(sum: i128, count: u64) -> f64 {
+    let mut numerator = sum.unsigned_abs();
+    if numerator <= 1 << 53 && count <= 1 << 53 {
+        return sum as f64 / count as f64;
+    }
+    let mut denominator = u128::from(count);
+    // Scale to a 53-bit significand. Count fits in 64 bits and the result
+    // is bounded by the i64 inputs, so both scaled values fit in u128.
+    let mut shift = 52 + denominator.ilog2() as i32 - numerator.ilog2() as i32;
+    if shift >= 0 {
+        numerator <<= shift;
+    } else {
+        denominator <<= -shift;
+    }
+    if numerator < denominator << 52 {
+        numerator <<= 1;
+        shift += 1;
+    }
+    let significand = numerator / denominator;
+    let twice_remainder = (numerator % denominator) * 2;
+    let round_up =
+        twice_remainder > denominator || (twice_remainder == denominator && significand & 1 == 1);
+    let magnitude = (significand + u128::from(round_up)) as f64 * 2.0_f64.powi(-shift);
+    if sum < 0 {
+        -magnitude
+    } else {
+        magnitude
+    }
+}
+
+/// Welford's recurrence in coordinates relative to the first sample. Subtract
+/// integral inputs *before* projecting to f64: adjacent i64 counters above
+/// 2^53 still have a measurable variance.
+#[derive(Clone, Copy)]
+struct Moments {
+    origin: NumericValue,
+    scale: f64,
+    mean: f64,
+    m2: f64,
+}
+
+impl Moments {
+    fn add(&mut self, value: NumericValue, n: u64) {
+        if n == 1 {
+            self.origin = value;
+        }
+        let difference = match (value, self.origin) {
+            (NumericValue::Int(a), NumericValue::Int(b)) => (i128::from(a) - i128::from(b)) as f64,
+            (NumericValue::Int(a), NumericValue::Float(b)) => {
+                (a as f64 - b) + (i128::from(a) - a as f64 as i128) as f64
+            }
+            (NumericValue::Float(a), NumericValue::Int(b)) => {
+                (a - b as f64) - (i128::from(b) - b as f64 as i128) as f64
+            }
+            (a, b) => a.as_f64() - b.as_f64(),
+        };
+        if self.scale == 0.0 && difference == 0.0 {
+            return;
+        }
+        // Squaring a very large or tiny difference can lose a representable
+        // standard deviation. Keep ordinary inputs in their original units.
+        // 1e140 leaves room to accumulate u64::MAX squared differences.
+        let magnitude = difference.abs();
+        let scale = if (1e-140..=1e140).contains(&magnitude) || magnitude.is_nan() {
+            1.0
+        } else {
+            magnitude.min(f64::MAX)
+        };
+        if scale > self.scale {
+            let ratio = self.scale / scale;
+            self.mean *= ratio;
+            self.m2 *= ratio * ratio;
+            self.scale = scale;
+        }
+        let x = if difference.is_infinite() {
+            value.as_f64() / self.scale - self.origin.as_f64() / self.scale
+        } else {
+            difference / self.scale
+        };
+        let delta = x - self.mean;
+        self.mean += delta / n as f64;
+        self.m2 += delta * (x - self.mean);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Fold {
+    Count,
+    Sum(Total),
+    Average(Total),
+    Extreme { minimum: bool, best: NumericValue },
+    Spread { stddev: bool, moments: Moments },
+}
+
+impl Fold {
+    fn new(op: &str) -> Option<Self> {
+        Some(match op {
+            "count" => Self::Count,
+            "sum" => Self::Sum(Total::Integer(0)),
+            "avg" | "mean" => Self::Average(Total::Integer(0)),
+            "min" | "max" => Self::Extreme {
+                minimum: op == "min",
+                best: NumericValue::Float(if op == "min" {
+                    f64::INFINITY
+                } else {
+                    f64::NEG_INFINITY
+                }),
+            },
+            "variance" | "var" | "stddev" | "std" => Self::Spread {
+                stddev: matches!(op, "stddev" | "std"),
+                moments: Moments {
+                    origin: NumericValue::Int(0),
+                    scale: 0.0,
+                    mean: 0.0,
+                    m2: 0.0,
+                },
+            },
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Accumulator {
+    fold: Fold,
+    n: u64,
+}
+
+impl Accumulator {
+    fn new(fold: Fold) -> Self {
+        Self { fold, n: 0 }
+    }
+
+    fn add(&mut self, value: NumericValue) {
+        self.n += 1;
+        match &mut self.fold {
+            Fold::Count => {}
+            Fold::Sum(total) | Fold::Average(total) => total.add(value),
+            Fold::Extreme { minimum, best } => {
+                // NaNs are absent for extrema, preserving math's infinity seed
+                // for a column of only NaNs.
+                if value.compare(*best).is_some_and(|order| {
+                    if *minimum {
+                        order.is_lt()
+                    } else {
+                        order.is_gt()
+                    }
+                }) {
+                    *best = value;
+                }
+            }
+            Fold::Spread { moments, .. } => moments.add(value, self.n),
+        }
+    }
+
+    fn finish(self) -> Result<Value, &'static str> {
+        if self.n == 0 && !matches!(self.fold, Fold::Count) {
+            return Ok(Value::Null);
+        }
+        let number = match self.fold {
+            Fold::Count => NumericValue::Int(
+                i64::try_from(self.n)
+                    .map_err(|_| "count: integer result is outside the i64 range")?,
+            ),
+            Fold::Sum(Total::Integer(sum)) => NumericValue::Int(
+                i64::try_from(sum)
+                    .map_err(|_| "math sum: integer result is outside the i64 range")?,
+            ),
+            Fold::Sum(Total::Float(sum)) => NumericValue::Float(sum.result(1)),
+            Fold::Average(total) => total.mean(self.n),
+            Fold::Extreme { best, .. } => best,
+            Fold::Spread { moments, stddev } => {
+                let variance = moments.m2 / self.n as f64;
+                NumericValue::Float(if stddev {
+                    variance.sqrt() * moments.scale
+                } else {
+                    variance * moments.scale * moments.scale
+                })
+            }
+        };
+        Ok(numeric_math_result(number))
+    }
+}
+
+fn median(mut samples: Vec<NumericValue>) -> NumericValue {
+    // Select the upper median in linear time. The lower median is then
+    // the largest element of the left partition. Sorting all rows is wasted.
+    let n = samples.len();
+    let (left, hi, _) = samples.select_nth_unstable_by(n / 2, |a, b| a.sort_order(*b));
+    if n % 2 == 1 {
+        return *hi;
+    }
+    let lo = *left.iter().max_by(|a, b| a.sort_order(**b)).unwrap();
+    match (lo, *hi) {
+        (NumericValue::Int(a), NumericValue::Int(b)) => {
+            Total::Integer(i128::from(a) + i128::from(b)).mean(2)
+        }
+        (NumericValue::Float(a), NumericValue::Float(b)) => NumericValue::Float(a.midpoint(b)),
+        (NumericValue::Int(n), NumericValue::Float(f))
+        | (NumericValue::Float(f), NumericValue::Int(n)) => {
+            // Preserve low integer bits when the two middle values cancel.
+            let mut total = FloatTotal::from_integer(i128::from(n));
+            total.add(f);
+            NumericValue::Float(total.result(2))
+        }
+    }
+}
+
+fn elementwise(op: &str) -> Option<fn(f64) -> f64> {
+    Some(match op {
+        "abs" => f64::abs,
+        "ceil" => f64::ceil,
+        "floor" => f64::floor,
+        "round" => f64::round,
+        "sqrt" => f64::sqrt,
+        "log" => f64::ln,
+        "log2" => f64::log2,
+        "log10" => f64::log10,
+        _ => return None,
+    })
+}
+
+pub(crate) fn math_reduces(args: &[String]) -> bool {
+    args.first().is_some_and(|op| {
+        (op != "count" && Fold::new(op).is_some()) || matches!(op.as_str(), "product" | "median")
+    })
+}
+
+pub(super) fn vb_math(
+    input: PipelineData,
+    args: &[String],
+    state: &mut ShellState,
+) -> Result<PipelineData, i32> {
+    let Some(op) = args.first().map(String::as_str) else {
+        eprintln!("Usage: math <op> [field]  (aggregations: sum|avg|min|max|stddev|variance|median|product;  per-element: abs|ceil|floor|round|sqrt|log|log2|log10)");
+        return Err(1);
+    };
+    if let Some(apply) = elementwise(op) {
+        let abs = op == "abs";
+        let integral = abs || matches!(op, "ceil" | "floor" | "round");
+        return input.map_values(move |v| {
+            let Some(number) = v.as_number() else {
+                return v;
+            };
+            if integral {
+                if let NumericValue::Int(n) = number {
+                    if !abs {
+                        return Value::Int(n);
+                    }
+                    if let Some(n) = n.checked_abs() {
+                        return Value::Int(n);
+                    }
+                }
+            }
+            numeric_math_result(NumericValue::Float(apply(number.as_f64())))
+        });
+    }
+    let fold = Fold::new(op);
+    if !matches!(op, "product" | "median") && matches!(fold, None | Some(Fold::Count)) {
+        eprintln!("math: unknown op '{op}'");
+        return Err(1);
+    }
+    let field = args.get(1);
+    let mut nums = input
+        .into_value_iter()?
+        .filter_map(|row| match field {
+            Some(field) => row.get(field).and_then(Value::as_number),
+            None => row.as_number(),
+        })
+        .peekable();
+    if nums.peek().is_none() {
+        check_stream_completion()?;
+        eprintln!("math: no numeric values");
+        return Err(1);
+    }
+    let answer = match op {
+        "product" => numeric_product(nums).map(numeric_math_result),
+        "median" => {
+            let samples = nums.collect();
+            check_stream_completion()?;
+            Ok(numeric_math_result(median(samples)))
+        }
+        _ => {
+            let mut accumulator = Accumulator::new(fold.expect("validated op"));
+            for value in nums {
+                accumulator.add(value);
+            }
+            accumulator.finish()
+        }
+    };
+    check_stream_completion()?;
+    let result = answer.map_err(|message| {
+        eprintln!("{message}");
+        state.set_error(message.to_owned(), 1);
+        1
+    })?;
+    Ok(PipelineData::Values(vec![result]))
+}
+
+struct Metric<'a> {
+    field: Option<&'a str>,
+    output: String,
+    fold: Fold,
+}
+
+struct Summary<'a> {
+    by: Vec<&'a str>,
+    metrics: Vec<Metric<'a>>,
+}
+
+impl<'a> Summary<'a> {
+    fn parse(args: &'a [String]) -> Result<Self, String> {
+        let mut by = Vec::new();
+        let mut metrics = Vec::new();
+        let mut args = args.iter().map(String::as_str);
+        while let Some(op) = args.next() {
+            if op == "--by" {
+                let key = args
+                    .next()
+                    .filter(|name| *name != "--by" && !name.is_empty())
+                    .ok_or("--by requires a field")?;
+                by.push(key);
+                continue;
+            }
+            let fold = Fold::new(op).ok_or_else(|| format!("unknown aggregate '{op}'"))?;
+            let (field, output) = if matches!(fold, Fold::Count) {
+                (None, "count".to_owned())
+            } else {
+                let field = args
+                    .next()
+                    .filter(|name| *name != "--by" && !name.is_empty())
+                    .ok_or_else(|| format!("{op} requires a field"))?;
+                (Some(field), format!("{op}_{field}"))
+            };
+            metrics.push(Metric {
+                field,
+                output,
+                fold,
+            });
+        }
+        if metrics.is_empty() {
+            metrics.push(Metric {
+                field: None,
+                output: "count".into(),
+                fold: Fold::Count,
+            });
+        }
+        let mut names = HashSet::new();
+        for name in by
+            .iter()
+            .copied()
+            .chain(metrics.iter().map(|m| m.output.as_str()))
+        {
+            if !names.insert(name) {
+                return Err(format!("duplicate output column '{name}'"));
+            }
+        }
+        Ok(Self { by, metrics })
+    }
+
+    fn group(&self, row: &Value) -> Group {
+        Group {
+            keys: self
+                .by
+                .iter()
+                .map(|field| row.get(field).cloned().unwrap_or(Value::Null))
+                .collect(),
+            values: self
+                .metrics
+                .iter()
+                .map(|m| Accumulator::new(m.fold))
+                .collect(),
+        }
+    }
+}
+
+/// Inspect the argument grammar for Tab completion without evaluating rows.
+pub(crate) fn summary_expects_field(args: &[String]) -> Option<bool> {
+    let mut args = args.iter();
+    while let Some(op) = args.next() {
+        if op != "--by" && matches!(Fold::new(op)?, Fold::Count) {
+            continue;
+        }
+        if args.next().is_none() {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// Keep the names that completion offers in sync with actual summary output.
+pub(crate) fn summary_fields(
+    args: &[String],
+    input: &IndexMap<String, String>,
+) -> Option<IndexMap<String, String>> {
+    let plan = Summary::parse(args).ok()?;
+    let mut fields = IndexMap::new();
+    for key in plan.by {
+        fields.insert(
+            key.into(),
+            input.get(key).map_or("column", String::as_str).into(),
+        );
+    }
+    for metric in plan.metrics {
+        let kind = match metric.fold {
+            Fold::Count => "int",
+            Fold::Average(_) | Fold::Spread { .. } => "float",
+            _ => metric
+                .field
+                .and_then(|field| input.get(field))
+                .map_or("number", String::as_str),
+        };
+        fields.insert(metric.output, kind.to_owned());
+    }
+    Some(fields)
+}
+
+struct Group {
+    keys: Vec<Value>,
+    values: Vec<Accumulator>,
+}
+
+pub(super) fn vb_summarize(
+    input: PipelineData,
+    args: &[String],
+    state: &mut ShellState,
+) -> Result<PipelineData, i32> {
+    let plan = Summary::parse(args).map_err(|detail| {
+        let msg = format!("summarize: {detail}");
+        eprintln!("{msg}");
+        state.set_error(msg, 2);
+        2
+    })?;
+    let mut groups = IndexMap::new();
+    if plan.by.is_empty() {
+        // A global summary has a row even if its input is empty.
+        groups.insert(Vec::new(), plan.group(&Value::Null));
+    }
+    let mut keys = Vec::with_capacity(plan.by.len());
+    for row in input.into_value_iter()? {
+        keys.extend(
+            plan.by
+                .iter()
+                .map(|field| ValueKey::from(row.get(field).unwrap_or(&Value::Null))),
+        );
+        let group = if let Some(group) = groups.get_mut(&keys) {
+            keys.clear();
+            group
+        } else {
+            groups
+                .entry(std::mem::take(&mut keys))
+                .or_insert_with(|| plan.group(&row))
+        };
+        for (metric, accumulator) in plan.metrics.iter().zip(&mut group.values) {
+            if let Some(field) = metric.field {
+                if let Some(value) = row.get(field).and_then(Value::as_number) {
+                    accumulator.add(value);
+                }
+            } else {
+                accumulator.n += 1;
+            }
+        }
+    }
+    check_stream_completion()?;
+    let mut result = Vec::with_capacity(groups.len());
+    for group in groups.into_values() {
+        let mut record = IndexMap::with_capacity(plan.by.len() + plan.metrics.len());
+        for (field, key) in plan.by.iter().zip(group.keys) {
+            record.insert((*field).to_owned(), key);
+        }
+        for (metric, accumulator) in plan.metrics.iter().zip(group.values) {
+            let value = accumulator.finish().map_err(|detail| {
+                let msg = format!("summarize: {}: {detail}", metric.output);
+                eprintln!("{msg}");
+                state.set_error(msg, 1);
+                1
+            })?;
+            record.insert(metric.output.clone(), value);
+        }
+        result.push(Value::Record(record));
+    }
+    Ok(PipelineData::Values(result))
+}
+
+/// Multiply exactly while every input is an integer, like `math sum`.
+///
+/// The f64 fold this replaces rounded every intermediate product, so
+/// `[9007199254740993, 1]` came back as 9007199254740992 and an out-of-range
+/// product printed as an inexact number. An integer result must fit i64;
+/// a zero anywhere makes it exactly 0, even after an intermediate product
+/// has left the i128 accumulator. A float switches to f64 for the rest.
+fn numeric_product(
+    values: impl Iterator<Item = NumericValue>,
+) -> Result<NumericValue, &'static str> {
+    // None once the exact integer product no longer fits in i128.
+    let mut integer_product = Some(1_i128);
+    let mut saw_zero = false;
+    // Rounded shadow of the integer prefix, used only if a float appears
+    // after the exact accumulator overflowed.
+    let mut rounded_prefix = 1.0_f64;
+    let mut float_product = None;
+    for value in values {
+        if let Some(product) = &mut float_product {
+            *product *= value.as_f64();
+            continue;
+        }
+        match value {
+            NumericValue::Int(number) => {
+                saw_zero |= number == 0;
+                rounded_prefix *= number as f64;
+                integer_product =
+                    integer_product.and_then(|product| product.checked_mul(i128::from(number)));
+            }
+            NumericValue::Float(number) => {
+                let prefix = if saw_zero {
+                    0.0
+                } else {
+                    integer_product.map_or(rounded_prefix, |product| product as f64)
+                };
+                float_product = Some(prefix * number);
+            }
+        }
+    }
+    if let Some(product) = float_product {
+        return Ok(NumericValue::Float(product));
+    }
+    if saw_zero {
+        return Ok(NumericValue::Int(0));
+    }
+    integer_product
+        .and_then(|product| i64::try_from(product).ok())
+        .map(NumericValue::Int)
+        .ok_or("math product: integer result is outside the i64 range")
+}
+
+fn numeric_math_result(value: NumericValue) -> Value {
+    match value {
+        NumericValue::Int(number) => Value::Int(number),
+        NumericValue::Float(number)
+            if number.fract() == 0.0 && number.is_finite() && number.abs() < 1e16 =>
+        {
+            Value::Int(number as i64)
+        }
+        NumericValue::Float(number) => Value::Float(number),
+    }
+}

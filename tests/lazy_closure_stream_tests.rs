@@ -376,7 +376,13 @@ fn cli_from_ndjson_checks_utf8_only_when_it_reads_each_row() {
 
 #[test]
 fn cli_from_ndjson_rejects_unknown_options() {
-    let (_, err, code) = run("from-ndjson --bogus", "{}\n");
+    // Keep a reader alive even when validation finishes before the parent
+    // writes to the pipe. An invalid invocation must leave the row untouched.
+    let (out, err, code) = run(
+        r#"from-ndjson --bogus; result=$?; IFS= read -r line; echo "$line"; exit "$result""#,
+        "{}\n",
+    );
+    assert_eq!(out, "{}\n");
     assert!(err.contains("unknown option"), "{err}");
     assert_eq!(code, 2);
 }

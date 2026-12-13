@@ -839,8 +839,8 @@ fn jobs_signals_match_bash() {
         ("kill -l 9; kill -l | grep -c SIGKILL", "KILL\n1\n", 0),
         // kill_jobspec
         ("sleep 5 & kill %1; wait; echo done", "done\n", 0),
-        // kill_list_format
-        ("kill -l | head -2; kill -l | tail -1 | cat -A; kill -l 137 KILL sigterm 0; kill -l 200 2>/dev/null; echo st=$?", " 1) SIGHUP\t 2) SIGINT\t 3) SIGQUIT\t 4) SIGILL\t 5) SIGTRAP\n 6) SIGABRT\t 7) SIGBUS\t 8) SIGFPE\t 9) SIGKILL\t10) SIGUSR1\n63) SIGRTMAX-1^I64) SIGRTMAX^I$\nKILL\n9\n15\nEXIT\nst=1\n", 0),
+        // kill_list_conversion (the table layout is covered with trap -l in exec_parity_tests)
+        ("kill -l 137 KILL sigterm 0; kill -l 200 2>/dev/null; echo st=$?", "KILL\n9\n15\nEXIT\nst=1\n", 0),
         // kill_errors
         ("kill 2>/dev/null; echo st=$?; kill -s 2>/dev/null; echo st=$?; kill 999999 2>/dev/null; echo st=$?; kill -s FOO 1 2>/dev/null; echo st=$?; kill %9 2>/dev/null; echo st=$?; kill -0 $$; echo st=$?; kill abc 2>/dev/null; echo st=$?", "st=2\nst=1\nst=1\nst=1\nst=1\nst=0\nst=1\n", 0),
         // kill_signal_forms

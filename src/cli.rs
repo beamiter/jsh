@@ -235,13 +235,7 @@ fn check_input(input: &Input) -> i32 {
             path,
             crate::shell::MAX_PROGRAM_BYTES,
         ) {
-            Ok(content) => {
-                let source = content
-                    .strip_prefix("#!")
-                    .and_then(|rest| rest.split_once('\n').map(|(_, body)| body.to_string()))
-                    .unwrap_or(content);
-                (source, Some(path.display().to_string()))
-            }
+            Ok(content) => (content, Some(path.display().to_string())),
             Err(error) => {
                 eprintln!("jsh: {}: {error}", path.display());
                 return if error.kind() == std::io::ErrorKind::NotFound {

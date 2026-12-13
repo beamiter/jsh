@@ -56,6 +56,7 @@ enum LexicalIssue {
     UnterminatedAnsiCQuote,
     UnclosedCommandSubstitution,
     UnclosedParameterExpansion,
+    UnclosedArithmeticExpansion,
     UnclosedProcessSubstitution,
     UnclosedExtendedGlob,
     UnclosedCompoundAssignment,
@@ -358,6 +359,12 @@ impl<'a> Lexer<'a> {
                     }
                     at_word_start = false;
                 }
+                '$' if self.peek_char() == Some('[') => {
+                    if !self.read_dollar_bracket(word) {
+                        return false;
+                    }
+                    at_word_start = false;
+                }
                 '$' if self.peek_char() == Some('{') => {
                     self.next_char();
                     word.push('$');
@@ -475,6 +482,11 @@ impl<'a> Lexer<'a> {
                         return false;
                     }
                 }
+                '$' if self.peek_char() == Some('[') => {
+                    if !self.read_dollar_bracket(word) {
+                        return false;
+                    }
+                }
                 '$' if self.peek_char() == Some('{') => {
                     self.next_char();
                     word.push('$');
@@ -549,6 +561,23 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// The caller consumed '$'. Array subscripts and the older arithmetic
+    /// form share the same balanced, quote-aware square bracket rules.
+    fn read_dollar_bracket(&mut self, word: &mut String) -> bool {
+        word.push('$');
+        let rest = &self.input[self.pos..];
+        if let Some(end) = matching_subscript_end(rest) {
+            word.push_str(&rest[..=end]);
+            self.pos += end + 1;
+            true
+        } else {
+            word.push_str(rest);
+            self.pos = self.input.len();
+            self.record_issue(LexicalIssue::UnclosedArithmeticExpansion);
+            false
+        }
+    }
+
     fn read_dollar_paren(&mut self, word: &mut String) {
         self.next_char(); // $
         self.next_char(); // (
@@ -619,6 +648,11 @@ impl<'a> Lexer<'a> {
                         return false;
                     }
                 }
+                '$' if self.peek_char() == Some('[') => {
+                    if !self.read_dollar_bracket(word) {
+                        return false;
+                    }
+                }
                 '$' if self.peek_char() == Some('{') => {
                     self.next_char();
                     word.push('$');
@@ -674,6 +708,11 @@ impl<'a> Lexer<'a> {
                     s.push('(');
                     self.next_char(); // consume '(' after $
                     if !self.read_paren_body(&mut s, LexicalIssue::UnclosedCommandSubstitution) {
+                        return (s, false);
+                    }
+                }
+                Some('$') if self.peek_char() == Some('[') => {
+                    if !self.read_dollar_bracket(&mut s) {
                         return (s, false);
                     }
                 }
@@ -818,6 +857,10 @@ impl<'a> Lexer<'a> {
                         // nested quotes and nested $() so spaces inside do not
                         // terminate the surrounding token.
                         self.read_dollar_paren(&mut word);
+                    }
+                    '$' if self.peek_char_at(1) == Some('[') => {
+                        self.next_char();
+                        self.read_dollar_bracket(&mut word);
                     }
                     '$' if self.peek_char_at(1) == Some('{') => {
                         self.read_dollar_brace(&mut word);

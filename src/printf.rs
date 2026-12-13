@@ -461,8 +461,11 @@ fn format_time(format: &str, seconds: i64) -> Result<Vec<u8>, Error> {
     let format = if format.is_empty() { "%X" } else { format };
     let c_format = CString::new(format)
         .map_err(|_| Error::Format("time format contains a NUL byte".into()))?;
-    let time = nix::libc::time_t::try_from(seconds)
-        .map_err(|_| Error::Format(format!("time out of range: {seconds}")))?;
+    // Infer localtime_r's actual argument type, which varies by libc/ABI.
+    let time = seconds as _;
+    if i128::from(time) != i128::from(seconds) {
+        return Err(Error::Format(format!("time out of range: {seconds}")));
+    }
     // SAFETY: tm is plain old data; localtime_r fills it in completely.
     let mut broken_down: nix::libc::tm = unsafe { std::mem::zeroed() };
     extern "C" {

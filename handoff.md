@@ -1,5 +1,35 @@
 # Engineering handoff
 
+## 2026-12-12 — large structured files, startup and Bash execution
+
+Based on `a9a94b6ef971fe74a2aefe39c52fdc7ca67f03db`. See the
+[upgrade report](docs/UPGRADE_2026-12-12.md) for reproduction commands,
+measurements, API changes and operational limits.
+
+- Use `from-csv FILE`, `from-ndjson --strict FILE` or `from-json --stream FILE`
+  for large inputs. The stdin budget stays at 64 MiB. The
+  [summary example](examples/pipelines/request-summary.jsh) demonstrates
+  grouped running statistics and a stable bounded sort.
+- The executor recognizes pure transforms, prefix consumers and full scans.
+  Keep `src/shadowing.rs` and the demand, output and file tests in sync
+  when adding stages. Late failures carry their originating stage through
+  `PIPESTATUS`. `save` stages typed output before opening the destination.
+- Completion infers columns without executing a pipeline. Noninteractive
+  registry loading is lazy. Function calls share parsed bodies through
+  `FunctionTable`. Only sessions with function attributes require version 2.
+- `EXIT` retains the function context on explicit exit. The Bash contract
+  has 26 cases. The opt-in suite matched 1,177 or 1,178 of 1,180 probes
+  across three runs. Two intentional syntax differences remain and the
+  `SECONDS` test varies with timing.
+- Both glibc and musl passed 2,020 tests with all features and 1,909
+  without default features on x86-64 Linux, including live Tab completion.
+  The ARM64 Linux release builds passed the Bash contract, PTY tests,
+  structured file tests and numeric checks under QEMU. Apple Silicon
+  macOS was checked at compile time only.
+- The release build job runs the fixed-seed Python comparisons. Run
+  `scripts/check_value_pipelines.py --precision --large` to check rounding
+  against exact ratios and 1.1 million rows under a 96 MiB address space limit.
+
 ## 2026-10-27 — Bash parity, value pipelines, and startup
 
 Based on `7ac5feaab346deaad27a01015e8b190a54ea37e0`. Details, validation and

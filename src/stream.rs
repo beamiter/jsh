@@ -2,7 +2,7 @@
 /// Adds functional programming style commands to jsh
 /// sum - Add up all numbers in arguments
 use nix::libc;
-use std::io::{self, IsTerminal};
+use std::io::{self, BufRead, IsTerminal, Read};
 use std::os::fd::RawFd;
 
 #[derive(Debug)]
@@ -22,19 +22,28 @@ pub(crate) struct RecordReader {
     seekable: bool,
     read_ahead: bool,
     max_record_bytes: usize,
+    /// Remaining bytes of the original input if stdout aliases stdin.
+    input_remaining: u64,
 }
 
 impl RecordReader {
     pub(crate) fn new(fd: RawFd, read_ahead: bool, max_record_bytes: usize) -> Self {
         // SAFETY: lseek only inspects the descriptor's current position.
-        let seekable = unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) } >= 0;
+        let offset = unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) };
+        let input_remaining = if fd == libc::STDIN_FILENO && offset >= 0 {
+            crate::io_guard::stdout_alias_len(io::stdin())
+                .map_or(u64::MAX, |end| end.saturating_sub(offset as u64))
+        } else {
+            u64::MAX
+        };
         Self {
             fd,
             buffer: Vec::new(),
             start: 0,
-            seekable,
+            seekable: offset >= 0,
             read_ahead,
             max_record_bytes,
+            input_remaining,
         }
     }
 
@@ -48,7 +57,11 @@ impl RecordReader {
         } else {
             1
         }
-        .min(max_bytes);
+        .min(max_bytes)
+        .min(usize::try_from(self.input_remaining).unwrap_or(usize::MAX));
+        if chunk == 0 {
+            return Ok(false);
+        }
         let old_len = self.buffer.len();
         self.buffer.resize(old_len + chunk, 0);
         loop {
@@ -60,6 +73,7 @@ impl RecordReader {
             let read =
                 unsafe { libc::read(self.fd, self.buffer[old_len..].as_mut_ptr().cast(), chunk) };
             if read >= 0 {
+                self.input_remaining -= read as u64;
                 self.buffer.truncate(old_len + read as usize);
                 return Ok(read > 0);
             }
@@ -137,6 +151,64 @@ impl Drop for RecordReader {
             // SAFETY: rewinds the shared file position by the unread bytes.
             unsafe { libc::lseek(self.fd, -(unread as libc::off_t), libc::SEEK_CUR) };
         }
+    }
+}
+
+/// Byte-oriented framing (for example JSON arrays) needs the same rewind
+/// and exact pipe-read rules as records, with a cap across the whole input.
+pub(crate) struct BoundedFdReader {
+    reader: RecordReader,
+    remaining: usize,
+}
+
+impl BoundedFdReader {
+    pub(crate) fn new(fd: RawFd, read_ahead: bool, limit: usize) -> Self {
+        Self {
+            reader: RecordReader::new(fd, read_ahead, limit),
+            remaining: limit,
+        }
+    }
+}
+
+impl BufRead for BoundedFdReader {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        let reader = &mut self.reader;
+        if reader.start == reader.buffer.len() {
+            match reader.fill(self.remaining.saturating_add(1)) {
+                Ok(false) => return Ok(&[]),
+                Ok(true) => {}
+                Err(RecordReadError::Io(error)) if error.raw_os_error() == Some(libc::EBADF) => {
+                    return Ok(&[]);
+                }
+                Err(RecordReadError::Io(error)) => return Err(error),
+                Err(RecordReadError::Signal(_)) => return Err(io::ErrorKind::Interrupted.into()),
+                Err(RecordReadError::Limit) => unreachable!("fill does not parse records"),
+            }
+        }
+        if self.remaining == 0 {
+            return Err(io::Error::other(format!(
+                "value pipeline stdin: input exceeds the {} byte limit",
+                reader.max_record_bytes
+            )));
+        }
+        let bytes = &reader.buffer[reader.start..];
+        Ok(&bytes[..bytes.len().min(self.remaining)])
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.reader.start += n;
+        self.remaining -= n;
+    }
+}
+
+impl Read for BoundedFdReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let n = self.fill_buf()?.read(buf)?;
+        self.consume(n);
+        Ok(n)
     }
 }
 
@@ -400,9 +472,30 @@ pub(crate) fn lower(args: &[String], disposable_stdin_pipe: bool) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{RecordReadError, RecordReader};
+    use super::{BoundedFdReader, RecordReadError, RecordReader};
     use std::io::{Read, Seek, Write};
     use std::os::fd::AsRawFd;
+
+    #[test]
+    fn bounded_bytes_distinguish_exact_eof_and_restore_a_seekable_tail() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"first,tail").unwrap();
+        for (limit, complete) in [(0, false), (6, false), (10, true), (11, true)] {
+            file.rewind().unwrap();
+            let mut reader = BoundedFdReader::new(file.as_raw_fd(), false, limit);
+            let mut text = String::new();
+            let result = reader.read_to_string(&mut text);
+            assert_eq!(result.is_ok(), complete);
+            if !complete {
+                assert!(result.unwrap_err().to_string().contains("exceeds"));
+            }
+            assert_eq!(text, &"first,tail"[..limit.min(10)]);
+            drop(reader);
+            let mut suffix = String::new();
+            file.read_to_string(&mut suffix).unwrap();
+            assert_eq!(suffix, &"first,tail"[limit.min(10)..]);
+        }
+    }
 
     #[test]
     fn bounded_records_count_the_delimiter_and_rewind_unread_input() {

@@ -1,4 +1,4 @@
-//! Search the real persisted interactive journal without executing matches.
+//! Exercise context-sensitive Tab completion and persisted history through a PTY.
 #![cfg(target_os = "linux")]
 
 use nix::pty::{openpty, Winsize};
@@ -238,6 +238,44 @@ impl Drop for Shell {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[test]
+fn tab_completes_options_and_columns_after_projection_rename_and_summary() {
+    let fixture = Fixture::new();
+    let cwd = fixture.directory.path();
+    fs::write(
+        cwd.join("my events.jsonl"),
+        include_bytes!("../examples/pipelines/requests.jsonl"),
+    )
+    .unwrap();
+    let mut shell = Shell::start(&fixture, cwd, "completion-session");
+    // Send real Tab keystrokes, then verify the result of the completed
+    // command independently of the editor's prompt and repaint sequences.
+    for (index, (command, expected)) in [
+        (
+            "from-ndjson --str\t 'my events.jsonl' | summarize --by serv\t count sum ms | sort-by sum_m\t | take 1",
+            serde_json::json!([{"service":"web","count":2,"sum_ms":16}]),
+        ),
+        (
+            "from-ndjson 'my events.jsonl' | select serv\t ms | get serv\t | take 2",
+            serde_json::json!(["api", "search"]),
+        ),
+        (
+            "from-ndjson 'my events.jsonl' | rename ms duration | get dur\t | take 2",
+            serde_json::json!([20, 35]),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let file = format!("result-{index}.json");
+        let transcript = shell.run(&format!("{command} | save {file}"));
+        let bytes = fs::read(cwd.join(file))
+            .unwrap_or_else(|e| panic!("missing result for {command:?}: {e}, PTY: {transcript:?}"));
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), expected);
+    }
+    shell.finish();
 }
 
 #[test]

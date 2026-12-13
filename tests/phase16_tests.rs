@@ -248,3 +248,44 @@ fn http_missing_url_errors() {
         err
     );
 }
+
+#[test]
+fn par_each_preserves_order_and_nulls_across_multiple_batches() {
+    let script = "range 1..40001 | par-each --threads=4 -k {|x| if $x % 3 == 0 { $x * 2 } else { null }} | to-json";
+    let (out, err, status) = run(script, "");
+    assert_eq!(status, 0, "{err}");
+    let rows: Vec<Option<i64>> = serde_json::from_str(&out).unwrap();
+    let expected: Vec<_> = (1..=40001).map(|x| (x % 3 == 0).then_some(x * 2)).collect();
+    assert_eq!(rows, expected);
+}
+
+#[test]
+fn par_each_reports_the_earliest_failure_and_stops_before_unrequested_errors() {
+    for threads in [1, 2, 4, 8] {
+        let script = format!(
+            "range 1..40000 | par-each -t {threads} {{|x| if $x < 20000 {{ 1 / ($x - 19000) }} else {{ $x + 9223372036854775807 }} }} | to-json"
+        );
+        let (out, err, status) = run(&script, "");
+        assert_eq!(status, 1, "{err}");
+        assert!(out.is_empty());
+        assert_eq!(err.matches("division by zero").count(), 1, "{err}");
+        assert!(!err.contains("overflow"), "{err}");
+    }
+    let script = "from-ndjson --strict | par-each -t 4 {|x| $x * 2} | take 2 | to-json";
+    for cmd in [script.to_owned(), format!("cat | {script}")] {
+        let (out, err, status) = run(&cmd, "1\n2\ninvalid\n");
+        assert_eq!(status, 0, "{cmd}: {err}");
+        assert!(err.is_empty(), "{cmd}: {err}");
+        assert_eq!(out, "[\n  2,\n  4\n]\n");
+    }
+    let (out, err, status) = run(
+        "from-ndjson --strict | par-each -t 4 {|x| 1 / $x} | count",
+        "1\n0\ninvalid\n",
+    );
+    assert_eq!(status, 1, "{err}");
+    assert!(out.is_empty());
+    assert!(
+        err.contains("division by zero") && !err.contains("invalid JSON"),
+        "{err}"
+    );
+}

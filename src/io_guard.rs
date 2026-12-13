@@ -17,6 +17,23 @@ use std::time::{Duration, Instant};
 const SAFE_READ_FLAGS: i32 = nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// When a stream reads the same regular file that stdout appends to,
+/// stop at the size observed before producing any rows. Compare open
+/// descriptors so that hard links and inherited redirects work too.
+pub(crate) fn stdout_alias_len(source: impl std::os::fd::AsFd) -> Option<u64> {
+    use nix::sys::stat::fstat;
+    let dest = fstat(io::stdout()).ok()?;
+    if dest.st_mode & nix::libc::S_IFMT != nix::libc::S_IFREG {
+        return None;
+    }
+    let input = fstat(source).ok()?;
+    if input.st_dev == dest.st_dev && input.st_ino == dest.st_ino {
+        u64::try_from(input.st_size).ok()
+    } else {
+        None
+    }
+}
+
 /// Resolve helpers that jsh may start automatically without consulting the
 /// mutable shell `PATH`. Candidates are fixed system locations and neither the
 /// executable nor its containing namespace may be replaceable by anyone but
@@ -488,12 +505,13 @@ fn read_bounded(
     Ok(bytes)
 }
 
-fn read_regular_file_with_policy(
-    path: &Path,
-    max_bytes: usize,
-    private: bool,
-    nofollow: bool,
-) -> io::Result<Vec<u8>> {
+/// Streaming importers bound each logical record and may stop early. Apply
+/// the same nonblocking regular-file checks as an ordinary user file read.
+pub(crate) fn open_regular_file_following(path: &Path) -> io::Result<File> {
+    open_regular_file(path, false).map(|(file, _)| file)
+}
+
+fn open_regular_file(path: &Path, nofollow: bool) -> io::Result<(File, fs::Metadata)> {
     let flags = if nofollow {
         SAFE_READ_FLAGS
     } else {
@@ -510,6 +528,16 @@ fn read_regular_file_with_policy(
             "refusing to read a non-regular file",
         ));
     }
+    Ok((file, metadata))
+}
+
+fn read_regular_file_with_policy(
+    path: &Path,
+    max_bytes: usize,
+    private: bool,
+    nofollow: bool,
+) -> io::Result<Vec<u8>> {
+    let (file, metadata) = open_regular_file(path, nofollow)?;
     if private && metadata.nlink() != 1 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

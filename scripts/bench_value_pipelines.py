@@ -1,0 +1,487 @@
+#!/usr/bin/env python3
+"""Compare local jsh builds or compare jsh and Nu on deterministic workloads.
+
+Run on Linux with GNU time. Results include process and timer startup, every
+sample and the independent output digest. No network or third-party modules.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import heapq
+import json
+import os
+import platform
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+
+def digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def file_digest(path: Path) -> str:
+    result = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            result.update(chunk)
+    return result.hexdigest()
+
+
+def pretty(value: object) -> str:
+    return digest((json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode())
+
+
+def number(n: int) -> str:
+    return digest(f"{n}\n".encode())
+
+
+@dataclass(frozen=True)
+class Case:
+    command: str
+    expected: str
+    stdin: str | None = None
+    saved: str | None = None
+    # Explicit opt-in readers have a separate invocation, possibly with
+    # the fixture on stdin instead of a named file.
+    candidate_command: str | None = None
+    candidate_stdin: str | None = None
+
+
+def fixtures(directory: Path, n: int) -> dict[str, Case]:
+    """Build both compressed and pretty reference bytes without storing a table."""
+    full_json = hashlib.sha256(b"[\n")
+    with (
+        (directory / "events.ndjson").open("wb") as lines,
+        (directory / "events.json").open("wb") as document,
+        (directory / "events.csv").open("wb") as csv,
+    ):
+        document.write(b"[")
+        csv.write(b"n,v,tag\n")
+        for i in range(n):
+            line = b'{"n":%d,"v":true,"tag":"text"}' % i
+            lines.write(line + b"\n")
+            document.write((b"," if i else b"") + line)
+            csv.write(b"%d,true,text\n" % i)
+            if i:
+                full_json.update(b",\n")
+            full_json.update(b'  {\n    "n": %d,\n    "v": true,\n    "tag": "text"\n  }' % i)
+        document.write(b"]\n")
+    full_json.update(b"\n]\n")
+
+    scores = heapq.nlargest(5, (i * 48271 % 2147483647 for i in range(1, n + 1)))
+    top = [{"score": value} for value in scores]
+    first = [{"n": i, "v": True, "tag": "text"} for i in range(5)]
+    last = [{"n": i, "v": True, "tag": "text"} for i in range(n - 1, n - 6, -1)]
+    regex_rows = min(n, 20000)
+    total = n * (n - 1) // 2
+    threshold = n // 3
+    return {
+        "startup": Case("true", digest(b"")),
+        "function_loop": Case(
+            'f(){ local x=$1; }; for ((i=0;i<50000;i++)); do f "$i"; done; echo "$i"',
+            number(50000),
+        ),
+        "function_dispatch": Case(
+            r"""op() {
+    case "$1" in
+        add) ((total += $2));;
+        subtract) ((total -= $2));;
+        scale) ((total *= $2));;
+        reset) total=0;;
+        show) printf '%s\n' "$total";;
+        *) return 2;;
+    esac
+}
+total=0
+for ((i=1;i<=20000;i++)); do op add "$i"; done
+op show""",
+            number(20000 * 20001 // 2),
+        ),
+        "each_sum": Case(
+            f"range 1..{5 * n} | each {{|n| $n * 2}} | math sum", number(5 * n * (5 * n + 1))
+        ),
+        "parallel_sum": Case(
+            f"range 1..{5 * n} | par-each -t 4 {{|n| $n * 2}} | math sum",
+            number(5 * n * (5 * n + 1)),
+        ),
+        "parallel_prefix": Case(
+            f"range 1..{n} | par-each -t 4 {{|n| $n * 2}} | take 5 | to-json",
+            pretty([2, 4, 6, 8, 10]),
+        ),
+        "unique_prefix": Case(
+            f"range 1..{n} | each {{|n| $n % 127}} | unique | take 5 | to-json",
+            pretty([1, 2, 3, 4, 5]),
+        ),
+        "stable_top_five": Case(
+            f"range 1..{n} | each {{|n| $n * 48271 % 2147483647}}"
+            " | wrap score | sort-by -r score | take 5 | to-json",
+            pretty(top),
+        ),
+        "full_sort": Case(f"range 1..{n} | sort -r | count", number(n)),
+        "regex_replace": Case(
+            f'range 1..{regex_rows} | wrap n | format "abc{{n}}"'
+            ' | str replace -r "[0-9]+" "hi" | unique -c | to-json',
+            pretty([{"value": "abchi", "count": regex_rows}]),
+        ),
+        "ndjson_filtered_sum": Case(
+            f"from-ndjson | where n -gt {threshold} | get n | math sum",
+            number(total - threshold * (threshold + 1) // 2),
+            "events.ndjson",
+        ),
+        "ndjson_top_five": Case(
+            "from-ndjson | sort-by -r n | take 5 | to-json", pretty(last), "events.ndjson"
+        ),
+        "ndjson_save_json": Case(
+            "from-ndjson | save saved.json", full_json.hexdigest(), "events.ndjson", "saved.json"
+        ),
+        "ndjson_to_csv": Case(
+            "from-ndjson | to-csv", file_digest(directory / "events.csv"), "events.ndjson"
+        ),
+        "json_document_sum": Case("from-json | math sum n", number(total), "events.json"),
+        "json_stream_sum": Case(
+            "from-json | math sum n",
+            number(total),
+            "events.json",
+            candidate_command="from-json --stream | math sum n",
+            candidate_stdin="events.json",
+        ),
+        "json_array_prefix": Case(
+            "from-json | take 5 | to-json",
+            pretty(first),
+            "events.json",
+            candidate_command="from-json --stream events.json | take 5 | to-json",
+        ),
+        "csv_sum": Case("from-csv | math sum n", number(total), "events.csv"),
+        "csv_file_sum": Case(
+            "from-csv | math sum n",
+            number(total),
+            "events.csv",
+            candidate_command="from-csv events.csv | math sum n",
+        ),
+    }
+
+
+def grouped_summary(directory: Path, n: int) -> Case:
+    # A new command has no baseline invocation. Independently derive each
+    # group's count, sum and extrema from its arithmetic progression.
+    with (directory / "services.jsonl").open("wb") as stream:
+        for i in range(n):
+            stream.write(b'{"service":"s%d","n":%d}\n' % (i % 32, i))
+    expected = []
+    for first in range(min(32, n)):
+        count = (n - 1 - first) // 32 + 1
+        last = first + 32 * (count - 1)
+        expected.append(
+            {
+                "service": f"s{first}",
+                "count": count,
+                "sum_n": (first + last) * count // 2,
+                "min_n": first,
+                "max_n": last,
+            }
+        )
+    return Case(
+        "from-ndjson --strict | summarize --by service count sum n min n max n | to-json",
+        pretty(expected),
+        "services.jsonl",
+    )
+
+
+def references(cases: dict[str, Case], n: int) -> dict[str, list[str]]:
+    """Local reference invocations with exactly the same expected output bytes."""
+    return {
+        **{
+            name: ["bash", "--noprofile", "--norc", "-c", cases[name].command]
+            for name in ("startup", "function_loop", "function_dispatch")
+        },
+        "ndjson_filtered_sum": [
+            "jq",
+            "-n",
+            f"reduce (inputs | select(.n > {n // 3})) as $r (0; . + $r.n)",
+        ],
+        "ndjson_top_five": ["jq", "-s", "sort_by(.n) | reverse | .[:5]"],
+        "json_document_sum": ["jq", "reduce .[] as $r (0; . + $r.n)"],
+        "grouped_summary": [
+            "jq",
+            "-n",
+            "reduce inputs as $r ({}; .[$r.service] |= "
+            "((. // {service:$r.service,count:0,sum_n:0,min_n:$r.n,max_n:$r.n})"
+            " | .count += 1 | .sum_n += $r.n | .min_n = ([.min_n,$r.n] | min)"
+            " | .max_n = ([.max_n,$r.n] | max))) | [.[]]",
+        ],
+    }
+
+
+def nushell_cases(cases: dict[str, Case], n: int) -> tuple[dict[str, Case], dict[str, list[str]]]:
+    """Select equivalent commands, matching file inputs and stdout byte for byte."""
+    ndjson = "from json --objects --strict"
+    pretty_json = "to json --indent 2"
+    commands = {
+        "each_sum": f"1..{5 * n} | each {{|n| $n * 2}} | math sum",
+        "parallel_sum": f"1..{5 * n} | par-each -t 4 {{|n| $n * 2}} | math sum",
+        "parallel_prefix": (
+            f"1..{n} | par-each -t 4 --keep-order {{|n| $n * 2}} | first 5 | {pretty_json}"
+        ),
+        "unique_prefix": f"1..{n} | each {{|n| $n mod 127}} | uniq | first 5 | {pretty_json}",
+        "stable_top_five": (
+            f"1..{n} | each {{|n| $n * 48271 mod 2147483647}} | wrap score"
+            f" | sort-by -r score | first 5 | {pretty_json}"
+        ),
+        "full_sort": f"seq 1 {n} | sort -r | length",
+        "regex_replace": (
+            f"1..{min(n, 20000)} | wrap n | " + 'format pattern "abc{n}"'
+            ' | str replace -r "[0-9]+" "hi" | uniq -c | ' + pretty_json
+        ),
+        "ndjson_filtered_sum": f"{ndjson} | where n > {n // 3} | get n | math sum",
+        "ndjson_top_five": f"{ndjson} | sort-by -r n | first 5 | {pretty_json}",
+        "ndjson_to_csv": f"{ndjson} | to csv",
+        "json_document_sum": "from json --strict | get n | math sum",
+        "json_array_prefix": f"open --raw events.json | from json --strict | first 5 | {pretty_json}",
+        "csv_sum": "from csv | get n | math sum",
+        "csv_file_sum": "open events.csv | get n | math sum",
+        "grouped_summary": (
+            f"{ndjson} | group-by service --to-table | "
+            "each {|g| let ns = $g.items.n; {service: $g.service, count: ($ns | length), "
+            "sum_n: ($ns | math sum), min_n: ($ns | math min), max_n: ($ns | math max)}}"
+            f" | {pretty_json}"
+        ),
+    }
+    selected, comparisons = {}, {}
+    for name, command in commands.items():
+        case = cases[name]
+        if case.candidate_command:
+            case = Case(case.candidate_command, case.expected, case.candidate_stdin)
+        selected[name] = case
+        flags = ["--stdin"] if case.stdin else []
+        comparisons[name] = ["nu", "--no-config-file", *flags, "-c", command]
+    return selected, comparisons
+
+
+def environment(directory: Path) -> dict[str, str]:
+    return {
+        "HOME": str(directory),
+        "TMPDIR": str(directory),
+        "LC_ALL": "C.UTF-8",
+        "PATH": "/usr/bin:/bin",
+    }
+
+
+def rotated_order(labels: list[str], run: int) -> list[str]:
+    """Balance positions across both pairs and three-way comparisons."""
+    if len(labels) > 2 and (run // len(labels)) % 2:
+        labels = labels[::-1]
+    shift = run % len(labels)
+    return labels[shift:] + labels[:shift]
+
+
+def direct_startup(
+    directory: Path, commands: dict[str, tuple[list[str], str | None]], samples: int
+) -> dict[str, object]:
+    """Time fresh processes without the fixed overhead of GNU time."""
+    env = environment(directory)
+    warmups = 6
+    timings: dict[str, list[float]] = {label: [] for label in commands}
+    for run in range(-warmups, samples):
+        for label in rotated_order(list(commands), run):
+            command, _ = commands[label]
+            start = time.perf_counter_ns()
+            proc = subprocess.run(
+                command,
+                cwd=directory,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=10,
+            )
+            elapsed = (time.perf_counter_ns() - start) / 1e6
+            if proc.returncode or proc.stdout or proc.stderr:
+                raise RuntimeError(f"unexpected startup result for {command!r}: {proc!r}")
+            if run >= 0:
+                timings[label].append(round(elapsed, 4))
+    return {
+        "method": "Alternate fresh startup commands directly. Include Python process launch and wait. Nearest-rank p95.",
+        "warmups_per_binary": warmups,
+        "samples_per_binary": samples,
+        "results": {
+            label: {
+                "median_ms": round(statistics.median(values), 4),
+                "p95_ms": sorted(values)[(95 * samples - 1) // 100],
+                "ms": values,
+            }
+            for label, values in timings.items()
+        },
+    }
+
+
+def measure(
+    directory: Path, command: list[str], source: str | None, case: Case
+) -> tuple[float, int]:
+    input_path = directory / source if source else Path(os.devnull)
+    output = directory / "stdout"
+    saved = directory / case.saved if case.saved else None
+    if saved:
+        saved.unlink(missing_ok=True)
+    stats = directory / "rss"
+    args = ["/usr/bin/time", "-f", "%M", "-o", str(stats), *command]
+    env = environment(directory)
+    with input_path.open("rb") as stdin, output.open("wb") as stdout:
+        start = time.perf_counter_ns()
+        process = subprocess.run(
+            args,
+            stdin=stdin,
+            stdout=stdout,
+            stderr=subprocess.PIPE,
+            cwd=directory,
+            env=env,
+            timeout=120,
+        )
+        elapsed = (time.perf_counter_ns() - start) / 1e6
+    if process.returncode or process.stderr:
+        raise RuntimeError(f"{command!r} exited {process.returncode} with {process.stderr[:500]!r}")
+    if saved and output.stat().st_size:
+        raise RuntimeError(f"unexpected stdout for {command!r}")
+    actual = file_digest(saved or output)
+    if actual != case.expected:
+        sample = (saved or output).open("rb")
+        with sample:
+            raise RuntimeError(
+                f"incorrect result for {command!r}, got {sample.read(150)!r} ({actual})"
+            )
+    return round(elapsed, 3), int(stats.read_text().strip())
+
+
+def summarize(samples: list[tuple[float, int]]) -> dict[str, object]:
+    durations, rss = zip(*samples, strict=True)
+    return {
+        "median_ms": round(statistics.median(durations), 3),
+        "median_peak_rss_kib": statistics.median(rss),
+        "ms": durations,
+        "peak_rss_kib": rss,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    peer = parser.add_mutually_exclusive_group(required=True)
+    peer.add_argument("--baseline", type=Path)
+    peer.add_argument(
+        "--nushell", action="store_true", help="compare structured commands with nu on PATH"
+    )
+    parser.add_argument("--candidate", required=True, type=Path)
+    parser.add_argument("--baseline-ref", default="local")
+    parser.add_argument("--rows", type=int, default=300000)
+    parser.add_argument("--warmups", type=int, default=1)
+    parser.add_argument("--samples", type=int, default=6)
+    parser.add_argument(
+        "--startup-samples",
+        type=int,
+        default=0,
+        help="extra startup measurements without GNU time (try 120)",
+    )
+    parser.add_argument("--references", action="store_true", help="also measure local Bash and jq")
+    parser.add_argument("--output", type=Path, help="write JSON here instead of stdout")
+    args = parser.parse_args()
+    if args.nushell and (args.references or args.startup_samples or args.baseline_ref != "local"):
+        parser.error("--references, --startup-samples and --baseline-ref require --baseline")
+    if (
+        args.startup_samples < 0
+        or args.samples < 1
+        or args.warmups < 0
+        or not 5 <= args.rows <= 1_000_000
+    ):
+        parser.error(
+            "use positive samples, nonnegative warmups/startup samples and 5 to 1000000 rows"
+        )
+    if not sys.platform.startswith("linux") or not Path("/usr/bin/time").is_file():
+        parser.error("this benchmark needs Linux and GNU /usr/bin/time")
+    binaries = {"baseline": args.baseline.resolve()} if args.baseline else {}
+    binaries["candidate"] = args.candidate.resolve()
+    cases = {}
+    report = {
+        "baseline_ref": args.baseline_ref if args.baseline else None,
+        "system": f"{platform.system()} {platform.machine()}",
+        "cpu_affinity_count": len(os.sched_getaffinity(0)),
+        "method": "Alternate fresh processes. Wall time includes GNU time. Peak RSS uses %M. Verify SHA-256 after every run.",
+        "binary_sha256": {label: file_digest(path) for label, path in binaries.items()},
+        "rows": args.rows,
+        "warmups_per_binary": args.warmups,
+        "samples_per_binary": args.samples,
+        "cases": cases,
+    }
+    with tempfile.TemporaryDirectory(prefix="jsh-pipelines-") as root:
+        work = Path(root)
+        workloads = fixtures(work, args.rows)
+        existing = set(workloads) if args.baseline else set()
+        if args.references or args.nushell:
+            workloads["grouped_summary"] = grouped_summary(work, args.rows)
+        if args.nushell:
+            workloads, comparisons = nushell_cases(workloads, args.rows)
+        else:
+            comparisons = references(workloads, args.rows) if args.references else {}
+        tools, paths = {}, {}
+        for program in sorted({argv[0] for argv in comparisons.values()}):
+            location = shutil.which(program)
+            if not location:
+                parser.error(f"comparison requires {program} on PATH")
+            path = Path(location).resolve()
+            paths[program] = str(path)
+            version = subprocess.check_output(
+                [path, "--version"],
+                text=True,
+                env=environment(work),
+                cwd=work,
+                timeout=10,
+            ).splitlines()[0]
+            tools[program] = {"version": version, "sha256": file_digest(path)}
+        report["reference_tools"] = tools
+        for name, case in workloads.items():
+            print(f"Running {name}", file=sys.stderr, flush=True)
+            commands = {
+                key: ([str(path), "--norc", "-c", case.command], case.stdin)
+                for key, path in binaries.items()
+                if key != "baseline" or name in existing
+            }
+            if case.candidate_command:
+                commands["candidate"] = (
+                    [str(binaries["candidate"]), "--norc", "-c", case.candidate_command],
+                    case.candidate_stdin,
+                )
+            if name in comparisons:
+                program, *argv = comparisons[name]
+                commands[program] = ([paths[program], *argv], case.stdin)
+            if name == "startup" and args.startup_samples:
+                report["direct_startup"] = direct_startup(work, commands, args.startup_samples)
+            samples = {key: [] for key in commands}
+            for run in range(-args.warmups, args.samples):
+                for key in rotated_order(list(commands), run):
+                    argv, source = commands[key]
+                    sample = measure(work, argv, source, case)
+                    if run >= 0:
+                        samples[key].append(sample)
+            cases[name] = {
+                "command": case.command if name in existing else None,
+                "stdin": case.stdin,
+                "saved": case.saved,
+                "candidate_command": case.candidate_command or case.command,
+                "candidate_stdin": case.candidate_stdin if case.candidate_command else case.stdin,
+                "reference_argv": comparisons.get(name),
+                "output_sha256": case.expected,
+                **{key: summarize(data) for key, data in samples.items()},
+            }
+    text = json.dumps(report, indent=2) + "\n"
+    if args.output:
+        args.output.write_text(text, encoding="utf-8")
+    else:
+        sys.stdout.write(text)
+
+
+if __name__ == "__main__":
+    main()

@@ -1627,6 +1627,30 @@ impl ShellState {
         let _ = self.assign_compound(&target, slot, elements, false, Some(ArrayKind::Indexed));
     }
 
+    /// Keep the numeric statuses and the shell's PIPESTATUS array in sync.
+    /// A loop usually publishes the same number of entries every time.
+    /// Overwrite each string even if the command edited the public array,
+    /// and rebuild if it made the array sparse or changed its type.
+    pub(crate) fn set_pipeline_statuses(&mut self, codes: &[i32]) {
+        use std::fmt::Write as _;
+        self.pipestatus.clear();
+        self.pipestatus.extend_from_slice(codes);
+        if let Some(Variable {
+            value: VarValue::Indexed(array),
+            attrs,
+        }) = self.globals.get_mut("PIPESTATUS")
+        {
+            if !attrs.contains(VarAttrs::EXPORT) && array.len() == codes.len() && array.is_dense() {
+                for (value, code) in array.0.values_mut().zip(codes) {
+                    value.clear();
+                    let _ = write!(value, "{code}");
+                }
+                return;
+            }
+        }
+        self.set_shell_array("PIPESTATUS", codes.iter().map(i32::to_string).collect());
+    }
+
     /// Replace one of the arrays the shell maintains for itself on every
     /// function call and return or after every pipeline (`FUNCNAME`,
     /// `BASH_SOURCE`, `BASH_LINENO`, `PIPESTATUS`) in the global scope.
@@ -2615,6 +2639,33 @@ mod tests {
 
     fn state() -> ShellState {
         ShellState::new(false)
+    }
+
+    #[test]
+    fn pipestatus_replaces_sparse_or_edited_values_and_reuses_dense_ones() {
+        let mut state = state();
+        let statuses = |shell: &ShellState| match &shell.globals["PIPESTATUS"].value {
+            VarValue::Indexed(array) => array.clone(),
+            _ => panic!("expected an indexed PIPESTATUS"),
+        };
+        state.set_pipeline_statuses(&[0, 1, 55]);
+        let mut edited = statuses(&state);
+        edited.set(0, "wrong".into());
+        state.globals.get_mut("PIPESTATUS").unwrap().value = VarValue::Indexed(edited);
+        state.set_pipeline_statuses(&[0, 1, 55]);
+        assert_eq!(statuses(&state).get(0), Some("0"));
+        state.set_pipeline_statuses(&[130, 0, 1]);
+        assert_eq!(state.pipestatus, [130, 0, 1]);
+        assert_eq!(statuses(&state).get(2), Some("1"));
+        let mut sparse = IndexedArray::new();
+        sparse.set(12, "edited".into());
+        state.globals.get_mut("PIPESTATUS").unwrap().value = VarValue::Indexed(sparse);
+        state.set_pipeline_statuses(&[7]);
+        assert_eq!(state.pipestatus, [7]);
+        assert_eq!(
+            statuses(&state),
+            IndexedArray::from_values(vec!["7".into()])
+        );
     }
 
     #[test]

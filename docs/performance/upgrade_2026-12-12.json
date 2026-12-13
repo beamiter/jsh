@@ -1,0 +1,1543 @@
+{
+  "baseline_ref": "a9a94b6ef971fe74a2aefe39c52fdc7ca67f03db",
+  "system": "Linux x86_64",
+  "cpu_affinity_count": 24,
+  "method": "Alternate fresh processes. Wall time includes GNU time. Peak RSS uses %M. Verify SHA-256 after every run.",
+  "binary_sha256": {
+    "baseline": "d84b693f36c3803bd2c553d7d130f030869cf591f3746b4c6da121c60e30a189",
+    "candidate": "6ff9ff039f5baf3d5ccb8bbf77670413f7bf2060de624d86c98373a2181887de"
+  },
+  "rows": 300000,
+  "warmups_per_binary": 1,
+  "samples_per_binary": 6,
+  "cases": {
+    "startup": {
+      "command": "true",
+      "stdin": null,
+      "saved": null,
+      "candidate_command": "true",
+      "candidate_stdin": null,
+      "reference_argv": [
+        "bash",
+        "--noprofile",
+        "--norc",
+        "-c",
+        "true"
+      ],
+      "output_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "baseline": {
+        "median_ms": 3.467,
+        "median_peak_rss_kib": 7592.0,
+        "ms": [
+          3.188,
+          3.521,
+          3.589,
+          3.39,
+          3.532,
+          3.413
+        ],
+        "peak_rss_kib": [
+          7572,
+          7392,
+          7804,
+          7420,
+          7612,
+          7740
+        ]
+      },
+      "candidate": {
+        "median_ms": 2.792,
+        "median_peak_rss_kib": 6856.0,
+        "ms": [
+          2.445,
+          2.742,
+          3.168,
+          2.842,
+          3.253,
+          2.47
+        ],
+        "peak_rss_kib": [
+          6932,
+          6972,
+          6932,
+          6780,
+          6756,
+          6756
+        ]
+      },
+      "bash": {
+        "median_ms": 2.562,
+        "median_peak_rss_kib": 3506.0,
+        "ms": [
+          2.48,
+          2.731,
+          2.544,
+          2.722,
+          2.567,
+          2.556
+        ],
+        "peak_rss_kib": [
+          3500,
+          3548,
+          3404,
+          3592,
+          3500,
+          3512
+        ]
+      }
+    },
+    "function_loop": {
+      "command": "f(){ local x=$1; }; for ((i=0;i<50000;i++)); do f \"$i\"; done; echo \"$i\"",
+      "stdin": null,
+      "saved": null,
+      "candidate_command": "f(){ local x=$1; }; for ((i=0;i<50000;i++)); do f \"$i\"; done; echo \"$i\"",
+      "candidate_stdin": null,
+      "reference_argv": [
+        "bash",
+        "--noprofile",
+        "--norc",
+        "-c",
+        "f(){ local x=$1; }; for ((i=0;i<50000;i++)); do f \"$i\"; done; echo \"$i\""
+      ],
+      "output_sha256": "1833dec4f1106eb4e293cc1cdf906c6c3c576d000a51b001d8da50a853dd22ec",
+      "baseline": {
+        "median_ms": 233.85,
+        "median_peak_rss_kib": 7986.0,
+        "ms": [
+          239.536,
+          231.048,
+          235.274,
+          232.425,
+          235.442,
+          231.032
+        ],
+        "peak_rss_kib": [
+          7572,
+          7804,
+          8148,
+          7988,
+          7984,
+          8124
+        ]
+      },
+      "candidate": {
+        "median_ms": 211.431,
+        "median_peak_rss_kib": 7088.0,
+        "ms": [
+          209.29,
+          213.573,
+          234.31,
+          207.205,
+          227.404,
+          206.888
+        ],
+        "peak_rss_kib": [
+          7140,
+          7144,
+          6936,
+          6812,
+          7036,
+          7184
+        ]
+      },
+      "bash": {
+        "median_ms": 213.188,
+        "median_peak_rss_kib": 3400.0,
+        "ms": [
+          211.751,
+          212.88,
+          193.419,
+          219.789,
+          213.897,
+          213.495
+        ],
+        "peak_rss_kib": [
+          3412,
+          3352,
+          3616,
+          3408,
+          3392,
+          3304
+        ]
+      }
+    },
+    "function_dispatch": {
+      "command": "op() {\n    case \"$1\" in\n        add) ((total += $2));;\n        subtract) ((total -= $2));;\n        scale) ((total *= $2));;\n        reset) total=0;;\n        show) printf '%s\\n' \"$total\";;\n        *) return 2;;\n    esac\n}\ntotal=0\nfor ((i=1;i<=20000;i++)); do op add \"$i\"; done\nop show",
+      "stdin": null,
+      "saved": null,
+      "candidate_command": "op() {\n    case \"$1\" in\n        add) ((total += $2));;\n        subtract) ((total -= $2));;\n        scale) ((total *= $2));;\n        reset) total=0;;\n        show) printf '%s\\n' \"$total\";;\n        *) return 2;;\n    esac\n}\ntotal=0\nfor ((i=1;i<=20000;i++)); do op add \"$i\"; done\nop show",
+      "candidate_stdin": null,
+      "reference_argv": [
+        "bash",
+        "--noprofile",
+        "--norc",
+        "-c",
+        "op() {\n    case \"$1\" in\n        add) ((total += $2));;\n        subtract) ((total -= $2));;\n        scale) ((total *= $2));;\n        reset) total=0;;\n        show) printf '%s\\n' \"$total\";;\n        *) return 2;;\n    esac\n}\ntotal=0\nfor ((i=1;i<=20000;i++)); do op add \"$i\"; done\nop show"
+      ],
+      "output_sha256": "933e67929a0df9a237c756664bba0cb88315f2c1c6a718928635ea808da9f2fa",
+      "baseline": {
+        "median_ms": 151.82,
+        "median_peak_rss_kib": 7932.0,
+        "ms": [
+          150.107,
+          158.203,
+          154.864,
+          149.036,
+          152.44,
+          151.2
+        ],
+        "peak_rss_kib": [
+          7956,
+          7736,
+          7976,
+          7904,
+          7932,
+          7932
+        ]
+      },
+      "candidate": {
+        "median_ms": 112.452,
+        "median_peak_rss_kib": 7132.0,
+        "ms": [
+          109.611,
+          112.06,
+          129.775,
+          112.844,
+          109.897,
+          114.14
+        ],
+        "peak_rss_kib": [
+          7044,
+          7464,
+          7096,
+          6972,
+          7236,
+          7168
+        ]
+      },
+      "bash": {
+        "median_ms": 139.482,
+        "median_peak_rss_kib": 3374.0,
+        "ms": [
+          137.51,
+          154.314,
+          130.734,
+          141.454,
+          145.47,
+          130.783
+        ],
+        "peak_rss_kib": [
+          3408,
+          3344,
+          3352,
+          3396,
+          3352,
+          3400
+        ]
+      }
+    },
+    "each_sum": {
+      "command": "range 1..1500000 | each {|n| $n * 2} | math sum",
+      "stdin": null,
+      "saved": null,
+      "candidate_command": "range 1..1500000 | each {|n| $n * 2} | math sum",
+      "candidate_stdin": null,
+      "reference_argv": null,
+      "output_sha256": "5a1bb331eb3cd7b56cbfa981f9e9284ff5d75f4d207b246354bf2d69bf96ba9d",
+      "baseline": {
+        "median_ms": 193.906,
+        "median_peak_rss_kib": 8350.0,
+        "ms": [
+          193.29,
+          193.383,
+          194.541,
+          192.389,
+          194.43,
+          196.632
+        ],
+        "peak_rss_kib": [
+          8188,
+          8404,
+          8360,
+          8340,
+          8532,
+          8172
+        ]
+      },
+      "candidate": {
+        "median_ms": 163.624,
+        "median_peak_rss_kib": 7458.0,
+        "ms": [
+          164.324,
+          178.662,
+          160.898,
+          162.924,
+          168.669,
+          143.346
+        ],
+        "peak_rss_kib": [
+          7244,
+          7616,
+          7424,
+          7252,
+          7688,
+          7492
+        ]
+      }
+    },
+    "parallel_sum": {
+      "command": "range 1..1500000 | par-each -t 4 {|n| $n * 2} | math sum",
+      "stdin": null,
+      "saved": null,
+      "candidate_command": "range 1..1500000 | par-each -t 4 {|n| $n * 2} | math sum",
+      "candidate_stdin": null,
+      "reference_argv": null,
+      "output_sha256": "5a1bb331eb3cd7b56cbfa981f9e9284ff5d75f4d207b246354bf2d69bf96ba9d",
+      "baseline": {
+        "median_ms": 284.628,
+        "median_peak_rss_kib": 252318.0,
+        "ms": [
+          277.709,
+          280.413,
+          288.843,
+          290.302,
+          292.32,
+          269.883
+        ],
+        "peak_rss_kib": [
+          255044,
+          248924,
+          250884,
+          253764,
+          246876,
+          253752
+        ]
+      },
+      "candidate": {
+        "median_ms": 139.105,
+        "median_peak_rss_kib": 8702.0,
+        "ms": [
+          108.118,
+          132.458,
+          158.716,
+          142.078,
+          184.239,
+          136.131
+        ],
+        "peak_rss_kib": [
+          8508,
+          8728,
+          8784,
+          8500,
+          8676,
+          8852
+        ]
+      }
+    },
+    "parallel_prefix": {
+      "command": "range 1..300000 | par-each -t 4 {|n| $n * 2} | take 5 | to-json",
+      "stdin": null,
+      "saved": null,
+      "candidate_command": "range 1..300000 | par-each -t 4 {|n| $n * 2} | take 5 | to-json",
+      "candidate_stdin": null,
+      "reference_argv": null,
+      "output_sha256": "2f809e0ec44e9a9d26ab2f00f53faf1a8be7eef02b32cce058257df7bed0a94a",
+      "baseline": {
+        "median_ms": 79.526,
+        "median_peak_rss_kib": 58298.0,
+        "ms": [
+          74.519,
+          78.661,
+          105.163,
+          90.123,
+          80.391,
+          63.53
+        ],
+        "peak_rss_kib": [
+          58480,
+          57300,
+          60796,
+          58108,
+          59196,
+          58116
+        ]
+      },
+      "candidate": {
+        "median_ms": 4.492,
+        "median_peak_rss_kib": 7478.0,
+        "ms": [
+          4.542,
+          3.906,
+          6.231,
+          5.92,
+          4.442,
+          3.804
+        ],
+        "peak_rss_kib": [
+          7424,
+          7680,
+          7476,
+          7424,
+          7672,
+          7480
+        ]
+      }
+    },
+    "unique_prefix": {
+      "command": "range 1..300000 | each {|n| $n % 127} | unique | take 5 | to-json",
+      "stdin": null,
+      "saved": null,
+      "candidate_command": "range 1..300000 | each {|n| $n % 127} | unique | take 5 | to-json",
+      "candidate_stdin": null,
+      "reference_argv": null,
+      "output_sha256": "af37dbd037d3627c97b7f516563acb50a6ad25bed4b8c40e93dcddd80eeeea25",
+      "baseline": {
+        "median_ms": 74.426,
+        "median_peak_rss_kib": 29310.0,
+        "ms": [
+          80.482,
+          76.42,
+          73.709,
+          75.143,
+          73.509,
+          71.713
+        ],
+        "peak_rss_kib": [
+          29480,
+          29436,
+          29288,
+          29332,
+          29272,
+          29088
+        ]
+      },
+      "candidate": {
+        "median_ms": 3.034,
+        "median_peak_rss_kib": 7396.0,
+        "ms": [
+          3.297,
+          2.716,
+          3.255,
+          3.004,
+          2.964,
+          3.065
+        ],
+        "peak_rss_kib": [
+          7392,
+          7344,
+          7528,
+          7400,
+          7388,
+          7400
+        ]
+      }
+    },
+    "stable_top_five": {
+      "command": "range 1..300000 | each {|n| $n * 48271 % 2147483647} | wrap score | sort-by -r score | take 5 | to-json",
+      "stdin": null,
+      "saved": null,
+      "candidate_command": "range 1..300000 | each {|n| $n * 48271 % 2147483647} | wrap score | sort-by -r score | take 5 | to-json",
+      "candidate_stdin": null,
+      "reference_argv": null,
+      "output_sha256": "98c1e573599dd63e041faa84eb0ec5ab7eb843da31e2c2c0193ad0273f5b6911",
+      "baseline": {
+        "median_ms": 281.755,
+        "median_peak_rss_kib": 160514.0,
+        "ms": [
+          279.363,
+          261.364,
+          251.538,
+          351.3,
+          297.387,
+          284.148
+        ],
+        "peak_rss_kib": [
+          160596,
+          160316,
+          160636,
+          160608,
+          160408,
+          160432
+        ]
+      },
+      "candidate": {
+        "median_ms": 98.502,
+        "median_peak_rss_kib": 7426.0,
+        "ms": [
+          146.331,
+          98.168,
+          98.837,
+          104.54,
+          97.174,
+          96.585
+        ],
+        "peak_rss_kib": [
+          7232,
+          7400,
+          7416,
+          7756,
+          7436,
+          7480
+        ]
+      }
+    },
+    "full_sort": {
+      "command": "range 1..300000 | sort -r | count",
+      "stdin": null,
+      "saved": null,
+      "candidate_command": "range 1..300000 | sort -r | count",
+      "candidate_stdin": null,
+      "reference_argv": null,
+      "output_sha256": "2d5c043a952d70ef9564858b25a01a30613abfb3d1562f67ef8d089646bbf786",
+      "baseline": {
+        "median_ms": 31.181,
+        "median_peak_rss_kib": 29194.0,
+        "ms": [
+          32.439,
+          30.738,
+          31.625,
+          30.078,
+          27.368,
+          32.243
+        ],
+        "peak_rss_kib": [
+          29108,
+          29296,
+          29280,
+          29052,
+          29308,
+          28908
+        ]
+      },
+      "candidate": {
+        "median_ms": 28.48,
+        "median_peak_rss_kib": 28050.0,
+        "ms": [
+          32.462,
+          29.49,
+          27.213,
+          27.048,
+          28.42,
+          28.539
+        ],
+        "peak_rss_kib": [
+          28308,
+          28260,
+          27924,
+          28176,
+          27920,
+          27912
+        ]
+      }
+    },
+    "regex_replace": {
+      "command": "range 1..20000 | wrap n | format \"abc{n}\" | str replace -r \"[0-9]+\" \"hi\" | unique -c | to-json",
+      "stdin": null,
+      "saved": null,
+      "candidate_command": "range 1..20000 | wrap n | format \"abc{n}\" | str replace -r \"[0-9]+\" \"hi\" | unique -c | to-json",
+      "candidate_stdin": null,
+      "reference_argv": null,
+      "output_sha256": "c3d66509f534c7c71295a740ce97e5dfb9d7f97745cd744005bc47f096e9a7bd",
+      "baseline": {
+        "median_ms": 789.121,
+        "median_peak_rss_kib": 19582.0,
+        "ms": [
+          793.673,
+          780.72,
+          853.086,
+          844.595,
+          784.57,
+          784.467
+        ],
+        "peak_rss_kib": [
+          19648,
+          19484,
+          19868,
+          19308,
+          19676,
+          19516
+        ]
+      },
+      "candidate": {
+        "median_ms": 14.218,
+        "median_peak_rss_kib": 8386.0,
+        "ms": [
+          14.031,
+          13.898,
+          107.184,
+          79.238,
+          14.377,
+          14.058
+        ],
+        "peak_rss_kib": [
+          8248,
+          8532,
+          8184,
+          8536,
+          8496,
+          8276
+        ]
+      }
+    },
+    "ndjson_filtered_sum": {
+      "command": "from-ndjson | where n -gt 100000 | get n | math sum",
+      "stdin": "events.ndjson",
+      "saved": null,
+      "candidate_command": "from-ndjson | where n -gt 100000 | get n | math sum",
+      "candidate_stdin": "events.ndjson",
+      "reference_argv": [
+        "jq",
+        "-n",
+        "reduce (inputs | select(.n > 100000)) as $r (0; . + $r.n)"
+      ],
+      "output_sha256": "cf1c29f72ff7dd0ff8520b14e99cbbdadb951fa4fac9d9acd166a756bcbd7c51",
+      "baseline": {
+        "median_ms": 298.808,
+        "median_peak_rss_kib": 132008.0,
+        "ms": [
+          300.676,
+          291.249,
+          317.004,
+          286.889,
+          296.939,
+          305.542
+        ],
+        "peak_rss_kib": [
+          132204,
+          131964,
+          132000,
+          132028,
+          132000,
+          132016
+        ]
+      },
+      "candidate": {
+        "median_ms": 162.833,
+        "median_peak_rss_kib": 7550.0,
+        "ms": [
+          159.168,
+          156.924,
+          175.815,
+          166.498,
+          156.76,
+          172.459
+        ],
+        "peak_rss_kib": [
+          7636,
+          7964,
+          7412,
+          7420,
+          7464,
+          7880
+        ]
+      },
+      "jq": {
+        "median_ms": 405.646,
+        "median_peak_rss_kib": 3548.0,
+        "ms": [
+          404.566,
+          404.816,
+          404.303,
+          430.434,
+          406.477,
+          413.832
+        ],
+        "peak_rss_kib": [
+          3528,
+          3484,
+          3420,
+          3568,
+          3600,
+          3568
+        ]
+      }
+    },
+    "ndjson_top_five": {
+      "command": "from-ndjson | sort-by -r n | take 5 | to-json",
+      "stdin": "events.ndjson",
+      "saved": null,
+      "candidate_command": "from-ndjson | sort-by -r n | take 5 | to-json",
+      "candidate_stdin": "events.ndjson",
+      "reference_argv": [
+        "jq",
+        "-s",
+        "sort_by(.n) | reverse | .[:5]"
+      ],
+      "output_sha256": "3d4a139b0f7dbb6fcc6b56f613a208916ca1a8e72d3467a864ea7c25f77fdf49",
+      "baseline": {
+        "median_ms": 366.858,
+        "median_peak_rss_kib": 188836.0,
+        "ms": [
+          370.734,
+          370.769,
+          363.387,
+          355.039,
+          347.811,
+          370.33
+        ],
+        "peak_rss_kib": [
+          188888,
+          188848,
+          188828,
+          188788,
+          188796,
+          188844
+        ]
+      },
+      "candidate": {
+        "median_ms": 212.436,
+        "median_peak_rss_kib": 7692.0,
+        "ms": [
+          211.482,
+          222.359,
+          213.391,
+          209.783,
+          225.036,
+          209.44
+        ],
+        "peak_rss_kib": [
+          7588,
+          7808,
+          7600,
+          7572,
+          7796,
+          7784
+        ]
+      },
+      "jq": {
+        "median_ms": 820.802,
+        "median_peak_rss_kib": 211218.0,
+        "ms": [
+          848.928,
+          814.408,
+          822.987,
+          818.616,
+          818.616,
+          832.451
+        ],
+        "peak_rss_kib": [
+          211180,
+          211340,
+          211216,
+          211056,
+          211240,
+          211220
+        ]
+      }
+    },
+    "ndjson_save_json": {
+      "command": "from-ndjson | save saved.json",
+      "stdin": "events.ndjson",
+      "saved": "saved.json",
+      "candidate_command": "from-ndjson | save saved.json",
+      "candidate_stdin": "events.ndjson",
+      "reference_argv": null,
+      "output_sha256": "c1e0c0e33b3faf4747c9a874a566a4e0ba7781f23dd2df630de2b44dc5c67b6b",
+      "baseline": {
+        "median_ms": 225.475,
+        "median_peak_rss_kib": 35192.0,
+        "ms": [
+          227.23,
+          228.507,
+          225.609,
+          225.34,
+          224.694,
+          219.447
+        ],
+        "peak_rss_kib": [
+          35260,
+          35196,
+          35068,
+          35064,
+          35188,
+          35376
+        ]
+      },
+      "candidate": {
+        "median_ms": 185.946,
+        "median_peak_rss_kib": 8274.0,
+        "ms": [
+          185.611,
+          183.732,
+          186.281,
+          189.368,
+          181.528,
+          191.49
+        ],
+        "peak_rss_kib": [
+          8228,
+          8172,
+          8208,
+          8352,
+          8320,
+          8368
+        ]
+      }
+    },
+    "ndjson_to_csv": {
+      "command": "from-ndjson | to-csv",
+      "stdin": "events.ndjson",
+      "saved": null,
+      "candidate_command": "from-ndjson | to-csv",
+      "candidate_stdin": "events.ndjson",
+      "reference_argv": null,
+      "output_sha256": "e7ca521b671caae6602914643973d7ba7e19357b4ab786fc817bc594ead03a1a",
+      "baseline": {
+        "median_ms": 448.709,
+        "median_peak_rss_kib": 189014.0,
+        "ms": [
+          435.641,
+          449.866,
+          470.1,
+          461.043,
+          427.795,
+          447.553
+        ],
+        "peak_rss_kib": [
+          188860,
+          188988,
+          189052,
+          189052,
+          189040,
+          188972
+        ]
+      },
+      "candidate": {
+        "median_ms": 229.338,
+        "median_peak_rss_kib": 9272.0,
+        "ms": [
+          225.667,
+          230.517,
+          252.204,
+          231.636,
+          227.342,
+          228.159
+        ],
+        "peak_rss_kib": [
+          9292,
+          9464,
+          9156,
+          9148,
+          9252,
+          9464
+        ]
+      }
+    },
+    "json_document_sum": {
+      "command": "from-json | math sum n",
+      "stdin": "events.json",
+      "saved": null,
+      "candidate_command": "from-json | math sum n",
+      "candidate_stdin": "events.json",
+      "reference_argv": [
+        "jq",
+        "reduce .[] as $r (0; . + $r.n)"
+      ],
+      "output_sha256": "b1a0f07f18fd4f312f2d9b284f7649d3766edadb3b48e2476b5d7bb88aa34b1f",
+      "baseline": {
+        "median_ms": 318.947,
+        "median_peak_rss_kib": 188812.0,
+        "ms": [
+          314.163,
+          318.814,
+          316.384,
+          325.363,
+          322.548,
+          319.081
+        ],
+        "peak_rss_kib": [
+          188828,
+          188892,
+          188796,
+          188848,
+          188448,
+          188668
+        ]
+      },
+      "candidate": {
+        "median_ms": 267.436,
+        "median_peak_rss_kib": 188104.0,
+        "ms": [
+          271.941,
+          265.467,
+          267.818,
+          244.925,
+          267.054,
+          269.135
+        ],
+        "peak_rss_kib": [
+          188120,
+          188124,
+          188016,
+          188068,
+          188300,
+          188088
+        ]
+      },
+      "jq": {
+        "median_ms": 422.241,
+        "median_peak_rss_kib": 180728.0,
+        "ms": [
+          415.19,
+          404.021,
+          422.932,
+          421.551,
+          440.022,
+          435.313
+        ],
+        "peak_rss_kib": [
+          180704,
+          180812,
+          180700,
+          180752,
+          180636,
+          180796
+        ]
+      }
+    },
+    "json_stream_sum": {
+      "command": "from-json | math sum n",
+      "stdin": "events.json",
+      "saved": null,
+      "candidate_command": "from-json --stream | math sum n",
+      "candidate_stdin": "events.json",
+      "reference_argv": null,
+      "output_sha256": "b1a0f07f18fd4f312f2d9b284f7649d3766edadb3b48e2476b5d7bb88aa34b1f",
+      "baseline": {
+        "median_ms": 318.653,
+        "median_peak_rss_kib": 188760.0,
+        "ms": [
+          329.04,
+          315.947,
+          321.359,
+          313.213,
+          305.459,
+          323.298
+        ],
+        "peak_rss_kib": [
+          188668,
+          188636,
+          188924,
+          188668,
+          188852,
+          188896
+        ]
+      },
+      "candidate": {
+        "median_ms": 170.365,
+        "median_peak_rss_kib": 7476.0,
+        "ms": [
+          170.203,
+          169.143,
+          167.669,
+          170.528,
+          170.735,
+          171.4
+        ],
+        "peak_rss_kib": [
+          7432,
+          7448,
+          7560,
+          7468,
+          7484,
+          7488
+        ]
+      }
+    },
+    "json_array_prefix": {
+      "command": "from-json | take 5 | to-json",
+      "stdin": "events.json",
+      "saved": null,
+      "candidate_command": "from-json --stream events.json | take 5 | to-json",
+      "candidate_stdin": null,
+      "reference_argv": null,
+      "output_sha256": "74774c41b994d317a5cbdb757f8622efbed9a9857a39eab9bca89d88f11f7ae5",
+      "baseline": {
+        "median_ms": 314.716,
+        "median_peak_rss_kib": 188818.0,
+        "ms": [
+          308.709,
+          332.684,
+          301.312,
+          315.005,
+          314.426,
+          323.671
+        ],
+        "peak_rss_kib": [
+          188860,
+          188824,
+          188832,
+          188668,
+          188812,
+          188668
+        ]
+      },
+      "candidate": {
+        "median_ms": 2.991,
+        "median_peak_rss_kib": 7450.0,
+        "ms": [
+          2.937,
+          2.87,
+          3.046,
+          2.79,
+          3.356,
+          3.084
+        ],
+        "peak_rss_kib": [
+          7616,
+          7472,
+          7436,
+          7416,
+          7464,
+          7240
+        ]
+      }
+    },
+    "csv_sum": {
+      "command": "from-csv | math sum n",
+      "stdin": "events.csv",
+      "saved": null,
+      "candidate_command": "from-csv | math sum n",
+      "candidate_stdin": "events.csv",
+      "reference_argv": null,
+      "output_sha256": "b1a0f07f18fd4f312f2d9b284f7649d3766edadb3b48e2476b5d7bb88aa34b1f",
+      "baseline": {
+        "median_ms": 268.803,
+        "median_peak_rss_kib": 192948.0,
+        "ms": [
+          283.464,
+          258.955,
+          262.302,
+          271.254,
+          266.351,
+          276.126
+        ],
+        "peak_rss_kib": [
+          192864,
+          193056,
+          192892,
+          193004,
+          192700,
+          193020
+        ]
+      },
+      "candidate": {
+        "median_ms": 154.577,
+        "median_peak_rss_kib": 7210.0,
+        "ms": [
+          152.213,
+          133.654,
+          171.889,
+          156.94,
+          148.256,
+          157.61
+        ],
+        "peak_rss_kib": [
+          7472,
+          7084,
+          7384,
+          7160,
+          7088,
+          7260
+        ]
+      }
+    },
+    "csv_file_sum": {
+      "command": "from-csv | math sum n",
+      "stdin": "events.csv",
+      "saved": null,
+      "candidate_command": "from-csv events.csv | math sum n",
+      "candidate_stdin": null,
+      "reference_argv": null,
+      "output_sha256": "b1a0f07f18fd4f312f2d9b284f7649d3766edadb3b48e2476b5d7bb88aa34b1f",
+      "baseline": {
+        "median_ms": 267.021,
+        "median_peak_rss_kib": 192884.0,
+        "ms": [
+          319.086,
+          316.359,
+          260.741,
+          267.269,
+          266.773,
+          261.951
+        ],
+        "peak_rss_kib": [
+          193072,
+          192668,
+          192876,
+          192700,
+          192892,
+          192892
+        ]
+      },
+      "candidate": {
+        "median_ms": 152.38,
+        "median_peak_rss_kib": 7260.0,
+        "ms": [
+          164.321,
+          188.089,
+          177.912,
+          138.031,
+          138.624,
+          140.439
+        ],
+        "peak_rss_kib": [
+          7284,
+          7228,
+          7236,
+          7372,
+          6980,
+          7388
+        ]
+      }
+    },
+    "grouped_summary": {
+      "command": null,
+      "stdin": "services.jsonl",
+      "saved": null,
+      "candidate_command": "from-ndjson --strict | summarize --by service count sum n min n max n | to-json",
+      "candidate_stdin": "services.jsonl",
+      "reference_argv": [
+        "jq",
+        "-n",
+        "reduce inputs as $r ({}; .[$r.service] |= ((. // {service:$r.service,count:0,sum_n:0,min_n:$r.n,max_n:$r.n}) | .count += 1 | .sum_n += $r.n | .min_n = ([.min_n,$r.n] | min) | .max_n = ([.max_n,$r.n] | max))) | [.[]]"
+      ],
+      "output_sha256": "c772acc6d463dcd4478f9a193cbe0075020f5fd84aa85695fad13e956374ec47",
+      "candidate": {
+        "median_ms": 178.974,
+        "median_peak_rss_kib": 7328.0,
+        "ms": [
+          171.399,
+          178.419,
+          179.528,
+          257.119,
+          219.854,
+          172.148
+        ],
+        "peak_rss_kib": [
+          7452,
+          7568,
+          7420,
+          6748,
+          7236,
+          7056
+        ]
+      },
+      "jq": {
+        "median_ms": 3662.845,
+        "median_peak_rss_kib": 3392.0,
+        "ms": [
+          3691.424,
+          3654.099,
+          3631.939,
+          3671.591,
+          3677.224,
+          3632.211
+        ],
+        "peak_rss_kib": [
+          3372,
+          3600,
+          3564,
+          3412,
+          3280,
+          3284
+        ]
+      }
+    }
+  },
+  "reference_tools": {
+    "bash": {
+      "version": "GNU bash, version 5.2.21(1)-release (x86_64-pc-linux-gnu)",
+      "sha256": "bc5945feb8bd26203ebfafea5ce1878bb2e32cb8fb50ab7ae395cfb1e1aaaef1"
+    },
+    "jq": {
+      "version": "jq-1.7",
+      "sha256": "59cfd58d7e470b103aede0e7589cfea929e45ee27f5471f08aa9676ac7bfc566"
+    }
+  },
+  "direct_startup": {
+    "method": "Alternate fresh startup commands directly. Include Python process launch and wait. Nearest-rank p95.",
+    "warmups_per_binary": 6,
+    "samples_per_binary": 120,
+    "results": {
+      "baseline": {
+        "median_ms": 2.3474,
+        "p95_ms": 2.6771,
+        "ms": [
+          2.3959,
+          2.1933,
+          2.3464,
+          2.2324,
+          2.6606,
+          2.317,
+          2.319,
+          2.4616,
+          2.1877,
+          2.4211,
+          2.9073,
+          2.2306,
+          2.4594,
+          2.3168,
+          2.2431,
+          2.2531,
+          2.4514,
+          2.3917,
+          2.1839,
+          2.511,
+          2.2989,
+          2.2328,
+          2.3006,
+          2.5747,
+          2.5542,
+          2.5052,
+          2.6771,
+          2.4904,
+          2.3379,
+          2.4336,
+          2.3907,
+          2.4008,
+          2.3985,
+          2.7391,
+          2.7625,
+          2.4215,
+          2.3003,
+          2.2929,
+          2.2186,
+          2.3629,
+          2.1525,
+          2.159,
+          2.2386,
+          2.3602,
+          2.2243,
+          2.2355,
+          2.255,
+          2.3716,
+          2.2551,
+          2.1702,
+          2.2811,
+          2.2277,
+          2.4629,
+          2.1883,
+          2.3893,
+          2.4479,
+          2.3027,
+          2.3931,
+          2.2218,
+          2.3686,
+          2.3281,
+          2.4912,
+          2.1665,
+          2.2763,
+          2.4052,
+          2.3925,
+          2.4204,
+          2.3168,
+          2.3255,
+          2.2119,
+          2.5836,
+          2.2818,
+          2.3461,
+          2.6661,
+          2.4516,
+          2.6567,
+          2.3941,
+          2.4734,
+          2.3761,
+          2.4576,
+          6.0645,
+          2.7381,
+          2.9536,
+          2.4072,
+          2.2102,
+          2.4736,
+          2.3732,
+          2.356,
+          2.3597,
+          2.4966,
+          2.6769,
+          2.2922,
+          2.2727,
+          2.2609,
+          2.4297,
+          2.4299,
+          2.4777,
+          2.5011,
+          2.264,
+          2.2746,
+          2.2165,
+          2.3551,
+          2.3187,
+          2.2475,
+          2.5565,
+          2.351,
+          2.2241,
+          2.2226,
+          2.1839,
+          2.1733,
+          2.0956,
+          2.3496,
+          2.277,
+          2.207,
+          2.0722,
+          2.0581,
+          2.0688,
+          2.1519,
+          2.2241,
+          2.3484
+        ]
+      },
+      "candidate": {
+        "median_ms": 1.6777,
+        "p95_ms": 1.9709,
+        "ms": [
+          1.5052,
+          1.528,
+          1.9033,
+          1.8015,
+          1.6262,
+          1.6589,
+          1.7294,
+          1.9618,
+          1.7323,
+          1.6515,
+          1.6669,
+          1.7436,
+          1.4638,
+          1.6079,
+          1.897,
+          1.6261,
+          1.4428,
+          1.6994,
+          1.5044,
+          1.7586,
+          1.6778,
+          1.5694,
+          1.5524,
+          1.8815,
+          1.7052,
+          1.8052,
+          1.764,
+          1.6573,
+          1.7213,
+          1.7249,
+          1.7227,
+          1.715,
+          1.7605,
+          1.8449,
+          1.8614,
+          1.7435,
+          1.7239,
+          1.6105,
+          1.7548,
+          1.7515,
+          1.5648,
+          1.4872,
+          1.7148,
+          1.5571,
+          1.5481,
+          1.5451,
+          1.6772,
+          1.6626,
+          1.5771,
+          1.4856,
+          1.5379,
+          1.6776,
+          1.5679,
+          1.6578,
+          1.569,
+          1.6335,
+          1.5316,
+          1.4559,
+          1.6833,
+          1.6089,
+          1.62,
+          1.7988,
+          1.6981,
+          1.7261,
+          1.6923,
+          1.5743,
+          1.9789,
+          1.7637,
+          1.5623,
+          1.6136,
+          1.5333,
+          1.6107,
+          1.6937,
+          2.0476,
+          2.0539,
+          1.7351,
+          1.9471,
+          1.9709,
+          1.697,
+          1.7289,
+          2.4691,
+          1.9441,
+          1.7438,
+          1.7433,
+          1.6897,
+          1.5613,
+          1.7622,
+          1.6187,
+          1.6866,
+          1.6866,
+          1.6018,
+          1.5907,
+          1.7492,
+          1.5182,
+          1.559,
+          1.8393,
+          1.6662,
+          1.7762,
+          1.7217,
+          2.2334,
+          1.4939,
+          1.5488,
+          1.7997,
+          1.596,
+          1.7668,
+          1.7127,
+          1.5661,
+          1.5925,
+          1.6799,
+          2.6454,
+          1.4584,
+          1.5168,
+          1.6786,
+          1.4687,
+          1.446,
+          1.4222,
+          1.4209,
+          1.4175,
+          1.4756,
+          1.6176
+        ]
+      },
+      "bash": {
+        "median_ms": 1.5248,
+        "p95_ms": 1.8077,
+        "ms": [
+          1.4781,
+          1.6359,
+          1.8077,
+          1.9109,
+          1.6191,
+          1.4684,
+          1.4179,
+          1.5685,
+          1.7431,
+          1.5752,
+          1.4274,
+          1.4337,
+          1.6497,
+          1.4747,
+          1.3148,
+          1.6311,
+          1.5287,
+          1.5129,
+          1.6968,
+          1.3966,
+          1.5028,
+          1.5089,
+          1.8088,
+          1.7824,
+          1.7219,
+          1.5953,
+          1.6285,
+          1.5086,
+          1.8599,
+          1.5127,
+          1.5445,
+          1.5296,
+          1.4607,
+          1.598,
+          1.6915,
+          1.642,
+          1.4676,
+          1.4086,
+          1.4972,
+          1.6095,
+          1.4249,
+          1.3703,
+          1.4878,
+          1.3784,
+          1.4772,
+          1.3928,
+          1.4974,
+          1.5258,
+          1.3955,
+          1.3496,
+          1.3773,
+          1.5006,
+          1.6105,
+          1.5305,
+          1.5105,
+          1.3921,
+          1.3648,
+          1.7632,
+          1.6114,
+          1.6169,
+          1.5406,
+          1.4283,
+          1.5424,
+          1.5237,
+          1.5902,
+          1.5526,
+          1.6717,
+          1.4907,
+          1.5315,
+          1.4145,
+          1.4806,
+          1.4405,
+          1.5732,
+          1.6562,
+          1.9316,
+          1.9241,
+          1.705,
+          1.7447,
+          1.843,
+          1.5618,
+          1.6478,
+          1.7298,
+          1.5959,
+          1.4928,
+          1.4965,
+          1.4566,
+          1.5496,
+          1.5274,
+          1.7129,
+          1.4664,
+          1.5331,
+          1.5116,
+          1.79,
+          1.4689,
+          1.6108,
+          1.5391,
+          1.593,
+          1.6441,
+          1.4637,
+          1.4628,
+          1.4786,
+          1.5323,
+          1.5449,
+          1.4522,
+          1.443,
+          1.4893,
+          1.5581,
+          1.5077,
+          1.3822,
+          1.3225,
+          1.3475,
+          1.4133,
+          1.5082,
+          1.3584,
+          1.3521,
+          1.4297,
+          1.3274,
+          1.3753,
+          1.5667,
+          1.5306
+        ]
+      }
+    }
+  }
+}

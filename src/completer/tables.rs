@@ -32,13 +32,6 @@ pub(super) fn command_file_extensions(cmd: &str) -> Option<&'static [&'static st
     })
 }
 
-/// Value-aware builtins whose first argument names a field of the records
-/// flowing through the pipeline.
-pub(super) const FIELD_TAKING_BUILTINS: &[&str] = &[
-    "where", "select", "sort-by", "group-by", "reject", "get", "uniq-by", "count-by", "flatten",
-    "rename",
-];
-
 /// The operators of `test`, `[` and `[[`, which are a closed set and the
 /// place single letters are hardest to recall.
 pub(super) const TEST_OPERATORS: &[(&str, &str)] = &[
@@ -218,6 +211,104 @@ pub(super) fn option_value_choices(
         _ => return None,
     };
     Some(choices)
+}
+
+/// Fixed choices for value builtins. The caller handles user-defined
+/// commands, flags after --, and column names from sampled data.
+pub(super) fn value_choices(
+    cmd: &str,
+    args: &[&str],
+    flag: bool,
+) -> &'static [(&'static str, &'static str)] {
+    match (cmd, args, flag) {
+        ("from-json", [], true) => &[("--stream", "read one array member at a time")],
+        ("from-ndjson", [], true) => &[("--strict", "fail at the first malformed line")],
+        ("open", [], true) => &[("--raw", "read bytes without decoding")],
+        ("save", [], true) => &[("--append", "append to the file")],
+        ("each", [], true) => &[("--keep-empty", "keep null results")],
+        ("par-each", _, true) => &[
+            ("--threads", "worker limit from 1 to 64"),
+            ("--keep-empty", "keep null results"),
+        ],
+        ("sort-by", _, true) => &[("--reverse", "sort in descending order")],
+        ("unique", _, true) => &[("--count", "include counts per distinct value")],
+        ("get", [], true) => &[("--optional", "return null for a missing cell")],
+        ("move", [_], true) => &[
+            ("--before", "move before another column"),
+            ("--after", "move after another column"),
+        ],
+        ("fill", [.., "-a" | "--alignment"], false) => &[
+            ("left", "pad on the right"),
+            ("right", "pad on the left"),
+            ("center", "pad on both sides"),
+        ],
+        ("fill", _, true) => &[
+            ("--display-width", "count terminal columns"),
+            ("--width", "minimum width"),
+            ("--character", "padding character"),
+            ("--alignment", "left, right or center"),
+        ],
+        ("str", ["length"], true) => &[
+            ("--bytes", "count UTF-8 bytes"),
+            ("--graphemes", "count grapheme clusters"),
+            ("--width", "count terminal columns"),
+        ],
+        ("str", ["replace", ..], true) => &[
+            ("--regex", "use a regular expression"),
+            ("--all", "replace every regex match"),
+        ],
+        ("parse", [], true) => &[("--regex", "use a regular expression")],
+        ("str", [], false) => &[
+            ("length", "count Unicode scalar values or choose a unit"),
+            ("reverse", "reverse whole grapheme clusters"),
+            ("trim", "remove surrounding whitespace"),
+            ("upcase", "convert to uppercase"),
+            ("downcase", "convert to lowercase"),
+            ("contains", "test for a substring"),
+            ("starts-with", "test a prefix"),
+            ("ends-with", "test a suffix"),
+            ("index-of", "find the first byte offset"),
+            ("replace", "replace text or regex matches"),
+            ("split", "split a string into a list"),
+            ("pad-left", "pad on the left"),
+            ("pad-right", "pad on the right"),
+            ("distance", "Levenshtein distance"),
+        ],
+        ("where", [_], _) => &[
+            ("==", "text equals"),
+            ("!=", "text differs"),
+            ("=~", "contains text"),
+            ("-gt", "greater than"),
+            ("-ge", "greater than or equal"),
+            ("-lt", "less than"),
+            ("-le", "less than or equal"),
+        ],
+        ("into", [], false) => &[
+            ("int", "convert to an integer"),
+            ("float", "convert to floating point"),
+            ("string", "convert to text"),
+            ("bool", "convert to true or false"),
+        ],
+        ("math", [], false) => &[
+            ("sum", "sum numeric values"),
+            ("avg", "arithmetic mean"),
+            ("min", "minimum"),
+            ("max", "maximum"),
+            ("variance", "population variance"),
+            ("stddev", "population standard deviation"),
+            ("product", "multiply numeric values"),
+            ("median", "middle value or midpoint"),
+            ("abs", "absolute value"),
+            ("ceil", "round up"),
+            ("floor", "round down"),
+            ("round", "round to the nearest integer"),
+            ("sqrt", "square root"),
+            ("log", "natural logarithm"),
+            ("log2", "base-2 logarithm"),
+            ("log10", "base-10 logarithm"),
+        ],
+        _ => &[],
+    }
 }
 
 /// Flags for the tools people reach for constantly, where remembering which

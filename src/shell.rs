@@ -256,13 +256,9 @@ pub fn run_script(path: &Path, args: &[String]) -> i32 {
         &script_path.to_string_lossy(),
     ));
     let status = match read_script_interruptibly(&script_path) {
-        Ok(content) => {
-            let source = match content.strip_prefix("#!") {
-                Some(rest) => rest.split_once('\n').map_or("", |(_, body)| body),
-                None => &content,
-            };
-            execute_text(source, &mut state)
-        }
+        // The lexer already treats a shebang as a comment. Keeping that
+        // line preserves the script's LINENO and BASH_LINENO positions.
+        Ok(content) => execute_text(&content, &mut state),
         Err(ProgramReadError::Signaled(status)) => {
             state.last_exit_code = status;
             status
@@ -393,6 +389,10 @@ fn expand_history(line: &str, history: &crate::history::History) -> Option<Strin
 }
 
 pub(crate) fn run_exit_trap(state: &mut ShellState) -> i32 {
+    state.trap_runtime.explicit_exit = false;
+    if let Some(program) = &state.trap_runtime.nested_program {
+        state.call_stack.set_bash_command(&program.command);
+    }
     let incoming_status = state.last_exit_code;
     let prior_exit_requested = builtins::EXIT_REQUESTED.swap(false, Ordering::SeqCst);
     let prior_exit_code = builtins::EXIT_CODE.load(Ordering::SeqCst);
@@ -400,16 +400,40 @@ pub(crate) fn run_exit_trap(state: &mut ShellState) -> i32 {
     let prior_abort_fatal = std::mem::replace(&mut state.abort_fatal, false);
     let prior_abort_to_outer_line = std::mem::replace(&mut state.abort_to_outer_line, false);
     let prior_errexit = state.errexit_status.take();
+    let mut frame = state
+        .trap_runtime
+        .errexit_frame
+        .take()
+        .filter(|_| prior_errexit.is_some());
     let prior_failure_exempt = std::mem::replace(&mut state.last_failure_exempt, false);
-    if let Some(cmd) = state.traps.get("EXIT").cloned() {
+    let mut trap_return = None;
+    if let Some(cmd) = state
+        .traps
+        .get("EXIT")
+        .filter(|_| state.trap_runtime.exit_status.is_none())
+        .cloned()
+    {
+        state.trap_runtime.exit_status = Some(incoming_status);
         if let Ok(commands) = parser::parse(&cmd) {
-            // Like any trap action, it leaves BASH_COMMAND alone, and its
-            // lines continue from the last command that ran.
+            // EXIT keeps BASH_COMMAND but numbers its own text from line 1.
+            if let Some(context) = &mut frame {
+                context.swap(state);
+            }
             state.trap_runtime.running += 1;
-            let nested_offset = state.call_stack.nested_line_offset();
-            state.call_stack.line_offset = nested_offset;
+            let offset = std::mem::take(&mut state.call_stack.line_offset);
+            let prior_return = std::mem::take(&mut state.return_requested);
+            let prior_value = std::mem::take(&mut state.return_value);
             executor::execute_trap_commands(&commands, state);
+            if state.return_requested {
+                trap_return = Some(state.return_value);
+            }
+            state.return_requested = prior_return;
+            state.return_value = prior_value;
+            state.call_stack.line_offset = offset;
             state.trap_runtime.running -= 1;
+            if let Some(context) = &mut frame {
+                context.swap(state);
+            }
         }
     }
     let trap_requested_exit = builtins::EXIT_REQUESTED.load(Ordering::SeqCst);
@@ -417,7 +441,7 @@ pub(crate) fn run_exit_trap(state: &mut ShellState) -> i32 {
     let trap_errexit = state.errexit_status;
     let requested_status = if trap_requested_exit {
         builtins::EXIT_CODE.load(Ordering::SeqCst)
-    } else if let Some(status) = trap_errexit {
+    } else if let Some(status) = trap_return.or(trap_errexit) {
         status
     } else if prior_exit_requested {
         prior_exit_code

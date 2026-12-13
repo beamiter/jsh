@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 use crate::value::Value;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Type {
     Any,
     Null,
@@ -292,15 +292,15 @@ const SIGS: &[Signature] = &[
         name: "from-json",
         input: Type::Stream,
         output: Type::Any,
-        params: &[],
-        desc: "Parse JSON / NDJSON bytes into typed values.",
+        params: PARAMS_PATH_STR,
+        desc: "Parse JSON or NDJSON from a file or stdin. --stream reads a top-level array one element at a time.",
     },
     Signature {
         name: "from-ndjson",
         input: Type::Stream,
         output: Type::Stream,
-        params: &[],
-        desc: "Parse NDJSON lazily (one JSON value per line) as a value stream. --strict fails on a malformed line instead of skipping it.",
+        params: PARAMS_PATH_STR,
+        desc: "Stream JSON lines from a file or stdin. --strict reports a malformed line instead of skipping it.",
     },
     Signature {
         name: "to-json",
@@ -310,11 +310,18 @@ const SIGS: &[Signature] = &[
         desc: "Serialize values to pretty JSON bytes.",
     },
     Signature {
+        name: "to-ndjson",
+        input: Type::Any,
+        output: Type::Stream,
+        params: &[],
+        desc: "Write one compact JSON value per line. A final in-process stage streams to pipes and terminals and stages regular files.",
+    },
+    Signature {
         name: "from-yaml",
         input: Type::Stream,
         output: Type::Any,
-        params: &[],
-        desc: "Parse YAML bytes into typed values.",
+        params: PARAMS_PATH_STR,
+        desc: "Parse YAML from a file or stdin into typed values.",
     },
     Signature {
         name: "to-yaml",
@@ -327,8 +334,8 @@ const SIGS: &[Signature] = &[
         name: "from-toml",
         input: Type::Stream,
         output: Type::Record,
-        params: &[],
-        desc: "Parse TOML bytes into a record.",
+        params: PARAMS_PATH_STR,
+        desc: "Parse TOML from a file or stdin into a record.",
     },
     Signature {
         name: "to-toml",
@@ -341,8 +348,8 @@ const SIGS: &[Signature] = &[
         name: "from-csv",
         input: Type::Stream,
         output: Type::Table,
-        params: &[],
-        desc: "Parse CSV bytes into a table.",
+        params: PARAMS_PATH_STR,
+        desc: "Parse CSV from a file or stdin. Stream quoted, multiline records into filters, slices and aggregates.",
     },
     Signature {
         name: "to-csv",
@@ -378,7 +385,7 @@ const SIGS: &[Signature] = &[
         input: Type::List,
         output: Type::List,
         params: PARAMS_EACH,
-        desc: "Like each, but runs pure-expression closures in parallel.",
+        desc: "Map in order with bounded parallel batches (-t N, -k keeps null). Shell bodies run sequentially.",
     },
     Signature {
         name: "reduce",
@@ -513,7 +520,7 @@ const SIGS: &[Signature] = &[
         input: Type::String,
         output: Type::String,
         params: PARAMS_STR,
-        desc: "String subcommand (upcase/downcase/trim/...).",
+        desc: "Transform text with trim, upcase, downcase, reverse, length, contains, starts-with, ends-with, index-of, split, replace, pad-left, pad-right, or distance. Length counts Unicode scalars by default. Use --bytes, --graphemes or --width for other units.",
     },
     Signature {
         name: "format",
@@ -524,11 +531,18 @@ const SIGS: &[Signature] = &[
     },
     // numeric
     Signature {
+        name: "summarize",
+        input: Type::Table,
+        output: Type::Table,
+        params: &[p_rest("aggregates", Type::String)],
+        desc: "Summarize in one pass. Repeat --by FIELD to group, then count or sum/avg/min/max/variance/stddev FIELD. Defaults to count. Example: summarize --by service count avg ms max ms.",
+    },
+    Signature {
         name: "math",
         input: Type::List,
         output: Type::Number,
         params: PARAMS_MATH,
-        desc: "Reductions: sum/avg/min/max/median/product/etc.",
+        desc: "Reduce with sum, avg, min, max, median, product, variance or stddev. Map with abs, ceil, floor, round, sqrt, log, log2 or log10.",
     },
     Signature {
         name: "range",
@@ -614,8 +628,8 @@ const SIGS: &[Signature] = &[
         name: "from-xml",
         input: Type::Stream,
         output: Type::Any,
-        params: &[],
-        desc: "Parse XML bytes into a record.",
+        params: PARAMS_PATH_STR,
+        desc: "Parse XML from a file or stdin into a record.",
     },
     Signature {
         name: "to-xml",
@@ -643,14 +657,14 @@ const SIGS: &[Signature] = &[
         input: Type::Any,
         output: Type::Any,
         params: PARAMS_REQ_PATH,
-        desc: "Read a file; auto-decode by extension when known.",
+        desc: "Decode by extension, including strict .jsonl and .ndjson. Use --raw for bytes.",
     },
     Signature {
         name: "save",
         input: Type::Any,
         output: Type::Null,
         params: PARAMS_REQ_PATH,
-        desc: "Write the pipeline input to a file.",
+        desc: "Write pipeline data by extension (including .csv and .jsonl). Use --append to add data.",
     },
     Signature {
         name: "update",
@@ -874,7 +888,7 @@ const SIGS: &[Signature] = &[
         input: Type::Any,
         output: Type::String,
         params: &[],
-        desc: "Pad input to width/character with flags.",
+        desc: "Pad rows with -w WIDTH, -c CHAR and -a left|right|center. --display-width counts terminal columns.",
     },
     // Phase 16a — module import
     Signature {
@@ -905,7 +919,7 @@ const PARAMS_HTTP: &[Param] = &[
 // Phase 15c — runtime signatures for user-defined functions (`def`)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Hash)]
 pub struct RuntimeParam {
     pub name: String,
     pub kind: Type,

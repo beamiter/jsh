@@ -31,7 +31,7 @@
 //! file piped from `cat` is text to the system `sort`. The shell therefore
 //! tracks the provenance of fd 0 as an [`InputOrigin`]. A forked pipeline stage
 //! records what its upstream stage runs, using words that can be inspected
-//! without expansion side effects ([`stage_output`]). Ordered stdin
+//! without expansion side effects (`stage_output`). Ordered stdin
 //! redirections can override or restore that connection.
 //! A stage with unresolved output publishes its type as soon as dispatch and
 //! redirections determine it.
@@ -521,7 +521,10 @@ pub(crate) fn stage_prefix_demand(
     }
     let args = preview_args(args, words, state)?;
     let (source, _) = crate::builtins::resolved_value_adapter(&name, &args, state, false)?;
-    if !matches!(source, "range" | "from-ndjson") {
+    if !matches!(
+        source,
+        "range" | "from-json" | "from-ndjson" | "from-csv" | "open"
+    ) {
         return None;
     }
 
@@ -535,50 +538,175 @@ pub(crate) fn stage_prefix_demand(
     None
 }
 
-/// Check for a materializing row limit in an in-process value pipeline.
-/// The executor has already resolved every stage as a simple builtin without
-/// assignments or redirections. A source borrowing stdin can therefore stay
-/// live through these lazy stages and be dropped before arbitrary shell code.
-pub(crate) fn in_process_prefix_has_limit(downstream: &[Command], state: &ShellState) -> bool {
-    for (index, cmd) in downstream.iter().enumerate() {
-        if stage_row_limit(&downstream[index..], state).is_some() {
-            return true;
-        }
+/// A sort can retain just the rows that a following slice will inspect.
+/// Only used after resolving the in-process builtin pipeline. Previewing a
+/// count must never run a substitution, expand a glob, or advance RANDOM.
+pub(crate) fn sort_limit(
+    downstream: &[Command],
+    state: &ShellState,
+) -> Option<crate::value_builtins::SortLimit> {
+    use crate::value_builtins::{row_count, SortLimit};
+    let mut skipped = 0usize;
+    for cmd in downstream {
         let Command::Simple(simple) = cmd else {
-            return false;
+            return None;
         };
-        if let Some(name @ ("where" | "each")) = literal_head(simple) {
-            // In-process execution uses the same closure and captures as this
-            // lookup. Mixed prefix replay cannot reuse this proof.
-            if preview_row_transform(cmd, state).is_none()
-                && !preview_args(Vec::new(), &simple.words[1..], state).is_some_and(|args| {
-                    crate::value_builtins::bound_closure_stage_is_lazy(name, &args, state)
-                })
-            {
-                return false;
-            }
-        } else if !matches!(
-            literal_head(simple),
-            Some(
-                "skip"
-                    | "enumerate"
-                    | "wrap"
-                    | "flatten"
-                    | "select"
-                    | "reject"
-                    | "compact"
-                    | "default"
-                    | "chunks"
-                    | "window"
-            )
-        ) || !simple.words[1..]
-            .iter()
-            .all(|word| crate::expand::preview_word(word, state).is_some())
-        {
-            return false;
+        let name = literal_head(simple)?;
+        if !matches!(name, "skip" | "take" | "first" | "last") {
+            return None;
+        }
+        let count = row_count(&preview_args(Vec::new(), &simple.words[1..], state)?)?;
+        match name {
+            "skip" => skipped = skipped.checked_add(count)?,
+            "last" if skipped == 0 => return Some(SortLimit::Last(count)),
+            "last" => return None,
+            _ => return Some(SortLimit::First(skipped.checked_add(count)?)),
         }
     }
-    false
+    None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamDemand {
+    Prefix,
+    Live,
+    Drain,
+}
+
+/// Borrow fd 0 only through pure transforms, up to a known consumer. A
+/// prefix must leave unread input for later shell commands. Full consumers
+/// can buffer reads on a pipe, like the eager reader they replace.
+pub(crate) fn in_process_stream_demand(
+    downstream: &[Command],
+    state: &ShellState,
+) -> Option<StreamDemand> {
+    for cmd in downstream {
+        match pure_stage(cmd, state)? {
+            Stage::Transform => {}
+            Stage::Consume(demand) => return Some(demand),
+            Stage::Save => return Some(StreamDemand::Drain),
+        }
+    }
+    // A chain of pure row transforms ending at stdout can publish each
+    // row as it arrives. A producer can wait for that row before sending
+    // the next one. Unknown stages still short-circuit via pure_stage.
+    Some(StreamDemand::Live)
+}
+
+enum Stage {
+    Transform,
+    Consume(StreamDemand),
+    Save,
+}
+
+/// Classify a stage without performing expansions or running shell bodies.
+/// None means the shell must assume it can read stdin or change state.
+fn pure_stage(cmd: &Command, state: &ShellState) -> Option<Stage> {
+    let Command::Simple(simple) = cmd else {
+        return None;
+    };
+    let name = literal_head(simple)?;
+    let words = &simple.words[1..];
+    if matches!(name, "where" | "each" | "par-each") {
+        if preview_row_transform(cmd, state).is_some() {
+            return Some(Stage::Transform);
+        }
+        let args = preview_args(Vec::new(), words, state)?;
+        return crate::value_builtins::bound_closure_stage_is_lazy(name, &args, state)
+            .then_some(Stage::Transform);
+    }
+    if matches!(name, "update" | "insert" | "upsert") {
+        if let [field, value] = words {
+            if let [WordPart::Closure { body_src, .. }] = value.as_slice() {
+                crate::expand::preview_word(field, state)?;
+                crate::closure_expr::compile(body_src).ok()??;
+                return Some(Stage::Transform);
+            }
+        }
+        let args = preview_args(Vec::new(), words, state)?;
+        return crate::value_builtins::bound_closure_stage_is_lazy(name, &args, state)
+            .then_some(Stage::Transform);
+    }
+    let args = preview_args(Vec::new(), words, state)?;
+    Some(match name {
+        "take" | "first" | "zip" => {
+            crate::value_builtins::input_row_limit(name, &args)?;
+            Stage::Consume(StreamDemand::Prefix)
+        }
+        "get" => match crate::value_builtins::get_index(&args) {
+            Some(index) if index < 0 => Stage::Consume(StreamDemand::Drain),
+            Some(_) => Stage::Consume(StreamDemand::Prefix),
+            None => Stage::Transform,
+        },
+        "skip" | "enumerate" | "wrap" | "flatten" | "select" | "reject" | "compact" | "default"
+        | "chunks" | "window" | "unique" | "drop" | "into" | "rename" | "move" | "lines"
+        | "split" | "str" | "fill" | "parse" | "format" | "append" | "prepend" => Stage::Transform,
+        "math" if !crate::value_builtins::math_reduces(&args) => Stage::Transform,
+        "to-ndjson" => Stage::Consume(StreamDemand::Live),
+        "count" | "length" | "math" | "summarize" | "sort" | "sort-by" | "histogram"
+        | "group-by" | "last" | "to-json" | "to-csv" => Stage::Consume(StreamDemand::Drain),
+        "save" => Stage::Save,
+        _ => return None,
+    })
+}
+
+/// A sole final stdout file redirect can stay in process when the stages
+/// cannot run shell code. A FIFO, dynamic expansion, shell override or trap
+/// must keep the original concurrent pipeline and descriptor semantics.
+pub(crate) fn redirected_value_output<'a>(
+    cmds: &'a [Command],
+    state: &ShellState,
+) -> Option<&'a [Redirect]> {
+    use crate::parser::ast::RedirectKind;
+    let (Command::Simple(last), upstream) = cmds.split_last()? else {
+        return None;
+    };
+    let [redirect] = last.redirects.as_slice() else {
+        return None;
+    };
+    if !state.traps.is_empty()
+        || state.shell_opts.xtrace
+        || !last.assignments.is_empty()
+        || last.words.len() != 1
+        || !matches!(literal_head(last)?, "to-json" | "to-csv" | "to-ndjson")
+        || redirect.fd_var.is_some()
+        || redirect.fd.unwrap_or(1) != 1
+        || !matches!(
+            redirect.kind,
+            RedirectKind::Output | RedirectKind::Clobber | RedirectKind::Append
+        )
+    {
+        return None;
+    }
+    for (index, cmd) in upstream.iter().enumerate() {
+        let Command::Simple(simple) = cmd else {
+            return None;
+        };
+        if !simple.redirects.is_empty() || !simple.assignments.is_empty() {
+            return None;
+        }
+        let name = literal_head(simple)?;
+        if index == 0 {
+            if !matches!(
+                name,
+                "range" | "open" | "from-json" | "from-ndjson" | "from-csv"
+            ) {
+                return None;
+            }
+            preview_args(Vec::new(), &simple.words[1..], state)?;
+        } else if matches!(pure_stage(cmd, state)?, Stage::Save) {
+            return None;
+        }
+    }
+    let fields = crate::expand::preview_word(&redirect.target, state)?;
+    let [path] = fields.as_slice() else {
+        return None;
+    };
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() || path == "/dev/null" => Some(&last.redirects),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(&last.redirects),
+        _ => None,
+    }
 }
 
 fn simple_stage_for_demand<'a>(
@@ -618,8 +746,10 @@ fn preview_row_transform(
         return None;
     }
     let (name, mut args, words) = preview_head(&simple.words, state)?;
-    if !matches!(name.as_ref(), "where" | "each" | "builtin" | "command")
-        || is_shell_function(&name, state)
+    if !matches!(
+        name.as_ref(),
+        "where" | "each" | "par-each" | "builtin" | "command"
+    ) || is_shell_function(&name, state)
         || !crate::builtins::is_enabled_builtin(&name, state)
     {
         return None;
@@ -648,6 +778,11 @@ fn preview_row_transform(
     match adapter {
         "where" if index == 0 && operands.len() == 1 => {
             RowTransform::closure(adapter, params, body, false)
+        }
+        "par-each" => {
+            let options = crate::value_builtins::parallel_options(operands).ok()?;
+            (options.closure == index).then_some(())?;
+            RowTransform::closure(adapter, params, body, options.keep_empty)
         }
         "each"
             if operands.iter().enumerate().all(|(i, operand)| {
@@ -761,11 +896,11 @@ pub(crate) fn stage_output(cmd: &Command, origin: InputOrigin, state: &ShellStat
 
 pub(crate) fn adapter_output_origin(name: &str, args: &[String]) -> InputOrigin {
     if name == "open" {
-        if let Some(path) = args.first() {
-            if path == UNEXPANDED {
-                return InputOrigin::Deferred;
-            }
-            if crate::value_builtins::detect_format(path) == "raw" {
+        if args.iter().any(|arg| arg == UNEXPANDED) {
+            return InputOrigin::Deferred;
+        }
+        if let Some((path, raw)) = crate::value_builtins::open_operand(args) {
+            if raw || crate::value_builtins::detect_format(path) == "raw" {
                 return InputOrigin::Text;
             }
         }
@@ -927,6 +1062,9 @@ fn http_syntax(args: &[String], _origin: InputOrigin) -> bool {
 #[cfg(any(target_os = "macos", test))]
 fn open_syntax(args: &[String], _origin: InputOrigin) -> bool {
     match args {
+        [raw, _] | [raw, _, _] if raw == "--raw" => {
+            crate::value_builtins::open_operand(args).is_some()
+        }
         [operand] => {
             !operand.starts_with('-')
                 && !std::path::Path::new(operand).is_dir()
@@ -1161,7 +1299,7 @@ mod tests {
         ] {
             let commands = stages(&format!("from-ndjson | {transform} | take 1"));
             assert_eq!(
-                in_process_prefix_has_limit(&commands[1..], &state),
+                in_process_stream_demand(&commands[1..], &state) == Some(StreamDemand::Prefix),
                 expected,
                 "{transform}"
             );

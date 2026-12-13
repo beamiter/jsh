@@ -553,3 +553,27 @@ fn explicit_exit_status_reaches_the_parent_process() {
     let output = run_stdin(&[], "exit 7\n");
     assert_eq!(output.status.code(), Some(7));
 }
+
+#[test]
+fn non_utf8_process_environment_is_inherited_without_breaking_startup() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::process::CommandExt;
+
+    let output = jsh()
+        .arg0(OsStr::from_bytes(b"jsh-\xff"))
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("JSH_TEST_TEXT", "present")
+        .env("JSH_TEST_RAW", OsStr::from_bytes(b"a\xffb"))
+        .env(OsStr::from_bytes(b"JSH_TEST_NAME_\xfe"), "value")
+        .args(["--norc", "-c", "echo \"$JSH_TEST_TEXT\"; env"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert!(output.stdout.starts_with(b"present\n"));
+    let lines: Vec<_> = output.stdout.split(|byte| *byte == b'\n').collect();
+    assert!(lines.contains(&b"JSH_TEST_RAW=a\xffb".as_slice()));
+    assert!(lines.contains(&b"JSH_TEST_NAME_\xfe=value".as_slice()));
+}

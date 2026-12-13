@@ -130,7 +130,63 @@ pub struct CallStack {
     origins: HashMap<String, FunctionOrigin>,
 }
 
+/// With errexit Bash unwinds local variables in the main shell, but EXIT
+/// can still inspect the failing function's positional arguments and caller
+/// frames. Save just those bindings, never the function's local variables.
+pub(crate) struct ExitFrame {
+    frames: Vec<CallFrame>,
+    positional: Vec<String>,
+    return_depth: usize,
+    show_names: bool,
+}
+
+impl ExitFrame {
+    pub(crate) fn capture(state: &ShellState) -> Self {
+        // Every function and source pushes both a call frame and the
+        // previous arguments. A script's main frame has no argument save.
+        let unwind = state
+            .trap_runtime
+            .nested_program
+            .as_ref()
+            .map_or(0, |program| program.unwind)
+            .min(state.positional_stack.len());
+        let frames = &state.call_stack.frames;
+        let args = state
+            .positional_stack
+            .get(state.positional_stack.len() - unwind)
+            .unwrap_or(&state.positional_params);
+        Self {
+            frames: frames[..frames.len().saturating_sub(unwind)].to_owned(),
+            positional: args.clone(),
+            return_depth: state.return_depth.saturating_sub(unwind),
+            // A failed function can leave a source or main frame visible
+            // even once that function itself has been popped.
+            show_names: state.call_stack.function_depth() != 0,
+        }
+    }
+
+    pub(crate) fn swap(&mut self, state: &mut ShellState) {
+        let show_names =
+            std::mem::replace(&mut self.show_names, state.call_stack.function_depth() != 0);
+        std::mem::swap(&mut self.frames, &mut state.call_stack.frames);
+        std::mem::swap(&mut self.positional, &mut state.positional_params);
+        std::mem::swap(&mut self.return_depth, &mut state.return_depth);
+        state.sync_call_stack_vars(show_names);
+    }
+}
+
 impl CallStack {
+    pub(crate) fn forget_function(&mut self, name: &str) {
+        self.origins.remove(name);
+    }
+
+    pub(crate) fn current_function(&self) -> Option<&str> {
+        self.frames
+            .last()
+            .filter(|frame| frame.is_function)
+            .map(|frame| frame.funcname.as_str())
+    }
+
     /// Values of the call-stack parameters that are computed rather than
     /// stored as ordinary variables. Before the first command has run, the
     /// ordinary (inherited) variable shows through.
@@ -243,17 +299,17 @@ impl ShellState {
         if let Some(frame) = frame {
             self.call_stack.set_lineno(frame.call_line);
         }
-        self.sync_call_stack_vars();
+        self.sync_call_stack_vars(false);
     }
 
     pub fn push_call_frame(&mut self, frame: CallFrame) {
         self.call_stack.frames.push(frame);
-        self.sync_call_stack_vars();
+        self.sync_call_stack_vars(false);
     }
 
     pub fn pop_call_frame(&mut self) {
         self.call_stack.frames.pop();
-        self.sync_call_stack_vars();
+        self.sync_call_stack_vars(false);
     }
 
     /// `local -`: restore the `set` options when the innermost function
@@ -278,7 +334,7 @@ impl ShellState {
     }
 
     /// Mirror the frames into `FUNCNAME`, `BASH_SOURCE` and `BASH_LINENO`.
-    fn sync_call_stack_vars(&mut self) {
+    fn sync_call_stack_vars(&mut self, show_names: bool) {
         let frames = &self.call_stack.frames;
         let has_function = frames.iter().any(|frame| frame.is_function);
         let funcnames: Vec<String> = frames.iter().rev().map(|f| f.funcname.clone()).collect();
@@ -288,7 +344,7 @@ impl ShellState {
             .rev()
             .map(|f| f.call_line.to_string())
             .collect();
-        if has_function {
+        if has_function || (show_names && !frames.is_empty()) {
             self.set_shell_array("FUNCNAME", funcnames);
         } else {
             self.unset_shell_array("FUNCNAME");

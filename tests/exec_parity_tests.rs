@@ -9,6 +9,8 @@
 //! `bash --norc --noprofile -c` (bash 5.2) in an empty directory; bash is not
 //! needed to run these tests.
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use nix::libc;
 use std::fs;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
@@ -330,18 +332,33 @@ st=1
     );
 }
 
-/// `trap -l` prints bash's five-column table.
+/// Linux has 31 fixed signals, then the real-time range exposed by libc.
+/// glibc and musl reserve different slots, so their last rows differ.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn trap_dash_l_matches_bash_layout() {
-    expect(
-        r##"trap -l | head -3; trap -l | tail -1"##,
-        r##" 1) SIGHUP	 2) SIGINT	 3) SIGQUIT	 4) SIGILL	 5) SIGTRAP
- 6) SIGABRT	 7) SIGBUS	 8) SIGFPE	 9) SIGKILL	10) SIGUSR1
-11) SIGSEGV	12) SIGUSR2	13) SIGPIPE	14) SIGALRM	15) SIGTERM
-63) SIGRTMAX-1	64) SIGRTMAX	
-"##,
-        0,
-    );
+    let (min, max) = (libc::SIGRTMIN(), libc::SIGRTMAX());
+    let last_row = (31 + max - min) % 5 + 1;
+    let mut expected = String::from(concat!(
+        " 1) SIGHUP\t 2) SIGINT\t 3) SIGQUIT\t 4) SIGILL\t 5) SIGTRAP\n",
+        " 6) SIGABRT\t 7) SIGBUS\t 8) SIGFPE\t 9) SIGKILL\t10) SIGUSR1\n",
+        "11) SIGSEGV\t12) SIGUSR2\t13) SIGPIPE\t14) SIGALRM\t15) SIGTERM\n",
+    ));
+    for delta in (1..last_row).rev() {
+        expected.push_str(&format!("{}) SIGRTMAX-{delta}\t", max - delta));
+    }
+    expected.push_str(&format!("{max}) SIGRTMAX"));
+    if last_row < 5 {
+        expected.push('\t');
+    }
+    expected.push('\n');
+    for builtin in ["trap", "kill"] {
+        expect(
+            &format!("{builtin} -l | head -3; {builtin} -l | tail -1"),
+            &expected,
+            0,
+        );
+    }
 }
 
 /// A subshell resets caught traps, but `trap -p` still shows the parent's until it sets its own.
@@ -400,10 +417,14 @@ done
 }
 
 /// Real-time signals are trapped by name and listed with bash's names.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn realtime_signal_trap() {
     expect(
-        r##"trap 'echo rt' RTMIN+1; trap -p; kill -35 $$; echo after"##,
+        &format!(
+            "trap 'echo rt' RTMIN+1; trap -p; kill -{} $$; echo after",
+            libc::SIGRTMIN() + 1
+        ),
         r##"trap -- 'echo rt' SIGRTMIN+1
 rt
 after
@@ -1121,4 +1142,251 @@ st=127
 "##,
         0,
     );
+}
+
+#[test]
+fn explicit_exit_preserves_function_context_and_redirects() {
+    expect(
+        r##"trap 'echo "exit $? ${FUNCNAME[*]} /$x/ $@ ($#) ${BASH_SOURCE[*]} ${BASH_LINENO[*]} $BASH_COMMAND"' EXIT; f() { local x=abc; g x y z; }; g() { exit 6; }; f A"##,
+        "exit 6 g f /abc/ x y z (3) environment environment 1 1 exit 6\n",
+        6,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let script = r##"trap 'echo "exit $? $x $1"; exit 7' EXIT; f() { local x=abc; x=tmp exit 4 >inner; }; f A >outer"##;
+    let out = run_in(dir.path(), &["--norc", "-c", script]);
+    assert_eq!(status_of(&out), Some(7));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        fs::read(dir.path().join("inner")).unwrap(),
+        b"exit 4 abc A\n"
+    );
+    assert_eq!(fs::read(dir.path().join("outer")).unwrap(), b"");
+}
+
+#[test]
+fn exit_trap_runs_once_per_shell_and_can_override_the_status() {
+    expect(
+        r##"trap 'echo first; trap "echo again" EXIT; g' EXIT; g() { exit 8; }; f() { exit 2; }; f"##,
+        "first\n",
+        8,
+    );
+    expect(
+        r##"trap 'echo parent; (trap "echo child" EXIT; exit 8); echo after:$?' EXIT; exit 5"##,
+        "parent\nchild\nafter:8\n",
+        5,
+    );
+    expect(
+        r##"trap 'echo "exit $? ${FUNCNAME[*]} $@"; return 3; echo no' EXIT; f() { exit 5; }; f A"##,
+        "exit 5 f A\n",
+        3,
+    );
+    expect("trap 'true; exit' EXIT; exit 9", "", 9);
+}
+
+#[test]
+fn exit_and_return_parse_a_signed_long_and_expose_the_low_byte() {
+    expect(
+        r##"f() { return -- '  -1  '; }; f; echo status=$?; g() { return 4294967297; }; g; echo status=$?; trap 'echo exit=$?' EXIT; exit -- 9223372036854775807"##,
+        "status=255\nstatus=1\nexit=255\n",
+        255,
+    );
+    expect(
+        "trap 'echo exit=$?' EXIT; exit 9223372036854775808",
+        "exit=2\n",
+        2,
+    );
+    expect("f() { return 7 8; }; f || echo wrong; echo wrong", "", 1);
+}
+
+#[test]
+fn readonly_functions_survive_redefinition_unset_and_attribute_removal() {
+    expect(
+        r##"f() { echo old; }; readonly -f f; echo ro=$?; f() { echo new; }; echo def=$?; f; unset -f f; echo us=$?; f; declare +r -f f; echo r=$?; f=5; unset f; echo var=$?; unset f; echo bare=$?; f"##,
+        "ro=0\ndef=1\nold\nus=1\nold\nr=1\nvar=0\nbare=1\nold\n",
+        0,
+    );
+    expect(
+        "f() { :; }; g() { :; }; declare -fr f; declare -F; declare -F f; declare -fp f; readonly -f; declare -Fr; unset -fv g; echo status=$?; g",
+        "declare -fr f\ndeclare -f g\nf\nf () \n{ \n    :\n}\ndeclare -fr f\nf () \n{ \n    :\n}\ndeclare -fr f\ndeclare -fr f\nstatus=1\n", 0,
+    );
+}
+
+#[test]
+fn trace_attribute_selects_individual_functions_for_debug_and_return_traps() {
+    expect(
+        "f() { :; }; declare -ft f; declare -F; trap 'echo ret' RETURN; f; declare +t -f f; f; declare -F",
+        "declare -ft f\nret\ndeclare -f f\n", 0,
+    );
+    expect(
+        r##"f() { echo hi; }; declare -ft f; trap 'echo debug:${FUNCNAME[*]}' DEBUG; f; trap - DEBUG"##,
+        "debug:\ndebug:f\ndebug:f\nhi\ndebug:\n",
+        0,
+    );
+}
+
+#[test]
+fn function_export_tracks_redefinition_and_removal_without_implicit_import() {
+    expect(
+        "f() { :; }; export -f f; declare -F; declare -f f; echo ==; export -pf; export -nf f; declare -F",
+        "declare -fx f\nf () \n{ \n    :\n}\n==\nf () \n{ \n    :\n}\ndeclare -fx f\ndeclare -f f\n", 0,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_jsh"))
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .env("BASH_FUNC_jsh_import_probe%%", "() { echo imported; }")
+        .args(["--norc", "-c", "declare -F jsh_import_probe || echo absent"])
+        .output()
+        .unwrap();
+    assert_eq!(output.stdout, b"absent\n");
+}
+
+#[test]
+fn errexit_trap_retains_the_failing_frame_and_unwinds_redirected_calls() {
+    expect(
+        r##"set -eT; trap 'echo "exit $? $x ${FUNCNAME[*]} $# $* ${BASH_SOURCE[*]} ${BASH_LINENO[*]} $BASH_COMMAND"' EXIT; trap 'echo returned' RETURN; x=top; f(){ local x=f; g B C; }; g(){ local x=g; false; }; f aa"##,
+        "exit 1 top g f 2 B C environment environment 1 1 false\n",
+        1,
+    );
+    expect(
+        r##"set -e; trap 'echo "exit $? $x ${FUNCNAME[*]} $# $*"' EXIT; x=top; f(){ local x=f; g B C 2>/dev/null; }; g(){ local x=g; false; }; f aa"##,
+        "exit 1 top f 1 aa\n",
+        1,
+    );
+    expect(
+        r##"(set -e; trap 'echo "exit $? $x ${FUNCNAME[*]} $# $*"; return 12' EXIT; x=top; f(){ local x=f; g B C; }; g(){ local x=g; false; }; f aa)"##,
+        "exit 1 g g f 2 B C\n",
+        12,
+    );
+    expect(
+        r##"(set -e; trap 'echo "exit $? $x ${FUNCNAME[*]} $# $*"' EXIT; x=top; f(){ local x=f; g B C 2>/dev/null; }; g(){ local x=g; false; }; f aa)"##,
+        "exit 1 f f 1 aa\n",
+        1,
+    );
+    expect(
+        r##"set -e
+trap 'echo "exit $? $LINENO /${FUNCNAME[*]}/ /${BASH_LINENO[*]}/ $*"' EXIT
+f() {
+ local x=abc
+ false
+}
+f a"##,
+        "exit 1 1 /f/ /7/ a\n",
+        1,
+    );
+    expect(
+        r##"set -eu; trap 'echo "exit $? $x ${FUNCNAME[*]} $# $*"; return 12' EXIT; x=top; unset undefined; f(){ local x=abc; echo "$undefined"; }; f aa 2>/dev/null || :"##,
+        "exit 1 abc f 1 aa\n",
+        12,
+    );
+    expect(
+        r##"set -e; trap 'echo "exit $? $x ${FUNCNAME[*]} $# $*"' EXIT; x=top; unset undefined; f(){ local x=abc; echo "${undefined:?bad}"; }; f aa 2>/dev/null"##,
+        "exit 1 abc f 1 aa\n",
+        1,
+    );
+    expect(
+        r##"set -u; trap 'echo "exit $? $x /${FUNCNAME[*]}/"' EXIT; x=top; unset undefined; f(){ local x=abc; echo "$undefined"; }; f aa 2>/dev/null"##,
+        "exit 127 top //\n",
+        127,
+    );
+}
+
+#[test]
+fn redefining_and_unsetting_a_running_function_keeps_both_active_bodies() {
+    expect(
+        r##"f(){ echo "old $*"; f(){ echo "new $*"; unset -f f; echo "removed $*"; }; f inner; echo "old continues $*"; }; f outer; type -t f || echo absent"##,
+        "old outer\nnew inner\nremoved inner\nold continues outer\nabsent\n",
+        0,
+    );
+}
+
+#[test]
+fn nested_programs_restore_the_callers_command_for_traps() {
+    expect(
+        r##"trap 'echo "err $? <$BASH_COMMAND>"' ERR; trap 'echo "end $? <$BASH_COMMAND>"' EXIT; eval 'echo "$BASH_COMMAND"; false'"##,
+        r##"echo "$BASH_COMMAND"
+err 1 <false>
+err 1 <eval 'echo "$BASH_COMMAND"; false'>
+end 1 <eval 'echo "$BASH_COMMAND"; false'>
+"##,
+        1,
+    );
+    expect(
+        r##"echo false >part; trap 'echo "err $? <$BASH_COMMAND>"' ERR; trap 'echo "ret $? <$BASH_COMMAND>"' RETURN; trap 'echo "end $? <$BASH_COMMAND>"' EXIT; source ./part arg"##,
+        "err 1 <false>\nret 1 <source ./part arg>\nerr 1 <source ./part arg>\nend 1 <source ./part arg>\n",
+        1,
+    );
+    expect(
+        r##"trap 'echo "end $? $x [$*] [${FUNCNAME[*]}] <$BASH_COMMAND>"' EXIT; f(){ local x=f; exit 9; }; eval 'eval "f bar"'"##,
+        "end 9 f [bar] [f] <eval 'eval \"f bar\"'>\n",
+        9,
+    );
+}
+
+#[test]
+fn exit_redirection_depends_on_the_enclosing_command_string() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r##"trap 'echo "$? <$BASH_COMMAND>"' EXIT; exit 7 >inner"##;
+    fs::write(dir.path().join("script"), script).unwrap();
+    for (args, file_trap) in [
+        (vec!["--norc", "-c", script], false),
+        (vec!["--norc", "script"], true),
+    ] {
+        let out = run_in(dir.path(), &args);
+        assert_eq!(status_of(&out), Some(7));
+        let expected = b"7 <exit 7 > inner>\n".as_slice();
+        assert_eq!(out.stdout, if file_trap { b"" } else { expected });
+        assert_eq!(
+            fs::read(dir.path().join("inner")).unwrap(),
+            if file_trap { expected } else { b"" }
+        );
+    }
+    let script = r##"trap 'echo "$? <$BASH_COMMAND>"' EXIT; eval 'exit 3 >inner' >outer"##;
+    let out = run_in(dir.path(), &["--norc", "-c", script]);
+    assert_eq!(status_of(&out), Some(3));
+    assert_eq!(out.stdout, b"3 <eval 'exit 3 >inner' > outer>\n");
+    for name in ["inner", "outer"] {
+        assert_eq!(fs::read(dir.path().join(name)).unwrap(), b"");
+    }
+}
+
+#[test]
+fn errexit_unwinds_nested_calls_and_stops_at_the_innermost_redirect() {
+    expect(
+        r##"set -e; trap 'echo "end $? $x [$*] [${FUNCNAME[*]}] <$BASH_COMMAND>"' EXIT; x=top; f(){ local x=f; g b 2>/dev/null; }; g(){ local x=g; false; }; f a 2>/dev/null"##,
+        "end 1 top [a] [f] <false>\n",
+        1,
+    );
+    expect(
+        r##"(set -e; trap 'echo "end $? $x [$*] [${FUNCNAME[*]}] <$BASH_COMMAND>"' EXIT; x=top; f(){ local x=f; g b 2>/dev/null; }; g(){ local x=g; false; }; f a 2>/dev/null)"##,
+        "end 1 f [a] [f] <false>\n",
+        1,
+    );
+    expect(
+        r##"set -e; set -- outer; echo 'f inside' >part; trap 'echo "end $? $x [$*] [${FUNCNAME[*]}] <$BASH_COMMAND>"' EXIT; x=top; f(){ local x=f; false; }; source ./part file"##,
+        "end 1 top [file] [source] <source ./part file>\n",
+        1,
+    );
+    expect(
+        r##"(set -e; trap 'echo "end $? $x [$*] [${FUNCNAME[*]}] <$BASH_COMMAND>"' EXIT; x=top; f(){ local x=f; false; }; eval 'f arg')"##,
+        "end 1 top [arg] [f] <eval 'f arg'>\n",
+        1,
+    );
+}
+
+#[test]
+fn script_shebang_preserves_function_and_caller_line_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r##"#!/usr/bin/env jsh
+echo "line=$LINENO"
+f(){ echo "line=$LINENO fn=${FUNCNAME[*]} at=${BASH_LINENO[*]}"; }
+f
+"##;
+    fs::write(dir.path().join("script"), script).unwrap();
+    let checked = run_in(dir.path(), &["--check", "script"]);
+    assert_eq!(status_of(&checked), Some(0), "{checked:?}");
+    assert!(checked.stdout.is_empty());
+    let out = run_in(dir.path(), &["--norc", "script"]);
+    assert_eq!(status_of(&out), Some(0));
+    assert_eq!(out.stdout, b"line=2\nline=3 fn=f main at=4 0\n");
 }

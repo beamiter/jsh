@@ -339,3 +339,21 @@ echo {"name":"bob","n":1}
 echo a{,,}b
 ### x_brace_glob_alternative
 touch zz1 zz2; echo {zz*,'zz*'}
+### legacy_bracket_expansion
+n=4; echo $[1 + 2] "$[n*2]" pre$[7%4]post
+### legacy_bracket_subscripts
+a=(3 4 5); echo $[a[1] + ${a[2]}]; echo $[1 + $[2 + 3]]
+### legacy_bracket_assignments
+x=3; echo $[x++] $x $[2**6] $[1<<4]
+### legacy_bracket_nested
+echo $((1 + $[2 + 3])) $[1 + $((2 + 3))]
+### legacy_bracket_quotes
+printf '%s\n' $[2 + $(printf '%s' 3)] '$[1+2]' \$[1+2] "$[2+3]" $[ ]
+### legacy_bracket_default
+echo ${missing:-$[1+2]} "$[${x:-4} + 1]"
+### legacy_bracket_operators
+echo $[2 + 1] $[1 || 2] $[ 0 ? 2 : 3 ]
+### legacy_bracket_heredoc
+x=3; echo $(echo $[x + 1]); cat <<EOF
+$[x*3]
+EOF

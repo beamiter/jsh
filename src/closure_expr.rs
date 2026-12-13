@@ -576,7 +576,74 @@ enum MatchPat {
 #[derive(Clone, Debug)]
 pub(crate) struct CompiledExpr(Arc<Expr>);
 
+/// Estimate the bytes a mapped row can retain. A result may contain
+/// several copies of the input plus literals and captured values. Estimate
+/// those once per expression without evaluating it or walking unrelated
+/// captures. Branches contribute their largest possible result.
+#[derive(Default)]
+pub(crate) struct MapSize {
+    fixed: usize,
+    copies: usize,
+}
+
+impl MapSize {
+    fn largest(self, other: Self) -> Self {
+        Self {
+            fixed: self.fixed.max(other.fixed),
+            copies: self.copies.max(other.copies),
+        }
+    }
+
+    pub(crate) fn batch_bytes(&self, row: &Value) -> usize {
+        // The batch holds the input before it is replaced by the result.
+        let input = row.estimated_size();
+        input.max(self.fixed.saturating_add(input.saturating_mul(self.copies)))
+    }
+}
+
 impl CompiledExpr {
+    pub(crate) fn map_size(&self, closure: &crate::value::ClosureData) -> MapSize {
+        fn size(expr: &Expr, closure: &crate::value::ClosureData) -> MapSize {
+            let fixed = match expr {
+                Expr::Literal(value) => value.estimated_size(),
+                Expr::Str(text) => text.len(),
+                Expr::Var(name, path) => {
+                    if closure.params.contains(name)
+                        || (name == "in" && !closure.captured.contains_key(name))
+                    {
+                        return MapSize {
+                            fixed: 0,
+                            copies: 1,
+                        };
+                    }
+                    closure
+                        .captured
+                        .get(name)
+                        .and_then(|value| crate::expand::resolve_path(value, path))
+                        .map_or(0, Value::estimated_size)
+                }
+                Expr::Bin(left, Bin::Add, right) => {
+                    let a = size(left, closure);
+                    let b = size(right, closure);
+                    return MapSize {
+                        fixed: a.fixed.saturating_add(b.fixed),
+                        copies: a.copies + b.copies,
+                    };
+                }
+                Expr::If(_, yes, no) => return size(yes, closure).largest(size(no, closure)),
+                Expr::Match(_, arms) => {
+                    return arms
+                        .iter()
+                        .map(|(_, arm)| size(arm, closure))
+                        .fold(MapSize::default(), MapSize::largest);
+                }
+                _ => 0, // numeric, boolean or null result
+            };
+            MapSize { fixed, copies: 0 }
+        }
+        size(&self.0, closure)
+    }
+
     pub(crate) fn evaluate_with<'a>(
         &self,
         lookup: impl Fn(&str) -> Option<&'a Value>,

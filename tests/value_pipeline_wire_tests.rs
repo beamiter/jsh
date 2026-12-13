@@ -1017,3 +1017,111 @@ fn unavailable_payload_fails_a_value_consumer_without_changing_public_output() {
     assert!(stderr.contains("structured payload"), "{stderr}");
     assert_eq!(output.stdout, b"1:0 0 1\ntrue\n0:0 0 0\n");
 }
+
+#[test]
+fn in_process_statuses_identify_the_origin_of_lazy_failures() {
+    for (command, input, expected, message) in [
+        ("range 1..3 | math sum | to-json", "", "0:0 0 0", ""),
+        (
+            "range 1..3 | each {|x| $x / (3 - $x)} | math sum | to-json",
+            "",
+            "1:0 1 1 1",
+            "division by zero",
+        ),
+        (
+            "from-ndjson --strict | get n | count | to-json",
+            "{\"n\":1}\nbad\n",
+            "1:1 1 1 1",
+            "line 2",
+        ),
+        (
+            "from-ndjson --strict | get n | to-ndjson",
+            "{\"n\":1}\nbad\n",
+            "1:1 1 1",
+            "line 2",
+        ),
+        (
+            "range 1..3 | wrap n | insert n 9 | to-json",
+            "",
+            "1:0 0 1 1",
+            "already exists",
+        ),
+        (
+            "range 1..3 | summarize --by | to-json",
+            "",
+            "2:0 2 2",
+            "--by requires a field",
+        ),
+        (
+            "range 1..3 | wrap n | get 1.missing | first | to-json",
+            "",
+            "1:0 0 1 1 1",
+            "not found",
+        ),
+        (
+            "from-ndjson --strict | par-each -t 2 {|n| 1 / $n} | math sum",
+            "1\n2\nbad\n",
+            "1:1 1 1",
+            "line 3",
+        ),
+        (
+            "from-ndjson --strict | par-each -t 2 {|n| 1 / $n} | math sum",
+            "1\n0\nbad\n",
+            "1:0 1 1",
+            "division by zero",
+        ),
+        (
+            "range 1..3 | wrap n | save nonexisting-dir/data.json",
+            "",
+            "1:0 0 1",
+            "save:",
+        ),
+    ] {
+        let script = format!(
+            r#"{command}; printf 'status=%s:%s\n' "$?" "${{PIPESTATUS[*]}}"; range 1..1 | count; echo "${{PIPESTATUS[*]}}""#
+        );
+        let output = run(&script, input.as_bytes());
+        let err = String::from_utf8_lossy(&output.stderr);
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{command}: {err}");
+        assert!(
+            text.ends_with(&format!("status={expected}\n1\n0 0\n")),
+            "{command}: {text:?} {err}"
+        );
+        assert_eq!(
+            err.lines().count(),
+            usize::from(!message.is_empty()),
+            "{command}: {err}"
+        );
+        assert!(err.contains(message), "{command}: {err}");
+    }
+}
+
+#[test]
+fn nounset_applies_to_typed_stage_arguments_but_not_to_closure_bindings() {
+    for command in [
+        r#"range 1..4 | take "$jsh_unbound" | to-json"#,
+        r#"from-ndjson "$jsh_unbound" | count"#,
+        r#"range 1..4 | sort | take "${jsh_unbound}" | to-json"#,
+    ] {
+        let output = run(
+            &format!("unset jsh_unbound; set -u; {command}; echo wrong"),
+            b"",
+        );
+        assert_eq!(output.status.code(), Some(127), "{command}: {output:?}");
+        assert!(output.stdout.is_empty(), "{command}: {output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("jsh_unbound: unbound variable"));
+    }
+    let script = r#"unset jsh_unbound; set -u; range 1..4 | each {|v| $v + 1} | take "${jsh_unbound:-2}" | math sum"#;
+    assert_eq!(success(script, b""), b"5\n");
+
+    // A redirect with an unresolved argument uses a forked pipeline.
+    // Only the failing child exits, and its status reaches the parent.
+    let output = run(
+        r#"unset jsh_unbound; set -u; range 1..4 | sort | take "${jsh_unbound}" | to-json >result; echo "${PIPESTATUS[2]}""#,
+        b"",
+    );
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"127\n");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("jsh_unbound: unbound variable"));
+}

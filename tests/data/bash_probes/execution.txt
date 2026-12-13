@@ -452,3 +452,71 @@ x=$(echo $LINENO); echo $x
 y=$(
 echo $LINENO
 ); echo $y
+### exit_preserves_nested_scope
+trap 'echo "exit $? ${FUNCNAME[*]} /$x/ $@ ($#) ${BASH_SOURCE[*]} ${BASH_LINENO[*]} $BASH_COMMAND"' EXIT; f() { local x=abc; g x y z; }; g() { exit 6; }; f A
+### exit_trap_nested_subshell
+trap 'echo parent; (trap "echo child" EXIT; exit 8); echo after:$?' EXIT; exit 5
+### exit_trap_no_reentry
+trap 'echo first; trap "echo again" EXIT; g' EXIT; g() { exit 8; }; f() { exit 2; }; f
+### exit_trap_bare_exit_keeps_incoming
+trap 'true; exit' EXIT; exit 9
+### exit_trap_return_in_function
+trap 'echo "exit $? ${FUNCNAME[*]} $@"; return 3; echo no' EXIT; f() { exit 5; }; f A
+### exit_and_return_long_status
+f() { return -- '  -1  '; }; f; echo status=$?; g() { return 4294967297; }; g; echo status=$?; trap 'echo exit=$?' EXIT; exit -- 9223372036854775807
+### return_too_many_args
+f() { return 7 8; }; f || echo wrong; echo wrong
+### errexit_keeps_stack_after_locals_unwind
+set -eT; trap 'echo "exit $? $x ${FUNCNAME[*]} $# $* ${BASH_SOURCE[*]} ${BASH_LINENO[*]} $BASH_COMMAND"' EXIT; trap 'echo returned' RETURN; x=top; f(){ local x=f; g B C; }; g(){ local x=g; false; }; f aa
+### errexit_redirected_inner_call
+set -e; trap 'echo "exit $? $x ${FUNCNAME[*]} $# $*"' EXIT; x=top; f(){ local x=f; g B C 2>/dev/null; }; g(){ local x=g; false; }; f aa
+### errexit_return_in_subshell
+(set -e; trap 'echo "exit $? $x ${FUNCNAME[*]} $# $*"; return 12' EXIT; x=top; f(){ local x=f; g B C; }; g(){ local x=g; false; }; f aa)
+### errexit_redirected_subshell_call
+(set -e; trap 'echo "exit $? $x ${FUNCNAME[*]} $# $*"' EXIT; x=top; f(){ local x=f; g B C 2>/dev/null; }; g(){ local x=g; false; }; f aa)
+### errexit_function_lines
+set -e
+trap 'echo "exit $? $LINENO /${FUNCNAME[*]}/ /${BASH_LINENO[*]}/ $*"' EXIT
+f() {
+ local x=abc
+ false
+}
+f a
+### errexit_nounset_in_function
+set -eu; trap 'echo "exit $? $x ${FUNCNAME[*]} $# $*"; return 12' EXIT; x=top; unset undefined; f(){ local x=abc; echo "$undefined"; }; f aa 2>/dev/null || :
+### errexit_parameter_error_in_function
+set -e; trap 'echo "exit $? $x ${FUNCNAME[*]} $# $*"' EXIT; x=top; unset undefined; f(){ local x=abc; echo "${undefined:?bad}"; }; f aa 2>/dev/null
+### nounset_function_without_errexit
+set -u; trap 'echo "exit $? $x /${FUNCNAME[*]}/"' EXIT; x=top; unset undefined; f(){ local x=abc; echo "$undefined"; }; f aa 2>/dev/null
+### exit_command_string_redirect
+trap 'echo "$? <$BASH_COMMAND>"' EXIT; exit 7 >inner
+### exit_group_redirect
+trap 'echo "$? <$BASH_COMMAND>"' EXIT; { exit 9; } >group
+### exit_command_eval_redirect
+trap 'echo "$? <$BASH_COMMAND>"' EXIT; eval 'exit 3 >inner' >outer
+### exit_command_eval_nested
+trap 'echo "$? <$BASH_COMMAND>"' EXIT; eval 'eval "exit 4"'
+### eval_inner_and_outer_errors
+trap 'echo "err $? <$BASH_COMMAND>"' ERR; trap 'echo "end $? <$BASH_COMMAND>"' EXIT; eval 'echo "$BASH_COMMAND"; false'
+### eval_error_in_function
+set -e; trap 'echo "end $? $x [$*] [${FUNCNAME[*]}] <$BASH_COMMAND>"' EXIT; x=top; f(){ local x=f; false; }; eval 'f arg'
+### eval_nested_function_exit
+trap 'echo "end $? $x [$*] [${FUNCNAME[*]}] <$BASH_COMMAND>"' EXIT; f(){ local x=f; exit 9; }; eval 'eval "f bar"'
+### eval_subshell_function_errexit
+(set -e; trap 'echo "end $? $x [$*] [${FUNCNAME[*]}] <$BASH_COMMAND>"' EXIT; x=top; f(){ local x=f; false; }; eval 'f arg')
+### source_return_and_err
+echo false >part; trap 'echo "err $? <$BASH_COMMAND>"' ERR; trap 'echo "ret $? <$BASH_COMMAND>"' RETURN; trap 'echo "end $? <$BASH_COMMAND>"' EXIT; source ./part arg
+### source_errexit_in_function
+set -e; set -- outer; echo 'f inside' >part; trap 'echo "end $? $x [$*] [${FUNCNAME[*]}] <$BASH_COMMAND>"' EXIT; x=top; f(){ local x=f; false; }; source ./part file
+### source_builtin_exit
+set -- outer; echo 'exit 5 >inner' >part; trap 'echo "end $? [$*] [${FUNCNAME[*]}] <$BASH_COMMAND>"' EXIT; . ./part file
+### source_function_exit
+set -- outer; echo 'f inside' >part; trap 'echo "end $? [$*] [${FUNCNAME[*]}] <$BASH_COMMAND>"' EXIT; f(){ exit 6; }; . ./part file
+### source_subshell_errexit
+(set -e; set -- outer; echo false >part; trap 'echo "end $? [$*] [${FUNCNAME[*]}] <$BASH_COMMAND>"' EXIT; source ./part file)
+### source_eval_errexit
+set -e; set -- outer; echo 'f inside' >part; trap 'echo "end $? [$*] [${FUNCNAME[*]}] <$BASH_COMMAND>"' EXIT; f(){ false; }; eval 'source ./part file'
+### errexit_two_redirected_calls
+set -e; trap 'echo "end $? $x [$*] [${FUNCNAME[*]}] <$BASH_COMMAND>"' EXIT; x=top; f(){ local x=f; g b 2>/dev/null; }; g(){ local x=g; false; }; f a 2>/dev/null
+### errexit_two_redirected_calls_in_subshell
+(set -e; trap 'echo "end $? $x [$*] [${FUNCNAME[*]}] <$BASH_COMMAND>"' EXIT; x=top; f(){ local x=f; g b 2>/dev/null; }; g(){ local x=g; false; }; f a 2>/dev/null)

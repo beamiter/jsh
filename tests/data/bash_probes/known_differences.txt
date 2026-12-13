@@ -5,9 +5,6 @@
 x_let_typed_form_kept  `let NAME = EXPR` with a bare `=` is jsh's typed binding
 x_brace_json_kept  a word that is a JSON object literal stays one word for structured pipelines
 #
-# Open differences.
-y_exit_in_function_with_exit_trap  FUNCNAME is already unwound when `exit` in a function reaches the EXIT trap
-#
 # Nondeterministic in bash itself: whole-second SECONDS depends on where
 # the start time falls within its second.
 seconds_advances  bash's own result varies between 1 and 2

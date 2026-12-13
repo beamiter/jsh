@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""Check a local jsh binary against deterministic Python reference results.
+
+Uses only the standard library. The optional Linux large-file checks use
+GNU time and require about 1 GiB of temporary disk space. All input is local.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+from fractions import Fraction
+import hashlib
+import io
+import json
+import math
+import os
+from pathlib import Path
+import random
+import statistics
+import subprocess
+import sys
+import tempfile
+
+
+def encode(value: object) -> bytes:
+    return json.dumps(value, ensure_ascii=False).encode()
+
+
+def file_digest(path: Path) -> bytes:
+    result = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            result.update(chunk)
+    return result.digest()
+
+
+def environment(work: Path) -> dict[str, str]:
+    return {"HOME": str(work), "TMPDIR": str(work), "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"}
+
+
+def randomized(exe: Path, work: Path, trials: int, seed: int) -> None:
+    rng = random.Random(seed)
+    alphabet = [
+        "λ",
+        'a"b',
+        "\\",
+        "\r",
+        " ",
+        "Ω",
+        "𒐫",
+        "🧑🏽‍💻",
+        "\x00",
+        "\n",
+        "\t",
+        "a:b,",
+        "[a,b]",
+        "{x}",
+        'quote"\\',
+        " ",
+        "é",
+    ]
+    checks = 0
+
+    def word() -> str:
+        return "".join(rng.choices(alphabet, k=rng.randint(0, 40)))
+
+    def run(command: str, data: bytes = b"") -> bytes:
+        nonlocal checks
+        proc = subprocess.run(
+            [exe, "--norc", "-c", command],
+            input=data,
+            capture_output=True,
+            timeout=30,
+            cwd=work,
+            env=environment(work),
+        )
+        if proc.returncode or proc.stderr:
+            raise RuntimeError((trial, command, proc.returncode, proc.stderr[:250]))
+        checks += 1
+        return proc.stdout
+
+    def decode(command: str, data: bytes = b"") -> list:
+        return json.loads(run(command + " | to-json", data))
+
+    centers = (2**53, -(2**53), 2**63 - 10, -(2**63) + 10)
+    for trial in range(trials):
+        center = centers[trial % len(centers)]
+        rows = [
+            {
+                "id": i,
+                "tag": rng.choice([None, True, 1, "1", "A", "二"]),
+                "score": rng.randint(-6, 6),
+                "payload": [word(), {"ok": i % 3}],
+            }
+            for i in range(rng.randrange(1, 150))
+        ]
+        for row in rows:
+            row["shifted"] = row["score"] + center
+        data = encode(rows)
+        (work / "rows.json").write_bytes(data)
+        assert decode("from-json --stream", data) == rows
+        assert decode("from-json --stream rows.json") == rows
+        assert decode("from-ndjson --strict", b"\n".join(map(encode, rows))) == rows
+        output = run("from-json --stream | to-ndjson", data)
+        assert list(map(json.loads, output.splitlines())) == rows
+
+        ascending = sorted(rows, key=lambda x: x["score"])
+        descending = sorted(rows, key=lambda x: x["score"], reverse=True)
+        for k in (0, 1, rng.randint(1, len(rows)), len(rows) + 5):
+            pipeline = "from-json --stream | sort-by"
+            assert decode(f"{pipeline} score | take {k}", data) == ascending[:k]
+            assert decode(f"{pipeline} -r score | last {k}", data) == (descending[-k:] if k else [])
+            assert decode(f"{pipeline} -r score | skip 2 | take {k}", data) == descending[2 : 2 + k]
+
+        groups = {}
+        for row in rows:
+            # Serialized keys distinguish Python's equal True and 1.
+            groups.setdefault(json.dumps(row["tag"]), []).append(row["score"])
+        summaries = decode(
+            "from-json --stream | summarize --by tag count sum score avg score "
+            "min score max score stddev score variance score avg shifted",
+            data,
+        )
+        assert len(summaries) == len(groups)
+        moments = {"stddev": statistics.pstdev, "variance": statistics.pvariance}
+        for summary, (key, values) in zip(summaries, groups.items(), strict=True):
+            assert json.dumps(summary["tag"]) == key
+            assert summary["count"] == len(values) and summary["sum_score"] == sum(values)
+            exact = center + Fraction(sum(values), len(values))
+            expected = int(exact) if exact.denominator == 1 else float(exact)
+            assert summary["avg_shifted"] == expected, (trial, key, exact, summary)
+            assert summary["min_score"] == min(values) and summary["max_score"] == max(values)
+            for op, reference in {"avg": statistics.mean, **moments}.items():
+                actual = summary[f"{op}_score"]
+                assert math.isclose(actual, reference(values), abs_tol=1e-13, rel_tol=1e-12)
+
+        records = [
+            {"id": i, "文本": word(), "cost": rng.randint(-500, 500)}
+            for i in range(rng.randrange(1, 50))
+        ]
+        buf = io.StringIO(newline="")
+        writer = csv.DictWriter(buf, fieldnames=records[0].keys(), quoting=csv.QUOTE_ALL)
+        writer.writeheader()
+        writer.writerows(records)
+        data = buf.getvalue().encode()
+        (work / "input.csv").write_bytes(data)
+        assert decode("from-csv input.csv") == records
+        assert decode("from-csv", data) == records
+        output = run("from-json --stream | to-csv", encode(records))
+        assert decode("from-csv", output) == records
+
+        for offset in (0, 2**53, 2**63 - 10, -(2**63) + 10):
+            numbers = [offset + row["score"] for row in rows]
+            for op, reference in moments.items():
+                actual = decode(f"from-json --stream | math {op}", encode(numbers))[0]
+                assert math.isclose(actual, reference(numbers), abs_tol=1e-12, rel_tol=1e-12)
+    print(f"Verified {checks} CLI runs with seed {seed}")
+
+
+def precision(exe: Path, work: Path) -> None:
+    """Compare final rounding with exact ratios, including cancellation."""
+    rng = random.Random(4341543)
+
+    def query(command: str, data: bytes = b"") -> list:
+        proc = subprocess.run(
+            [exe, "--norc", "-c", command],
+            input=data,
+            capture_output=True,
+            timeout=60,
+            cwd=work,
+            env=environment(work),
+        )
+        assert not proc.returncode and not proc.stderr, (
+            command,
+            proc.returncode,
+            proc.stderr[:250],
+        )
+        return json.loads(proc.stdout)
+
+    lo, hi = -(2**63), 2**63
+    expected = []
+    with (work / "groups.jsonl").open("wb") as stream:
+        for i in range(16500):
+            n = rng.randrange(1, 41)
+            centers = (
+                hi - 2000,
+                lo + 2000,
+                2**53,
+                -(2**53),
+                2**52,
+                -(2**52),
+                2**62,
+                -(2**62),
+                0,
+                rng.randrange(lo + 2000, hi - 2000),
+            )
+            center = centers[i % len(centers)]
+            values = [center + rng.randrange(-2000, 2000) for _ in range(n)]
+            if i % 13 == 0:
+                values = [rng.randrange(lo, hi) for _ in range(n)]
+            if i % 17 == 0:
+                values[:2] = [hi - 1, lo]
+            if i % 19 == 0:
+                values = [center] * n
+            for value in values:
+                stream.write(b'{"i":%d,"v":%d}\n' % (i, value))
+            mean = Fraction(sum(values), len(values))
+            expected.append(int(mean) if mean.denominator == 1 else float(mean))
+    result = query("from-ndjson --strict groups.jsonl | summarize --by i avg v | to-json")
+    assert len(result) == len(expected)
+    for i, (item, mean) in enumerate(zip(result, expected, strict=True)):
+        assert item == {"i": i, "avg_v": mean}, (item, mean)
+        if isinstance(mean, int):
+            assert isinstance(item["avg_v"], int), (item, mean)
+
+    checks = 0
+    for bits in range(51, 64):
+        for sign in (-1, 1):
+            base = sign * 2**bits
+            for delta in (-7, -3, -1, 0, 1, 3, 7):
+                if not lo <= base + delta < hi:
+                    continue
+                # The .0 is significant. Exactly one input must be a float.
+                data = f"[{base + delta},{-base}.0]".encode()
+                for op in ("avg", "median"):
+                    answer = query(f"from-json | math {op} | to-json", data)
+                    assert answer == [delta / 2], (op, data, answer)
+                    checks += 1
+    print(f"Verified {len(expected)} group means and {checks} mixed averages and medians")
+
+
+def large(exe: Path, work: Path) -> None:
+    n = 1_100_000
+    with (
+        (work / "data.jsonl").open("wb") as lines,
+        (work / "data.json").open("wb") as document,
+        (work / "data.csv").open("wb") as csv_file,
+    ):
+        document.write(b"[")
+        csv_file.write(b"n,grp,note\n")
+        text = b"abcdefghij" * 6
+        for i in range(n):
+            line = b'{"n":%d,"grp":"g%d","note":"%s"}' % (i, i % 10, text)
+            lines.write(line + b"\n")
+            csv_file.write(b"%d,g%d,%s\n" % (i, i % 10, text))
+            document.write((b"," if i else b"") + line)
+        document.write(b"]\n")
+
+    def check(command: str, oversized_stdin: str | None = None) -> bytes:
+        script = "ulimit -v 98304 || exit 99; " + command
+        stats = work / "peak"
+        source = work / oversized_stdin if oversized_stdin else Path(os.devnull)
+        with source.open("rb") as stream:
+            proc = subprocess.run(
+                ["/usr/bin/time", "-f", "%M", "-o", stats, exe, "--norc", "-c", script],
+                stdin=stream,
+                cwd=work,
+                env=environment(work),
+                capture_output=True,
+                timeout=180,
+            )
+        peak = int(stats.read_text().splitlines()[-1])
+        print(f"{peak:6} KiB peak RSS   {command}")
+        if oversized_stdin:
+            assert proc.returncode == 1 and not proc.stdout, proc
+            assert b"67108864 byte limit" in proc.stderr, proc
+        else:
+            assert proc.returncode == 0 and not proc.stderr, proc
+        return proc.stdout
+
+    expected = [
+        {"grp": f"g{i}", "count": n // 10, "sum_n": (n // 10) * (2 * i + n - 10) // 2}
+        for i in (9, 8, 7)
+    ]
+    for reader, path in (
+        ("from-ndjson --strict", "data.jsonl"),
+        ("from-json --stream", "data.json"),
+        ("from-csv", "data.csv"),
+    ):
+        assert (work / path).stat().st_size > 64 * 1024 * 1024
+        result = check(
+            f"{reader} {path} | summarize --by grp count sum n | sort-by -r sum_n | take 3 | to-json"
+        )
+        assert json.loads(result) == expected
+        check(f"{reader} | math sum n", oversized_stdin=path)
+    assert not check("from-csv data.csv | save rows.jsonl")
+    assert file_digest(work / "rows.jsonl") == file_digest(work / "data.jsonl")
+    assert not check("from-ndjson --strict data.jsonl | to-csv >rows.csv")
+    assert file_digest(work / "rows.csv") == file_digest(work / "data.csv")
+    assert not check("from-json --stream data.json | save final.json")
+    assert int(check("from-json --stream final.json | math sum n")) == n * (n - 1) // 2
+    print(f"Verified {n} rows per format under a 96 MiB address space limit")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--jsh", type=Path, default=Path("target/release/jsh"))
+    parser.add_argument("--trials", type=int, default=50)
+    parser.add_argument("--seed", type=int, default=92173)
+    parser.add_argument(
+        "--precision", action="store_true", help="also check large integer means and medians"
+    )
+    parser.add_argument(
+        "--large", action="store_true", help="also check large files and input caps"
+    )
+    args = parser.parse_args()
+    if not __debug__:
+        parser.error("this script requires Python assertions")
+    if args.trials < 0 or not (args.trials or args.large or args.precision):
+        parser.error("choose positive trials, --precision or --large")
+    if args.large and (not sys.platform.startswith("linux") or not Path("/usr/bin/time").is_file()):
+        parser.error("--large requires Linux and GNU /usr/bin/time")
+    exe = args.jsh.resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="jsh-pipeline-checks-") as root:
+        work = Path(root)
+        if args.trials:
+            randomized(exe, work, args.trials, args.seed)
+        if args.precision:
+            precision(exe, work)
+        if args.large:
+            large(exe, work)
+
+
+if __name__ == "__main__":
+    main()

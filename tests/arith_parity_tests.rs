@@ -453,3 +453,35 @@ fn deep_nesting_is_bounded_without_crashing() {
         assert!(err.contains("expression recursion level exceeded"), "{err}");
     }
 }
+
+#[test]
+fn legacy_bracket_arithmetic_reuses_the_normal_evaluator() {
+    assert_cases(&[
+        (
+            r#"n=4; echo $[1 + 2] "$[n*2]" pre$[7%4]post"#,
+            "3 8 pre3post\n",
+            0,
+        ),
+        (
+            r#"a=(3 4 5); echo $[a[1] + ${a[2]}]; echo $[1 + $[2 + 3]]"#,
+            "9\n6\n",
+            0,
+        ),
+        ("x=3; echo $[x++] $x $[2**6] $[1<<4]", "3 4 64 16\n", 0),
+        ("echo $((1 + $[2 + 3])) $[1 + $((2 + 3))]", "6 6\n", 0),
+        (
+            r#"printf '%s\n' $[2 + $(printf '%s' 3)] '$[1+2]' \$[1+2] "$[2+3]" $[ ]"#,
+            "5\n$[1+2]\n$[1+2]\n5\n0\n",
+            0,
+        ),
+        (r#"echo ${missing:-$[1+2]} "$[${x:-4} + 1]""#, "3 5\n", 0),
+        (
+            "x=3; echo $(echo $[x + 1]); cat <<EOF\n$[x*3]\nEOF\n",
+            "4\n9\n",
+            0,
+        ),
+    ]);
+    let (out, err, status) = run("echo $[1 + 2");
+    assert_eq!(status, 2, "{err}");
+    assert!(out.is_empty());
+}

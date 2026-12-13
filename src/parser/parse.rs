@@ -29,7 +29,11 @@ impl std::fmt::Display for ParseError {
 }
 
 fn copy_balanced(chars: &mut std::iter::Peekable<std::str::Chars>, out: &mut String, close: char) {
-    let open = if close == ')' { '(' } else { '{' };
+    let open = match close {
+        ')' => '(',
+        ']' => '[',
+        _ => '{',
+    };
     let mut depth = 0usize;
     for c in chars.by_ref() {
         out.push(c);
@@ -94,6 +98,7 @@ fn protect_regex_operand(raw: &str) -> String {
                 match chars.peek() {
                     Some(&'(') => copy_balanced(&mut chars, &mut out, ')'),
                     Some(&'{') => copy_balanced(&mut chars, &mut out, '}'),
+                    Some(&'[') => copy_balanced(&mut chars, &mut out, ']'),
                     _ => {}
                 }
             }
@@ -1879,10 +1884,14 @@ fn scan_brace_body(mut chars: std::iter::Peekable<std::str::Chars<'_>>) -> Optio
                     }
                 }
             }
-            '$' if matches!(chars.peek(), Some('{' | '(')) => {
+            '$' if matches!(chars.peek(), Some('{' | '(' | '[')) => {
                 // `${x:-a,b}` and `$(echo a,b)` are single alternatives.
                 let open = chars.next()?;
-                let close = if open == '{' { '}' } else { ')' };
+                let close = match open {
+                    '{' => '}',
+                    '[' => ']',
+                    _ => ')',
+                };
                 content.push(c);
                 content.push(open);
                 let mut nesting = 1usize;
@@ -2110,6 +2119,14 @@ fn read_parenthesized_substitution(
                 }
                 cmd.push(')');
             }
+            '$' if chars.peek() == Some(&'[') => {
+                cmd.push(c);
+                cmd.push(chars.next().expect("peeked"));
+                if !read_expansion_body(chars, cmd, ']') {
+                    return false;
+                }
+                cmd.push(']');
+            }
             '$' if chars.peek() == Some(&'{') => {
                 cmd.push(c);
                 cmd.push(chars.next().expect("peeked"));
@@ -2146,6 +2163,23 @@ fn read_parameter_expansion(chars: &mut std::iter::Peekable<std::str::Chars<'_>>
 fn read_parameter_expansion_body(
     chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
     inner: &mut String,
+) -> bool {
+    read_expansion_body(chars, inner, '}')
+}
+
+fn read_bracket_arithmetic(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> WordPart {
+    chars.next(); // [
+    let mut expression = String::new();
+    read_expansion_body(chars, &mut expression, ']');
+    WordPart::Arithmetic(expression)
+}
+
+/// The lexer has already checked the closing delimiter. Keep quotes,
+/// nested substitutions and subscripts intact for the arithmetic parser.
+fn read_expansion_body(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    inner: &mut String,
+    close: char,
 ) -> bool {
     let mut depth = 1;
     while let Some(c) = chars.next() {
@@ -2185,7 +2219,18 @@ fn read_parameter_expansion_body(
             '$' if chars.peek() == Some(&'{') => {
                 inner.push(c);
                 inner.push(chars.next().unwrap());
+                if close == '}' {
+                    depth += 1;
+                } else {
+                    if !read_parameter_expansion_body(chars, inner) {
+                        return false;
+                    }
+                    inner.push('}');
+                }
+            }
+            '[' if close == ']' => {
                 depth += 1;
+                inner.push(c);
             }
             '$' if chars.peek() == Some(&'(') => {
                 inner.push(c);
@@ -2195,7 +2240,7 @@ fn read_parameter_expansion_body(
                 }
                 inner.push(')');
             }
-            '}' => {
+            c if c == close => {
                 depth -= 1;
                 if depth == 0 {
                     return true;
@@ -2235,6 +2280,14 @@ fn read_double_quote_body(
                     return false;
                 }
                 inner.push(')');
+            }
+            '$' if chars.peek() == Some(&'[') => {
+                inner.push(c);
+                inner.push(chars.next().expect("peeked"));
+                if !read_expansion_body(chars, inner, ']') {
+                    return false;
+                }
+                inner.push(']');
             }
             '$' if chars.peek() == Some(&'{') => {
                 inner.push('$');
@@ -2469,6 +2522,7 @@ fn parse_word_parts_with_escapes(raw: &str, preserve_escapes: bool) -> Word {
                         }
                         parts.push(WordPart::SingleQuoted(decode_ansi_c(&raw)));
                     }
+                    Some(&'[') => parts.push(read_bracket_arithmetic(&mut chars)),
                     Some(&'(') => {
                         chars.next();
                         if chars.peek() == Some(&'(') {
@@ -2767,6 +2821,7 @@ fn parse_double_quoted_body(input: &str, arithmetic: bool) -> Vec<WordPart> {
                     chars.next();
                     parts.push(WordPart::Variable(read_parameter_expansion(&mut chars)));
                 }
+                Some(&'[') => parts.push(read_bracket_arithmetic(&mut chars)),
                 Some(&'(') => {
                     chars.next();
                     if chars.peek() == Some(&'(') {

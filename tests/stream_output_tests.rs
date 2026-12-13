@@ -149,9 +149,10 @@ fn each_stream_row_is_visible_before_requesting_the_next_row() {
 }
 
 #[test]
-fn mixed_ndjson_prefix_is_visible_before_input_eof() {
+fn mixed_structured_prefix_is_visible_before_input_eof() {
     let home = tempfile::tempdir().unwrap();
     for (script, input, expected) in [
+        ("cat | from-csv | take 1 | to-json", "id\n7\n", "[\n  {\n    \"id\": 7\n  }\n]\n"),
         ("cat | from-ndjson --strict | take 1 | to-json", "1\n", "[\n  1\n]\n"),
         (
             "cat | from-ndjson --strict | where {|n| $n > 0} | each {|n| $n * 3} | take 1 | to-json",
@@ -176,9 +177,53 @@ fn mixed_ndjson_prefix_is_visible_before_input_eof() {
 }
 
 #[test]
-fn pure_ndjson_prefix_is_visible_before_eof_and_leaves_unread_input() {
+fn structured_prefix_is_visible_before_eof_and_leaves_unread_input() {
     let home = tempfile::tempdir().unwrap();
     for (pipeline, input, resumed, expected) in [
+        ("from-csv | get 0.id", "id\r7\rnext row\n", "", "7\n"),
+        (
+            "from-csv | take 2 | math sum id",
+            "id\r7\r5\r",
+            "next row\n",
+            "12\n",
+        ),
+        (
+            "from-csv | get 0.id",
+            "id,label\r\n7,\"a\r\nb\"\r\nnext row\n",
+            "",
+            "7\n",
+        ),
+        (
+            "from-csv - | where id -gt 3 | take 1 | math sum id",
+            "id\n3\n5\nnext row\n",
+            "",
+            "5\n",
+        ),
+        ("from-csv | take 0 | to-json", "", "next row\n", "[]\n"),
+        (
+            "from-json --stream - | take 2 | to-json",
+            "[1,2,next row\n",
+            "",
+            "[\n  1,\n  2\n]\n",
+        ),
+        (
+            "from-json --stream | take 0 | to-json",
+            "",
+            "next row\n",
+            "[]\n",
+        ),
+        (
+            "from-ndjson --strict | get 1.n",
+            "{\"n\":1}\n{\"n\":2}\nnext row\n",
+            "",
+            "2\n",
+        ),
+        (
+            "from-ndjson --strict | get -i '[0].n' | to-json",
+            "{}\nnext row\n",
+            "",
+            "[\n  null\n]\n",
+        ),
         (
             "from-ndjson --strict | where {|n| $n > 0} | each {|n| $n * 3} | first | to-json",
             "0\n2\nnext row\n",
@@ -572,4 +617,76 @@ fn text_builtins_leave_unread_records_on_shared_stdin() {
         b"<alpha> <beta>\ngamma\n<alpha> <beta>\ngamma\nredirect tail\ntrap tail\nsubstitution tail\n",
         "{stderr}"
     );
+}
+
+#[test]
+fn terminal_row_transforms_do_not_wait_for_eof_or_a_full_batch() {
+    let home = tempfile::tempdir().unwrap();
+    for (script, start, first, second, end) in [
+        (
+            "from-ndjson --strict | where n -gt 0 | get n",
+            "",
+            "{\"n\":1}\n",
+            "{\"n\":2}\n",
+            "",
+        ),
+        (
+            "from-ndjson | par-each -t 4 {|r| $r.n}",
+            "",
+            "{\"n\":1}\n",
+            "{\"n\":2}\n",
+            "",
+        ),
+        ("from-csv | get n | unique", "n\n", "1\n", "2\n", ""),
+        ("from-json --stream | math abs", "[", "-1,", "-2]", "\n"),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_jsh"));
+        command
+            .args(["--norc", "-c", script])
+            .current_dir(home.path())
+            .env("HOME", home.path())
+            .env_remove("JSH_SESSION_ID");
+        let (mut helper, receiver) = start_helper(command);
+        let mut stdin = helper.child.stdin.take().unwrap();
+        let mut transcript = String::new();
+        stdin.write_all(start.as_bytes()).unwrap();
+        for (row, expected) in [(first, "1"), (second, "2")] {
+            stdin.write_all(row.as_bytes()).unwrap();
+            receive_until(&receiver, Some(expected), &mut transcript);
+        }
+        stdin.write_all(end.as_bytes()).unwrap();
+        drop(stdin);
+        receive_until(&receiver, None, &mut transcript);
+        assert!(helper.child.wait().unwrap().success(), "{script}");
+        assert_eq!(transcript, "1\n2\n", "{script}");
+    }
+}
+
+#[test]
+fn to_ndjson_flushes_a_complete_record_before_the_next_input_arrives() {
+    let home = tempfile::tempdir().unwrap();
+    for script in [
+        "from-ndjson --strict | get n | unique | math abs | wrap n | to-ndjson",
+        "from-ndjson --strict | par-each -t 4 {|r| $r.n} | wrap n | to-ndjson",
+        "from-ndjson --strict | update n {|r| $r.n + 0} | to-ndjson",
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_jsh"));
+        command
+            .args(["--norc", "-c", script])
+            .current_dir(home.path())
+            .env("HOME", home.path())
+            .env_remove("JSH_SESSION_ID");
+        let (mut helper, receiver) = start_helper(command);
+        let mut stdin = helper.child.stdin.take().unwrap();
+        let mut transcript = String::new();
+        for n in 1..=3 {
+            let line = format!("{{\"n\":{n}}}");
+            writeln!(stdin, "{line}").unwrap();
+            receive_until(&receiver, Some(&line), &mut transcript);
+        }
+        drop(stdin);
+        receive_until(&receiver, None, &mut transcript);
+        assert!(helper.child.wait().unwrap().success(), "{script}");
+        assert_eq!(transcript, "{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n", "{script}");
+    }
 }

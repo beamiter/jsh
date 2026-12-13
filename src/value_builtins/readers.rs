@@ -1,0 +1,524 @@
+//! File operands and byte input share the same parsers. Streaming file
+//! sources own a private descriptor, independent of the shell's stdin.
+use super::{PipelineData, ShellState, Value, ValueStream, MAX_OPEN_FILE_BYTES};
+use crate::executor::PrivateFd;
+use crate::pipeline_data::record_stream_failure;
+use crate::value::{JsonValueInput, NumericValue};
+use indexmap::IndexMap;
+use std::io::{self, BufRead, BufReader, Read};
+use std::path::Path;
+
+pub(crate) struct ReaderArgs<'a> {
+    pub(crate) path: Option<&'a str>,
+    pub(crate) strict: bool,
+    pub(crate) stream: bool,
+}
+
+pub(crate) fn reader_args<'a>(name: &str, args: &'a [String]) -> Result<ReaderArgs<'a>, String> {
+    let mut options = true;
+    let mut strict = false;
+    let mut stream = false;
+    let mut source = None;
+    for arg in args {
+        match arg.as_str() {
+            "--" if options => options = false,
+            "--strict" if options && name == "from-ndjson" => strict = true,
+            "--stream" if options && name == "from-json" => stream = true,
+            "-" if options && source.is_none() => source = Some(None),
+            flag if options && flag.starts_with('-') && flag != "-" => {
+                return Err(format!("{name}: unknown option '{flag}'"));
+            }
+            path if source.is_none() => source = Some(Some(path)),
+            _ => return Err(format!("{name}: expected at most one file")),
+        }
+    }
+    Ok(ReaderArgs {
+        path: source.flatten(),
+        strict,
+        stream,
+    })
+}
+
+fn usage(message: String) -> i32 {
+    eprintln!("{message}");
+    2
+}
+
+/// Decide after expansion, before acquiring the stdin lock. Invalid options
+/// should fail immediately even if a parent still holds the pipe open.
+pub(crate) fn ignores_input_with_args(name: &str, args: &[String]) -> bool {
+    super::ignores_input(name)
+        || (name.starts_with("from-")
+            && !matches!(reader_args(name, args), Ok(ReaderArgs { path: None, .. })))
+}
+
+pub(crate) fn streams_stdin(name: &str, args: &[String]) -> bool {
+    matches!(name, "from-ndjson" | "from-csv")
+        || (name == "from-json" && reader_args(name, args).is_ok_and(|args| args.stream))
+}
+
+pub(crate) fn stream_from_stdin(
+    name: &str,
+    args: &[String],
+    read_ahead: bool,
+) -> Result<PipelineData, i32> {
+    if name == "from-ndjson" {
+        return ndjson_from_stdin(args, read_ahead);
+    }
+    let reader = crate::stream::BoundedFdReader::new(
+        0,
+        read_ahead,
+        crate::pipeline_data::MAX_VALUE_PIPE_INPUT_BYTES,
+    );
+    match name {
+        "from-json" => Ok(super::json_array::rows(reader)),
+        "from-csv" => Ok(csv_rows(reader)),
+        _ => unreachable!("checked by streams_stdin"),
+    }
+}
+
+pub(super) fn read_document(name: &str, path: &str) -> Result<Vec<u8>, i32> {
+    crate::io_guard::read_regular_file_following(Path::new(path), MAX_OPEN_FILE_BYTES).map_err(
+        |error| {
+            eprintln!("{name}: {path}: {error}");
+            1
+        },
+    )
+}
+
+fn file_reader(name: &str, path: &str) -> Result<BufReader<io::Take<PrivateFd>>, i32> {
+    crate::io_guard::open_regular_file_following(Path::new(path))
+        .and_then(|file| {
+            let end = crate::io_guard::stdout_alias_len(&file).unwrap_or(u64::MAX);
+            Ok(PrivateFd::from_file(file)?.take(end))
+        })
+        .map(BufReader::new)
+        .map_err(|error| {
+            eprintln!("{name}: {path}: {error}");
+            1
+        })
+}
+
+pub(super) fn document_bytes(
+    name: &str,
+    input: PipelineData,
+    args: &[String],
+) -> Result<Vec<u8>, i32> {
+    if let Some(path) = reader_args(name, args).map_err(usage)?.path {
+        return read_document(name, path);
+    }
+    match input.materialize_deferred_values()? {
+        PipelineData::Empty => Ok(Vec::new()),
+        PipelineData::Bytes(bytes) => Ok(bytes),
+        _ => {
+            eprintln!("{name}: expected text input");
+            Err(1)
+        }
+    }
+}
+
+pub(super) fn vb_from_json(
+    input: PipelineData,
+    args: &[String],
+    _state: &mut ShellState,
+) -> Result<PipelineData, i32> {
+    let options = reader_args("from-json", args).map_err(usage)?;
+    if options.stream {
+        return Ok(if let Some(path) = options.path {
+            super::json_array::rows(file_reader("from-json", path)?)
+        } else {
+            let bytes = document_bytes("from-json", input, &[])?;
+            super::json_array::rows(io::Cursor::new(bytes))
+        });
+    }
+    let input = match options.path {
+        Some(path) => PipelineData::Bytes(read_document("from-json", path)?),
+        None => input,
+    };
+    let vs = input.into_values()?;
+    Ok(PipelineData::Values(vs))
+}
+
+/// Phase 15b — streaming NDJSON parser. Parses one JSON value per line
+/// lazily, so `from-ndjson big.jsonl | take 5 | ...` doesn't need to
+/// touch every line of the file.
+///
+/// Blank lines are skipped. By default a malformed line is skipped too, which
+/// suits log files with occasional junk; `--strict` instead ends the stream
+/// at that line and fails the pipeline, naming the line number, so a damaged
+/// export cannot pass as a shorter, complete one.
+pub(super) fn vb_from_ndjson(
+    input: PipelineData,
+    args: &[String],
+    _state: &mut ShellState,
+) -> Result<PipelineData, i32> {
+    let options = reader_args("from-ndjson", args).map_err(usage)?;
+    if let Some(path) = options.path {
+        return ndjson_file("from-ndjson", path, options.strict);
+    }
+    let parser = NdjsonParser::new(options.strict);
+    let (bytes, values): (_, Option<ValueStream>) = match input.materialize_deferred_values()? {
+        PipelineData::Empty => (Vec::new(), None),
+        PipelineData::Bytes(bytes) => (bytes, None),
+        PipelineData::Values(values) => (Vec::new(), Some(Box::new(values.into_iter()))),
+        PipelineData::Stream(values) => (Vec::new(), Some(values)),
+        PipelineData::DeferredValues(_) => unreachable!("materialized above"),
+    };
+    Ok(PipelineData::Stream(Box::new(
+        NdjsonLines {
+            bytes,
+            offset: 0,
+            values,
+            final_segment: false,
+            parser,
+        }
+        .fuse(),
+    )))
+}
+
+pub(super) fn ndjson_file(
+    name: &'static str,
+    path: &str,
+    strict: bool,
+) -> Result<PipelineData, i32> {
+    let mut reader = file_reader(name, path)?;
+    let mut parser = NdjsonParser::new(strict);
+    let mut line = Vec::new();
+    let records = std::iter::from_fn(move || {
+        while !parser.finished && crate::signal::pending_status().is_none() {
+            line.clear();
+            let mut bounded = reader.by_ref().take(MAX_OPEN_FILE_BYTES as u64 + 1);
+            match bounded.read_until(b'\n', &mut line) {
+                Ok(0) => return None,
+                Ok(n) if n > MAX_OPEN_FILE_BYTES => {
+                    record_stream_failure(format!(
+                        "{name}: line {} exceeds the {MAX_OPEN_FILE_BYTES} byte limit",
+                        parser.line_number + 1
+                    ));
+                    return None;
+                }
+                Err(error) => {
+                    record_stream_failure(format!("{name}: {error}"));
+                    return None;
+                }
+                _ => {}
+            }
+            if let Some(value) = parser.parse_line(line.strip_suffix(b"\n").unwrap_or(&line)) {
+                return Some(value);
+            }
+        }
+        None
+    });
+    Ok(PipelineData::Stream(Box::new(records.fuse())))
+}
+
+fn ndjson_from_stdin(args: &[String], read_ahead: bool) -> Result<PipelineData, i32> {
+    use crate::pipeline_data::{record_stream_failure, MAX_VALUE_PIPE_INPUT_BYTES};
+    use crate::stream::{RecordReadError, RecordReader};
+
+    let mut parser = NdjsonParser::new(reader_args("from-ndjson", args).map_err(usage)?.strict);
+    let mut reader = RecordReader::new(0, read_ahead, MAX_VALUE_PIPE_INPUT_BYTES);
+    let mut remaining = MAX_VALUE_PIPE_INPUT_BYTES;
+    let records = std::iter::from_fn(move || {
+        while !parser.finished {
+            let line = match reader.next_record_bounded(b'\n', remaining) {
+                Ok(Some(line)) => line,
+                Ok(None) | Err(RecordReadError::Signal(_)) => return None,
+                Err(RecordReadError::Io(error)) => {
+                    if error.raw_os_error() != Some(nix::libc::EBADF) {
+                        record_stream_failure(format!("value pipeline stdin: {error}"));
+                    }
+                    return None;
+                }
+                Err(RecordReadError::Limit) => {
+                    record_stream_failure(format!(
+                        "value pipeline stdin: input exceeds the {MAX_VALUE_PIPE_INPUT_BYTES} byte limit"
+                    ));
+                    return None;
+                }
+            };
+            remaining -= line.len();
+            if let Some(value) = parser.parse_line(line.strip_suffix(b"\n").unwrap_or(line)) {
+                return Some(value);
+            }
+        }
+        None
+    });
+    Ok(PipelineData::Stream(Box::new(records.fuse())))
+}
+
+/// Parse an owned byte buffer, or refill it with one typed value at a time.
+struct NdjsonLines {
+    bytes: Vec<u8>,
+    offset: usize,
+    values: Option<ValueStream>,
+    final_segment: bool,
+    parser: NdjsonParser,
+}
+
+struct NdjsonParser {
+    line_number: usize,
+    strict: bool,
+    finished: bool,
+}
+
+impl NdjsonParser {
+    fn new(strict: bool) -> Self {
+        Self {
+            line_number: 0,
+            strict,
+            finished: false,
+        }
+    }
+
+    fn fail(&mut self, column: usize, detail: impl std::fmt::Display) {
+        if self.strict {
+            self.finished = true;
+            crate::pipeline_data::record_stream_failure(format!(
+                "from-ndjson: line {}, column {column}: {detail}",
+                self.line_number
+            ));
+        }
+    }
+
+    fn parse_line(&mut self, bytes: &[u8]) -> Option<Value> {
+        self.line_number += 1;
+        let line = match std::str::from_utf8(bytes) {
+            Ok(line) => line,
+            Err(error) => {
+                self.fail(error.valid_up_to() + 1, "invalid UTF-8");
+                return None;
+            }
+        };
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.trim().is_empty() {
+            return None;
+        }
+        match serde_json::from_str(line) {
+            Ok(JsonValueInput(value)) => Some(value),
+            Err(error) if self.strict => {
+                let detail = error.to_string();
+                let detail = detail
+                    .rsplit_once(" at line ")
+                    .map_or(detail.as_str(), |(detail, _)| detail);
+                self.fail(error.column(), format_args!("invalid JSON: {detail}"));
+                None
+            }
+            Err(_) => None,
+        }
+    }
+}
+
+impl Iterator for NdjsonLines {
+    type Item = Value;
+
+    fn next(&mut self) -> Option<Value> {
+        while !self.parser.finished && crate::signal::pending_status().is_none() {
+            if self.offset == self.bytes.len() {
+                // A typed value represents one display string before join's
+                // separator. Count its trailing empty segment without
+                // growing the buffer just to add a newline.
+                if std::mem::take(&mut self.final_segment) {
+                    self.parser.parse_line(b"");
+                }
+                let values = self.values.as_mut()?;
+                self.bytes = Vec::new();
+                let value = values.next()?;
+                self.bytes = match value {
+                    Value::String(text) => text.into_bytes(),
+                    value => value.to_display_string().into_bytes(),
+                };
+                self.offset = 0;
+                self.final_segment = true;
+            }
+            let rest = &self.bytes[self.offset..];
+            let (line, advance) = match rest.iter().position(|&byte| byte == b'\n') {
+                Some(end) => (&rest[..end], end + 1),
+                None => {
+                    self.final_segment = false;
+                    (rest, rest.len())
+                }
+            };
+            self.offset += advance;
+            if let Some(value) = self.parser.parse_line(line) {
+                return Some(value);
+            }
+        }
+        None
+    }
+}
+
+pub(super) fn vb_from_csv(
+    input: PipelineData,
+    args: &[String],
+    _state: &mut ShellState,
+) -> Result<PipelineData, i32> {
+    if let Some(path) = reader_args("from-csv", args).map_err(usage)?.path {
+        return Ok(csv_rows(file_reader("from-csv", path)?));
+    }
+    let bytes = document_bytes("from-csv", input, &[])?;
+    let s = std::str::from_utf8(&bytes).map_err(|error| {
+        eprintln!(
+            "from-csv: invalid UTF-8 at byte {}",
+            error.valid_up_to() + 1
+        );
+        1
+    })?;
+    let mut rows = crate::structured::csv_records(s);
+    let report_error = |error| {
+        eprintln!("from-csv: {error}");
+        1
+    };
+    let Some(headers) = rows.next().transpose().map_err(report_error)? else {
+        return Ok(PipelineData::Values(Vec::new()));
+    };
+    let mut out = Vec::new();
+    for row in rows {
+        let row = row.map_err(report_error)?;
+        if !row.blank {
+            out.push(csv_value(&headers.fields, row));
+        }
+    }
+    Ok(PipelineData::Values(out))
+}
+
+fn csv_value(headers: &[impl AsRef<str>], row: crate::structured::CsvRecord<'_>) -> Value {
+    let mut cells = row.fields.into_iter();
+    let mut rec = IndexMap::with_capacity(headers.len());
+    for header in headers {
+        let cell = cells.next().unwrap_or_default();
+        let val = match NumericValue::parse(&cell) {
+            Some(NumericValue::Int(number)) => Value::Int(number),
+            Some(NumericValue::Float(number)) => Value::Float(number),
+            None => Value::String(cell.into_owned()),
+        };
+        rec.insert(header.as_ref().to_owned(), val);
+    }
+    Value::Record(rec)
+}
+
+/// Frame one logical record without re-parsing a long quoted field after
+/// every newline. Doubled quotes toggle twice, including across buffer
+/// boundaries. CsvSchema still validates all quoting and field counts.
+fn read_csv_record(reader: &mut impl BufRead, record: &mut Vec<u8>) -> io::Result<bool> {
+    record.clear();
+    let mut quoted = false;
+    loop {
+        if crate::signal::pending_status().is_some() {
+            return Ok(false);
+        }
+        let bytes = reader.fill_buf()?;
+        if bytes.is_empty() {
+            return Ok(!record.is_empty());
+        }
+        let end = bytes.iter().position(|byte| match byte {
+            b'"' => {
+                quoted = !quoted;
+                false
+            }
+            b'\n' | b'\r' => !quoted,
+            _ => false,
+        });
+        let length = end.map_or(bytes.len(), |index| index + 1);
+        if length > MAX_OPEN_FILE_BYTES - record.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("record exceeds the {MAX_OPEN_FILE_BYTES} byte limit"),
+            ));
+        }
+        record.extend_from_slice(&bytes[..length]);
+        reader.consume(length);
+        if end.is_some() {
+            return Ok(true);
+        }
+    }
+}
+
+fn consume_csv_lf(reader: &mut impl BufRead) -> io::Result<bool> {
+    let found = reader.fill_buf()?.starts_with(b"\n");
+    if found {
+        reader.consume(1);
+    }
+    Ok(found)
+}
+
+/// Determine the line ending while reading the header. Once a bare CR
+/// has been seen, checking the byte after every CR could take a byte
+/// from the next command's stdin, or wait forever on a still-open pipe.
+/// Check for a possible LF only if another row is actually requested.
+#[derive(Default)]
+pub(super) struct CsvFraming {
+    bare_cr: bool,
+    pending_lf: bool,
+}
+
+impl CsvFraming {
+    pub(super) fn read(
+        &mut self,
+        reader: &mut impl BufRead,
+        record: &mut Vec<u8>,
+    ) -> io::Result<bool> {
+        if std::mem::take(&mut self.pending_lf) {
+            consume_csv_lf(reader)?;
+        }
+        if !read_csv_record(reader, record)? {
+            return Ok(false);
+        }
+        if record.last() == Some(&b'\r') {
+            if self.bare_cr {
+                self.pending_lf = true;
+            } else {
+                self.bare_cr = !consume_csv_lf(reader)?;
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn csv_rows(mut reader: impl BufRead + Send + 'static) -> PipelineData {
+    let mut schema = crate::structured::CsvSchema::default();
+    let mut buf = Vec::new();
+    let mut framing = CsvFraming::default();
+    let mut headers: Option<Vec<String>> = None;
+    let mut next_record = move || -> io::Result<Option<Value>> {
+        while framing.read(&mut reader, &mut buf)? {
+            let text = std::str::from_utf8(&buf).map_err(|error| {
+                io::Error::other(format!(
+                    "invalid UTF-8 at byte {} of record",
+                    error.valid_up_to() + 1
+                ))
+            })?;
+            let text = if headers.is_none() {
+                text.strip_prefix('\u{feff}').unwrap_or(text)
+            } else {
+                text
+            };
+            if text.is_empty() {
+                break;
+            }
+            let (row, rest) = schema.parse(text)?;
+            debug_assert!(rest.is_empty());
+            if let Some(headers) = &headers {
+                if !row.blank {
+                    return Ok(Some(csv_value(headers, row)));
+                }
+            } else {
+                headers = Some(
+                    row.fields
+                        .into_iter()
+                        .map(|name| name.into_owned())
+                        .collect(),
+                );
+            }
+        }
+        Ok(None)
+    };
+    let rows = std::iter::from_fn(move || match next_record() {
+        Ok(value) => value,
+        Err(error) => {
+            record_stream_failure(format!("from-csv: {error}"));
+            None
+        }
+    });
+    PipelineData::Stream(Box::new(rows.fuse()))
+}

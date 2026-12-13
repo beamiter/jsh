@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 const MAX_SPEC_FILE_BYTES: usize = 1024 * 1024;
 const MAX_SPEC_FILES: usize = 256;
@@ -86,7 +87,7 @@ pub enum ArgTemplate {
 
 /// Registry of loaded completion specs
 pub struct SpecRegistry {
-    specs: HashMap<String, CommandSpec>,
+    specs: OnceLock<HashMap<String, CommandSpec>>,
     user_dir: PathBuf,
 }
 
@@ -98,21 +99,37 @@ impl Default for SpecRegistry {
 
 impl SpecRegistry {
     pub fn new() -> Self {
+        Self::for_shell(true)
+    }
+
+    /// Scripts rarely need completion. Remember the startup directory
+    /// even if the script changes HOME before its first lookup.
+    pub(crate) fn for_shell(interactive: bool) -> Self {
         let user_dir = dirs::home_dir()
             .unwrap_or_else(|| PathBuf::from("/tmp"))
             .join(".jsh")
             .join("completions");
 
-        let mut registry = SpecRegistry {
-            specs: HashMap::new(),
+        let registry = SpecRegistry {
+            specs: OnceLock::new(),
             user_dir,
         };
-        registry.load_builtin_specs();
-        registry.load_user_specs();
+        if interactive || registry.user_dir.is_relative() {
+            registry.specs();
+        }
         registry
     }
 
-    fn load_builtin_specs(&mut self) {
+    fn specs(&self) -> &HashMap<String, CommandSpec> {
+        self.specs.get_or_init(|| {
+            let mut specs = HashMap::new();
+            Self::load_builtin_specs(&mut specs);
+            self.load_user_specs(&mut specs);
+            specs
+        })
+    }
+
+    fn load_builtin_specs(specs: &mut HashMap<String, CommandSpec>) {
         // Embedded specs for common CLI tools
         let builtin_specs: &[(&str, &str)] = &[
             ("git", include_str!("specs/git.json")),
@@ -132,13 +149,13 @@ impl SpecRegistry {
         for (name, json) in builtin_specs {
             if let Ok(spec) = serde_json::from_str::<CommandSpec>(json) {
                 if command_spec_is_safe_and_bounded(&spec) {
-                    self.specs.insert(name.to_string(), spec);
+                    specs.insert(name.to_string(), spec);
                 }
             }
         }
     }
 
-    fn load_user_specs(&mut self) {
+    fn load_user_specs(&self, specs: &mut HashMap<String, CommandSpec>) {
         if !self.user_dir.exists() {
             return;
         }
@@ -146,7 +163,7 @@ impl SpecRegistry {
             for entry in entries.flatten().take(MAX_SPEC_FILES) {
                 let path = entry.path();
                 if path.extension().map(|e| e == "json").unwrap_or(false) {
-                    if self.specs.len() >= MAX_SPECS {
+                    if specs.len() >= MAX_SPECS {
                         break;
                     }
                     if let Ok(content) =
@@ -154,7 +171,7 @@ impl SpecRegistry {
                     {
                         if let Ok(spec) = serde_json::from_str::<CommandSpec>(&content) {
                             if command_spec_is_safe_and_bounded(&spec) {
-                                self.specs.insert(spec.name.clone(), spec);
+                                specs.insert(spec.name.clone(), spec);
                             }
                         }
                     }
@@ -167,7 +184,8 @@ impl SpecRegistry {
     /// and cycle-safe: a spec that wraps itself, or a pair that wrap each
     /// other, resolves to the last one reached rather than spinning.
     pub fn resolve_wraps(&self, command: &str) -> Option<&CommandSpec> {
-        let mut spec = self.specs.get(command)?;
+        let specs = self.specs();
+        let mut spec = specs.get(command)?;
         let mut seen = vec![command];
         for _ in 0..8 {
             let Some(target) = spec.wraps.as_deref() else {
@@ -176,7 +194,7 @@ impl SpecRegistry {
             if seen.contains(&target) {
                 break;
             }
-            let Some(next) = self.specs.get(target) else {
+            let Some(next) = specs.get(target) else {
                 break;
             };
             seen.push(target);
@@ -186,16 +204,16 @@ impl SpecRegistry {
     }
 
     pub fn get(&self, command: &str) -> Option<&CommandSpec> {
-        self.specs.get(command)
+        self.specs().get(command)
     }
 
     pub fn has(&self, command: &str) -> bool {
-        self.specs.contains_key(command)
+        self.specs().contains_key(command)
     }
 
     /// Names in the registry, for the shipped-spec checks and for listing.
     pub fn command_names(&self) -> Vec<&str> {
-        let mut names: Vec<&str> = self.specs.keys().map(String::as_str).collect();
+        let mut names: Vec<&str> = self.specs().keys().map(String::as_str).collect();
         names.sort_unstable();
         names
     }
@@ -486,11 +504,26 @@ mod tests {
     }
 
     #[test]
+    fn noninteractive_specs_are_loaded_only_on_first_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = SpecRegistry::for_shell(false);
+        if registry.user_dir.is_relative() {
+            assert!(registry.specs.get().is_some());
+            return;
+        }
+        registry.user_dir = dir.path().to_owned();
+        assert!(registry.specs.get().is_none());
+        let path = dir.path().join("local.json");
+        std::fs::write(&path, r#"{"name":"local","wraps":"git"}"#).unwrap();
+        assert_eq!(registry.resolve_wraps("local").unwrap().name, "git");
+        std::fs::remove_file(path).unwrap();
+        assert!(registry.has("local"));
+        assert!(SpecRegistry::new().specs.get().is_some());
+    }
+
+    #[test]
     fn wrapping_cycles_and_dangling_links_terminate() {
-        let mut registry = SpecRegistry {
-            specs: HashMap::new(),
-            user_dir: PathBuf::from("/nonexistent"),
-        };
+        let mut specs = HashMap::new();
         let spec = |name: &str, wraps: Option<&str>| CommandSpec {
             name: name.to_string(),
             description: None,
@@ -499,14 +532,14 @@ mod tests {
             options: Vec::new(),
             args: Vec::new(),
         };
-        registry.specs.insert("a".into(), spec("a", Some("b")));
-        registry.specs.insert("b".into(), spec("b", Some("a")));
-        registry
-            .specs
-            .insert("self".into(), spec("self", Some("self")));
-        registry
-            .specs
-            .insert("dangling".into(), spec("dangling", Some("absent")));
+        specs.insert("a".into(), spec("a", Some("b")));
+        specs.insert("b".into(), spec("b", Some("a")));
+        specs.insert("self".into(), spec("self", Some("self")));
+        specs.insert("dangling".into(), spec("dangling", Some("absent")));
+        let registry = SpecRegistry {
+            specs: OnceLock::from(specs),
+            user_dir: PathBuf::from("/nonexistent"),
+        };
 
         // Each terminates at the last spec it could reach.
         assert!(registry.resolve_wraps("a").is_some());

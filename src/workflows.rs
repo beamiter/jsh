@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 const MAX_WORKFLOW_FILE_BYTES: usize = 1024 * 1024;
 const MAX_WORKFLOW_FILES: usize = 256;
@@ -37,7 +38,7 @@ pub struct WorkflowParam {
 }
 
 pub struct WorkflowRegistry {
-    workflows: Vec<Workflow>,
+    workflows: OnceLock<Vec<Workflow>>,
     user_dir: PathBuf,
 }
 
@@ -49,28 +50,41 @@ impl Default for WorkflowRegistry {
 
 impl WorkflowRegistry {
     pub fn new() -> Self {
+        Self::for_shell(true)
+    }
+
+    /// Keep a script's startup directory, but only read workflow files
+    /// if the script actually requests them. A relative directory must be
+    /// resolved immediately, before the script can change directory.
+    pub(crate) fn for_shell(interactive: bool) -> Self {
         let user_dir = dirs::home_dir()
             .unwrap_or_else(|| PathBuf::from("/tmp"))
             .join(".jsh")
             .join("workflows");
 
-        let mut registry = WorkflowRegistry {
-            workflows: Vec::new(),
+        let registry = WorkflowRegistry {
+            workflows: OnceLock::new(),
             user_dir,
         };
-        registry.load_builtin();
-        registry.load_user();
+        if interactive || registry.user_dir.is_relative() {
+            registry.workflows();
+        }
         registry
     }
 
-    fn load_builtin(&mut self) {
-        let builtin: &str = include_str!("specs/workflows.json");
-        if let Ok(wfs) = serde_json::from_str::<Vec<Workflow>>(builtin) {
-            self.extend_validated(wfs);
-        }
+    fn workflows(&self) -> &[Workflow] {
+        self.workflows.get_or_init(|| {
+            let mut entries = Vec::new();
+            let builtin = include_str!("specs/workflows.json");
+            if let Ok(wfs) = serde_json::from_str::<Vec<Workflow>>(builtin) {
+                Self::extend_validated(&mut entries, wfs);
+            }
+            self.load_user(&mut entries);
+            entries
+        })
     }
 
-    fn load_user(&mut self) {
+    fn load_user(&self, workflows: &mut Vec<Workflow>) {
         if !self.user_dir.exists() {
             return;
         }
@@ -83,9 +97,9 @@ impl WorkflowRegistry {
                         crate::io_guard::read_regular_text(&path, MAX_WORKFLOW_FILE_BYTES)
                     {
                         if let Ok(wf) = serde_json::from_str::<Workflow>(&content) {
-                            self.extend_validated(std::iter::once(wf));
+                            Self::extend_validated(workflows, std::iter::once(wf));
                         } else if let Ok(wfs) = serde_json::from_str::<Vec<Workflow>>(&content) {
-                            self.extend_validated(wfs);
+                            Self::extend_validated(workflows, wfs);
                         }
                     }
                 }
@@ -93,13 +107,15 @@ impl WorkflowRegistry {
         }
     }
 
-    fn extend_validated(&mut self, workflows: impl IntoIterator<Item = Workflow>) {
+    fn extend_validated(
+        entries: &mut Vec<Workflow>,
+        workflows: impl IntoIterator<Item = Workflow>,
+    ) {
         for workflow in workflows {
             if validate_workflow(&workflow).is_err() {
                 continue;
             }
-            if let Some(existing) = self
-                .workflows
+            if let Some(existing) = entries
                 .iter_mut()
                 .find(|existing| existing.name == workflow.name)
             {
@@ -107,8 +123,8 @@ impl WorkflowRegistry {
                 // replaces the built-in definition. Sorted file loading keeps
                 // this deterministic even when several user files overlap.
                 *existing = workflow;
-            } else if self.workflows.len() < MAX_WORKFLOWS {
-                self.workflows.push(workflow);
+            } else if entries.len() < MAX_WORKFLOWS {
+                entries.push(workflow);
             }
         }
     }
@@ -120,7 +136,7 @@ impl WorkflowRegistry {
         let query_lower = query.to_lowercase();
         let mut results: Vec<(&Workflow, i32)> = Vec::new();
 
-        for wf in &self.workflows {
+        for wf in self.workflows() {
             let mut score = 0i32;
             let name_lower = wf.name.to_lowercase();
             let desc_lower = wf.description.to_lowercase();
@@ -172,12 +188,14 @@ impl WorkflowRegistry {
 
     /// Find a workflow by its exact, case-sensitive name.
     pub fn get(&self, name: &str) -> Option<&Workflow> {
-        self.workflows.iter().find(|workflow| workflow.name == name)
+        self.workflows()
+            .iter()
+            .find(|workflow| workflow.name == name)
     }
 
     /// Return every workflow in stable name order.
     pub fn all(&self) -> Vec<&Workflow> {
-        let mut workflows: Vec<&Workflow> = self.workflows.iter().collect();
+        let mut workflows: Vec<&Workflow> = self.workflows().iter().collect();
         workflows.sort_by(|left, right| {
             left.name
                 .cmp(&right.name)
@@ -187,7 +205,7 @@ impl WorkflowRegistry {
     }
 
     pub fn count(&self) -> usize {
-        self.workflows.len()
+        self.workflows().len()
     }
 }
 
@@ -705,16 +723,37 @@ mod tests {
     }
 
     #[test]
+    fn scripts_defer_their_registry_and_keep_the_first_result() {
+        let mut registry = WorkflowRegistry::for_shell(false);
+        if registry.user_dir.is_relative() {
+            assert!(registry.workflows.get().is_some());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        registry.user_dir = dir.path().to_owned();
+        assert!(registry.workflows.get().is_none());
+        let path = dir.path().join("custom.json");
+        let mut custom = workflow("echo user", &[]);
+        custom.name = "http-serve".into();
+        std::fs::write(&path, serde_json::to_string(&custom).unwrap()).unwrap();
+        assert_eq!(registry.get("http-serve").unwrap().command, "echo user");
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(registry.get("http-serve").unwrap().command, "echo user");
+        assert!(WorkflowRegistry::new().workflows.get().is_some());
+    }
+
+    #[test]
     fn registry_exact_lookup_and_listing_are_stable() {
-        let mut registry = WorkflowRegistry {
-            workflows: Vec::new(),
-            user_dir: PathBuf::new(),
-        };
+        let mut workflows = Vec::new();
         let mut zebra = workflow("echo zebra", &[]);
         zebra.name = "zebra".into();
         let mut alpha = workflow("echo alpha", &[]);
         alpha.name = "alpha".into();
-        registry.extend_validated([zebra, alpha]);
+        WorkflowRegistry::extend_validated(&mut workflows, [zebra, alpha]);
+        let registry = WorkflowRegistry {
+            workflows: OnceLock::from(workflows),
+            user_dir: PathBuf::new(),
+        };
 
         assert_eq!(
             registry.get("alpha").map(|item| item.command.as_str()),

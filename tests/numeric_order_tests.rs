@@ -371,3 +371,58 @@ fn cli_exact_sum_and_order_survive_text_pipeline_boundaries() {
         );
     }
 }
+
+#[test]
+fn sort_slices_cover_pagination_dynamic_counts_and_strict_errors() {
+    for (script, expected) in [
+        (
+            "n=3; range 1..100 | sort -r | skip 2 | skip 1 | take \"$n\" | to-json",
+            "[97,96,95]",
+        ),
+        ("range 1..100 | sort -r | last 3 | to-json", "[3,2,1]"),
+        (
+            "range 1..100 | sort | skip 98 | last 5 | to-json",
+            "[99,100]",
+        ),
+        (
+            "range 1..9 | wrap n | sort-by -r n | first | get n | to-json",
+            "[9]",
+        ),
+        (
+            "i=0; range 1..4 | sort | take $((++i)) | count; echo $i",
+            "1\n1",
+        ),
+        ("range 1..9 | sort | take 0 | to-json", "[]"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_jsh"))
+            .args(["--norc", "-c", script])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{script}: {output:?}");
+        let stdout = std::str::from_utf8(&output.stdout).unwrap().trim();
+        if expected.starts_with('[') {
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(stdout)
+                    .unwrap()
+                    .to_string(),
+                expected,
+                "{script}"
+            );
+        } else {
+            assert_eq!(stdout, expected, "{script}");
+        }
+    }
+    for slice in ["take 1", "last 1", "first 0"] {
+        let script = format!("range 1..9 | each {{|n| 1 / (9 - $n)}} | sort | {slice} | to-json");
+        let output = Command::new(env!("CARGO_BIN_EXE_jsh"))
+            .args(["--norc", "-c", &script])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{script}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("division by zero"),
+            "{output:?}"
+        );
+    }
+}

@@ -14,8 +14,10 @@ use crate::environment::*;
 use crate::parser::ast::CompoundCommand;
 use crate::variables::{AssocArray, IndexedArray, VarAttrs, VarValue, Variable};
 
-/// Snapshot format version. Bump when adding fields (use #[serde(default)] for compat).
-const SNAPSHOT_VERSION: u32 = 1;
+/// Only sessions with attributed functions need version 2. A version 1
+/// reader must not silently restore a protected definition as writable.
+const BASE_SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_VERSION: u32 = 2;
 const MAX_SESSION_ID_BYTES: usize = 128;
 const MAX_SESSION_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SESSION_JSON_TOKENS: usize = 16 * 1024;
@@ -192,6 +194,8 @@ pub struct SessionSnapshot {
     pub env_vars: HashMap<String, String>,
     pub aliases: HashMap<String, String>,
     pub functions: HashMap<String, CompoundCommand>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub function_attrs: HashMap<String, String>,
     /// Global indexed arrays, values in subscript order.
     pub arrays: HashMap<String, Vec<String>>,
     pub assoc_arrays: HashMap<String, HashMap<String, String>>,
@@ -810,6 +814,7 @@ impl<'de, 'a> serde::de::Visitor<'de> for SessionSnapshotSeed<'a> {
         let mut env_vars = None;
         let mut aliases = None;
         let mut functions = None;
+        let mut function_attrs = None;
         let mut arrays = None;
         let mut assoc_arrays = None;
         let mut var_attrs = None;
@@ -861,6 +866,10 @@ impl<'de, 'a> serde::de::Visitor<'de> for SessionSnapshotSeed<'a> {
                 "traps" => once!(
                     traps,
                     map.next_value_seed(text_map("traps", MAX_SESSION_MAP_ITEMS))?
+                ),
+                "function_attrs" => once!(
+                    function_attrs,
+                    map.next_value_seed(text_map("function_attrs", MAX_SESSION_FUNCTIONS))?
                 ),
                 "functions" => once!(
                     functions,
@@ -938,6 +947,7 @@ impl<'de, 'a> serde::de::Visitor<'de> for SessionSnapshotSeed<'a> {
             env_vars: env_vars.ok_or_else(|| required("env_vars"))?,
             aliases: aliases.ok_or_else(|| required("aliases"))?,
             functions: functions.ok_or_else(|| required("functions"))?,
+            function_attrs: function_attrs.unwrap_or_default(),
             arrays: arrays.ok_or_else(|| required("arrays"))?,
             assoc_arrays: assoc_arrays.ok_or_else(|| required("assoc_arrays"))?,
             // Both postdate the format; absent means "written before them".
@@ -989,6 +999,7 @@ fn validate_snapshot_logical(snapshot: &SessionSnapshot) -> io::Result<()> {
         snapshot.env_vars.len() <= MAX_SESSION_MAP_ITEMS
             && snapshot.aliases.len() <= MAX_SESSION_MAP_ITEMS
             && snapshot.functions.len() <= MAX_SESSION_FUNCTIONS
+            && snapshot.function_attrs.len() <= MAX_SESSION_FUNCTIONS
             && snapshot.arrays.len() <= MAX_SESSION_MAP_ITEMS
             && snapshot.assoc_arrays.len() <= MAX_SESSION_MAP_ITEMS
             && snapshot.traps.len() <= MAX_SESSION_MAP_ITEMS
@@ -1016,8 +1027,23 @@ fn validate_snapshot_logical(snapshot: &SessionSnapshot) -> io::Result<()> {
             && snapshot.array_indices.len() <= MAX_SESSION_MAP_ITEMS,
         "session snapshot map exceeds its entry limit",
     )?;
+    limit(
+        snapshot.function_attrs.is_empty()
+            || (snapshot.version == SNAPSHOT_VERSION
+                && snapshot.function_attrs.iter().all(|(name, letters)| {
+                    snapshot.functions.contains_key(name)
+                        && VarAttrs::from_letters(letters).is_some_and(|attrs| {
+                            crate::var_builtins::FUNCTION_ATTRIBUTES.contains(attrs)
+                                && !attrs.is_empty()
+                                && (!attrs.contains(VarAttrs::EXPORT)
+                                    || !name.contains(['/', '=', '\0']))
+                        })
+                })),
+        "invalid session function attributes",
+    )?;
     let empty = HashMap::new();
     for map in [
+        &snapshot.function_attrs,
         &snapshot.env_vars,
         &snapshot.aliases,
         &snapshot.traps,
@@ -1241,12 +1267,25 @@ impl SessionSnapshot {
         }
 
         SessionSnapshot {
-            version: SNAPSHOT_VERSION,
+            version: if state.function_attrs.is_empty() {
+                BASE_SNAPSHOT_VERSION
+            } else {
+                SNAPSHOT_VERSION
+            },
             session_id: session_id.to_string(),
             cwd,
             env_vars,
             aliases: state.aliases.clone(),
-            functions: state.functions.clone(),
+            functions: state
+                .functions
+                .iter()
+                .map(|(name, body)| (name.clone(), body.clone()))
+                .collect(),
+            function_attrs: state
+                .function_attrs
+                .iter()
+                .map(|(name, attrs)| (name.clone(), attrs.letters()))
+                .collect(),
             arrays,
             assoc_arrays,
             var_attrs: Some(var_attrs),
@@ -1369,7 +1408,15 @@ impl SessionSnapshot {
         state.invalidate_path_cache();
 
         state.aliases = self.aliases;
-        state.functions = self.functions;
+        for name in state.function_attrs.keys().cloned().collect::<Vec<_>>() {
+            state.set_function_attributes(&name, VarAttrs::NONE);
+        }
+        state.functions = self.functions.into();
+        for (name, letters) in self.function_attrs {
+            if let Some(attrs) = VarAttrs::from_letters(&letters) {
+                state.set_function_attributes(&name, attrs);
+            }
+        }
         state.shell_opts = self.shell_opts;
         state.hooks = self.hooks;
         state.traps = self.traps;
@@ -1388,11 +1435,11 @@ impl SessionSnapshot {
     }
 
     pub(crate) fn save_to_dir(&self, dir: &Path) -> io::Result<()> {
-        if self.version != SNAPSHOT_VERSION {
+        if !(BASE_SNAPSHOT_VERSION..=SNAPSHOT_VERSION).contains(&self.version) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "cannot save unsupported session snapshot version {} (supported: {})",
+                    "cannot save unsupported session snapshot version {} (supported: 1..={})",
                     self.version, SNAPSHOT_VERSION
                 ),
             ));
@@ -1487,11 +1534,11 @@ impl SessionSnapshot {
         }
         validate_snapshot_json_shape(&json)?;
         let mut snapshot = decode_snapshot(&json)?;
-        if snapshot.version != SNAPSHOT_VERSION {
+        if !(BASE_SNAPSHOT_VERSION..=SNAPSHOT_VERSION).contains(&snapshot.version) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "unsupported session snapshot version {} (supported: {})",
+                    "unsupported session snapshot version {} (supported: 1..={})",
                     snapshot.version, SNAPSHOT_VERSION
                 ),
             )
@@ -1926,6 +1973,43 @@ mod tests {
         assert!(restored.shell_opts.extglob);
         assert_eq!(restored.hooks.precmd, vec!["echo hi".to_string()]);
         assert_eq!(restored.traps.get("EXIT"), Some(&"echo bye".to_string()));
+    }
+
+    #[test]
+    fn function_attributes_survive_a_bounded_snapshot_round_trip() {
+        let mut state = ShellState::new(false);
+        let definition = crate::parser::parse("protected() { :; }").unwrap();
+        let crate::parser::ast::Command::FunctionDef { name, body } =
+            &definition[0].list.first.commands[0]
+        else {
+            panic!("expected function")
+        };
+        state.functions.insert(name.clone(), *body.clone());
+        let plain = SessionSnapshot::capture(&state, "plain");
+        assert_eq!(plain.version, BASE_SNAPSHOT_VERSION);
+        assert!(!serde_json::to_value(&plain)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("function_attrs"));
+
+        let attrs = VarAttrs::READONLY.union(VarAttrs::TRACE);
+        state.set_function_attributes(name, attrs);
+        let snapshot = SessionSnapshot::capture(&state, "attributes");
+        assert_eq!(snapshot.version, SNAPSHOT_VERSION);
+        let dir = tempfile::tempdir().unwrap();
+        snapshot.save_to_dir(dir.path()).unwrap();
+        let restored = SessionSnapshot::load_from_dir("attributes", dir.path()).unwrap();
+        let mut fresh = ShellState::new(false);
+        restored.apply(&mut fresh);
+        assert!(fresh.functions.contains_key(name));
+        assert_eq!(fresh.function_attributes(name), attrs);
+        let mut bad = snapshot.clone();
+        bad.function_attrs.insert(name.clone(), "i".into());
+        assert!(validate_snapshot_logical(&bad).is_err());
+        bad.function_attrs.insert("missing".into(), "r".into());
+        bad.function_attrs.remove(name);
+        assert!(validate_snapshot_logical(&bad).is_err());
     }
 
     #[test]

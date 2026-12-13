@@ -300,61 +300,68 @@ pub(crate) fn csv_header_and_sample(
     Ok(Some((header, records.next().transpose()?)))
 }
 
+/// Shared validation for contiguous documents and file records. Logical row
+/// numbers count blank records and ignore embedded line breaks.
+#[derive(Default)]
+pub(crate) struct CsvSchema {
+    record_number: usize,
+    header_width: Option<usize>,
+}
+
+impl CsvSchema {
+    pub(crate) fn parse<'a>(&mut self, input: &'a str) -> io::Result<(CsvRecord<'a>, &'a str)> {
+        self.record_number += 1;
+        let invalid = |message: String| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("record {}: {message}", self.record_number),
+            )
+        };
+        let (record, rest) =
+            parse_csv_record(input).map_err(|detail| invalid(detail.to_string()))?;
+        let width = record.fields.len();
+        match self.header_width {
+            None => {
+                let mut names = HashSet::new();
+                for name in &record.fields {
+                    if !names.insert(name.as_ref()) {
+                        return Err(invalid(format!("duplicate column {name:?}")));
+                    }
+                }
+                self.header_width = Some(width);
+            }
+            Some(expected) if width > expected => {
+                return Err(invalid(format!(
+                    "expected at most {expected} fields, found {width}"
+                )));
+            }
+            Some(_) => {}
+        }
+        Ok((record, rest))
+    }
+}
+
 fn csv_records_with_blank_policy(
     input: &str,
     skip_blank_data: bool,
 ) -> impl Iterator<Item = io::Result<CsvRecord<'_>>> {
     let mut rest = input.strip_prefix('\u{feff}').unwrap_or(input);
-    let mut record_number = 0;
-    let mut header_width = None;
+    let mut schema = CsvSchema::default();
     std::iter::from_fn(move || {
-        if skip_blank_data && header_width.is_some() {
+        if skip_blank_data && schema.header_width.is_some() {
             while let Some(remaining) = after_blank_csv_record(rest) {
                 rest = remaining;
-                record_number += 1;
+                schema.record_number += 1;
             }
         }
         if rest.is_empty() {
             return None;
         }
-        record_number += 1;
-        let parsed =
-            parse_csv_record(rest)
-                .map_err(Cow::Borrowed)
-                .and_then(|(record, remaining)| {
-                    let width = record.fields.len();
-                    match header_width {
-                        None => {
-                            let mut names = HashSet::new();
-                            for name in &record.fields {
-                                if !names.insert(name.as_ref()) {
-                                    return Err(Cow::Owned(format!("duplicate column {name:?}")));
-                                }
-                            }
-                            header_width = Some(width);
-                        }
-                        Some(expected) if width > expected => {
-                            return Err(Cow::Owned(format!(
-                                "expected at most {expected} fields, found {width}"
-                            )));
-                        }
-                        Some(_) => {}
-                    }
-                    Ok((record, remaining))
-                });
-        match parsed {
-            Ok((record, remaining)) => {
-                rest = remaining;
-                Some(Ok(record))
-            }
-            Err(message) => {
-                rest = "";
-                Some(Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("record {record_number}: {message}"),
-                )))
-            }
-        }
+        let input = std::mem::take(&mut rest);
+        Some(schema.parse(input).map(|(record, remaining)| {
+            rest = remaining;
+            record
+        }))
     })
 }
 

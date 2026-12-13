@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
 
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +13,7 @@ const PATH_SCAN_QUEUE_CAPACITY: usize = 1;
 const MAX_PATH_SCAN_VALUE_BYTES: usize = 1024 * 1024;
 const MAX_PATH_CACHE_ENTRIES: usize = 65_536;
 const MAX_PATH_CACHE_BYTES: usize = 8 * 1024 * 1024;
+static NEXT_PATH_SCAN: AtomicU64 = AtomicU64::new(1);
 
 /// Longest `JSH_REAL_HOME` that will be honoured. A home directory is a path
 /// like any other; the bound only stops a pathological value from propagating
@@ -72,7 +74,11 @@ fn scan_path_commands(path: &str) -> Vec<String> {
 fn scan_path_commands_with_limits(path: &str, max_entries: usize, max_bytes: usize) -> Vec<String> {
     let mut cache = Vec::new();
     let mut bytes = 0usize;
+    let mut visited = HashSet::new();
     'directories: for dir in path.split(':') {
+        if !visited.insert(dir) {
+            continue;
+        }
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten() {
                 if let Ok(ft) = entry.file_type() {
@@ -281,6 +287,79 @@ pub enum AbortKind {
     Unbound,
 }
 
+/// Function invocations hold one reference to the body they started with.
+/// A recursive call can pick up a redefinition, and an unset cannot change
+/// the body of a call that is already running. A snapshot owns its bodies.
+#[derive(Clone, Debug, Default)]
+pub struct FunctionTable(HashMap<String, Arc<CompoundCommand>>);
+
+impl FunctionTable {
+    pub fn insert(&mut self, name: String, body: CompoundCommand) -> Option<CompoundCommand> {
+        self.0
+            .insert(name, Arc::new(body))
+            .map(Arc::unwrap_or_clone)
+    }
+
+    pub fn remove(&mut self, name: &str) -> Option<CompoundCommand> {
+        self.0.remove(name).map(Arc::unwrap_or_clone)
+    }
+
+    pub fn get(&self, name: &str) -> Option<&CompoundCommand> {
+        self.0.get(name).map(Arc::as_ref)
+    }
+
+    pub fn get_mut(&mut self, name: &str) -> Option<&mut CompoundCommand> {
+        self.0.get_mut(name).map(Arc::make_mut)
+    }
+
+    pub fn contains_key(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+
+    pub fn keys(&self) -> impl ExactSizeIterator<Item = &String> {
+        self.0.keys()
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&String, &CompoundCommand)> {
+        self.0.iter().map(|(name, body)| (name, body.as_ref()))
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub(crate) fn resolve(&self, name: &str) -> Option<Arc<CompoundCommand>> {
+        self.0.get(name).cloned()
+    }
+}
+
+impl std::ops::Index<&str> for FunctionTable {
+    type Output = CompoundCommand;
+
+    fn index(&self, name: &str) -> &Self::Output {
+        &self.0[name]
+    }
+}
+
+impl From<HashMap<String, CompoundCommand>> for FunctionTable {
+    fn from(bodies: HashMap<String, CompoundCommand>) -> Self {
+        Self(
+            bodies
+                .into_iter()
+                .map(|(name, body)| (name, Arc::new(body)))
+                .collect(),
+        )
+    }
+}
+
 pub struct ShellState {
     /// Global shell variables, the outermost scope. Variables inherited from
     /// the environment start here with the export attribute; see
@@ -298,13 +377,16 @@ pub struct ShellState {
     /// The shell's own pid, which `$$` reports even inside subshells.
     pub shell_pid: u32,
     pub aliases: HashMap<String, String>,
-    pub functions: HashMap<String, CompoundCommand>,
+    pub functions: FunctionTable,
+    /// Bash function attributes are independent of variables with the same name.
+    pub(crate) function_attrs: HashMap<String, crate::variables::VarAttrs>,
     pub last_exit_code: i32,
     pub last_bg_pid: Option<u32>,
     pub interactive: bool,
     pub home_dir: PathBuf,
     pub hostname: String,
     path_cache: Option<Vec<String>>,
+    path_cache_revision: u64,
     path_hash: u64,
     path_scan_rx: Option<mpsc::Receiver<Vec<String>>>,
     /// Invocation name exposed as shell parameter `$0`.
@@ -454,8 +536,13 @@ impl ShellState {
     pub fn new(interactive: bool) -> Self {
         use crate::variables::{VarValue, Variable};
         let mut globals = HashMap::new();
-        for (k, v) in env::vars() {
-            globals.insert(k, Variable::exported(v));
+        for (key, value) in env::vars_os() {
+            // Unix environments can contain arbitrary bytes. Keep entries
+            // that cannot be represented by the shell's UTF-8 variables in
+            // the process environment so exec still inherits them verbatim.
+            if let (Ok(key), Ok(value)) = (key.into_string(), value.into_string()) {
+                globals.insert(key, Variable::exported(value));
+            }
         }
         // Bash always starts with IFS at its default. Scripts routinely save and
         // restore it (`old=$IFS; ...; IFS=$old`), so leaving it unset would let
@@ -483,7 +570,10 @@ impl ShellState {
                 .and_then(Variable::scalar_value)
                 .unwrap_or(""),
         );
-        let arg0 = env::args().next().unwrap_or_else(|| "jsh".to_string());
+        let arg0 = env::args_os()
+            .next()
+            .and_then(|name| name.into_string().ok())
+            .unwrap_or_else(|| "jsh".to_string());
 
         let mut state = ShellState {
             globals,
@@ -492,13 +582,15 @@ impl ShellState {
             assignment_failed: false,
             shell_pid: std::process::id(),
             aliases,
-            functions: HashMap::new(),
+            functions: FunctionTable::default(),
+            function_attrs: HashMap::new(),
             last_exit_code: 0,
             last_bg_pid: None,
             interactive,
             home_dir,
             hostname,
             path_cache: None,
+            path_cache_revision: 0,
             path_hash,
             path_scan_rx: None,
             arg0,
@@ -548,8 +640,8 @@ impl ShellState {
             cached_git_has_conflicts: false,
             cached_git_ahead: 0,
             cached_git_behind: 0,
-            spec_registry: crate::completion_spec::SpecRegistry::new(),
-            workflow_registry: crate::workflows::WorkflowRegistry::new(),
+            spec_registry: crate::completion_spec::SpecRegistry::for_shell(interactive),
+            workflow_registry: crate::workflows::WorkflowRegistry::for_shell(interactive),
             let_vars: HashMap::new(),
             inline_closures: Vec::new(),
             fork_count: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -733,6 +825,10 @@ impl ShellState {
 
     pub(crate) fn invalidate_path_cache(&mut self) {
         self.path_cache = None;
+        // A delayed worker for the old PATH must never publish over the new
+        // one. Drop its receiver even when the new value hashes identically.
+        self.path_scan_rx = None;
+        self.path_cache_revision = 0;
         // Update the hash for the next check
         self.path_hash = Self::hash_path(self.get_var("PATH").unwrap_or(""));
     }
@@ -747,24 +843,30 @@ impl ShellState {
         self.path_cache.as_deref().unwrap_or(&[])
     }
 
+    fn publish_path_cache(&mut self, commands: Vec<String>) {
+        self.path_cache = Some(commands);
+        self.path_scan_rx = None;
+        self.path_cache_revision = NEXT_PATH_SCAN.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn path_cache_revision(&mut self) -> u64 {
+        self.path_cache();
+        self.path_cache_revision
+    }
+
     pub fn path_cache(&mut self) -> &Vec<String> {
         let current_path_hash = Self::hash_path(self.get_var("PATH").unwrap_or(""));
 
         if self.path_hash != current_path_hash {
-            self.path_cache = None;
-            self.path_scan_rx = None;
-            self.path_hash = current_path_hash;
+            self.invalidate_path_cache();
         }
 
         // Check for completed background scan
         let scan_result = self.path_scan_rx.as_ref().map(mpsc::Receiver::try_recv);
         match scan_result {
-            Some(Ok(result)) => {
-                self.path_cache = Some(result);
-                self.path_scan_rx = None;
-            }
+            Some(Ok(result)) => self.publish_path_cache(result),
             Some(Err(mpsc::TryRecvError::Disconnected)) => {
-                self.path_scan_rx = None;
+                self.invalidate_path_cache();
             }
             _ => {}
         }
@@ -781,7 +883,7 @@ impl ShellState {
                     let _ = tx.send(cache);
                 }) {
                 Ok(_) => self.path_scan_rx = Some(rx),
-                Err(_) => self.path_cache = Some(scan_path_commands(&path_val)),
+                Err(_) => self.publish_path_cache(scan_path_commands(&path_val)),
             }
             // Return empty vec on first call (scan is in progress)
             // For immediate use, do a synchronous scan as fallback
@@ -790,8 +892,7 @@ impl ShellState {
                 // Block briefly for the first scan to complete
                 if let Some(ref rx) = self.path_scan_rx {
                     if let Ok(result) = rx.recv_timeout(std::time::Duration::from_millis(100)) {
-                        self.path_cache = Some(result);
-                        self.path_scan_rx = None;
+                        self.publish_path_cache(result);
                     }
                 }
             }
@@ -800,7 +901,9 @@ impl ShellState {
     }
 
     pub fn command_in_path(&mut self, name: &str) -> bool {
-        self.path_cache().binary_search(&name.to_string()).is_ok()
+        self.path_cache()
+            .binary_search_by(|s| s.as_str().cmp(name))
+            .is_ok()
     }
 
     #[cfg(test)]
@@ -810,6 +913,7 @@ impl ShellState {
         self.globals
             .insert("PATH".to_string(), crate::variables::Variable::scalar(path));
         self.invalidate_path_cache();
+        self.publish_path_cache(scan_path_commands(path));
     }
 
     pub fn push_positional_params(&mut self, args: Vec<String>) {
@@ -849,6 +953,26 @@ mod tests {
     use std::ffi::OsStr;
 
     #[test]
+    fn active_calls_share_a_body_until_redefinition() {
+        use super::{Arc, CompoundCommand, FunctionTable};
+        let body = |source| CompoundCommand::BraceGroup {
+            body: crate::parser::parse(source).unwrap(),
+            redirects: Vec::new(),
+        };
+        let mut table = FunctionTable::default();
+        table.insert("f".into(), body("echo original"));
+        let active = table.resolve("f").unwrap();
+        let recursive = table.resolve("f").unwrap();
+        assert!(Arc::ptr_eq(&active, &recursive));
+        *table.get_mut("f").unwrap() = body("echo replacement");
+        assert_eq!(*active, body("echo original"));
+        assert_eq!(table["f"], body("echo replacement"));
+        table.remove("f");
+        assert!(table.is_empty());
+        assert_eq!(*recursive, body("echo original"));
+    }
+
+    #[test]
     fn real_home_override_accepts_only_an_absolute_existing_directory() {
         let temp = tempfile::tempdir().expect("tempdir");
         let dir = temp.path();
@@ -877,6 +1001,45 @@ mod tests {
 
         let overlong = format!("/{}", "a".repeat(MAX_REAL_HOME_BYTES));
         assert_eq!(real_home_override(Some(OsStr::new(&overlong))), None);
+    }
+
+    #[test]
+    fn repeated_path_directories_do_not_spend_the_scan_budget_twice() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        std::fs::write(a.path().join("alpha"), "").unwrap();
+        std::fs::write(b.path().join("beta"), "").unwrap();
+        let path = format!("{0}:{0}:{1}", a.path().display(), b.path().display());
+        assert_eq!(
+            scan_path_commands_with_limits(&path, 2, 9),
+            ["alpha", "beta"]
+        );
+    }
+
+    #[test]
+    fn delayed_path_results_invalidate_an_identical_tab_and_are_discarded_on_reassignment() {
+        use crate::completer::{clear_cache, complete};
+        let mut state = super::ShellState::new(false);
+        state.replace_path_for_test("");
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.path_scan_rx = Some(rx);
+        clear_cache();
+        let buffer = "jsh_late_scan_probe";
+        assert!(!complete(buffer, buffer.len(), &mut state)
+            .1
+            .iter()
+            .any(|c| c.text == buffer));
+        tx.send(vec![buffer.to_owned()]).unwrap();
+        assert!(complete(buffer, buffer.len(), &mut state)
+            .1
+            .iter()
+            .any(|c| c.text == buffer));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.path_scan_rx = Some(rx);
+        state.invalidate_path_cache();
+        assert!(tx.send(vec![buffer.to_owned()]).is_err());
+        assert!(state.path_cache().is_empty());
     }
 
     #[test]

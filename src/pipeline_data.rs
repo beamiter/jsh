@@ -816,6 +816,31 @@ impl Read for ValuePayloadReader {
     }
 }
 
+/// A producer can fail while a later operation is pulling its rows. Keep
+/// the producing stage attached through buffering and final output.
+#[derive(Debug)]
+pub(crate) struct StreamFailure {
+    pub(crate) stage: Option<usize>,
+    pub(crate) message: String,
+}
+
+impl From<String> for StreamFailure {
+    fn from(message: String) -> Self {
+        Self {
+            stage: None,
+            message,
+        }
+    }
+}
+
+impl std::fmt::Display for StreamFailure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for StreamFailure {}
+
 thread_local! {
     /// Why a lazy stage ended its stream early, until a consumer reports it.
     ///
@@ -830,19 +855,23 @@ thread_local! {
     /// running that pipeline (`par-each` workers receive owned chunks, never a
     /// stream), and unrelated pipelines on other threads, such as concurrent
     /// tests, cannot observe each other's failures.
-    static STREAM_FAILURE: RefCell<Option<String>> = const { RefCell::new(None) };
+    static STREAM_FAILURE: RefCell<Option<StreamFailure>> = const { RefCell::new(None) };
 }
 
 /// Record why a lazy stage stopped. The first failure wins: every later stage
 /// only sees the truncated stream that failure left behind.
-pub(crate) fn record_stream_failure(message: String) {
+pub(crate) fn record_stream_failure(error: impl Into<StreamFailure>) {
     STREAM_FAILURE.with(|slot| {
-        slot.borrow_mut().get_or_insert(message);
+        slot.borrow_mut().get_or_insert_with(|| error.into());
     });
 }
 
 /// Claim the pending failure, if any, so exactly one place reports it.
 pub(crate) fn take_stream_failure() -> Option<String> {
+    take_stream_error().map(|error| error.message)
+}
+
+pub(crate) fn take_stream_error() -> Option<StreamFailure> {
     STREAM_FAILURE.with(|slot| slot.borrow_mut().take())
 }
 
@@ -919,32 +948,42 @@ impl PipelineData {
                 Ok(values)
             }
             PipelineData::Bytes(b) => {
-                let text = String::from_utf8_lossy(&b);
+                use crate::value::JsonValueInput;
+                let text = std::str::from_utf8(&b).map_err(|error| {
+                    eprintln!(
+                        "jsh: invalid UTF-8 at byte {} in JSON input",
+                        error.valid_up_to() + 1
+                    );
+                    1
+                })?;
                 let s = text.trim();
                 if s.is_empty() {
                     return Ok(Vec::new());
                 }
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(s) {
-                    drop(text);
-                    drop(b);
-                    return Ok(match value {
-                        serde_json::Value::Array(items) => {
-                            items.into_iter().map(Value::from_json).collect()
-                        }
-                        other => vec![Value::from_json(other)],
-                    });
-                }
+                let document_error = match serde_json::from_str(s) {
+                    Ok(JsonValueInput(value)) => {
+                        return Ok(match value {
+                            Value::List(items) => items,
+                            other => vec![other],
+                        })
+                    }
+                    Err(error) => error,
+                };
                 // NDJSON
                 let mut out = Vec::new();
-                for line in s.lines() {
+                for (index, line) in text.lines().enumerate() {
                     let line = line.trim();
                     if line.is_empty() {
                         continue;
                     }
-                    match serde_json::from_str::<serde_json::Value>(line) {
-                        Ok(v) => out.push(Value::from_json(v)),
-                        Err(_) => {
-                            eprintln!("jsh: cannot parse pipeline input as JSON");
+                    match serde_json::from_str(line) {
+                        Ok(JsonValueInput(v)) => out.push(v),
+                        Err(_) if out.is_empty() => {
+                            eprintln!("jsh: cannot parse pipeline input as JSON: {document_error}");
+                            return Err(1);
+                        }
+                        Err(error) => {
+                            eprintln!("jsh: cannot parse pipeline input as JSON (record on line {}): {error}", index + 1);
                             return Err(1);
                         }
                     }
@@ -977,8 +1016,7 @@ impl PipelineData {
 
     pub(crate) fn take_prefix(self, count: usize) -> Result<Self, i32> {
         let rows = match self {
-            Self::Stream(values) => values.take(count).collect(),
-            Self::DeferredValues(values) => {
+            Self::Stream(values) | Self::DeferredValues(values) => {
                 let rows = values.take(count).collect();
                 check_stream_completion()?;
                 rows
@@ -1036,9 +1074,33 @@ impl PipelineData {
     /// per row); sinks then see the latched signal and report the interruption
     /// instead of a result computed from part of the input.
     pub fn interruptible(self) -> Self {
-        fn check(values: ValueStream) -> ValueStream {
-            Box::new(values.take_while(|_| crate::signal::pending_status().is_none()))
-        }
+        self.interruptible_at(None)
+    }
+
+    pub(crate) fn interruptible_at(self, stage: Option<usize>) -> Self {
+        let check = |mut values: ValueStream| -> ValueStream {
+            Box::new(
+                std::iter::from_fn(move || {
+                    if crate::signal::pending_status().is_some() {
+                        return None;
+                    }
+                    let value = values.next();
+                    if value.is_none() {
+                        // Attribute on the first iterator to see the failure.
+                        // Successful rows need no thread-local access.
+                        if let Some(index) = stage {
+                            STREAM_FAILURE.with(|slot| {
+                                if let Some(error) = slot.borrow_mut().as_mut() {
+                                    error.stage.get_or_insert(index);
+                                }
+                            });
+                        }
+                    }
+                    value
+                })
+                .fuse(),
+            )
+        };
         match self {
             Self::Stream(values) => Self::Stream(check(values)),
             Self::DeferredValues(values) => Self::DeferredValues(check(values)),
@@ -1068,11 +1130,10 @@ impl PipelineData {
     /// Streams print each value on its own line as they arrive so a long
     /// pipeline doesn't have to buffer everything before any output.
     pub fn write_to_stdout(self) -> io::Result<()> {
-        use std::os::fd::FromRawFd;
         // A result computed from a truncated stream (a count, a saved file, a
         // rendered table) must not be presented as the pipeline's answer.
-        if let Some(message) = take_stream_failure() {
-            return Err(io::Error::other(message));
+        if let Some(error) = take_stream_error() {
+            return Err(io::Error::other(error));
         }
         if crate::signal::pending_status().is_some() {
             return Err(io::Error::from(io::ErrorKind::Interrupted));
@@ -1085,16 +1146,7 @@ impl PipelineData {
         {
             return Ok(());
         }
-        io::stdout().flush()?;
-        // Bind the buffer to this exact destination. The process-wide stdout
-        // buffer retains bytes after a failed flush (e.g. /dev/full); restoring
-        // fd 1 would otherwise leak those bytes into the next command's output.
-        let descriptor = unsafe { nix::libc::fcntl(1, nix::libc::F_DUPFD_CLOEXEC, 3) };
-        if descriptor < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let file = unsafe { std::fs::File::from_raw_fd(descriptor) };
-        let mut output = io::LineWriter::new(file);
+        let mut output = io::LineWriter::new(stdout_destination()?);
         match self {
             PipelineData::Empty => {}
             PipelineData::Bytes(bytes) => output.write_all(&bytes)?,
@@ -1122,9 +1174,9 @@ impl PipelineData {
                 }
                 // Rows before a failing one are already out, as with any
                 // stream; the failure still decides the pipeline's status.
-                if let Some(message) = take_stream_failure() {
+                if let Some(error) = take_stream_error() {
                     output.flush()?;
-                    return Err(io::Error::other(message));
+                    return Err(io::Error::other(error));
                 }
                 if crate::signal::pending_status().is_some() {
                     output.flush()?;
@@ -1135,6 +1187,20 @@ impl PipelineData {
         }
         output.flush()
     }
+}
+
+/// Bind each write to this exact destination. The process-wide stdout
+/// buffer retains bytes after a failed flush (e.g. /dev/full). Restoring
+/// fd 1 would otherwise leak those bytes into the next command's output.
+pub(crate) fn stdout_destination() -> io::Result<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    io::stdout().flush()?;
+    // SAFETY: fcntl returns a new descriptor owned by the resulting File.
+    let descriptor = unsafe { nix::libc::fcntl(1, nix::libc::F_DUPFD_CLOEXEC, 3) };
+    if descriptor < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { std::fs::File::from_raw_fd(descriptor) })
 }
 
 /// Forwards writes while remembering the final byte, so a rendered value can
@@ -1207,7 +1273,7 @@ fn write_fork_values(
     )
 }
 
-fn write_pretty_json(
+pub(crate) fn write_pretty_json(
     mut output: impl Write,
     values: impl Iterator<Item = impl Borrow<Value>>,
     interruptible: bool,

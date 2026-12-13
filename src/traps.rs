@@ -178,6 +178,15 @@ fn signal_key(number: i32) -> String {
     TrapTarget::Signal(number).key()
 }
 
+/// A nested `eval` or `source` temporarily owns BASH_COMMAND. When the
+/// nested command string aborts, its caller's scopes can already have
+/// unwound by the time the EXIT trap observes the failing function.
+pub(crate) struct NestedProgram {
+    pub(crate) command: String,
+    pub(crate) base_depth: usize,
+    pub(crate) unwind: usize,
+}
+
 /// Trap bookkeeping that is not part of the persisted trap table.
 #[derive(Default)]
 pub struct TrapRuntime {
@@ -187,6 +196,18 @@ pub struct TrapRuntime {
     /// Trap actions currently executing, of any kind. While one runs,
     /// `BASH_COMMAND` keeps naming the interrupted command.
     pub running: usize,
+    /// An explicit exit runs its trap before the current command's
+    /// redirects and function frame are unwound.
+    pub(crate) explicit_exit: bool,
+    /// Original status while running EXIT. Also guards against re-entry
+    /// (even if the action replaces itself before calling exit).
+    pub(crate) exit_status: Option<i32>,
+    pub(crate) errexit_frame: Option<crate::callstack::ExitFrame>,
+    /// Outer command evaluating a string or sourced file. EXIT can run
+    /// while one of its inner commands is still on the stack.
+    pub(crate) nested_program: Option<NestedProgram>,
+    /// EXIT runs after the innermost redirected call has been unwound.
+    pub(crate) redirected_call: bool,
     /// Bit `n - 1` set: the trap for signal `n` is executing. Another
     /// signal's trap may run inside it, as in bash; the same signal waits
     /// until its own action has finished.
@@ -527,7 +548,12 @@ pub struct SavedFunctionTraps {
 /// unless `set -T` (functrace) is on, and the ERR trap unless `set -E`
 /// (errtrace) is on.
 pub fn enter_function(state: &mut ShellState) -> SavedFunctionTraps {
-    let functrace = shell_flag(state, "functrace");
+    let functrace = shell_flag(state, "functrace")
+        || state.call_stack.current_function().is_some_and(|name| {
+            state
+                .function_attributes(name)
+                .contains(crate::variables::VarAttrs::TRACE)
+        });
     let errtrace = shell_flag(state, "errtrace");
     let mut saved = SavedFunctionTraps::default();
     for (key, inherited) in [
@@ -599,6 +625,11 @@ pub fn enter_subshell(state: &mut ShellState) {
         state.trap_runtime.inherited_display = Some(reset);
     }
     state.trap_runtime.running_signals = 0;
+    state.trap_runtime.explicit_exit = false;
+    state.trap_runtime.exit_status = None;
+    state.trap_runtime.errexit_frame = None;
+    state.trap_runtime.nested_program = None;
+    state.trap_runtime.redirected_call = false;
 }
 
 /// Re-install signal traps restored from a session snapshot, normalising
