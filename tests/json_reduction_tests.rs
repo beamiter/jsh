@@ -213,3 +213,57 @@ fn projected_reductions_validate_unselected_fields_and_keep_the_last_duplicate()
     success("[1,2]\n3\n5\n", "math median", "4");
     check(b"[]", "math median", "status 1 0 1\n", "no numeric values");
 }
+
+#[test]
+fn projected_ndjson_preserves_duplicates_errors_and_status_in_both_input_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = br#"{"n":-1,"\u006e":3}
+{"n":4,"bad":1e999}
+{"n":"5"}
+{"n":2,"n":null}
+"#;
+    fs::write(dir.path().join("rows.jsonl"), input).unwrap();
+    for (path, stdin) in [("", input.as_slice()), (" rows.jsonl", &[][..])] {
+        for (stage, expected) in [
+            ("count", "3"),
+            ("length", "3"),
+            ("math sum n", "8"),
+            ("math median n", "4"),
+            ("math product n", "15"),
+        ] {
+            let (out, err) = run(dir.path(), &format!("from-ndjson{path} | {stage}"), stdin);
+            assert_eq!(out, format!("{expected}\nstatus 0 0 0\n"), "{err}");
+            assert!(err.is_empty(), "{err}");
+            let (out, err) = run(
+                dir.path(),
+                &format!("from-ndjson --strict{path} | {stage}"),
+                stdin,
+            );
+            assert_eq!(out, "status 1 1 1\n");
+            assert!(
+                err.contains("line 2, column 18: invalid JSON: number out of range"),
+                "{err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn hidden_rows_in_document_slices_are_validated_before_publication() {
+    for query in ["take 1", "first 0", "last", "last 0"] {
+        check(
+            br#"[1,{"hidden":"\uD800"},3]"#,
+            query,
+            "status 1 1 1\n",
+            "unexpected end of hex escape",
+        );
+        check(
+            br#"[1,{"hidden":1e999},3]"#,
+            query,
+            "status 1 1 1\n",
+            "number out of range",
+        );
+    }
+    success("[0,1,2,3,4,5,6,7,8,9]", "last 3", "7\n8\n9");
+    success("[1, 2]", "last 100000000", "1\n2");
+}

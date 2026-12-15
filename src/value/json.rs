@@ -36,6 +36,10 @@ where
         }
     }
 
+    visit_array(bytes, Rows(visitor, visit))
+}
+
+fn visit_array<'de>(bytes: &'de [u8], visitor: impl Visitor<'de, Value = ()>) -> bool {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return false;
     };
@@ -44,7 +48,7 @@ where
         return false;
     }
     let mut parser = serde_json::Deserializer::from_str(text);
-    parser.deserialize_seq(Rows(visitor, visit)).is_ok() && parser.end().is_ok()
+    parser.deserialize_seq(visitor).is_ok() && parser.end().is_ok()
 }
 
 struct Decode<V>(V);
@@ -59,6 +63,61 @@ impl<'de, V: Visitor<'de>> DeserializeSeed<'de> for Decode<V> {
 
 pub(crate) fn visit_json_array(bytes: &[u8], visit: impl FnMut(Value)) -> bool {
     visit_rows(bytes, JsonVisitor, visit)
+}
+
+/// In document mode a prefix must still validate the rest of the array.
+/// A small tail gets a validation/count pass to locate its first row,
+/// avoiding the construction and destruction of all preceding records.
+pub(crate) fn json_slice(bytes: &[u8], limit: usize, tail: bool, rows: &mut Vec<Value>) -> bool {
+    struct Slice<'a> {
+        skip: usize,
+        limit: usize,
+        rows: &'a mut Vec<Value>,
+    }
+
+    impl<'de> Visitor<'de> for Slice<'_> {
+        type Value = ();
+
+        fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+            out.write_str("a JSON array")
+        }
+
+        fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
+            let skip = || Decode(NumberProjection::Skip);
+            for _ in 0..self.skip {
+                if seq.next_element_seed(skip())?.is_none() {
+                    return Ok(());
+                }
+            }
+            while self.rows.len() < self.limit {
+                let Some(JsonValueInput(row)) = seq.next_element()? else {
+                    return Ok(());
+                };
+                self.rows.push(row);
+            }
+            while seq.next_element_seed(skip())?.is_some() {}
+            Ok(())
+        }
+    }
+
+    // Every member requires at least a byte plus a delimiter. A request
+    // covering even the densest possible array needs no counting pass.
+    let mut count = 0usize;
+    if tail
+        && limit > 0
+        && limit < bytes.len() / 2
+        && !NumberProjection::Skip.visit(bytes, |_| count += 1)
+    {
+        return false;
+    }
+    visit_array(
+        bytes,
+        Slice {
+            skip: count.saturating_sub(limit),
+            limit,
+            rows,
+        },
+    )
 }
 
 /// Decode only the requested numeric scalar. Even an unselected value

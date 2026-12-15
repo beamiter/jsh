@@ -1,5 +1,6 @@
 //! File operands and byte input share the same parsers. Streaming file
 //! sources own a private descriptor, independent of the shell's stdin.
+use super::aggregate::StreamProjection;
 use super::{PipelineData, ShellState, Value, ValueStream, MAX_OPEN_FILE_BYTES};
 use crate::executor::PrivateFd;
 use crate::pipeline_data::record_stream_failure;
@@ -69,6 +70,7 @@ pub(crate) fn stream_from_stdin(
         } else {
             LineFormat::Json {
                 strict: options.strict,
+                projection: None,
             }
         };
         return Ok(lines_from_stdin(format, read_ahead));
@@ -83,6 +85,37 @@ pub(crate) fn stream_from_stdin(
         "from-csv" => Ok(csv_rows(reader)),
         _ => unreachable!("checked by streams_stdin"),
     }
+}
+
+/// Called only for a file operand or a direct consumer that drains stdin.
+/// Keep the same readers, caps, interrupt points and source diagnostics as
+/// the ordinary row pipeline.
+pub(crate) fn projected_json_stream(
+    name: &str,
+    options: &ReaderArgs<'_>,
+    projection: StreamProjection,
+) -> Result<PipelineData, i32> {
+    if name == "from-ndjson" {
+        let format = LineFormat::Json {
+            strict: options.strict,
+            projection: Some(projection),
+        };
+        return match options.path {
+            Some(path) => file_lines("from-ndjson", path, format),
+            None => Ok(lines_from_stdin(format, true)),
+        };
+    }
+    Ok(match options.path {
+        Some(path) => super::json_array::projected_rows(file_reader(name, path)?, projection),
+        None => super::json_array::projected_rows(
+            crate::stream::BoundedFdReader::new(
+                0,
+                true,
+                crate::pipeline_data::MAX_VALUE_PIPE_INPUT_BYTES,
+            ),
+            projection,
+        ),
+    })
 }
 
 pub(super) fn read_document(name: &str, path: &str) -> Result<Vec<u8>, i32> {
@@ -169,6 +202,7 @@ pub(super) fn vb_from_ndjson(
     }
     let parser = LineParser::new(LineFormat::Json {
         strict: options.strict,
+        projection: None,
     });
     let (bytes, values): (_, Option<ValueStream>) = match input.materialize_deferred_values()? {
         PipelineData::Empty => (Vec::new(), None),
@@ -194,7 +228,14 @@ pub(super) fn ndjson_file(
     path: &str,
     strict: bool,
 ) -> Result<PipelineData, i32> {
-    file_lines(name, path, LineFormat::Json { strict })
+    file_lines(
+        name,
+        path,
+        LineFormat::Json {
+            strict,
+            projection: None,
+        },
+    )
 }
 
 pub(super) fn vb_lines(
@@ -298,7 +339,10 @@ struct NdjsonLines {
 
 enum LineFormat {
     Text,
-    Json { strict: bool },
+    Json {
+        strict: bool,
+        projection: Option<StreamProjection>,
+    },
 }
 
 struct LineParser {
@@ -317,7 +361,7 @@ impl LineParser {
     }
 
     fn fail(&mut self, column: usize, detail: impl std::fmt::Display) {
-        if matches!(self.format, LineFormat::Json { strict: true }) {
+        if matches!(self.format, LineFormat::Json { strict: true, .. }) {
             self.finished = true;
             crate::pipeline_data::record_stream_failure(format!(
                 "from-ndjson: line {}, column {column}: {detail}",
@@ -348,9 +392,16 @@ impl LineParser {
         if line.trim().is_empty() {
             return None;
         }
-        match serde_json::from_str(line) {
-            Ok(JsonValueInput(value)) => Some(value),
-            Err(error) if matches!(self.format, LineFormat::Json { strict: true }) => {
+        let value = match &self.format {
+            LineFormat::Json {
+                projection: Some(projection),
+                ..
+            } => projection.decode_line(line),
+            _ => serde_json::from_str(line).map(|JsonValueInput(value)| value),
+        };
+        match value {
+            Ok(value) => Some(value),
+            Err(error) if matches!(self.format, LineFormat::Json { strict: true, .. }) => {
                 let detail = error.to_string();
                 let detail = detail
                     .rsplit_once(" at line ")

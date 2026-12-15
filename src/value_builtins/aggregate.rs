@@ -4,7 +4,7 @@ use super::{NumericValue, PipelineData, ShellState, Value, ValueKey};
 use crate::pipeline_data::{check_stream_completion, record_stream_failure};
 use crate::value::NumberProjection;
 use indexmap::IndexMap;
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 
 #[derive(Clone, Copy)]
 enum Total {
@@ -341,13 +341,77 @@ enum Reduction {
     Numeric(Accumulator, Option<String>),
     Groups(Box<GroupedSummary>),
     Slice {
-        rows: VecDeque<Value>,
+        rows: Vec<Value>,
         limit: usize,
         tail: bool,
     },
 }
 
+/// A streaming reader owns this plan and emits exactly one scalar per
+/// successfully decoded row. Null preserves cardinality for count and
+/// lets math skip missing fields with its usual numeric conversion.
+pub(crate) enum StreamProjection {
+    Count,
+    Scalar,
+    Field(String),
+}
+
+impl StreamProjection {
+    fn visitor(&self) -> NumberProjection<'_> {
+        match self {
+            Self::Count => NumberProjection::Skip,
+            Self::Scalar => NumberProjection::Scalar,
+            Self::Field(field) => NumberProjection::Field(field),
+        }
+    }
+
+    fn value(number: Option<NumericValue>) -> Value {
+        match number {
+            Some(NumericValue::Int(n)) => Value::Int(n),
+            Some(NumericValue::Float(n)) => Value::Float(n),
+            None => Value::Null,
+        }
+    }
+
+    pub(super) fn decode_prefix(&self, bytes: &[u8]) -> Option<(Value, usize)> {
+        use serde::Deserializer;
+        let mut parser = serde_json::Deserializer::from_slice(bytes);
+        let number = parser.deserialize_any(self.visitor()).ok()?;
+        // The stream iterator starts at the deserializer's current offset.
+        // The array reader still needs to verify the following delimiter.
+        let offset = parser.into_iter::<()>().byte_offset();
+        Some((Self::value(number), offset))
+    }
+
+    pub(super) fn decode_line(&self, line: &str) -> serde_json::Result<Value> {
+        use serde::Deserializer;
+        let mut parser = serde_json::Deserializer::from_str(line);
+        let number = parser.deserialize_any(self.visitor())?;
+        parser.end()?;
+        Ok(Self::value(number))
+    }
+
+    pub(super) fn project(&self, value: &Value) -> Value {
+        Self::value(match self {
+            Self::Count => None,
+            Self::Scalar => value.as_number(),
+            Self::Field(field) => numeric_sample(value, Some(field)),
+        })
+    }
+}
+
 impl JsonReduction {
+    pub(crate) fn stream_projection(&self) -> Option<StreamProjection> {
+        match &self.0 {
+            Reduction::Numeric(acc, _) if matches!(acc.fold, Fold::Count) => {
+                Some(StreamProjection::Count)
+            }
+            Reduction::Numeric(_, Some(field)) => Some(StreamProjection::Field(field.clone())),
+            Reduction::Numeric(_, None) => Some(StreamProjection::Scalar),
+            _ => None,
+        }
+    }
+
     pub(crate) fn new(name: &str, args: &[String]) -> Option<Self> {
         let reduction = match (name, args) {
             ("count" | "length", []) => Reduction::Numeric(Accumulator::new(Fold::Count), None),
@@ -364,7 +428,7 @@ impl JsonReduction {
                 Reduction::Groups(Box::new(GroupedSummary::new(plan)))
             }
             ("take" | "first" | "last", _) => Reduction::Slice {
-                rows: VecDeque::new(),
+                rows: Vec::new(),
                 limit: super::row_count(args)?,
                 tail: name == "last",
             },
@@ -392,28 +456,40 @@ impl JsonReduction {
                 crate::value::visit_json_array(bytes, |row| groups.add(&row))
             }
             Reduction::Slice { rows, limit, tail } => {
-                crate::value::visit_json_array(bytes, |row| {
-                    if *tail {
-                        super::push_last(rows, *limit, row);
-                    } else if rows.len() < *limit {
-                        rows.push_back(row);
-                    }
-                })
+                crate::value::json_slice(bytes, *limit, *tail, rows)
             }
         };
         valid.then_some(self)
     }
 
-    pub(crate) fn finish(self, state: &mut ShellState) -> Result<PipelineData, i32> {
+    pub(crate) fn finish(
+        self,
+        input: PipelineData,
+        state: &mut ShellState,
+    ) -> Result<PipelineData, i32> {
         match self.0 {
-            Reduction::Numeric(acc, _) => {
+            Reduction::Numeric(mut acc, _) => {
+                // A document is already reduced. Streaming sources are
+                // consumed here, after normal consumer argument validation.
+                if let PipelineData::Stream(rows) = input {
+                    if matches!(acc.fold, Fold::Count) {
+                        acc.n = rows.count() as u64;
+                    } else {
+                        for row in rows {
+                            if let Some(number) = row.as_number() {
+                                acc.add(number);
+                            }
+                        }
+                    }
+                    check_stream_completion()?;
+                }
                 if acc.n == 0 && !matches!(acc.fold, Fold::Count) {
                     return no_numbers();
                 }
                 math_result(acc.finish(), state)
             }
             Reduction::Groups(groups) => groups.finish(state),
-            Reduction::Slice { rows, .. } => Ok(PipelineData::Values(rows.into())),
+            Reduction::Slice { rows, .. } => Ok(PipelineData::Values(rows)),
         }
     }
 }

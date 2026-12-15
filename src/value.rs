@@ -11,7 +11,7 @@ use std::sync::Arc;
 use unicode_width::UnicodeWidthStr;
 
 mod json;
-pub(crate) use json::{visit_json_array, JsonValueInput, NumberProjection};
+pub(crate) use json::{json_slice, visit_json_array, JsonValueInput, NumberProjection};
 
 #[derive(Debug, Clone)]
 pub enum Value {

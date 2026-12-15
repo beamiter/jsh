@@ -3,7 +3,7 @@
 //! Only the outer delimiters are ours. serde_json validates each complete
 //! element, including numbers, UTF-8, nested syntax and escapes. Keeping the
 //! framing state across reads avoids repeatedly parsing a large partial row.
-use super::{PipelineData, Value, MAX_OPEN_FILE_BYTES};
+use super::{aggregate::StreamProjection, PipelineData, Value, MAX_OPEN_FILE_BYTES};
 use crate::pipeline_data::record_stream_failure;
 use crate::value::JsonValueInput;
 use std::io::{self, BufRead};
@@ -13,7 +13,22 @@ use std::io::{self, BufRead};
 pub(super) const BUFFER_BYTES: usize = 64 * 1024;
 
 pub(super) fn rows(reader: impl BufRead + Send + 'static) -> PipelineData {
+    array_rows(reader, None)
+}
+
+pub(super) fn projected_rows(
+    reader: impl BufRead + Send + 'static,
+    projection: StreamProjection,
+) -> PipelineData {
+    array_rows(reader, Some(projection))
+}
+
+fn array_rows(
+    reader: impl BufRead + Send + 'static,
+    projection: Option<StreamProjection>,
+) -> PipelineData {
     let mut array = ArrayReader::new(reader);
+    array.projection = projection;
     let members = std::iter::from_fn(move || match array.read_member() {
         Ok(value) => value,
         Err(error) => {
@@ -37,6 +52,7 @@ pub(crate) fn first_json_member(sample: &[u8]) -> Option<Value> {
 
 struct ArrayReader<R> {
     reader: R,
+    projection: Option<StreamProjection>,
     partial: Vec<u8>,
     element: usize,
     closed: bool,
@@ -58,10 +74,14 @@ fn whitespace(bytes: &[u8]) -> usize {
 /// alone is insufficient: "12" at a buffer boundary might start "123".
 /// Never consume input on a miss. The incremental scanner below handles
 /// split members and preserves the diagnostics for malformed framing.
-fn buffered_member(bytes: &[u8]) -> Option<(Value, usize)> {
-    let mut parser = serde_json::Deserializer::from_slice(bytes).into_iter::<JsonValueInput>();
-    let JsonValueInput(value) = parser.next()?.ok()?;
-    let offset = parser.byte_offset();
+fn buffered_member(bytes: &[u8], projection: Option<&StreamProjection>) -> Option<(Value, usize)> {
+    let (value, offset) = if let Some(projection) = projection {
+        projection.decode_prefix(bytes)?
+    } else {
+        let mut parser = serde_json::Deserializer::from_slice(bytes).into_iter::<JsonValueInput>();
+        let JsonValueInput(value) = parser.next()?.ok()?;
+        (value, parser.byte_offset())
+    };
     let end = offset + whitespace(&bytes[offset..]);
     matches!(bytes.get(end), Some(b',' | b']')).then_some((value, end))
 }
@@ -70,63 +90,87 @@ impl<R: BufRead> ArrayReader<R> {
     fn new(reader: R) -> Self {
         Self {
             reader,
+            projection: None,
             partial: Vec::new(),
             element: 0,
             closed: false,
         }
     }
 
-    fn peek_nonblank(&mut self) -> io::Result<Option<u8>> {
+    fn read_member(&mut self) -> io::Result<Option<Value>> {
+        let mut opening = self.element == 0;
+        if !self.closed {
+            self.element += 1;
+        }
+        // Keep leading whitespace and the member in a single buffer borrow.
+        // Empty arrays and trailing data are checked only when pulled.
         loop {
             if crate::signal::pending_status().is_some() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             let bytes = self.reader.fill_buf()?;
             if bytes.is_empty() {
-                return Ok(None);
+                return if self.closed {
+                    Ok(None)
+                } else if opening {
+                    Err(invalid("expected a top-level JSON array"))
+                } else {
+                    Err(invalid("unexpected EOF in array"))
+                };
             }
             let spaces = whitespace(bytes);
-            let next = bytes.get(spaces).copied();
+            let member = &bytes[spaces..];
+            let Some(&next) = member.first() else {
+                self.reader.consume(spaces);
+                continue;
+            };
+            if opening {
+                if next != b'[' {
+                    self.reader.consume(spaces);
+                    return Err(invalid("expected a top-level JSON array"));
+                }
+                opening = false;
+                self.reader.consume(spaces + 1);
+                continue;
+            }
+            if self.closed {
+                self.reader.consume(spaces);
+                return Err(invalid("trailing data after array"));
+            }
+            match next {
+                b']' if self.element == 1 => {
+                    self.reader.consume(spaces + 1);
+                    self.closed = true;
+                    continue;
+                }
+                b']' | b',' => {
+                    self.reader.consume(spaces);
+                    return Err(invalid(if next == b']' {
+                        "trailing comma in array"
+                    } else {
+                        "missing value before comma"
+                    }));
+                }
+                _ => {}
+            }
+            if member.len() >= 2 {
+                // Bound speculative work even when a Cursor exposes a
+                // whole document. Never retry the fast path after refill.
+                let window = &member[..member.len().min(BUFFER_BYTES).min(MAX_OPEN_FILE_BYTES + 1)];
+                if let Some((value, end)) = buffered_member(window, self.projection.as_ref()) {
+                    self.closed = member[end] == b']';
+                    self.reader.consume(spaces + end + 1);
+                    return Ok(Some(value));
+                }
+            }
             self.reader.consume(spaces);
-            if next.is_some() {
-                return Ok(next);
-            }
+            return self.read_split_member().map(Some);
         }
     }
 
-    fn finish(&mut self) -> io::Result<Option<Value>> {
-        if self.peek_nonblank()?.is_some() {
-            return Err(invalid("trailing data after array"));
-        }
-        Ok(None)
-    }
-
-    fn read_member(&mut self) -> io::Result<Option<Value>> {
-        if self.closed {
-            return self.finish();
-        }
-        if self.element == 0 {
-            if self.peek_nonblank()? != Some(b'[') {
-                return Err(invalid("expected a top-level JSON array"));
-            }
-            self.reader.consume(1);
-        }
-        self.element += 1;
-        match self.peek_nonblank()? {
-            Some(b']') if self.element == 1 => {
-                self.reader.consume(1);
-                self.closed = true;
-                return self.finish();
-            }
-            Some(b']') => return Err(invalid("trailing comma in array")),
-            Some(b',') => return Err(invalid("missing value before comma")),
-            None => return Err(invalid("unexpected EOF in array")),
-            _ => {}
-        }
+    fn read_split_member(&mut self) -> io::Result<Value> {
         self.partial.clear();
-        let mut depth = 0usize;
-        let mut quoted = false;
-        let mut escaped = false;
+        let mut frame = MemberFrame::default();
         loop {
             if crate::signal::pending_status().is_some() {
                 return Err(io::ErrorKind::Interrupted.into());
@@ -135,29 +179,7 @@ impl<R: BufRead> ArrayReader<R> {
             if bytes.is_empty() {
                 return Err(invalid("unexpected EOF, expected ',' or ']' after value"));
             }
-            if self.partial.is_empty() && bytes.len() >= 2 {
-                // Bound speculative work even when a Cursor exposes a
-                // whole document. Never retry the fast path after refill.
-                let window = &bytes[..bytes.len().min(BUFFER_BYTES).min(MAX_OPEN_FILE_BYTES + 1)];
-                if let Some((value, end)) = buffered_member(window) {
-                    self.closed = bytes[end] == b']';
-                    self.reader.consume(end + 1);
-                    return Ok(Some(value));
-                }
-            }
-            let end = bytes.iter().position(|byte| {
-                match byte {
-                    _ if escaped => escaped = false,
-                    b'\\' if quoted => escaped = true,
-                    b'"' => quoted = !quoted,
-                    _ if quoted => {}
-                    b',' | b']' if depth == 0 => return true,
-                    b'{' | b'[' => depth += 1,
-                    b'}' | b']' => depth = depth.saturating_sub(1),
-                    _ => {}
-                }
-                false
-            });
+            let end = frame.scan(bytes);
             let len = end.unwrap_or(bytes.len());
             if len > MAX_OPEN_FILE_BYTES - self.partial.len() {
                 return Err(invalid(format!(
@@ -172,13 +194,56 @@ impl<R: BufRead> ArrayReader<R> {
                     self.partial.extend_from_slice(&bytes[..end]);
                     self.partial.as_slice()
                 };
+                // A split row or failed fast parse goes through the ordinary
+                // decoder first, preserving the exact syntax diagnostics.
                 let JsonValueInput(value) = serde_json::from_slice(item).map_err(invalid)?;
                 self.reader.consume(end + 1);
-                return Ok(Some(value));
+                return Ok(match &self.projection {
+                    Some(projection) => projection.project(&value),
+                    None => value,
+                });
             }
             self.partial.extend_from_slice(bytes);
             self.reader.consume(len);
         }
+    }
+}
+
+#[derive(Default)]
+struct MemberFrame {
+    depth: usize,
+    quoted: bool,
+    escaped: bool,
+}
+
+impl MemberFrame {
+    /// Skip long string spans in split members. A trailing backslash
+    /// protects exactly one byte in the next buffer. serde_json still
+    /// checks escape sequences, Unicode and nesting on the complete row.
+    fn scan(&mut self, bytes: &[u8]) -> Option<usize> {
+        let mut i = 0;
+        while i < bytes.len() {
+            if self.escaped {
+                self.escaped = false;
+            } else if self.quoted {
+                i += memchr::memchr2(b'"', b'\\', &bytes[i..])?;
+                if bytes[i] == b'\\' {
+                    self.escaped = true;
+                } else {
+                    self.quoted = false;
+                }
+            } else {
+                match bytes[i] {
+                    b'"' => self.quoted = true,
+                    b',' | b']' if self.depth == 0 => return Some(i),
+                    b'{' | b'[' => self.depth += 1,
+                    b'}' | b']' => self.depth = self.depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        None
     }
 }
 
@@ -215,7 +280,10 @@ mod tests {
             b"{}{}]",
             b"[]",
         ] {
-            assert!(buffered_member(incomplete).is_none(), "{incomplete:?}");
+            assert!(
+                buffered_member(incomplete, None).is_none(),
+                "{incomplete:?}"
+            );
         }
         let mut reader = ArrayReader::new(&b"[12e+2 \t, {\"k\": [\"],\", 2]} \n]tail"[..]);
         assert_eq!(reader.read_member().unwrap(), Some(Value::Float(1200.0)));

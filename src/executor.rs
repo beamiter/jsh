@@ -960,18 +960,36 @@ fn execute_value_pipeline(cmds: &[Command], state: &mut ShellState) -> Result<()
                 }
             }
         }
-        let reduction = if name == "from-json"
-            && crate::value_builtins::reader_args(name, args).is_ok_and(|reader| {
-                !reader.stream && (reader.path.is_some() || matches!(data, PipelineData::Bytes(_)))
-            }) {
+        // A predictable direct numeric consumer needs only one scalar per
+        // row. Keep file and stdin sources lazy so an upstream failure is
+        // still attributed to its original stage, even at end of input.
+        let reader = matches!(name.as_str(), "from-json" | "from-ndjson")
+            .then(|| crate::value_builtins::reader_args(name, args).ok())
+            .flatten();
+        let stream_reader = reader.as_ref().filter(|options| {
+            (name == "from-ndjson" || options.stream)
+                && (options.path.is_some()
+                    || (i == 0 && stdin_demand == Some(crate::shadowing::StreamDemand::Drain)))
+        });
+        let document_reader = name == "from-json"
+            && reader.as_ref().is_some_and(|options| {
+                !options.stream
+                    && (options.path.is_some() || matches!(data, PipelineData::Bytes(_)))
+            });
+        let reduction = if document_reader || stream_reader.is_some() {
             cmds.get(i + 1)
                 .and_then(|next| crate::shadowing::json_reduction(next, state))
         } else {
             None
         };
+        let projected = stream_reader
+            .and_then(|options| Some((options, reduction.as_ref()?.stream_projection()?)));
         let result = if let Some(reducer) = prepared.take() {
-            reducer.finish(state)
-        } else if let Some(reducer) = reduction {
+            reducer.finish(data, state)
+        } else if let Some((options, projection)) = projected {
+            prepared = reduction;
+            crate::value_builtins::projected_json_stream(name, options, projection)
+        } else if let Some(reducer) = reduction.filter(|_| document_reader) {
             let bytes = crate::value_builtins::document_bytes(name, data, args)
                 .map_err(|code| (i, code))?;
             prepared = reducer.decode(&bytes);

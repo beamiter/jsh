@@ -31,7 +31,8 @@ mod writers;
 pub(crate) use order::{sort, SortLimit};
 use order::{vb_sort, vb_sort_by};
 pub(crate) use readers::{
-    document_bytes, ignores_input_with_args, reader_args, stream_from_stdin, streams_stdin,
+    document_bytes, ignores_input_with_args, projected_json_stream, reader_args, stream_from_stdin,
+    streams_stdin,
 };
 use readers::{read_document, vb_from_csv, vb_from_json, vb_from_ndjson, vb_lines};
 use text::{vb_fill, vb_format, vb_parse, vb_split, vb_str};
