@@ -2,7 +2,7 @@
 /// Supports timestamped entries for rich Ctrl+R panel display.
 use nix::fcntl::{Flock, FlockArg};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -62,11 +62,13 @@ struct HistoryRecordRef<'a> {
     cwd: Option<&'a str>,
 }
 
-#[derive(Clone)]
 struct StoredHistoryEntry {
     entry: HistoryEntry,
     encoded_size: usize,
     original_line: Option<Box<str>>,
+    // save(&self) can retry a failed append. Only the flag changes, under the
+    // file lock, and a successful save must also retire the retry.
+    pending: AtomicBool,
 }
 
 impl StoredHistoryEntry {
@@ -75,6 +77,7 @@ impl StoredHistoryEntry {
             entry,
             encoded_size,
             original_line: None,
+            pending: AtomicBool::new(false),
         }
     }
 
@@ -89,10 +92,11 @@ impl StoredHistoryEntry {
             entry,
             encoded_size: line.len() + 1,
             original_line: Some(line.into()),
+            pending: AtomicBool::new(false),
         })
     }
 
-    fn write_to(&self, file: &mut File) -> io::Result<()> {
+    fn write_to(&self, file: &mut impl Write) -> io::Result<()> {
         if let Some(line) = &self.original_line {
             file.write_all(line.as_bytes())?;
             file.write_all(b"\n")
@@ -294,26 +298,30 @@ impl History {
     }
 
     fn save_inner(&self) -> io::Result<()> {
+        if self.max_size == 0 {
+            return Ok(());
+        }
         let _lock = lock_history_file(&self.file_path)?;
 
-        // Merge with what is currently on disk while holding the lock. This
-        // preserves commands appended by shells launched after this instance.
-        let mut merged = read_entries_or_empty(&self.file_path, MAX_HISTORY_ENTRIES)?;
-        let mut seen: HashSet<HistoryEntry> =
-            merged.iter().map(|stored| stored.entry.clone()).collect();
-        for stored in &self.entries {
-            if seen.insert(stored.entry.clone()) {
-                merged.push_back(stored.clone());
-            }
+        // Successfully appended and loaded rows already went through the
+        // shared file. A peer may since have pruned them. Replaying a stale
+        // snapshot can evict newer commands with the same second timestamp.
+        let pending: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|stored| stored.pending.load(Ordering::Relaxed))
+            .collect();
+        compact_history(
+            &self.file_path,
+            self.max_size,
+            pending
+                .iter()
+                .map(|stored| StoredHistoryEntry::new(stored.entry.clone(), stored.encoded_size)),
+        )?;
+        for stored in pending {
+            stored.pending.store(false, Ordering::Relaxed);
         }
-        // A long-running shell may reintroduce old in-memory entries after a
-        // different shell pruned the file. Timestamp ordering keeps those old
-        // records at the front so the shared limit remains meaningful.
-        merged
-            .make_contiguous()
-            .sort_by_key(|stored| stored.entry.timestamp);
-        trim_to_storage_limits(&mut merged, self.max_size);
-        write_entries_atomically(&self.file_path, &merged)
+        Ok(())
     }
 
     pub fn add(&mut self, entry: &str) {
@@ -360,7 +368,11 @@ impl History {
         };
 
         let append_result = append_entry(&self.file_path, &he, &record, self.max_size);
-        self.push(StoredHistoryEntry::new(he, record.len()));
+        let stored = StoredHistoryEntry::new(he, record.len());
+        stored
+            .pending
+            .store(append_result.is_err(), Ordering::Relaxed);
+        self.push(stored);
 
         if let Err(error) = append_result {
             warn_history_io("append", &self.file_path, &error);
@@ -630,26 +642,23 @@ fn read_entries(path: &Path, max_entries: usize) -> io::Result<VecDeque<StoredHi
     })?;
     let max_entries = max_entries.min(MAX_HISTORY_ENTRIES);
     let mut entries = VecDeque::with_capacity(max_entries.min(10_000));
-    for line in text.lines() {
+    // Only the newest accepted records need decoding. Still validate every
+    // line's size so compaction cannot silently clobber an oversized prefix.
+    for line in text.lines().rev() {
         if line.len().saturating_add(1) > MAX_HISTORY_RECORD_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "history record exceeds size limit",
             ));
         }
+        if entries.len() == max_entries {
+            continue;
+        }
         if let Some(entry) = History::parse_line(line) {
-            if entries.len() == max_entries {
-                entries.pop_front();
-            }
-            if max_entries != 0 {
-                entries.push_back((entry, line));
-            }
+            entries.push_front(StoredHistoryEntry::from_line(entry, line)?);
         }
     }
-    entries
-        .into_iter()
-        .map(|(entry, line)| StoredHistoryEntry::from_line(entry, line))
-        .collect()
+    Ok(entries)
 }
 
 fn read_entries_or_empty(
@@ -717,13 +726,23 @@ fn append_entry(
         return file.write_all(&append_record);
     }
 
-    // Compact while the same process lock is still held. The new command is
-    // retained preferentially and records keep their chronological order.
     drop(file);
+    compact_history(
+        path,
+        max_entries,
+        [StoredHistoryEntry::new(entry.clone(), record.len())],
+    )
+}
+
+// Caller holds the shared history lock. Preserve insertion order for equal
+// timestamps, including distinct events with identical fields.
+fn compact_history(
+    path: &Path,
+    max_entries: usize,
+    additions: impl IntoIterator<Item = StoredHistoryEntry>,
+) -> io::Result<()> {
     let mut entries = read_entries_or_empty(path, MAX_HISTORY_ENTRIES)?;
-    if !entries.iter().any(|stored| &stored.entry == entry) {
-        entries.push_back(StoredHistoryEntry::new(entry.clone(), record.len()));
-    }
+    entries.extend(additions);
     entries
         .make_contiguous()
         .sort_by_key(|stored| stored.entry.timestamp);
@@ -756,16 +775,18 @@ fn write_entries_atomically(path: &Path, entries: &VecDeque<StoredHistoryEntry>)
         counter
     ));
     let result = (|| {
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
             .mode(0o600)
             .open(&tmp_path)?;
         set_private_open_file_permissions(&file)?;
+        let mut output = io::BufWriter::new(&file);
         for stored in entries {
-            stored.write_to(&mut file)?;
+            stored.write_to(&mut output)?;
         }
+        output.flush()?;
         file.sync_all()?;
         fs::rename(&tmp_path, path)?;
         if let Some(parent) = path.parent() {
@@ -1291,6 +1312,65 @@ mod tests {
     }
 
     #[test]
+    fn stale_saves_never_resurrect_pruned_commands_from_the_same_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history");
+        fs::write(&path, "7\t/tmp\tfirst\n7\t/tmp\tsecond\n").unwrap();
+        let stale = load_test_history(&path, 2);
+        // A peer appends and compacts while this shell still remembers first.
+        fs::write(&path, "7\t/tmp\tfirst\n7\t/tmp\tsecond\n7\t/tmp\tthird\n").unwrap();
+        load_test_history(&path, 2).save_inner().unwrap();
+        stale.save_inner().unwrap();
+        assert_eq!(load_test_history(&path, 2).entries(), ["second", "third"]);
+    }
+
+    #[test]
+    fn compaction_counts_repeated_commands_in_the_same_second_as_distinct_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history");
+        fs::write(&path, "7\t/tmp\ta\n7\t/tmp\tb\n").unwrap();
+        let _lock = lock_history_file(&path).unwrap();
+        let repeated = read_entries(&path, 2).unwrap().pop_front().unwrap();
+        compact_history(&path, 2, [repeated]).unwrap();
+        let saved = read_entries(&path, 2).unwrap();
+        assert_eq!(saved[0].entry.command, "b");
+        assert_eq!(saved[1].entry.command, "a");
+    }
+
+    #[test]
+    fn save_retries_failed_appends_until_persisted_without_replaying_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history");
+        let mut history = load_test_history(&path, 10);
+        history.add("initial");
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        history.add_with_cwd("pending", Some("/project"));
+        assert!(history.save_inner().is_err());
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, "peer\n").unwrap();
+        history.save_inner().unwrap();
+        let restored = load_test_history(&path, 10);
+        assert_eq!(restored.entries(), ["peer", "pending"]);
+        assert_eq!(restored.commands_in_cwd("/project"), ["pending"]);
+
+        fs::write(&path, "peer\n").unwrap();
+        history.save_inner().unwrap();
+        assert_eq!(load_test_history(&path, 10).entries(), ["peer"]);
+    }
+
+    #[test]
+    fn disabled_history_does_not_erase_a_shared_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history");
+        fs::write(&path, "peer\n").unwrap();
+        let mut disabled = load_test_history(&path, 0);
+        disabled.add("ignored");
+        disabled.save_inner().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "peer\n");
+    }
+
+    #[test]
     fn append_after_an_unterminated_tail_keeps_the_new_command_separate() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("history");
@@ -1671,6 +1751,20 @@ mod tests {
         assert_eq!(history.entries(), vec!["echo 3", "echo 4"]);
         history.add("echo 5");
         assert_eq!(history.entries(), vec!["echo 4", "echo 5"]);
+    }
+
+    #[test]
+    fn recent_history_skips_rejected_rows_but_checks_older_record_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history");
+        let tail = "first\n\nsecond\r\nrejected\u{1b}\nthird";
+        fs::write(&path, tail).unwrap();
+        assert_eq!(load_test_history(&path, 2).entries(), ["second", "third"]);
+
+        let oversized = "x".repeat(MAX_HISTORY_RECORD_BYTES);
+        fs::write(&path, format!("{oversized}\n{tail}")).unwrap();
+        assert!(load_test_history(&path, 2).is_empty());
+        assert!(read_entries(&path, 2).is_err());
     }
 
     #[test]

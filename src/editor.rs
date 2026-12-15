@@ -28,7 +28,7 @@ use crossterm::{
 use std::io::{self, stdout, Write};
 use std::sync::atomic::Ordering;
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const MAX_AI_EXECUTION_OUTPUT_BYTES: usize = 32 * 1024;
 const MAX_AI_GIT_STATUS_PROBE_BYTES: usize = 4 * 1024;
@@ -66,7 +66,7 @@ pub struct Editor {
     pub last_error_execution_id: Option<String>,
     pub key_bindings: crate::keybindings::KeyBindingManager,
     cached_prompt: String,
-    last_buffer_snapshot: String,
+    last_buffer_snapshot: Option<String>,
     last_cursor_snapshot: usize,
     last_suggestion_snapshot: Option<String>,
     last_menu_snapshot: Option<usize>,
@@ -111,11 +111,25 @@ struct CompletionMenu {
     original_word: String,
 }
 
+#[derive(Default)]
 struct SearchMode {
     query: String,
-    results: Vec<(String, Vec<usize>)>,
     rich_results: Vec<(String, Vec<usize>, u64, Option<String>)>,
     selected: usize,
+}
+
+impl SearchMode {
+    fn refresh(&mut self, history: &History) {
+        self.rich_results = history.search_fuzzy_rich(&self.query);
+        self.selected = 0;
+    }
+
+    fn paste(&mut self, text: &str, history: &History) {
+        if crate::terminal_text::is_safe_inline(text) {
+            self.query.push_str(text);
+            self.refresh(history);
+        }
+    }
 }
 
 impl Default for Editor {
@@ -160,7 +174,7 @@ impl Editor {
                 crate::keybindings::EditorMode::Emacs,
             ),
             cached_prompt: String::new(),
-            last_buffer_snapshot: String::new(),
+            last_buffer_snapshot: None,
             last_cursor_snapshot: 0,
             last_suggestion_snapshot: None,
             last_menu_snapshot: None,
@@ -210,8 +224,8 @@ impl Editor {
         // the prompt really starts.
         let mut prompt_rows = rows_consumed(&self.cached_prompt, self.terminal_width);
         let last_line = self.cached_prompt.rsplit('\n').next().unwrap_or_default();
-        let line_width = display_width(last_line);
         let columns = usize::from(self.terminal_width.max(1));
+        let line_width = painted_extent(0, last_line, columns);
         let cursor_col = (line_width % columns) as u16;
         let mut out = stdout();
         out.queue(Print(&self.cached_prompt))?;
@@ -296,8 +310,8 @@ impl Editor {
                         // while it was in flight. Explain keeps the line in
                         // place, but editing still makes its response stale.
                         let cancelled_ai = self.cancel_ai_for_user_input();
-                        let cancelling_workflow =
-                            self.workflow_mode.is_some() && key.code == KeyCode::Esc;
+                        let cancelling_panel = key.code == KeyCode::Esc
+                            && (self.workflow_mode.is_some() || self.search_mode.is_some());
                         // Enter while a generated/fixed command is pending is
                         // cancellation, not permission to submit the progress
                         // marker or immediately enqueue the same request again.
@@ -379,10 +393,9 @@ impl Editor {
                             }
                         }
 
-                        // Workflow cancellation restores the exact suggestion
-                        // snapshot (including an AI ghost that history cannot
-                        // reconstruct), so do not immediately overwrite it.
-                        if !cancelling_workflow {
+                        // Panel cancellation preserves the original ghost,
+                        // including AI text history cannot reconstruct.
+                        if !cancelling_panel {
                             self.update_suggestion(history, state);
                         }
                         self.repaint(state)?;
@@ -393,11 +406,16 @@ impl Editor {
                         self.ai_explanation = None;
                         if self.workflow_mode.is_some() {
                             self.handle_workflow_paste(&text, state);
+                        } else if let Some(search) = &mut self.search_mode {
+                            search.paste(&text, history);
                         } else if text.chars().all(|ch| {
                             ch == '\n' || !crate::terminal_text::is_terminal_ambiguous(ch)
                         }) {
                             self.buffer.insert_str(self.cursor, &text);
                             self.cursor += text.len();
+                            if self.vi_mode == ViMode::Normal {
+                                self.clamp_vi_normal_cursor();
+                            }
                         } else {
                             self.ai_error = Some(
                                 "Paste rejected: invisible or terminal-control text".to_string(),
@@ -547,12 +565,7 @@ impl Editor {
                 self.delete_grapheme_range(new_pos, self.cursor);
             }
             (KeyCode::Char('r'), KeyModifiers::CONTROL) => {
-                self.search_mode = Some(SearchMode {
-                    query: String::new(),
-                    results: Vec::new(),
-                    rich_results: Vec::new(),
-                    selected: 0,
-                });
+                self.search_mode = Some(SearchMode::default());
             }
             (KeyCode::Char('f'), KeyModifiers::CONTROL) => {
                 // AI fix: suggest corrected command based on last error
@@ -639,15 +652,7 @@ impl Editor {
                 if self.cursor >= self.buffer.len() {
                     if let Some(ref suggestion) = self.suggestion {
                         let word_end = find_next_word_boundary(suggestion);
-                        let word = suggestion[..word_end].to_string();
-                        let rest = suggestion[word_end..].to_string();
-                        self.buffer.push_str(&word);
-                        self.cursor = self.buffer.len();
-                        if rest.is_empty() {
-                            self.suggestion = None;
-                        } else {
-                            self.suggestion = Some(rest);
-                        }
+                        self.accept_suggestion_prefix(word_end);
                     }
                 } else {
                     // Move cursor forward by one word when not at end
@@ -837,14 +842,14 @@ impl Editor {
             (KeyCode::Char('C'), KeyModifiers::SHIFT) => {
                 // Change to end of line
                 let end = self.current_line_end();
-                self.buffer.drain(self.cursor..end);
+                self.delete_grapheme_range(self.cursor, end);
                 self.vi_mode = ViMode::Insert;
                 print!("\x1b[5 q");
             }
             (KeyCode::Char('D'), KeyModifiers::SHIFT) => {
                 // Delete to end of line
                 let end = self.current_line_end();
-                self.buffer.drain(self.cursor..end);
+                self.delete_grapheme_range(self.cursor, end);
             }
             (KeyCode::Char('s'), KeyModifiers::NONE) => {
                 // Substitute char
@@ -872,12 +877,7 @@ impl Editor {
 
             // Search
             (KeyCode::Char('/'), KeyModifiers::NONE) => {
-                self.search_mode = Some(SearchMode {
-                    query: String::new(),
-                    results: Vec::new(),
-                    rich_results: Vec::new(),
-                    selected: 0,
-                });
+                self.search_mode = Some(SearchMode::default());
             }
 
             // Enter submits in normal mode
@@ -929,20 +929,17 @@ impl Editor {
                         // dw: delete word
                         let start = self.cursor;
                         self.vi_word_forward();
-                        let end = self.cursor;
-                        self.buffer.drain(start..end);
-                        self.cursor = start;
+                        self.delete_grapheme_range(start, self.cursor);
                     }
                     KeyCode::Char('$') => {
                         // d$: delete to end of line
                         let end = self.current_line_end();
-                        self.buffer.drain(self.cursor..end);
+                        self.delete_grapheme_range(self.cursor, end);
                     }
                     KeyCode::Char('0') => {
                         // d0: delete to start of line
                         let start = self.last_line_start();
-                        self.buffer.drain(start..self.cursor);
-                        self.cursor = start;
+                        self.delete_grapheme_range(start, self.cursor);
                     }
                     _ => {}
                 }
@@ -962,9 +959,7 @@ impl Editor {
                         // cw: change word
                         let start = self.cursor;
                         self.vi_word_forward();
-                        let end = self.cursor;
-                        self.buffer.drain(start..end);
-                        self.cursor = start;
+                        self.delete_grapheme_range(start, self.cursor);
                         self.vi_mode = ViMode::Insert;
                         print!("\x1b[5 q");
                     }
@@ -992,88 +987,44 @@ impl Editor {
         Ok(KeyAction::Continue)
     }
 
-    fn handle_search_key(&mut self, key: KeyEvent, history: &mut History) -> io::Result<KeyAction> {
+    // Browsing search results must never change the editable draft. Enter
+    // accepts the visible result for further editing, without submitting it.
+    fn handle_search_key(&mut self, key: KeyEvent, history: &History) -> io::Result<KeyAction> {
         let search = self.search_mode.as_mut().unwrap();
-        match key.code {
-            KeyCode::Esc => {
-                self.search_mode = None;
-            }
-            KeyCode::Enter => {
+        let count = search.rich_results.len();
+        match (key.code, key.modifiers) {
+            (KeyCode::Enter, _) => {
                 if let Some((result, _, _, _)) = search.rich_results.get(search.selected) {
-                    self.buffer = result.clone();
+                    self.buffer.clone_from(result);
                     self.cursor = self.buffer.len();
+                    if self.vi_mode == ViMode::Normal {
+                        self.clamp_vi_normal_cursor();
+                    }
                 }
                 self.search_mode = None;
             }
-            KeyCode::Up | KeyCode::Char('p')
-                if key.code == KeyCode::Up || key.modifiers == KeyModifiers::CONTROL =>
-            {
-                if !search.rich_results.is_empty() {
-                    if search.selected > 0 {
-                        search.selected -= 1;
-                    }
-                    if let Some((result, _, _, _)) = search.rich_results.get(search.selected) {
-                        self.buffer = result.clone();
-                        self.cursor = self.buffer.len();
-                    }
+            (KeyCode::Up, _) | (KeyCode::Char('p'), KeyModifiers::CONTROL) => {
+                search.selected = search.selected.saturating_sub(1);
+            }
+            (KeyCode::Down, _) | (KeyCode::Char('n'), KeyModifiers::CONTROL) => {
+                search.selected = (search.selected + 1).min(count.saturating_sub(1));
+            }
+            (KeyCode::Char('r'), KeyModifiers::CONTROL) => {
+                if count > 0 {
+                    search.selected = (search.selected + 1) % count;
                 }
             }
-            KeyCode::Down | KeyCode::Char('n')
-                if key.code == KeyCode::Down || key.modifiers == KeyModifiers::CONTROL =>
-            {
-                if !search.rich_results.is_empty() {
-                    search.selected = (search.selected + 1).min(search.rich_results.len() - 1);
-                    if let Some((result, _, _, _)) = search.rich_results.get(search.selected) {
-                        self.buffer = result.clone();
-                        self.cursor = self.buffer.len();
-                    }
+            (KeyCode::Backspace, _) => {
+                pop_grapheme(&mut search.query);
+                search.refresh(history);
+            }
+            (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                if !crate::terminal_text::is_terminal_ambiguous(c) {
+                    search.query.push(c);
+                    search.refresh(history);
                 }
             }
-            KeyCode::Char('r') if key.modifiers == KeyModifiers::CONTROL => {
-                if !search.rich_results.is_empty() {
-                    search.selected = (search.selected + 1) % search.rich_results.len();
-                    if let Some((result, _, _, _)) = search.rich_results.get(search.selected) {
-                        self.buffer = result.clone();
-                        self.cursor = self.buffer.len();
-                    }
-                }
-            }
-            KeyCode::Backspace => {
-                search.query.pop();
-                search.rich_results = history.search_fuzzy_rich(&search.query);
-                search.results = search
-                    .rich_results
-                    .iter()
-                    .map(|(cmd, idx, _, _)| (cmd.clone(), idx.clone()))
-                    .collect();
-                search.selected = 0;
-                if let Some((result, _, _, _)) = search.rich_results.first() {
-                    self.buffer = result.clone();
-                    self.cursor = self.buffer.len();
-                }
-            }
-            KeyCode::Char(c)
-                if key.modifiers == KeyModifiers::NONE || key.modifiers == KeyModifiers::SHIFT =>
-            {
-                if crate::terminal_text::is_terminal_ambiguous(c) {
-                    return Ok(KeyAction::Continue);
-                }
-                search.query.push(c);
-                search.rich_results = history.search_fuzzy_rich(&search.query);
-                search.results = search
-                    .rich_results
-                    .iter()
-                    .map(|(cmd, idx, _, _)| (cmd.clone(), idx.clone()))
-                    .collect();
-                search.selected = 0;
-                if let Some((result, _, _, _)) = search.rich_results.first() {
-                    self.buffer = result.clone();
-                    self.cursor = self.buffer.len();
-                }
-            }
-            _ => {
-                self.search_mode = None;
-            }
+            _ => self.search_mode = None,
         }
         Ok(KeyAction::Continue)
     }
@@ -1147,7 +1098,7 @@ impl Editor {
             }
             KeyCode::Backspace => {
                 if let Some(mode) = self.workflow_mode.as_mut() {
-                    mode.query.pop();
+                    pop_grapheme(&mut mode.query);
                     mode.results = state
                         .workflow_registry
                         .search(&mode.query)
@@ -1206,7 +1157,14 @@ impl Editor {
             KeyCode::Backspace => {
                 if let Some(mode) = self.workflow_mode.as_mut() {
                     if let Some(session) = mode.session.as_mut() {
-                        session.pop_current();
+                        // The session API pops a scalar at a time.
+                        let scalars = session
+                            .current_value()
+                            .and_then(|value| value.graphemes(true).next_back())
+                            .map_or(0, |g| g.chars().count());
+                        for _ in 0..scalars {
+                            session.pop_current();
+                        }
                     }
                     mode.suggestion_selected = None;
                 }
@@ -1333,9 +1291,9 @@ impl Editor {
         };
         let mut word = menu.original_word.clone();
         match key {
-            KeyCode::Char(ch) => word.push(ch),
+            KeyCode::Char(ch) if !crate::terminal_text::is_terminal_ambiguous(ch) => word.push(ch),
             KeyCode::Backspace => {
-                if word.pop().is_none() {
+                if !pop_grapheme(&mut word) {
                     self.completion_menu = None;
                     return;
                 }
@@ -1380,23 +1338,28 @@ impl Editor {
     /// so accepting from `" origin main"` gives `" origin"` and leaves
     /// `" main"` — one press, one meaningful piece.
     fn accept_suggestion_word(&mut self) {
-        let Some(suggestion) = self.suggestion.take() else {
+        let Some(suggestion) = &self.suggestion else {
             return;
         };
-        let taken: String = {
-            let mut chars = suggestion
-                .char_indices()
-                .skip_while(|(_, ch)| Self::is_suggestion_gap(*ch));
-            let end = chars
-                .find(|(_, ch)| Self::is_suggestion_gap(*ch))
-                .map(|(index, _)| index)
-                .unwrap_or(suggestion.len());
-            suggestion[..end].to_string()
+        let end = suggestion
+            .grapheme_indices(true)
+            .skip_while(|(_, g)| g.starts_with(Self::is_suggestion_gap))
+            .find(|(_, g)| g.starts_with(Self::is_suggestion_gap))
+            .map_or(suggestion.len(), |(index, _)| index);
+        self.accept_suggestion_prefix(end);
+    }
+
+    fn accept_suggestion_prefix(&mut self, end: usize) {
+        let Some(suggestion) = &mut self.suggestion else {
+            return;
         };
-        self.buffer.push_str(&taken);
+        self.buffer.push_str(&suggestion[..end]);
         self.cursor = self.buffer.len();
-        let rest = &suggestion[taken.len()..];
-        self.suggestion = (!rest.is_empty()).then(|| rest.to_string());
+        if end == suggestion.len() {
+            self.suggestion = None;
+        } else {
+            suggestion.drain(..end);
+        }
     }
 
     /// Remember a completion that was actually taken, so it leads the list
@@ -1783,10 +1746,10 @@ impl Editor {
     }
 
     fn update_suggestion(&mut self, history: &History, state: &ShellState) {
-        if self.completion_menu.is_some()
-            || self.search_mode.is_some()
-            || self.workflow_mode.is_some()
-        {
+        if self.search_mode.is_some() {
+            return;
+        }
+        if self.completion_menu.is_some() || self.workflow_mode.is_some() {
             self.suggestion = None;
             return;
         }
@@ -1851,19 +1814,28 @@ impl Editor {
     ) -> io::Result<()> {
         let menu_sel = self.completion_menu.as_ref().map(|m| m.selected);
         let cursor_only = self.search_mode.is_none()
-            && self.buffer == self.last_buffer_snapshot
+            && self.last_buffer_snapshot.as_ref() == Some(&self.buffer)
             && self.suggestion == self.last_suggestion_snapshot
             && menu_sel == self.last_menu_snapshot
             && self.ai_explanation == self.last_ai_explanation_snapshot
             && self.ai_error == self.last_ai_error_snapshot
             && self.cursor != self.last_cursor_snapshot;
 
-        self.last_buffer_snapshot = self.buffer.clone();
+        if self.search_mode.is_some() {
+            // The panel occupies the input row. Always repaint it on exit,
+            // even if the accepted command equals the draft at a new caret.
+            self.last_buffer_snapshot = None;
+        } else if !cursor_only {
+            self.last_buffer_snapshot
+                .get_or_insert_with(String::new)
+                .clone_from(&self.buffer);
+            self.last_suggestion_snapshot.clone_from(&self.suggestion);
+            self.last_menu_snapshot = menu_sel;
+            self.last_ai_explanation_snapshot
+                .clone_from(&self.ai_explanation);
+            self.last_ai_error_snapshot.clone_from(&self.ai_error);
+        }
         self.last_cursor_snapshot = self.cursor;
-        self.last_suggestion_snapshot = self.suggestion.clone();
-        self.last_menu_snapshot = menu_sel;
-        self.last_ai_explanation_snapshot = self.ai_explanation.clone();
-        self.last_ai_error_snapshot = self.ai_error.clone();
 
         if state.editing_mode == crate::environment::EditingMode::Vi {
             match self.vi_mode {
@@ -1920,27 +1892,41 @@ impl Editor {
             let count = search.rich_results.len();
             let sel = if count > 0 { search.selected + 1 } else { 0 };
 
-            // Search header line
-            out.queue(SetForegroundColor(Color::Magenta))?;
-            out.queue(SetAttribute(Attribute::Bold))?;
-            out.queue(Print(" SEARCH "))?;
-            out.queue(ResetColor)?;
-            out.queue(SetForegroundColor(Color::Yellow))?;
-            out.queue(Print(format!("[{}/{}] ", sel, count)))?;
-            out.queue(ResetColor)?;
-            let (query_display, query_width) = history_panel_text(
-                &search.query,
-                (self.terminal_width as usize).saturating_sub(12),
-            );
-            out.queue(Print(format!("❯ {query_display}")))?;
+            // Reserve the last column for the insertion caret. Hide the
+            // counter on narrow terminals before sacrificing the query.
+            let tw = self.terminal_width as usize;
+            let progress = format!("[{sel}/{count}] ");
+            let mut available = tw.saturating_sub(1);
+            if available >= " SEARCH ".len() + progress.len() + 4 {
+                out.queue(SetForegroundColor(Color::Magenta))?;
+                out.queue(SetAttribute(Attribute::Bold))?;
+                out.queue(Print(" SEARCH "))?;
+                out.queue(ResetColor)?;
+                out.queue(SetForegroundColor(Color::Yellow))?;
+                out.queue(Print(&progress))?;
+                out.queue(ResetColor)?;
+                available -= " SEARCH ".len() + progress.len();
+            }
+            if available >= 3 {
+                out.queue(Print("❯ "))?;
+                available -= 2;
+            }
+            let (query_display, query_width) = history_panel_text(&search.query, available);
+            out.queue(Print(query_display))?;
+            cursor_col = (tw.saturating_sub(1) - available + query_width) as u16;
+            cursor_row = 0;
             out.queue(Print("\r\n"))?;
             rendered_lines += 1;
 
             // Results panel (up to 8 entries)
-            let max_show = 8usize.min(self.terminal_height as usize / 3);
-            let tw = self.terminal_width as usize;
-            for (i, (cmd, indices, ts, cwd)) in
-                search.rich_results.iter().take(max_show).enumerate()
+            let max_show = (self.terminal_height as usize / 3).clamp(1, 8);
+            let offset = centered_scroll_offset(search.selected, count, max_show);
+            for (i, (cmd, indices, ts, cwd)) in search
+                .rich_results
+                .iter()
+                .enumerate()
+                .skip(offset)
+                .take(max_show)
             {
                 let is_sel = i == search.selected;
 
@@ -1954,7 +1940,11 @@ impl Editor {
                 }
 
                 // Time + cwd (right-aligned info)
-                let time_str = History::format_relative_time(*ts);
+                let time_str = if tw >= 24 {
+                    History::format_relative_time(*ts)
+                } else {
+                    String::new()
+                };
                 let cwd = cwd
                     .as_ref()
                     .map(|c| {
@@ -1967,10 +1957,15 @@ impl Editor {
                         }
                     })
                     .unwrap_or_default();
-                let (cwd_str, cwd_width) = history_panel_text(&cwd, (tw / 3).min(40));
+                let (cwd_str, cwd_width) =
+                    history_panel_text(&cwd, if tw >= 36 { (tw / 3).min(40) } else { 0 });
 
                 // Command with match highlighting
-                let cmd_max = tw.saturating_sub(time_str.len() + cwd_width + 8);
+                let cmd_max = if time_str.is_empty() && cwd_str.is_empty() {
+                    tw.saturating_sub(2)
+                } else {
+                    tw.saturating_sub(time_str.len() + cwd_width + 8)
+                };
                 let (cmd_fragments, cmd_width) = history_panel_fragments(cmd, indices, cmd_max);
 
                 if is_sel {
@@ -2018,16 +2013,13 @@ impl Editor {
                 rendered_lines += 1;
             }
 
-            if count > max_show {
+            if count > max_show && tw >= 16 {
                 out.queue(SetAttribute(Attribute::Dim))?;
                 out.queue(Print(format!("  ... +{} more", count - max_show)))?;
                 out.queue(ResetColor)?;
                 out.queue(Print("\r\n"))?;
                 rendered_lines += 1;
             }
-
-            cursor_col = (10 + query_width) as u16;
-            cursor_row = 0;
         } else {
             // Render prompt (cached — only recomputed at read_line entry).
             // All row accounting is in visual rows: an over-wide line
@@ -2041,7 +2033,8 @@ impl Editor {
                 .rsplit('\n')
                 .next()
                 .unwrap_or(&self.cached_prompt);
-            let prompt_width = display_width(prompt_last_line);
+            let columns = usize::from(self.terminal_width.max(1));
+            let prompt_width = painted_extent(0, prompt_last_line, columns);
             let rows_above_input = rows_consumed(&self.cached_prompt, self.terminal_width)
                 .saturating_sub(wrap_extra_rows(prompt_width, self.terminal_width));
             rendered_lines += rows_above_input;
@@ -2061,10 +2054,10 @@ impl Editor {
                     out.queue(SetAttribute(Attribute::Underlined))?;
                 }
                 // Handle newlines within spans — insert continuation prompt
-                let lines: Vec<&str> = span.text.split('\n').collect();
-                for (li, line) in lines.iter().enumerate() {
+                let mut lines = span.text.split('\n').peekable();
+                while let Some(line) = lines.next() {
                     out.queue(Print(line))?;
-                    if li < lines.len() - 1 {
+                    if lines.peek().is_some() {
                         out.queue(ResetColor)?;
                         out.queue(SetAttribute(Attribute::Reset))?;
                         out.queue(Print("\r\n"))?;
@@ -2112,32 +2105,27 @@ impl Editor {
                 return out.flush();
             }
 
-            // Render suggestion (ghost text)
-            if let Some(ref suggestion) = self.suggestion {
-                if self.cursor == self.buffer.len() {
-                    out.queue(SetForegroundColor(Color::DarkGrey))?;
-                    out.queue(Print(suggestion))?;
-                    out.queue(ResetColor)?;
-                }
+            // The ghost widens the painted area but never moves the caret.
+            let ghost = self
+                .suggestion
+                .as_deref()
+                .filter(|_| self.cursor == self.buffer.len())
+                .unwrap_or_default();
+            if !ghost.is_empty() {
+                out.queue(SetForegroundColor(Color::DarkGrey))?;
+                out.queue(Print(ghost))?;
+                out.queue(ResetColor)?;
             }
-
-            // Caret position and input-row count, soft-wrap aware. The ghost
-            // widens the last line (rows the clear must cover) but sits past
-            // the caret, so it never moves the caret itself.
-            let ghost_width = match &self.suggestion {
-                Some(suggestion) if self.cursor == self.buffer.len() => display_width(suggestion),
-                _ => 0,
-            };
             let geometry = input_geometry(
                 prompt_width,
-                display_width(&cont_prompt),
+                painted_extent(0, &cont_prompt, columns),
                 &self.buffer,
                 self.cursor,
-                ghost_width,
+                ghost,
                 self.terminal_width,
             );
-            rendered_lines += geometry.extra_rows;
-            cursor_row = rows_above_input + geometry.cursor_row;
+            rendered_lines = rendered_lines.saturating_add(geometry.extra_rows);
+            cursor_row = rows_above_input.saturating_add(geometry.cursor_row);
             cursor_col = geometry.cursor_col;
 
             if let Some(ref explanation) = self.ai_explanation {
@@ -2352,8 +2340,11 @@ impl Editor {
                 if matched.is_empty() {
                     out.queue(Print(display_name))?;
                 } else {
-                    for (offset, ch) in display_name.char_indices() {
-                        if matched.contains(&offset) {
+                    for (offset, ch) in display_name.grapheme_indices(true) {
+                        if matched
+                            .iter()
+                            .any(|i| (offset..offset + ch.len()).contains(i))
+                        {
                             out.queue(SetAttribute(Attribute::Underlined))?;
                             out.queue(Print(ch))?;
                             out.queue(SetAttribute(Attribute::NoUnderline))?;
@@ -2718,6 +2709,7 @@ impl Editor {
     /// past a nonempty line. Derive the endpoint from grapheme boundaries rather
     /// than subtracting one byte after a deletion or a history replacement.
     fn clamp_vi_normal_cursor(&mut self) {
+        self.cursor = self.grapheme_start_at_cursor();
         let end = self.current_line_end();
         if self.cursor == end && end > self.last_line_start() {
             self.cursor = self.prev_grapheme_boundary_from(end);
@@ -2886,15 +2878,14 @@ impl Editor {
             .map(|p| p + 1)
             .unwrap_or(0);
         let prev_line = &self.buffer[prev_nl..line_start - 1];
-        let target_col = col.min(display_width_raw(prev_line));
-        // Walk whole graphemes; retain the editor's existing width policy.
+        // Walk whole graphemes only as far as the target column.
         let mut current_col = 0;
         let mut byte_offset = 0;
         for grapheme in prev_line.graphemes(true) {
-            if current_col >= target_col {
+            if current_col >= col {
                 break;
             }
-            current_col += display_width_raw(grapheme);
+            current_col += grapheme_width(grapheme);
             byte_offset += grapheme.len();
         }
         self.cursor = prev_nl + byte_offset;
@@ -2912,14 +2903,13 @@ impl Editor {
             .map(|p| next_line_start + p)
             .unwrap_or(self.buffer.len());
         let next_line = &self.buffer[next_line_start..next_line_end];
-        let target_col = col.min(display_width_raw(next_line));
         let mut current_col = 0;
         let mut byte_offset = 0;
         for grapheme in next_line.graphemes(true) {
-            if current_col >= target_col {
+            if current_col >= col {
                 break;
             }
-            current_col += display_width_raw(grapheme);
+            current_col += grapheme_width(grapheme);
             byte_offset += grapheme.len();
         }
         self.cursor = next_line_start + byte_offset;
@@ -3122,50 +3112,42 @@ fn compute_indent(buffer: &str) -> usize {
     depth.max(0) as usize
 }
 
-/// Render one-line history UI text without emitting terminal controls,
-/// invisible Unicode formatting, or embedded newlines. Fragments retain the
-/// source character's match state so fuzzy-search highlighting remains exact
-/// even when one source character expands to an escape such as `\\u{202e}`.
+fn pop_grapheme(text: &mut String) -> bool {
+    let Some((start, _)) = text.grapheme_indices(true).next_back() else {
+        return false;
+    };
+    text.truncate(start);
+    true
+}
+
+/// Keep graphemes together when truncating and highlighting. The fuzzy
+/// search returns source scalar indices, even when a control character
+/// expands to a visible escape in the panel.
 fn history_panel_fragments(
     value: &str,
     matched_indices: &[usize],
     max_width: usize,
 ) -> (Vec<(String, bool)>, usize) {
     let mut fragments = Vec::new();
-    let mut width = 0usize;
-    let mut chars = value.chars().enumerate().peekable();
-    let mut truncated = false;
+    let mut width = 0;
+    let mut index = 0;
 
-    while let Some((index, ch)) = chars.next() {
-        let fragment = match ch {
-            '\n' => "\\n".to_string(),
-            '\t' => "\\t".to_string(),
-            '\r' => "\\r".to_string(),
-            ch if crate::terminal_text::is_terminal_ambiguous(ch) && u32::from(ch) <= 0x7f => {
-                format!("\\x{:02x}", u32::from(ch))
-            }
-            ch if crate::terminal_text::is_terminal_ambiguous(ch) => {
-                format!("\\u{{{:x}}}", u32::from(ch))
-            }
-            ch => ch.to_string(),
-        };
+    for (offset, cluster) in value.grapheme_indices(true) {
+        let fragment = crate::terminal_text::escape_inline(cluster, usize::MAX);
         let fragment_width = display_width_raw(&fragment);
-        let ellipsis_reserve = usize::from(chars.peek().is_some());
-        if width
-            .saturating_add(fragment_width)
-            .saturating_add(ellipsis_reserve)
-            > max_width
-        {
-            truncated = true;
+        let reserve = usize::from(offset + cluster.len() < value.len());
+        if width + fragment_width + reserve > max_width {
+            if width < max_width {
+                fragments.push(("…".to_string(), false));
+                width += 1;
+            }
             break;
         }
         width += fragment_width;
-        fragments.push((fragment, matched_indices.contains(&index)));
-    }
-
-    if truncated && width < max_width {
-        fragments.push(("…".to_string(), false));
-        width += 1;
+        let next = index + cluster.chars().count();
+        let matched = matched_indices.iter().any(|i| (index..next).contains(i));
+        fragments.push((fragment, matched));
+        index = next;
     }
     (fragments, width)
 }
@@ -3183,20 +3165,20 @@ fn history_panel_text(value: &str, max_width: usize) -> (String, usize) {
 
 /// Calculate display width of a string, stripping ANSI escape sequences.
 fn display_width(s: &str) -> usize {
-    let mut w = 0;
-    let mut in_esc = false;
-    for c in s.chars() {
-        if in_esc {
-            if c.is_ascii_alphabetic() {
-                in_esc = false;
-            }
-        } else if c == '\x1b' {
-            in_esc = true;
-        } else {
-            w += char_width(c);
+    painted_extent(0, s, usize::MAX)
+}
+
+/// Count occupied cells from the start of the logical line, including gaps
+/// left when a wide character wraps before the last column.
+fn painted_extent(start: usize, s: &str, columns: usize) -> usize {
+    let mut pieces = s.split('\x1b');
+    let mut width = raw_extent(start, pieces.next().unwrap_or_default(), columns);
+    for piece in pieces {
+        if let Some((_, text)) = piece.split_once(|c: char| c.is_ascii_alphabetic()) {
+            width = raw_extent(width, text, columns);
         }
     }
-    w
+    width
 }
 
 fn panel_remaining_width(term_width: u16, fixed_parts: &[&str]) -> usize {
@@ -3233,7 +3215,7 @@ fn wrap_extra_rows(width: usize, term_width: u16) -> u16 {
     if width == 0 {
         0
     } else {
-        ((width - 1) / columns) as u16
+        ((width - 1) / columns).min(u16::MAX as usize) as u16
     }
 }
 
@@ -3252,7 +3234,8 @@ fn rows_consumed(text: &str, term_width: u16) -> u16 {
             rows = rows.saturating_add(1);
         }
         let line = line.strip_suffix('\r').unwrap_or(line);
-        rows = rows.saturating_add(wrap_extra_rows(display_width(line), term_width));
+        let width = painted_extent(0, line, usize::from(term_width.max(1)));
+        rows = rows.saturating_add(wrap_extra_rows(width, term_width));
     }
     rows
 }
@@ -3325,82 +3308,104 @@ fn input_geometry(
     cont_width: usize,
     buffer: &str,
     cursor: usize,
-    ghost_width: usize,
+    ghost: &str,
     term_width: u16,
 ) -> InputGeometry {
-    let columns = term_width.max(1) as usize;
-    let lines: Vec<&str> = buffer.split('\n').collect();
-    let last = lines.len() - 1;
-
-    let composed_width = |index: usize| {
-        let prefix = if index == 0 {
+    let columns = usize::from(term_width.max(1));
+    let mut extra_rows = 0usize;
+    let mut cursor_row = 0;
+    let mut cursor_col = 0;
+    let mut start = 0;
+    for line in buffer.split('\n') {
+        let prefix = if start == 0 {
             prompt_last_width
         } else {
+            extra_rows += 1;
             cont_width
         };
-        let ghost = if index == last { ghost_width } else { 0 };
-        prefix + display_width(lines[index]) + ghost
-    };
-
-    let mut extra_rows: u16 = 0;
-    for index in 0..lines.len() {
-        if index > 0 {
-            extra_rows = extra_rows.saturating_add(1);
+        let end = start + line.len();
+        let mut extent = painted_extent(prefix, line, columns);
+        if (start..=end).contains(&cursor) {
+            let caret = if cursor == end {
+                extent
+            } else {
+                let before = painted_extent(prefix, &buffer[start..cursor], columns);
+                let next = buffer[cursor..end].chars().next().unwrap();
+                glyph_start(before, char_width(next), columns)
+            };
+            cursor_row = extra_rows + caret / columns;
+            cursor_col = caret % columns;
         }
-        extra_rows = extra_rows.saturating_add(wrap_extra_rows(composed_width(index), term_width));
+        if end == buffer.len() {
+            extent = painted_extent(extent, ghost, columns);
+        }
+        extra_rows += extent.saturating_sub(1) / columns;
+        start = end + 1;
     }
-
-    let before = &buffer[..cursor];
-    let caret_line = before.matches('\n').count();
-    let caret_last = before.rsplit('\n').next().unwrap_or(before);
-    let prefix = if caret_line == 0 {
-        prompt_last_width
-    } else {
-        cont_width
-    };
-    let caret_col = prefix + display_width(caret_last);
-
-    let mut cursor_row: u16 = 0;
-    for index in 0..caret_line {
-        cursor_row = cursor_row
-            .saturating_add(1)
-            .saturating_add(wrap_extra_rows(composed_width(index), term_width));
-    }
-    cursor_row = cursor_row.saturating_add((caret_col / columns) as u16);
 
     InputGeometry {
-        extra_rows,
-        cursor_row,
-        cursor_col: (caret_col % columns) as u16,
+        extra_rows: extra_rows.min(u16::MAX as usize) as u16,
+        cursor_row: cursor_row.min(u16::MAX as usize) as u16,
+        cursor_col: cursor_col as u16,
     }
 }
 
 fn display_width_raw(s: &str) -> usize {
-    s.chars().map(char_width).sum()
+    raw_extent(0, s, usize::MAX)
+}
+
+fn glyph_start(position: usize, width: usize, columns: usize) -> usize {
+    if width > 1 && width <= columns {
+        let remaining = columns - position % columns;
+        if width > remaining {
+            return position + remaining;
+        }
+    }
+    position
+}
+
+fn raw_extent(mut position: usize, s: &str, columns: usize) -> usize {
+    if s.is_ascii() {
+        return position + s.bytes().filter(|b| !b.is_ascii_control()).count();
+    }
+    for cluster in s.graphemes(true) {
+        let width = grapheme_width(cluster);
+        if width > 1 {
+            // Halfwidth kana plus a sound mark is a single editing unit,
+            // but its two narrow glyphs can straddle a terminal margin.
+            let first_width = char_width(cluster.chars().next().unwrap());
+            position = glyph_start(position, first_width.min(width), columns);
+        }
+        position += width;
+    }
+    position
+}
+
+// Use the width of the complete cluster so emoji modifiers don't add
+// columns. Preserve the editor's zero-width policy for control characters.
+fn grapheme_width(cluster: &str) -> usize {
+    let first = cluster.chars().next().unwrap();
+    if first.len_utf8() == cluster.len() || first.is_control() {
+        char_width(first)
+    } else {
+        UnicodeWidthStr::width(cluster)
+    }
 }
 
 /// Find the byte offset of the next word boundary in a suggestion string.
 /// Word boundaries are spaces, tabs, or '/'. Includes trailing separator.
 fn find_next_word_boundary(s: &str) -> usize {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    // Skip leading separators
-    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t' || bytes[i] == b'/') {
-        i += 1;
-    }
-    // Skip word characters until next separator
-    while i < bytes.len() && bytes[i] != b' ' && bytes[i] != b'\t' && bytes[i] != b'/' {
-        i += 1;
-    }
-    // Include trailing separator (so "push " gives "push ", not "push")
-    if i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'/') {
-        i += 1;
-    }
-    if i == 0 {
-        s.len()
-    } else {
-        i
-    }
+    let separator = [' ', '\t', '/'];
+    s.grapheme_indices(true)
+        .skip_while(|(_, g)| g.starts_with(separator))
+        .find(|(_, g)| g.starts_with(separator))
+        .map_or(s.len(), |(index, g)| {
+            if g.starts_with('\t') {
+                index
+            } else {
+                index + g.len()
+            }
+        })
 }
 
 #[cfg(test)]
@@ -3841,6 +3846,231 @@ mod tests {
             editor.move_cursor_up();
             assert_eq!(editor.cursor, 2 + cluster.len());
         }
+    }
+
+    #[test]
+    fn vi_home_and_change_word_respect_new_grapheme_boundaries() {
+        // The decorated space is not ordinary indentation.
+        let (_dir, mut editor, mut state, mut history) = vi_test_editor("   \u{301}x", 0);
+        editor
+            .handle_vi_key(KeyCode::Home.into(), &mut state, &mut history)
+            .unwrap();
+        assert_eq!(editor.cursor, 2);
+        // Removing a word can pair the two previously separate regional
+        // indicators. The following insertion must not split the new flag.
+        editor.buffer = "🇨x 🇳".into();
+        editor.cursor = "🇨".len();
+        for c in ['c', 'w'] {
+            editor
+                .handle_vi_key(KeyCode::Char(c).into(), &mut state, &mut history)
+                .unwrap();
+        }
+        assert_eq!(editor.buffer, "🇨🇳");
+        assert_eq!(editor.cursor, 0);
+    }
+
+    #[test]
+    fn history_search_cancel_keeps_the_multiline_draft_and_caret() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut history = History::new_for_test(100, dir.path().join("history"));
+        history.add("echo 中文");
+        history.add("echo 你好");
+        let mut editor = Editor::new();
+        let mut state = ShellState::new(false);
+        let draft = "echo 草稿\nsecond";
+        editor.buffer = draft.into();
+        editor.cursor = "echo 草".len();
+        for last in [KeyCode::Esc, KeyCode::Enter] {
+            editor
+                .handle_emacs_key(
+                    KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+                    &mut state,
+                    &mut history,
+                )
+                .unwrap();
+            for key in [KeyCode::Char('e'), KeyCode::Down] {
+                editor.handle_search_key(key.into(), &history).unwrap();
+            }
+            if last == KeyCode::Enter {
+                editor
+                    .handle_search_key(KeyCode::Char('z').into(), &history)
+                    .unwrap();
+            }
+            editor.handle_search_key(last.into(), &history).unwrap();
+            assert_eq!(editor.buffer, draft);
+            assert_eq!(editor.cursor, "echo 草".len());
+            assert!(editor.search_mode.is_none());
+        }
+    }
+
+    #[test]
+    fn history_search_paste_filters_only_the_query_and_preserves_vi_caret() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut history = History::new_for_test(10, dir.path().join("history"));
+        history.add("echo 👍🏽");
+        let mut state = ShellState::new(false);
+        let mut editor = Editor::new();
+        editor.vi_mode = ViMode::Normal;
+        editor.buffer = "draft".into();
+        editor
+            .handle_vi_key(KeyCode::Char('/').into(), &mut state, &mut history)
+            .unwrap();
+        let search = editor.search_mode.as_mut().unwrap();
+        search.paste("echo 👍🏽", &history);
+        search.paste("\nsecond", &history);
+        search.paste("\x1b[31m", &history);
+        assert_eq!(search.query, "echo 👍🏽");
+        assert_eq!(search.rich_results.len(), 1);
+        editor
+            .handle_search_key(KeyCode::Backspace.into(), &history)
+            .unwrap();
+        assert_eq!(editor.search_mode.as_ref().unwrap().query, "echo ");
+        assert_eq!(editor.buffer, "draft");
+        editor
+            .handle_search_key(KeyCode::Enter.into(), &history)
+            .unwrap();
+        assert_eq!(editor.buffer, "echo 👍🏽");
+        assert_eq!(editor.cursor, "echo ".len());
+    }
+
+    #[test]
+    fn history_search_scrolls_to_the_selected_match_and_accepts_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut history = History::new_for_test(100, dir.path().join("history"));
+        for i in 0..12 {
+            history.add(&format!("印{i:02}"));
+        }
+        let mut state = ShellState::new(false);
+        let mut editor = Editor::new();
+        editor.terminal_height = 12;
+        editor.terminal_width = 40;
+        editor
+            .handle_emacs_key(
+                KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+                &mut state,
+                &mut history,
+            )
+            .unwrap();
+        editor
+            .handle_search_key(KeyCode::Char('印').into(), &history)
+            .unwrap();
+        for _ in 0..11 {
+            editor
+                .handle_search_key(KeyCode::Down.into(), &history)
+                .unwrap();
+        }
+        let mut bytes = Vec::new();
+        editor
+            .repaint_with_options(&mut state, false, false, &mut bytes)
+            .unwrap();
+        let painted = String::from_utf8(bytes).unwrap();
+        assert!(painted.contains("▸ "), "{painted:?}");
+        let caret = display_width(" SEARCH [12/12] ❯ 印") + 1;
+        assert!(painted.ends_with(&format!("\x1b[{caret}G")), "{painted:?}");
+        editor
+            .handle_search_key(KeyCode::Enter.into(), &history)
+            .unwrap();
+        assert_eq!(editor.buffer, "印00");
+        assert_eq!(editor.cursor, editor.buffer.len());
+    }
+
+    #[test]
+    fn auxiliary_backspace_removes_one_whole_grapheme() {
+        let state = ShellState::new(false);
+        for cluster in ["e\u{301}", "👍🏽", "🇨🇳", "ﾊﾟ"] {
+            let mut editor = Editor::new();
+            editor.open_workflow(&state);
+            editor.handle_workflow_paste(&format!("x{cluster}"), &state);
+            editor.handle_workflow_search_key(KeyCode::Backspace.into(), &state);
+            assert_eq!(editor.workflow_mode.as_ref().unwrap().query, "x");
+
+            let parameter = workflows::WorkflowParam {
+                name: "name".into(),
+                default: None,
+                description: None,
+                suggestions: vec![],
+            };
+            editor.workflow_mode = Some(workflow_mode_with(
+                test_workflow("echo {{name}}", vec![parameter]),
+                "",
+                0,
+                None,
+            ));
+            editor.handle_workflow_search_key(KeyCode::Enter.into(), &state);
+            editor.handle_workflow_paste(&format!("x{cluster}"), &state);
+            editor.handle_workflow_parameter_key(KeyCode::Backspace.into());
+            let session = editor
+                .workflow_mode
+                .as_ref()
+                .unwrap()
+                .session
+                .as_ref()
+                .unwrap();
+            assert_eq!(session.current_value(), Some("x"));
+
+            editor.buffer = "git xyz".into();
+            editor.cursor = editor.buffer.len();
+            editor.completion_menu = Some(menu_of(&["xyz"], &format!("x{cluster}")));
+            editor.narrow_completion_menu(KeyCode::Backspace);
+            assert_eq!(editor.completion_menu.as_ref().unwrap().original_word, "x");
+        }
+    }
+
+    #[test]
+    fn emoji_modifier_width_matches_vertical_motion_and_menu_truncation() {
+        let mut editor = Editor::new();
+        editor.buffer = "👍🏽x\nabcdef".into();
+        editor.cursor = "👍🏽".len();
+        editor.move_cursor_down();
+        assert_eq!(editor.cursor, "👍🏽x\nab".len());
+        editor.move_cursor_up();
+        assert_eq!(editor.cursor, "👍🏽".len());
+        assert_eq!(display_width("\x1b[33m👍🏽\x1b[0m"), 2);
+        assert_eq!(history_panel_text("👍🏽xx", 3), ("👍🏽…".into(), 3));
+        assert_eq!(history_panel_text("aﾊﾟx", 3), ("a…".into(), 2));
+        let (fragments, width) = history_panel_fragments("e\u{301}👍🏽x", &[1, 4], 4);
+        assert_eq!(width, 4);
+        assert_eq!(
+            fragments,
+            [
+                ("e\u{301}".into(), true),
+                ("👍🏽".into(), false),
+                ("x".into(), true)
+            ]
+        );
+    }
+
+    #[test]
+    fn wide_glyphs_skip_the_last_column_before_wrapping() {
+        // Three written cells leave only one column for two-cell 中.
+        let text = "x中abc";
+        let first = input_geometry(2, 2, text, 1, "", 4);
+        assert_eq!(
+            (first.extra_rows, first.cursor_row, first.cursor_col),
+            (2, 1, 0)
+        );
+        let last = input_geometry(2, 2, text, text.len(), "", 4);
+        assert_eq!(
+            (last.extra_rows, last.cursor_row, last.cursor_col),
+            (2, 2, 1)
+        );
+        let ghost = input_geometry(2, 2, "x", 1, "中abc", 4);
+        assert_eq!(
+            (ghost.extra_rows, ghost.cursor_row, ghost.cursor_col),
+            (2, 0, 3)
+        );
+        let multiline = input_geometry(2, 2, "x中abc\nx👍🏽", "x中abc\nx👍🏽".len(), "", 4);
+        assert_eq!(
+            (
+                multiline.extra_rows,
+                multiline.cursor_row,
+                multiline.cursor_col
+            ),
+            (4, 4, 2)
+        );
+        assert_eq!(rows_consumed("> x\x1b[31m中\x1b[0mabc", 4), 2);
+        let kana = input_geometry(2, 2, "xﾊﾟ", "xﾊﾟ".len(), "", 4);
+        assert_eq!((kana.cursor_row, kana.cursor_col), (1, 1));
     }
 
     #[test]
@@ -4515,6 +4745,25 @@ mod tests {
     }
 
     #[test]
+    fn partial_ghost_acceptance_keeps_decorated_delimiters_whole() {
+        let (_dir, mut editor, mut state, mut history) = vi_test_editor("cd ", 3);
+        editor.suggestion = Some("中文/\u{301}dir/end".into());
+        editor
+            .handle_emacs_key(
+                KeyEvent::new(KeyCode::Right, KeyModifiers::ALT),
+                &mut state,
+                &mut history,
+            )
+            .unwrap();
+        assert_eq!(editor.buffer, "cd 中文/\u{301}");
+        assert_eq!(editor.suggestion.as_deref(), Some("dir/end"));
+        editor.accept_suggestion_word();
+        assert_eq!(editor.buffer, "cd 中文/\u{301}dir");
+        assert_eq!(editor.cursor, editor.buffer.len());
+        assert_eq!(editor.suggestion.as_deref(), Some("/end"));
+    }
+
+    #[test]
     fn a_ghost_suggestion_can_be_taken_one_word_at_a_time() {
         let mut editor = Editor::new();
         editor.buffer = "git push".to_string();
@@ -4913,7 +5162,7 @@ mod tests {
         for columns in [28, 80, 160] {
             for wraps in [1, 2, 4] {
                 let buffer = "l".repeat(columns as usize * wraps - 2);
-                let geometry = input_geometry(2, 2, &buffer, buffer.len(), 0, columns);
+                let geometry = input_geometry(2, 2, &buffer, buffer.len(), "", columns);
                 let mut bytes = Vec::new();
                 let rendered = position_repaint_cursor(
                     &mut bytes,
@@ -4933,7 +5182,7 @@ mod tests {
         // A ghost or completion menu already materializes the next row. Moving
         // back to the caret must not insert an additional line in that case.
         let buffer = "l".repeat(26);
-        let geometry = input_geometry(2, 2, &buffer, buffer.len(), 5, 28);
+        let geometry = input_geometry(2, 2, &buffer, buffer.len(), "ghost", 28);
         let mut bytes = Vec::new();
         assert_eq!(
             position_repaint_cursor(
@@ -5004,11 +5253,11 @@ mod tests {
     #[test]
     fn halfwidth_katakana_caret_geometry_counts_sound_marks() {
         let text = "ﾊﾟｸﾞ";
-        let first = input_geometry(1, 1, text, "ﾊﾟ".len(), 0, 4);
+        let first = input_geometry(1, 1, text, "ﾊﾟ".len(), "", 4);
         assert_eq!((first.cursor_row, first.cursor_col), (0, 3));
-        let end = input_geometry(1, 1, text, text.len(), 0, 4);
+        let end = input_geometry(1, 1, text, text.len(), "", 4);
         assert_eq!((end.extra_rows, end.cursor_row, end.cursor_col), (1, 1, 1));
-        let exact = input_geometry(0, 0, text, text.len(), 0, 4);
+        let exact = input_geometry(0, 0, text, text.len(), "", 4);
         assert_eq!(
             (exact.extra_rows, exact.cursor_row, exact.cursor_col),
             (0, 1, 0)
@@ -5020,25 +5269,25 @@ mod tests {
         // "❯ " (2 cols) plus 30 typed columns on 28: the line wraps once and
         // the caret ends on the second row.
         let buffer = "y".repeat(30);
-        let geometry = input_geometry(2, 2, &buffer, buffer.len(), 0, 28);
+        let geometry = input_geometry(2, 2, &buffer, buffer.len(), "", 28);
         assert_eq!(geometry.extra_rows, 1);
         assert_eq!(geometry.cursor_row, 1);
         assert_eq!(geometry.cursor_col, 4);
 
         // Caret back on the first visual row of the same wrapped line.
-        let geometry = input_geometry(2, 2, &buffer, 10, 0, 28);
+        let geometry = input_geometry(2, 2, &buffer, 10, "", 28);
         assert_eq!(geometry.cursor_row, 0);
         assert_eq!(geometry.cursor_col, 12);
 
         // The ghost widens the painted area but never moves the caret.
-        let geometry = input_geometry(2, 2, "echo he", 7, 40, 28);
+        let geometry = input_geometry(2, 2, "echo he", 7, &"x".repeat(40), 28);
         assert_eq!(geometry.extra_rows, 1);
         assert_eq!(geometry.cursor_row, 0);
         assert_eq!(geometry.cursor_col, 9);
 
         // Multiline input: a wrapped first line pushes the caret's row down.
         let buffer = format!("{}\nb", "a".repeat(30));
-        let geometry = input_geometry(2, 2, &buffer, buffer.len(), 0, 28);
+        let geometry = input_geometry(2, 2, &buffer, buffer.len(), "", 28);
         assert_eq!(geometry.extra_rows, 2, "one wrap plus one hard newline");
         assert_eq!(geometry.cursor_row, 2);
         assert_eq!(geometry.cursor_col, 3);
