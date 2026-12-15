@@ -32,6 +32,8 @@ pub enum WordPart {
     },
     Arithmetic(String),
     ProcessSub(String, ProcessSubKind),
+    /// `${*}` and `$*` split differently under mixed whitespace and non-whitespace IFS.
+    BracedStar,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

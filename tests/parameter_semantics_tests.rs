@@ -441,3 +441,32 @@ fn list_expansions_inside_a_selected_default_preserve_quoting() {
         )
     );
 }
+
+#[test]
+fn mixed_ifs_distinguishes_braced_star_and_empty_quoted_defaults() {
+    assert_eq!(
+        run(r#"
+            report() { printf '%s' "$#"; printf '[%s]' "$@"; echo; }
+            unset z
+            IFS=': '
+            set -- ' :k' b
+            report $*
+            report ${*}
+            report "${*}"
+            report ${*}q
+            set --
+            x=' :X'
+            report "${z:-$@}"
+            report "${z:-$@}"$x
+            report $x"${z:-$@}"
+            report ${z:-"$@"}$x
+            report $x${z:-"$@"}
+            report "$@"$x
+            report "$@"${z:-"$@"}$x
+        "#),
+        concat!(
+            "2[k][b]\n3[][k][b]\n1[ :k:b]\n3[][k][bq]\n",
+            "1[]\n2[][X]\n1[X]\n2[][X]\n2[][X]\n1[X]\n1[X]\n"
+        )
+    );
+}

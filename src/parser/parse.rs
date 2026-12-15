@@ -2154,10 +2154,14 @@ fn read_parenthesized_substitution(
     false
 }
 
-fn read_parameter_expansion(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+fn read_parameter_expansion(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> WordPart {
     let mut inner = String::new();
     read_parameter_expansion_body(chars, &mut inner);
-    inner
+    if inner == "*" {
+        WordPart::BracedStar
+    } else {
+        WordPart::Variable(inner)
+    }
 }
 
 fn read_parameter_expansion_body(
@@ -2540,7 +2544,7 @@ fn parse_word_parts_with_escapes(raw: &str, preserve_escapes: bool) -> Word {
                         chars.next();
                         // Stopping at the first `}` cut `${x:-${y}}` short and
                         // left the extra brace in the word.
-                        parts.push(WordPart::Variable(read_parameter_expansion(&mut chars)));
+                        parts.push(read_parameter_expansion(&mut chars));
                     }
                     Some(&'"') => {
                         chars.next();
@@ -2832,7 +2836,7 @@ fn parse_double_quoted_body(input: &str, arithmetic: bool) -> Vec<WordPart> {
                 }
                 Some(&'{') => {
                     chars.next();
-                    parts.push(WordPart::Variable(read_parameter_expansion(&mut chars)));
+                    parts.push(read_parameter_expansion(&mut chars));
                 }
                 Some(&'[') => parts.push(read_bracket_arithmetic(&mut chars)),
                 Some(&'(') => {

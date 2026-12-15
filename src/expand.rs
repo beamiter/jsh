@@ -954,8 +954,8 @@ impl FieldBuilder {
 
     fn push_list(
         &mut self,
-        body: &str,
-        items: Vec<String>,
+        positional_star: bool,
+        items: &[String],
         star: bool,
         context: FieldContext,
         state: &ShellState,
@@ -966,13 +966,6 @@ impl FieldBuilder {
             self.push(&items.join(&ifs_first(state)), false, false, true);
             return;
         }
-        // Direct unquoted lists use @ splitting. The parser represents
-        // $* and ${*} identically, so prefer the common $* behavior when
-        // initial IFS whitespace adjoins a non-whitespace delimiter.
-        let positional_star = body.starts_with('*');
-        self.contains_at |=
-            !star || (context == FieldContext::Unquoted && (!positional_star || body == "*"));
-
         // With a non-whitespace IFS delimiter, an unquoted list behaves
         // as one expansion separated by the first IFS character. Splitting
         // each element independently loses empty fields and fails to merge
@@ -1052,8 +1045,19 @@ impl FieldBuilder {
                 if inner.is_empty() {
                     self.push("", false, false, true);
                 } else {
-                    return self.push_parts(inner, state, FieldContext::Quoted);
+                    let had_at = self.contains_at;
+                    let produced = self.push_parts(inner, state, FieldContext::Quoted);
+                    // An empty "$@" quoted inside an unquoted default
+                    // operand does not change how the surrounding word splits.
+                    if context == FieldContext::ParameterOperand && !produced {
+                        self.contains_at = had_at;
+                    }
+                    return produced;
                 }
+            }
+            WordPart::BracedStar => {
+                self.push_list(true, &state.positional_params, true, context, state);
+                return quoted || !state.positional_params.is_empty();
             }
             WordPart::Variable(body) if param::is_simple_parameter(body) => {
                 let value = expand_variable(body, state);
@@ -1073,7 +1077,13 @@ impl FieldBuilder {
                     ParamResult::Scalar(value) => self.push(&value, !quoted, !quoted, quoted),
                     ParamResult::List { items, star } => {
                         let produced = !items.is_empty() || (quoted && star);
-                        self.push_list(body, items, star, context, state);
+                        // Direct unquoted $* and array lists split like $@.
+                        // The braced positional star uses ordinary splitting.
+                        let positional_star = body.starts_with('*');
+                        self.contains_at |= !star
+                            || (context == FieldContext::Unquoted
+                                && (!positional_star || body == "*"));
+                        self.push_list(positional_star, &items, star, context, state);
                         return produced;
                     }
                     ParamResult::Word(operand) => {
@@ -1089,7 +1099,9 @@ impl FieldBuilder {
                             )
                         };
                         let produced = self.push_parts(&word, state, operand_context);
-                        if quoted && word.is_empty() {
+                        // Unlike "$@", a quoted default with an empty
+                        // positional list still contributes one empty field.
+                        if quoted && !produced {
                             self.push("", false, false, true);
                             return true;
                         }
@@ -1142,6 +1154,7 @@ fn expand_part(part: &WordPart, state: &mut ShellState) -> String {
             }
             s
         }
+        WordPart::BracedStar => expand_variable("*", state),
         WordPart::Variable(name) => expand_variable(name, state),
         WordPart::Tilde(user) => expand_tilde(user, state),
         WordPart::Glob(pattern) => pattern.clone(), // returned as-is; expanded at Word level
@@ -1586,6 +1599,7 @@ fn push_pattern_part(part: &WordPart, state: &mut ShellState, quoted: bool, out:
             }
         }
         WordPart::Variable(_)
+        | WordPart::BracedStar
         | WordPart::CommandSub(_)
         | WordPart::Arithmetic(_)
         | WordPart::VariablePath { .. }

@@ -38,3 +38,22 @@ IFS=
 set -- '' a '' b ''
 report p${missing:-$*}q
 report p${missing:-$@}q
+
+### list_braced_star_and_empty_defaults
+report() { printf '%s' "$#"; printf '[%s]' "$@"; echo; }
+unset z
+IFS=': '
+set -- ' :k' b
+report $*
+report ${*}
+report "${*}"
+report ${*}q
+set --
+x=' :X'
+report "${z:-$@}"
+report "${z:-$@}"$x
+report $x"${z:-$@}"
+report ${z:-"$@"}$x
+report $x${z:-"$@"}
+report "$@"$x
+report "$@"${z:-"$@"}$x

@@ -719,6 +719,7 @@ impl WordWriter {
                 let inner = double_quoted_inner(parts);
                 self.raw(&format!("\"{inner}\""));
             }
+            WordPart::BracedStar => self.raw("${*}"),
             WordPart::Variable(name) => {
                 let next_text =
                     next.map(|part| WordWriter::render(std::slice::from_ref(part), false, true));
@@ -855,6 +856,7 @@ fn double_quoted_inner(parts: &[WordPart]) -> String {
                 }
             }
             WordPart::Escaped(c) => out.push(*c),
+            WordPart::BracedStar => out.push_str("${*}"),
             WordPart::Variable(name) => {
                 let next = parts
                     .get(index + 1)
