@@ -186,6 +186,29 @@ fn editor_handles_split_utf8_arrow_keys_and_bracketed_paste() {
 }
 
 #[test]
+fn editor_keeps_pasted_lines_editable_and_discards_completion_previews() {
+    let mut shell = TerminalShell::start();
+    shell.send("\x1b[200~printf '%s' '雪\r\n123456\rx\nabcdef' > edited\x1b[201~");
+    // Move to column five on the last line, then up past the short line.
+    shell.send("\x1b[H\x1b[C\x1b[C\x1b[C\x1b[C\x1b[C\x1b[A\x1b[A!\r");
+    shell.expect(PROMPT_READY);
+    assert_eq!(
+        std::fs::read_to_string(shell.home.path().join("edited")).unwrap(),
+        "雪\n12345!6\nx\nabcdef"
+    );
+
+    for name in ["demo_a", "demo_b"] {
+        File::create(shell.home.path().join(name)).unwrap();
+    }
+    shell.send("echo demo_\t\x1b[200~custom > pasted\x1b[201~\r");
+    shell.expect(PROMPT_READY);
+    assert_eq!(
+        std::fs::read_to_string(shell.home.path().join("pasted")).unwrap(),
+        "demo_custom\n"
+    );
+}
+
+#[test]
 fn foreground_job_reads_input_queued_after_editor_crlf() {
     let mut shell = TerminalShell::start();
     // Submit and queue the job's first input line in the same PTY write.

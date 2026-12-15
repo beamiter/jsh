@@ -42,7 +42,8 @@ enum ViMode {
 
 pub struct Editor {
     buffer: String,
-    cursor: usize, // byte position in buffer
+    cursor: usize,                // byte position in buffer
+    vertical_goal: Option<usize>, // display column before consecutive vertical motions
     history_draft: Option<(String, usize)>,
     suggestion: Option<String>,
     terminal_width: u16,
@@ -149,6 +150,7 @@ impl Editor {
         Editor {
             buffer: String::new(),
             cursor: 0,
+            vertical_goal: None,
             history_draft: None,
             suggestion: None,
             terminal_width: w,
@@ -194,6 +196,7 @@ impl Editor {
         self.invalidate_ai_request(false);
         self.buffer.clear();
         self.cursor = 0;
+        self.vertical_goal = None;
         self.suggestion = None;
         self.history_draft = None;
         self.completion_menu = None;
@@ -356,14 +359,10 @@ impl Editor {
                                 | KeyCode::Up
                                 | KeyCode::Down
                         ) {
-                            if let Some(menu) = self.completion_menu.take() {
-                                if key.code == KeyCode::Esc {
-                                    self.buffer.replace_range(
-                                        menu.word_start..self.cursor,
-                                        &menu.original_word,
-                                    );
-                                    self.cursor = menu.word_start + menu.original_word.len();
-                                }
+                            if key.code == KeyCode::Esc {
+                                self.cancel_completion();
+                            } else {
+                                self.completion_menu = None;
                             }
                         }
 
@@ -408,18 +407,8 @@ impl Editor {
                             self.handle_workflow_paste(&text, state);
                         } else if let Some(search) = &mut self.search_mode {
                             search.paste(&text, history);
-                        } else if text.chars().all(|ch| {
-                            ch == '\n' || !crate::terminal_text::is_terminal_ambiguous(ch)
-                        }) {
-                            self.buffer.insert_str(self.cursor, &text);
-                            self.cursor += text.len();
-                            if self.vi_mode == ViMode::Normal {
-                                self.clamp_vi_normal_cursor();
-                            }
                         } else {
-                            self.ai_error = Some(
-                                "Paste rejected: invisible or terminal-control text".to_string(),
-                            );
+                            self.paste_command(text);
                         }
                         self.update_suggestion(history, state);
                         self.repaint(state)?;
@@ -438,12 +427,55 @@ impl Editor {
         }
     }
 
+    fn cancel_completion(&mut self) {
+        if let Some(menu) = self.completion_menu.take() {
+            self.buffer
+                .replace_range(menu.word_start..self.cursor, &menu.original_word);
+            self.cursor = menu.word_start + menu.original_word.len();
+        }
+    }
+
+    fn paste_command(&mut self, mut text: String) {
+        if text.is_empty() {
+            return;
+        }
+        // Some terminals send CR for pasted line breaks, others CRLF.
+        // Insert them as visible editable lines, never as Enter events.
+        if text.contains('\r') {
+            text = text.replace("\r\n", "\n").replace('\r', "\n");
+        }
+        if text
+            .chars()
+            .any(|ch| ch != '\n' && crate::terminal_text::is_terminal_ambiguous(ch))
+        {
+            self.ai_error = Some("Paste rejected: invisible or terminal-control text".to_string());
+            return;
+        }
+        // Replace an unaccepted completion preview with the original input.
+        // Otherwise a later Enter or Tab would overwrite the pasted text.
+        self.cancel_completion();
+        self.vertical_goal = None;
+        self.vi_pending = None;
+        self.buffer.insert_str(self.cursor, &text);
+        self.cursor += text.len();
+        if self.vi_mode == ViMode::Normal {
+            self.clamp_vi_normal_cursor();
+        }
+    }
+
     fn handle_key(
         &mut self,
         key: KeyEvent,
         state: &mut ShellState,
         history: &mut History,
     ) -> io::Result<KeyAction> {
+        let vertical = matches!(key.code, KeyCode::Up | KeyCode::Down)
+            || (self.vi_mode == ViMode::Normal
+                && key.modifiers == KeyModifiers::NONE
+                && matches!(key.code, KeyCode::Char('j' | 'k')));
+        if !vertical {
+            self.vertical_goal = None;
+        }
         if self.workflow_mode.is_some() {
             return self.handle_workflow_key(key, state);
         }
@@ -2681,6 +2713,7 @@ impl Editor {
 
     fn previous_history(&mut self, history: &mut History) {
         if let Some(entry) = history.prev() {
+            self.vertical_goal = None;
             // An empty draft is still a draft. Save it exactly once, before
             // replacing the buffer, even when the caret is in its middle.
             self.history_draft
@@ -2696,6 +2729,7 @@ impl Editor {
             // empty saved buffer" when no history traversal has begun.
             return;
         }
+        self.vertical_goal = None;
         if let Some(entry) = history.next() {
             self.buffer = entry.to_string();
             self.cursor = self.buffer.len();
@@ -2860,16 +2894,8 @@ impl Editor {
 
     // Multiline cursor movement
 
-    fn current_line_col(&self) -> (usize, usize) {
-        let before = &self.buffer[..self.cursor];
-        match before.rfind('\n') {
-            Some(nl) => (nl + 1, display_width_raw(&before[nl + 1..])),
-            None => (0, display_width_raw(before)),
-        }
-    }
-
     fn move_cursor_up(&mut self) {
-        let (line_start, col) = self.current_line_col();
+        let line_start = self.last_line_start();
         if line_start == 0 {
             return;
         }
@@ -2877,42 +2903,37 @@ impl Editor {
             .rfind('\n')
             .map(|p| p + 1)
             .unwrap_or(0);
-        let prev_line = &self.buffer[prev_nl..line_start - 1];
-        // Walk whole graphemes only as far as the target column.
-        let mut current_col = 0;
-        let mut byte_offset = 0;
-        for grapheme in prev_line.graphemes(true) {
-            if current_col >= col {
-                break;
-            }
-            current_col += grapheme_width(grapheme);
-            byte_offset += grapheme.len();
-        }
-        self.cursor = prev_nl + byte_offset;
+        self.move_to_line(prev_nl, line_start - 1);
     }
 
     fn move_cursor_down(&mut self) {
-        let (_line_start, col) = self.current_line_col();
-        let next_nl = self.buffer[self.cursor..].find('\n');
-        if next_nl.is_none() {
+        let Some(next_nl) = self.buffer[self.cursor..].find('\n') else {
             return;
-        }
-        let next_line_start = self.cursor + next_nl.unwrap() + 1;
+        };
+        let next_line_start = self.cursor + next_nl + 1;
         let next_line_end = self.buffer[next_line_start..]
             .find('\n')
             .map(|p| next_line_start + p)
             .unwrap_or(self.buffer.len());
-        let next_line = &self.buffer[next_line_start..next_line_end];
+        self.move_to_line(next_line_start, next_line_end);
+    }
+
+    // Short lines and wide glyphs can prevent reaching the desired column.
+    // Remember it through the next vertical motion in either direction.
+    fn move_to_line(&mut self, start: usize, end: usize) {
+        let goal = self.vertical_goal.unwrap_or_else(|| {
+            display_width_raw(&self.buffer[self.last_line_start()..self.cursor])
+        });
+        self.vertical_goal = Some(goal);
         let mut current_col = 0;
-        let mut byte_offset = 0;
-        for grapheme in next_line.graphemes(true) {
-            if current_col >= col {
+        self.cursor = start;
+        for grapheme in self.buffer[start..end].graphemes(true) {
+            if current_col >= goal {
                 break;
             }
             current_col += grapheme_width(grapheme);
-            byte_offset += grapheme.len();
+            self.cursor += grapheme.len();
         }
-        self.cursor = next_line_start + byte_offset;
     }
 
     // Vi word movement helpers
@@ -3831,6 +3852,117 @@ mod tests {
             editor.clamp_vi_normal_cursor();
             assert_eq!(editor.cursor, 1);
             drop(dir);
+        }
+    }
+
+    #[test]
+    fn vertical_motion_keeps_the_original_display_column_through_short_lines() {
+        use crate::environment::EditingMode;
+        for (editing, vi_mode, down, up) in [
+            (
+                EditingMode::Emacs,
+                ViMode::Insert,
+                KeyCode::Down,
+                KeyCode::Up,
+            ),
+            (EditingMode::Vi, ViMode::Insert, KeyCode::Down, KeyCode::Up),
+            (
+                EditingMode::Vi,
+                ViMode::Normal,
+                KeyCode::Char('j'),
+                KeyCode::Char('k'),
+            ),
+        ] {
+            let first = "界e\u{301}👍🏽";
+            let input = format!("{first}!\nx\n\n123456");
+            let (_dir, mut editor, mut state, mut history) = vi_test_editor(&input, first.len());
+            state.editing_mode = editing;
+            editor.vi_mode = vi_mode;
+            for _ in 0..3 {
+                editor
+                    .handle_key(down.into(), &mut state, &mut history)
+                    .unwrap();
+                assert_eq!(editor.cursor, editor.grapheme_start_at_cursor());
+            }
+            assert_eq!(&editor.buffer[editor.cursor..], "6");
+            for _ in 0..3 {
+                editor
+                    .handle_key(up.into(), &mut state, &mut history)
+                    .unwrap();
+            }
+            assert_eq!(editor.cursor, first.len());
+        }
+    }
+
+    #[test]
+    fn vertical_motion_keeps_the_goal_at_history_boundaries() {
+        for (input, caret, keys) in [
+            ("abcdef\nx", 5, [KeyCode::Down, KeyCode::Down, KeyCode::Up]),
+            ("x\nabcdef", 7, [KeyCode::Up, KeyCode::Up, KeyCode::Down]),
+        ] {
+            let (_dir, mut editor, mut state, mut history) = vi_test_editor(input, caret);
+            state.editing_mode = crate::environment::EditingMode::Emacs;
+            editor.vi_mode = ViMode::Insert;
+            for key in keys {
+                editor
+                    .handle_key(key.into(), &mut state, &mut history)
+                    .unwrap();
+            }
+            assert_eq!(editor.cursor, caret, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn vertical_motion_restarts_after_an_edit_or_history_navigation() {
+        let (dir, mut editor, mut state, _) = vi_test_editor("abcdef\nx\n123456", 5);
+        let mut history = History::new_for_test(10, dir.path().join("history"));
+        history.add("old command");
+        state.editing_mode = crate::environment::EditingMode::Emacs;
+        editor.vi_mode = ViMode::Insert;
+        for key in [KeyCode::Down, KeyCode::Left, KeyCode::Down] {
+            editor
+                .handle_key(key.into(), &mut state, &mut history)
+                .unwrap();
+        }
+        assert_eq!(&editor.buffer[editor.cursor..], "123456");
+        editor.paste_command("中".into());
+        editor
+            .handle_key(KeyCode::Up.into(), &mut state, &mut history)
+            .unwrap();
+        editor
+            .handle_key(KeyCode::Up.into(), &mut state, &mut history)
+            .unwrap();
+        assert_eq!(editor.cursor, 2);
+        editor.previous_history(&mut history);
+        assert_eq!(editor.buffer, "old command");
+        assert!(editor.vertical_goal.is_none());
+    }
+
+    #[test]
+    fn command_paste_restores_typed_prefix_and_normalizes_line_breaks() {
+        let mut editor = Editor::new();
+        editor.buffer = "git checkout tail".into();
+        editor.cursor = "git checkout".len();
+        editor.completion_menu = Some(menu_of(&["checkout", "cherry-pick"], "ch"));
+        editor.paste_command("é\r\n雪\r👍🏽\n".into());
+        assert_eq!(editor.buffer, "git ché\n雪\n👍🏽\n tail");
+        assert_eq!(&editor.buffer[editor.cursor..], " tail");
+        assert!(editor.completion_menu.is_none());
+        assert!(editor.ai_error.is_none());
+    }
+
+    #[test]
+    fn rejected_or_empty_paste_preserves_the_preview_and_caret() {
+        let mut editor = Editor::new();
+        editor.buffer = "git checkout".into();
+        editor.cursor = editor.buffer.len();
+        editor.completion_menu = Some(menu_of(&["checkout", "cherry-pick"], "ch"));
+        for text in ["", "safe\r\nbad\x1b[31m", "safe\r\u{202e}", "tab\t"] {
+            editor.paste_command(text.into());
+            assert_eq!(editor.ai_error.is_some(), !text.is_empty());
+            assert_eq!(editor.buffer, "git checkout");
+            assert_eq!(editor.cursor, editor.buffer.len());
+            assert!(editor.completion_menu.is_some());
         }
     }
 
