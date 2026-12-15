@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### 2026-12-15 — ordered summaries, JSON arrays and shell editing
+
+- Add `summarize first FIELD last FIELD` for whole groups and adjacent
+  runs. Keep the selected values in input order, including nulls.
+- Decode complete JSON arrays one member at a time for direct summaries,
+  head and tail queries. Validate the entire document before returning
+  rows. Reuse buffered array members for `from-json --stream`.
+- Evaluate short integer arithmetic chains with checked intermediate
+  results and promote inexact divisions to floating point.
+- Complete field names in bounded inline data, including here-strings,
+  and expose the new summary fields in downstream completions.
+- Normalize CRLF in bracketed paste, cancel tentative completions when
+  pasting, and restore the desired column after crossing a short line.
+- Retry pending history entries in order on the next successful append
+  and attempt to roll back partial records after a reported write failure.
+- Handle quoting, embedded slashes and ampersands in Bash parameter
+  replacements, including the `patsub_replacement` option.
+- Try the [Chinese quick start](docs/QUICKSTART.zh-CN.md) with the
+  sample requests and owners files.
+
 ### 2026-12-15 — streaming joins, text input and interactive editing
 
 - Add `join-by FIELD FILE` with inner, left, semi and anti joins, typed

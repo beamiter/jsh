@@ -1,5 +1,7 @@
 # jsh
 
+[中文快速上手](docs/QUICKSTART.zh-CN.md)
+
 `jsh` is an experimental interactive shell that combines familiar Bash syntax
 with typed, structured-data pipelines. It is built in Rust and includes a
 multiline editor, job control, context-aware completion, session restoration,
@@ -207,13 +209,18 @@ or `save` to check every record. Use `--strict` when validating NDJSON.
 `open` reads `.csv` as a complete document. It now streams `.jsonl` and
 `.ndjson` in strict mode. Use `open --raw` to keep the original bytes.
 
-For complete arrays, an in-process pipeline such as
-`from-json orders.json | math sum total` keeps the document bytes and
-decodes one member at a time. The same optimization applies to a direct
-`count`, `length` or `math` sum, average, minimum, maximum, variance or
-standard deviation when the arguments can be determined without running
-shell code. Errors anywhere in the document still fail the pipeline.
-For larger files, use `from-json --stream`.
+For complete JSON arrays, `from-json` can retain the document bytes
+and decode one member at a time. This applies when the next in-process
+command has predictable arguments and is one of the following.
+
+- `take`, `first` or `last` retains at most the requested number of rows.
+  Even `take 0` validates the entire input in document mode.
+- `summarize` without `--runs` retains group keys and measures.
+- `count`, `length` or `math` sum, average, minimum, maximum, variance or
+  standard deviation keeps a fixed-size accumulator.
+
+A failed parse still tries the ordinary NDJSON fallback. Use
+`from-json --stream` to read a larger file or stop at an early prefix.
 
 `to-ndjson` writes one compact JSON value per line. A final in-process
 stage can publish rows to a pipe or terminal as they arrive. A later error
@@ -268,13 +275,25 @@ whole-document reader. Downstream `take` can stop between duplicate matches.
 ### Transforming and summarizing rows
 
 `summarize` accepts repeated `--by FIELD` keys and any combination of `count`,
-`sum FIELD`, `avg FIELD`, `min FIELD`, `max FIELD`, `variance FIELD` and
-`stddev FIELD`. With no measures it counts rows. Output names are `count`
-and `OP_FIELD`. Groups appear in first-seen order and retain typed keys.
+`first FIELD`, `last FIELD`, `sum FIELD`, `avg FIELD`, `min FIELD`, `max FIELD`,
+`variance FIELD` and `stddev FIELD`. With no measures it counts rows.
+Output names are `count` and `OP_FIELD`. Groups appear in first-seen order
+and retain typed keys.
 A missing group key shares the null bucket. Numeric measures skip missing
 or nonnumeric values and yield null when they have no numeric samples.
 Variance and standard deviation use the population convention.
 Memory grows with the number of groups and measures.
+
+`first` and `last` use the first and last **row in input order** for each
+group. They preserve the selected value's type, including a list or record.
+If the field is missing on that row, the value is null. Empty input gives
+null for both fields in a global summary and no rows in a grouped summary.
+For a time series, sort by time first if the rows are out of order.
+
+```sh
+from-ndjson --strict examples/pipelines/requests.jsonl \
+  | summarize --by service first status last status count | to-table
+```
 
 For data already clustered by key, `summarize --runs --by FIELD` keeps the
 current group and reads one row ahead to detect its end. A later recurrence
@@ -347,13 +366,13 @@ and 128 nesting/evaluation levels.
 `par-each` shares that parsed expression across workers, preserves input
 order and uses the same parameter bindings as `each`. Use `-t N` to cap the
 workers (1–64). Full consumers can process bounded batches. For a stream
-with a single arithmetic operation such as `{|n| $n * 2}`, both mappers
-bind the row parameter once and work directly on each integer. This avoids
-thread setup for trivial maps. Prefix and live consumers use one row at a
-time to avoid speculative reads. Shell-command bodies run sequentially in
-the foreground. In a pure in-process pipeline,
-`PIPESTATUS` contains one status per stage. A failure marks its originating
-stage and every stage depending on it.
+with a short chain such as `{|n| $n * 2 + 1}`, both mappers can apply up
+to four operations with literal integer right operands directly. Each
+intermediate step retains the usual overflow and division rules. Prefix and
+live consumers use one row at a time to avoid speculative reads. Shell
+command bodies run sequentially in the foreground. In a pure in-process
+pipeline, `PIPESTATUS` contains one status per stage. A failure marks its
+originating stage and every stage depending on it.
 
 `str length` counts Unicode scalar values. Choose `--bytes`, `--graphemes`
 or `--width` for UTF-8 bytes, grapheme clusters or terminal columns.

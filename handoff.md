@@ -1,5 +1,23 @@
 # Engineering handoff
 
+## 2026-12-15 — ordered summary fields and document queries
+
+- `GroupedSummary` is shared by streamed summaries and whole-document
+  decoding. `--runs` keeps its original lookahead and demand behavior.
+  The first and last measures retain the chosen field, including nulls.
+- The direct buffered JSON reader commits only when serde returns a
+  complete member with a following outer separator. An incomplete prefix
+  goes through the incremental scanner with the original bytes intact.
+- Never attach row-specific binding information to the expression cache.
+  Keep the order of checked arithmetic operations unchanged.
+- History retries are a suffix of the retained deque. Trimming must keep
+  that invariant. A short write can be rolled back only if the descriptor
+  and length still match. A process crash can still leave a partial record.
+- For interactive changes, run both the editor units and Linux PTY suites.
+  Completion must bound the input before copying stored scalars and must
+  decline shell code. Recheck the Bash probes when changing how quoted
+  bracket expressions and parameter replacement operands are parsed.
+
 ## 2026-12-15 — JSON document reductions and integer maps
 
 See the [follow-up measurements](docs/UPGRADE_2026-12-15.md#follow-up-measurements).
