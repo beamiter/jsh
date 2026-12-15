@@ -14,7 +14,7 @@ use crate::parser::ast::PathSeg;
 ///   mul := unary (('*'|'/'|'%') unary)*
 ///   unary := ('!'|'-') unary | primary
 ///   primary := number | string | true|false|null | '$' name path? | '(' or ')'
-use crate::value::{ClosureData, Value};
+use crate::value::{ClosureData, NumericValue, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -606,7 +606,7 @@ impl MapSize {
 pub(crate) struct RowExpr {
     expression: CompiledExpr,
     closure: Arc<ClosureData>,
-    integer: Option<(Bin, i64)>,
+    integer: Option<IntegerChain>,
 }
 
 impl RowExpr {
@@ -619,29 +619,41 @@ impl RowExpr {
     }
 
     pub(crate) fn evaluate(&self, row: &Value) -> Result<Value, String> {
-        if let (Some((op, rhs)), Value::Int(lhs)) = (self.integer, row) {
-            return integer_binary(*lhs, op, rhs);
+        if let (Some(chain), Value::Int(lhs)) = (&self.integer, row) {
+            return chain.evaluate(*lhs);
         }
         self.expression
             .evaluate_with(|name| self.closure.lookup(std::slice::from_ref(row), name))
     }
 }
 
-impl CompiledExpr {
-    pub(crate) fn bind_row(self, closure: Arc<ClosureData>) -> RowExpr {
-        let integer = self.integer_operation(&closure);
-        RowExpr {
-            expression: self,
-            closure,
-            integer,
-        }
-    }
+const MAX_CHAIN_STEPS: usize = 4;
 
-    fn integer_operation(&self, closure: &ClosureData) -> Option<(Bin, i64)> {
-        let Expr::Bin(left, op, right) = &*self.0 else {
-            return None;
-        };
-        let Expr::Var(name, path) = &**left else {
+/// Each step combines the previous result with one integer literal.
+/// The bound keeps more complex expressions on the normal parallel path.
+struct IntegerChain {
+    steps: [(Bin, i64); MAX_CHAIN_STEPS],
+    len: usize,
+}
+
+impl IntegerChain {
+    fn compile(mut expr: &Expr, closure: &ClosureData) -> Option<Self> {
+        let mut steps = [(Bin::Add, 0); MAX_CHAIN_STEPS];
+        let mut len = 0;
+        while let Expr::Bin(left, op, right) = expr {
+            let rhs = match &**right {
+                Expr::Int(n) => *n,
+                Expr::Neg(inner) => match &**inner {
+                    Expr::Int(n) => n.checked_neg()?,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            *steps.get_mut(len)? = (*op, rhs);
+            len += 1;
+            expr = left;
+        }
+        let Expr::Var(name, path) = expr else {
             return None;
         };
         // Match lookup_closure_binding: the last parameter shadows all
@@ -650,18 +662,35 @@ impl CompiledExpr {
             Some(index) => index == 0,
             None => name == "in" && !closure.captured.contains_key(name),
         };
-        if !is_row || !path.is_empty() {
+        if len == 0 || !is_row || !path.is_empty() {
             return None;
         }
-        let rhs = match &**right {
-            Expr::Int(n) => *n,
-            Expr::Neg(inner) => match &**inner {
-                Expr::Int(n) => n.checked_neg()?,
-                _ => return None,
-            },
-            _ => return None,
-        };
-        Some((*op, rhs))
+        // Preserve the parsed order, including intermediate overflow checks.
+        steps[..len].reverse();
+        Some(Self { steps, len })
+    }
+
+    fn evaluate(&self, lhs: i64) -> Result<Value, String> {
+        let mut number = NumericValue::Int(lhs);
+        for &(op, rhs) in &self.steps[..self.len] {
+            number = match number {
+                NumericValue::Int(n) => integer_binary(n, op, rhs)?,
+                // Inexact division promotes all subsequent steps to float.
+                NumericValue::Float(n) => NumericValue::Float(float_binary(n, op, rhs as f64)?),
+            };
+        }
+        Ok(number_value(number))
+    }
+}
+
+impl CompiledExpr {
+    pub(crate) fn bind_row(self, closure: Arc<ClosureData>) -> RowExpr {
+        let integer = IntegerChain::compile(&self.0, &closure);
+        RowExpr {
+            expression: self,
+            closure,
+            integer,
+        }
     }
 
     pub(crate) fn map_size(&self, closure: &ClosureData) -> MapSize {
@@ -878,7 +907,14 @@ fn has_shell_syntax(src: &str) -> bool {
     false
 }
 
-fn integer_binary(a: i64, op: Bin, b: i64) -> Result<Value, String> {
+fn number_value(number: NumericValue) -> Value {
+    match number {
+        NumericValue::Int(n) => Value::Int(n),
+        NumericValue::Float(n) => Value::Float(n),
+    }
+}
+
+fn integer_binary(a: i64, op: Bin, b: i64) -> Result<NumericValue, String> {
     let exact = match op {
         Bin::Add => a.checked_add(b),
         Bin::Sub => a.checked_sub(b),
@@ -890,14 +926,26 @@ fn integer_binary(a: i64, op: Bin, b: i64) -> Result<Value, String> {
         Bin::Div => {
             let quotient = a.checked_div(b).ok_or("integer overflow")?;
             if a % b == 0 {
-                return Ok(Value::Int(quotient));
+                return Ok(NumericValue::Int(quotient));
             }
-            return Ok(Value::Float(a as f64 / b as f64));
+            return Ok(NumericValue::Float(a as f64 / b as f64));
         }
     };
     exact
-        .map(Value::Int)
+        .map(NumericValue::Int)
         .ok_or_else(|| "integer overflow".into())
+}
+
+fn float_binary(a: f64, op: Bin, b: f64) -> Result<f64, String> {
+    Ok(match op {
+        Bin::Add => a + b,
+        Bin::Sub => a - b,
+        Bin::Mul => a * b,
+        Bin::Div if b == 0.0 => return Err("division by zero".into()),
+        Bin::Div => a / b,
+        Bin::Mod if b == 0.0 => return Err("modulo by zero".into()),
+        Bin::Mod => a % b,
+    })
 }
 
 fn eval<'a>(
@@ -999,29 +1047,13 @@ fn eval<'a>(
             }
             // Evaluate each operand once, and keep integer operations exact.
             if let (Value::Int(a), Value::Int(b)) = (&lv, &rv) {
-                return integer_binary(*a, *op, *b);
+                return integer_binary(*a, *op, *b).map(number_value);
             }
             let (a, b) = match (lv.as_f64(), rv.as_f64()) {
                 (Some(a), Some(b)) => (a, b),
                 _ => return Err(format!("non-numeric in arithmetic: {:?} {:?}", lv, rv)),
             };
-            Ok(Value::Float(match op {
-                Bin::Add => a + b,
-                Bin::Sub => a - b,
-                Bin::Mul => a * b,
-                Bin::Div => {
-                    if b == 0.0 {
-                        return Err("division by zero".into());
-                    }
-                    a / b
-                }
-                Bin::Mod => {
-                    if b == 0.0 {
-                        return Err("modulo by zero".into());
-                    }
-                    a % b
-                }
-            }))
+            float_binary(a, *op, b).map(Value::Float)
         }
     }
 }
@@ -1030,6 +1062,77 @@ fn eval<'a>(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn arithmetic_chain_is_bounded_and_respects_bindings_and_precedence() {
+        let closure = Arc::new(ClosureData {
+            params: vec!["n".into()],
+            body_src: String::new(),
+            captured: [("in".into(), Value::Int(7))].into(),
+        });
+        for (src, eligible) in [
+            ("$n * 2 + 1", true),
+            ("$n * 48271 % 2147483647", true),
+            ("($n + 3) * -2 / 4 - 1", true),
+            ("($n + 3) * -2 / 4 - 1 + 1", false),
+            ("$n + 2 * 3", false),
+            ("$n * 2 + $n", false),
+            ("$n.x * 2 + 1", false),
+            ("$in * 2 + 1", false),
+            ("if $n > 0 { $n * 2 + 1 } else { 0 }", false),
+        ] {
+            let expr = compile(src).unwrap().unwrap().bind_row(closure.clone());
+            assert_eq!(expr.is_simple_arithmetic(), eligible, "{src}");
+        }
+    }
+
+    #[test]
+    fn integer_chains_match_expression_types_results_and_first_errors() {
+        let closure = Arc::new(ClosureData {
+            params: vec!["n".into()],
+            body_src: String::new(),
+            captured: HashMap::new(),
+        });
+        for src in [
+            "$n * 2 + 1",
+            "$n * 48271 % 2147483647",
+            "($n + 3) * -2 / 4 - 1",
+            "$n + 2 + 3",
+            "$n / 2 * 2",
+            "$n / 2 % 0",
+            "$n + 1 - 1",
+            "$n / -1 + 1",
+            "$n % -1 + 1",
+            "$n * 2 / 0",
+        ] {
+            let expr = compile(src).unwrap().unwrap();
+            let bound = expr.clone().bind_row(closure.clone());
+            assert!(bound.is_simple_arithmetic(), "{src}");
+            for row in [
+                Value::Int(i64::MIN),
+                Value::Int(i64::MAX),
+                Value::Int(9007199254740993),
+                Value::Int(-3),
+                Value::Int(0),
+                Value::Int(17),
+                Value::Float(0.25),
+                Value::String("text".into()),
+                Value::Null,
+            ] {
+                let expected = expr.evaluate_with(|_| Some(&row));
+                let actual = bound.evaluate(&row);
+                // Value equality alone permits an int to equal a float.
+                if let (Ok(a), Ok(b)) = (&actual, &expected) {
+                    assert_eq!(
+                        std::mem::discriminant(a),
+                        std::mem::discriminant(b),
+                        "{src} on {row:?}"
+                    );
+                }
+                assert_eq!(actual, expected, "{src} on {row:?}");
+            }
+        }
+    }
 
     #[test]
     fn cached_expressions_reuse_syntax_and_resolve_each_scope_again() {

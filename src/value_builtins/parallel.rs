@@ -105,9 +105,9 @@ pub(crate) fn par_each(
     let keep_empty = options.keep_empty;
     let streamed = input.is_stream();
     let source = input.into_value_iter()?;
-    // One checked operation per integer is cheaper to execute directly
-    // than to stage, distribute and join. Keep prefix and live streams
-    // sequential too, so no later row is read speculatively.
+    // Avoid staging, distributing and joining short arithmetic chains.
+    // Keep prefix and live streams sequential too, so no later row is
+    // read speculatively.
     let threads = if streamed && (!batch || expression.is_simple_arithmetic()) {
         1
     } else {

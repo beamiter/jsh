@@ -317,3 +317,26 @@ fn streamed_integer_maps_keep_checked_arithmetic_and_failure_attribution() {
         assert_eq!(err.matches("integer overflow").count(), 1, "{err}");
     }
 }
+
+#[test]
+fn streamed_chains_stop_at_the_first_checked_error_and_respect_take() {
+    for command in ["each", "par-each -t 4"] {
+        let script = format!(
+            r#"range 1..10000 | {command} {{|n| $n * 2 + 1}} | math sum
+               range 1..4 | {command} {{|n| $n * 48271 % 2147483647}} | math sum
+               range 1..2 | {command} {{|n| $n + 9223372036854775806 - 1}} | take 1 | to-ndjson
+               range 1..2 | {command} {{|n| $n + 9223372036854775806 - 1}} | math sum
+               echo "$?" "${{PIPESTATUS[*]}}""#
+        );
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_jsh"))
+            .args(["--norc", "-c", &script])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.stdout, b"100020000\n482710\n9223372036854775806\n1 0 1 1\n",
+            "{out:?}"
+        );
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(err.matches("integer overflow").count(), 1, "{err}");
+    }
+}
