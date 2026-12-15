@@ -639,9 +639,9 @@ impl Editor {
                     KeyCode::Tab | KeyCode::BackTab | KeyCode::Enter | KeyCode::Up | KeyCode::Down,
                     _,
                 ) => {}
-                // A tentative candidate must never enter a cut or yank.
+                // Restore the typed draft before cutting, yanking or opening a panel.
                 (KeyCode::Esc, _)
-                | (KeyCode::Char('u' | 'k' | 'w' | 'y'), KeyModifiers::CONTROL)
+                | (KeyCode::Char('u' | 'k' | 'w' | 'y' | 'r' | 'g'), KeyModifiers::CONTROL)
                 | (KeyCode::Backspace | KeyCode::Char('d'), KeyModifiers::ALT) => {
                     self.cancel_completion();
                 }
@@ -4371,6 +4371,44 @@ mod tests {
         assert_eq!((editor.buffer.as_str(), editor.cursor), ("git ch tail", 6));
         editor.handle_key(redo, &mut state, &mut history).unwrap();
         assert_eq!(editor.buffer, "git cherry-pick  tail");
+    }
+
+    #[test]
+    fn panels_discard_completion_previews_without_changing_undo_or_redo() {
+        use crate::environment::EditingMode;
+        for panel in ['r', 'g'] {
+            for mode in [EditingMode::Emacs, EditingMode::Vi] {
+                let (_dir, mut editor, mut state, mut history) = vi_test_editor("git  tail", 4);
+                editor.vi_mode = ViMode::Insert;
+                state.editing_mode = mode;
+                let undo = KeyEvent::new(KeyCode::Char('_'), KeyModifiers::CONTROL);
+                let redo = KeyEvent::new(KeyCode::Char('_'), KeyModifiers::ALT);
+                editor.paste_command("ch".into());
+                editor.paste_command("e".into());
+                editor.handle_key(undo, &mut state, &mut history).unwrap();
+
+                editor.completion_menu = Some(menu_of(&["checkout", "cherry-pick"], "ch"));
+                editor.step_completion_menu(0);
+                assert_eq!(editor.buffer, "git checkout tail");
+                let open = KeyEvent::new(KeyCode::Char(panel), KeyModifiers::CONTROL);
+                editor.handle_key(open, &mut state, &mut history).unwrap();
+                assert!(editor.completion_menu.is_none());
+                assert_eq!(editor.search_mode.is_some(), panel == 'r');
+                assert_eq!(editor.workflow_mode.is_some(), panel == 'g');
+                assert_eq!((editor.buffer.as_str(), editor.cursor), ("git ch tail", 6));
+                editor
+                    .handle_key(KeyCode::Esc.into(), &mut state, &mut history)
+                    .unwrap();
+                assert_eq!((editor.buffer.as_str(), editor.cursor), ("git ch tail", 6));
+
+                editor.handle_key(redo, &mut state, &mut history).unwrap();
+                assert_eq!(editor.buffer, "git che tail");
+                for _ in 0..2 {
+                    editor.handle_key(undo, &mut state, &mut history).unwrap();
+                }
+                assert_eq!((editor.buffer.as_str(), editor.cursor), ("git  tail", 4));
+            }
+        }
     }
 
     #[test]

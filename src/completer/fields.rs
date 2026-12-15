@@ -80,12 +80,17 @@ fn preview(words: &[Word], state: &ShellState) -> Option<Vec<String>> {
     Some(result)
 }
 
+fn get_option(arg: &str) -> bool {
+    matches!(arg, "-i" | "--ignore-errors" | "--optional" | "--")
+}
+
 fn field_position(name: &str, args: &[String]) -> bool {
     match name {
         "select" | "reject" | "sort-by" | "compact" => true,
         "get" => args
             .iter()
-            .all(|arg| matches!(arg.as_str(), "-i" | "--ignore-errors" | "--optional" | "--")),
+            .enumerate()
+            .all(|(i, arg)| get_option(arg) && (arg != "--" || i + 1 == args.len())),
         "unique" => args
             .iter()
             .all(|arg| matches!(arg.as_str(), "-c" | "--count")),
@@ -192,10 +197,13 @@ pub(super) fn pipeline_field_completions(
     } else {
         ("", decoded.as_str())
     };
+    let skip_get_options =
+        cmd == "get" && parent.is_empty() && args.last().is_none_or(|arg| arg != "--");
     let skip_used = matches!(cmd, "select" | "reject" | "compact" | "sort-by" | "move");
     let completions: Vec<_> = fields
         .into_iter()
         .filter(|(name, _)| !name.is_empty() && (!skip_used || !args.contains(name)))
+        .filter(|(name, _)| !skip_get_options || !get_option(name))
         .filter(|(name, _)| {
             // These names cannot be addressed as field segments by get.
             cmd != "get" || (!name.contains(['.', '[', ']']) && name.parse::<i64>().is_err())
@@ -246,7 +254,7 @@ fn infer_fields(commands: &[Command], state: &ShellState) -> Option<Fields> {
                 break;
             }
             "where" | "sort-by" | "take" | "first" | "last" | "skip" | "drop" | "reverse"
-            | "compact" | "shuffle" | "move" | "sort" => continue,
+            | "compact" | "shuffle" | "sort" => continue,
             "wrap" => {
                 fields.insert(preview(words, state)?.into_iter().next()?, "value".into());
                 break;
@@ -275,7 +283,7 @@ fn infer_fields(commands: &[Command], state: &ShellState) -> Option<Fields> {
             "update" | "insert" | "upsert" => {
                 transforms.push((name.to_owned(), preview(words.get(..1)?, state)?));
             }
-            "get" | "flatten" | "default" | "rename" | "select" | "reject" | "into"
+            "get" | "flatten" | "default" | "move" | "rename" | "select" | "reject" | "into"
             | "summarize" | "join-by" => {
                 transforms.push((name.to_owned(), preview(words, state)?));
             }
@@ -302,12 +310,34 @@ fn infer_fields(commands: &[Command], state: &ShellState) -> Option<Fields> {
                     }
                 }
             }
-            "select" => fields.retain(|field, _| args.contains(field)),
+            "select" => {
+                fields = args
+                    .into_iter()
+                    .filter_map(|key| fields.swap_remove_entry(&key))
+                    .collect();
+            }
+            "move" => {
+                let [name, flag, anchor, ..] = args.as_slice() else {
+                    return None;
+                };
+                if let Some((name, column)) = fields.shift_remove_entry(name) {
+                    let position = fields
+                        .get_index_of(anchor)
+                        .map_or(fields.len(), |i| i + usize::from(flag == "--after"));
+                    fields.shift_insert(position, name, column);
+                }
+            }
             "reject" => fields.retain(|field, _| !args.contains(field)),
             "rename" => {
-                if let Some(kind) = fields.shift_remove(args.first()?) {
-                    fields.insert(args.get(1)?.clone(), kind);
-                }
+                // Match rename's insertion order. On a key collision the
+                // later column supplies the value at the earlier position.
+                let [old, new, ..] = args.as_slice() else {
+                    return None;
+                };
+                fields = fields
+                    .into_iter()
+                    .map(|(key, column)| (if &key == old { new.clone() } else { key }, column))
+                    .collect();
             }
             "update" | "insert" | "upsert" => {
                 fields.insert(args.first()?.clone(), "value".into());
@@ -675,6 +705,41 @@ mod tests {
             .into_iter()
             .map(|item| item.text)
             .collect()
+    }
+
+    #[test]
+    fn rename_collisions_keep_the_later_value_in_current_column_order() {
+        let mut state = ShellState::new(false);
+        let source = r#"from-json <<< '{"old":{"x":1},"new":{"y":2}}'"#;
+        for (stage, expected) in [
+            ("rename old new", "new.y"),
+            ("select new old | rename old new", "new.x"),
+            ("move old --after new | rename old new", "new.x"),
+            ("move old --before new | rename old new", "new.y"),
+        ] {
+            let line = format!("{source} | {stage} | get new.");
+            assert_eq!(candidates(&line, &mut state), [expected], "{line}");
+        }
+    }
+
+    #[test]
+    fn get_option_names_only_complete_as_unambiguous_fields() {
+        let mut state = ShellState::new(false);
+        let source = r#"from-json <<< '{"-i":1,"--optional":2,"--ignore-errors":3,"--":4,"data":{"-i":5}}' | get"#;
+        for options in ["", " -i", " --optional"] {
+            let line = format!("{source}{options} ");
+            assert_eq!(candidates(&line, &mut state), ["data"]);
+        }
+        for options in ["--", "-i --"] {
+            let line = format!("{source} {options} -");
+            let fields = candidates(&line, &mut state);
+            for key in ["-i", "--", "--optional", "--ignore-errors"] {
+                assert!(fields.iter().any(|f| f == key), "{line}: {fields:?}");
+            }
+        }
+        let line = format!("{source} data.");
+        assert_eq!(candidates(&line, &mut state), ["data.-i"]);
+        assert!(!field_position("get", &["--".into(), "-i".into()]));
     }
 
     #[test]
