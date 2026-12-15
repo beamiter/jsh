@@ -709,3 +709,55 @@ fn save_never_writes_back_into_a_spill_file_through_a_descriptor_alias() {
     let records = std::fs::read_to_string(dir.path().join("kept")).unwrap();
     assert_eq!(records.lines().count(), 200000);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn save_releases_a_spill_descriptor_if_the_destination_needs_it() {
+    let dir = tempfile::tempdir().unwrap();
+    // With three standard descriptors, the target must reuse the only
+    // available slot after staging. Exercise both create and typed append.
+    let (out, err, status) = run_in(
+        dir.path(),
+        r#"ulimit -n 4 || exit 98
+           range 1..200000 | save rows.jsonl || exit 97
+           range 200001..400000 | save --append rows.jsonl || exit 96
+           from-ndjson --strict rows.jsonl | math sum"#,
+    );
+    assert_eq!(status, 0, "{err}");
+    assert_eq!(out.trim(), "80000200000");
+    assert!(err.is_empty(), "{err}");
+}
+
+#[test]
+fn spill_publication_preserves_prefetched_csv_rows_and_append_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("items.csv");
+    std::fs::write(&file, "n\n0").unwrap();
+    let (_, err, status) = run_in(dir.path(), "range 1..200000 | wrap n | save -a items.csv");
+    assert_eq!(status, 0, "{err}");
+    let contents = std::fs::read_to_string(&file).unwrap();
+    assert!(contents.ends_with('\n'));
+    let mut lines = contents.lines();
+    assert_eq!(lines.next(), Some("n"));
+    assert!(lines.eq((0..=200000).map(|n| n.to_string())));
+}
+
+#[test]
+fn late_decode_failure_after_a_spill_leaves_existing_files_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("items.jsonl");
+    let original = b"1\n";
+    std::fs::write(&file, original).unwrap();
+    let large = format!("\"{}\"\ninvalid\n", "x".repeat(1_200_000));
+    std::fs::write(dir.path().join("bad.jsonl"), large).unwrap();
+    for mode in ["", "-a"] {
+        let (out, err, status) = run_in(
+            dir.path(),
+            &format!("from-ndjson --strict bad.jsonl | save {mode} items.jsonl"),
+        );
+        assert_eq!(status, 1, "{err}");
+        assert!(out.is_empty());
+        assert!(err.contains("line 2"), "{err}");
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+    }
+}

@@ -5,8 +5,8 @@ use super::{detect_format, PipelineData, SerializableValue, ShellState, Value, V
 use crate::pipeline_data::{check_stream_completion, record_stream_failure, write_pretty_json};
 use nix::libc;
 use std::collections::VecDeque;
-use std::fs::OpenOptions;
-use std::io::{self, Read, Seek, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, Read, Seek, Write};
 use std::path::Path;
 
 /// Stage a complete JSON array or CSV table before publishing its first
@@ -29,12 +29,12 @@ pub(crate) fn document_output(name: &str, input: PipelineData) -> Result<Pipelin
         "to-ndjson" => "ndjson",
         _ => "json",
     };
-    let mut staged = stage_rows(format, rows, limit, false).map_err(report)?;
+    let staged = stage_rows(format, rows, limit, false).map_err(report)?;
     check_stream_completion()?;
     if limit != libc::RLIM_INFINITY {
         check_stdout_size(&mut output, staged.remaining, limit).map_err(report)?;
     }
-    io::copy(&mut staged, &mut output).map_err(report)?;
+    staged.publish(&mut output).map_err(report)?;
     Ok(PipelineData::Empty)
 }
 
@@ -173,12 +173,13 @@ pub(super) fn vb_save(
     match data {
         PipelineData::Bytes(bytes) => {
             check_stream_completion()?;
-            write_save_file(path, bytes.as_slice(), bytes.len() as u64, append, limit)
+            open_save_file(path, bytes.len() as u64, append, limit)
+                .and_then(|mut file| file.write_all(&bytes))
                 .map_err(report)?;
         }
         other => {
             let values = other.into_value_iter()?;
-            let staged = stage_rows(format, values, limit, true).map_err(report)?;
+            let mut staged = stage_rows(format, values, limit, true).map_err(report)?;
             let len = staged.remaining;
             // Never replace, append or create a file after a late stream error.
             check_stream_completion()?;
@@ -186,7 +187,10 @@ pub(super) fn vb_save(
             if append && len > 0 && matches!(format, "csv" | "ndjson") {
                 append_records(path, format, staged, len, limit).map_err(report)?;
             } else {
-                write_save_file(path, staged, len, append, limit).map_err(report)?;
+                let mut file = staged
+                    .open_destination(|| open_save_file(path, len, append, limit))
+                    .map_err(report)?;
+                staged.publish(&mut file).map_err(report)?;
             }
         }
     }
@@ -305,6 +309,13 @@ impl Staged {
         use std::os::unix::fs::MetadataExt;
         // A previously closed /dev/fd/N (or a symlink to it) can now
         // name a temporary spill file. Never truncate or append to it.
+        if !self
+            .parts
+            .iter()
+            .any(|part| matches!(part, tempfile::SpooledData::OnDisk(_)))
+        {
+            return Ok(());
+        }
         let Ok(target) = path.metadata() else {
             return Ok(());
         };
@@ -317,6 +328,45 @@ impl Staged {
             }
         }
         Ok(())
+    }
+
+    /// A spill can take the last available descriptor. Only on a failed
+    /// open, move one part back to memory and release its descriptor before
+    /// retrying. No staged data has been read or published at this point.
+    fn open_destination(&mut self, open: impl Fn() -> io::Result<File>) -> io::Result<File> {
+        let error = match open() {
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => e,
+            result => return result,
+        };
+        for part in &mut self.parts {
+            if let tempfile::SpooledData::OnDisk(file) = part {
+                let size = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(size).map_err(io::Error::other)?;
+                bytes.resize(size, 0);
+                file.read_exact(&mut bytes)?;
+                *part = tempfile::SpooledData::InMemory(io::Cursor::new(bytes));
+                return open();
+            }
+        }
+        Err(error)
+    }
+
+    /// Pass actual files to io::copy so platforms with kernel file-copy
+    /// support need not bounce every block through a userspace read buffer.
+    /// An append may have already consumed a header and prefetched data.
+    fn publish(mut self, output: &mut File) -> io::Result<()> {
+        for part in self.parts {
+            match part {
+                tempfile::SpooledData::OnDisk(mut file) => {
+                    io::copy(&mut file, output)?;
+                }
+                tempfile::SpooledData::InMemory(mut cursor) => {
+                    output.write_all(cursor.fill_buf()?)?
+                }
+            }
+        }
+        output.write_all(self.tail.fill_buf()?)
     }
 }
 
@@ -349,7 +399,7 @@ fn stage_rows(
     saving: bool,
 ) -> io::Result<Staged> {
     let mut staged = spool(limit);
-    let mut output = io::BufWriter::new(&mut staged);
+    let mut output = io::BufWriter::with_capacity(64 * 1024, &mut staged);
     match format {
         "json" => write_pretty_json(&mut output, values, true)?,
         "ndjson" => write_ndjson(&mut output, values)?,
@@ -386,7 +436,7 @@ fn file_size_limit() -> io::Result<libc::rlim_t> {
 fn append_records(
     path: &Path,
     format: &str,
-    staged: Staged,
+    mut staged: Staged,
     len: u64,
     limit: libc::rlim_t,
 ) -> io::Result<()> {
@@ -395,13 +445,18 @@ fn append_records(
     match path.metadata() {
         Ok(metadata) if metadata.is_file() => {}
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => return write_save_file(path, staged, len, true, limit),
+        _ => {
+            let mut file = staged.open_destination(|| open_save_file(path, len, true, limit))?;
+            return staged.publish(&mut file);
+        }
     }
-    let mut file = OpenOptions::new()
-        .read(true)
-        .append(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)?;
+    let mut file = staged.open_destination(|| {
+        OpenOptions::new()
+            .read(true)
+            .append(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+    })?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(io::Error::other("append target changed file type"));
@@ -428,8 +483,8 @@ fn append_records(
     if newline {
         file.write_all(b"\n")?;
     }
-    io::copy(&mut input, &mut file)?;
-    Ok(())
+    file.write_all(input.buffer())?;
+    input.into_inner().publish(&mut file)
 }
 
 fn csv_header(reader: &mut impl io::BufRead) -> io::Result<Vec<String>> {
@@ -447,25 +502,18 @@ fn csv_header(reader: &mut impl io::BufRead) -> io::Result<Vec<String>> {
         .collect())
 }
 
-fn write_save_file(
-    path: &Path,
-    mut source: impl Read,
-    len: u64,
-    append: bool,
-    limit: libc::rlim_t,
-) -> io::Result<()> {
+fn open_save_file(path: &Path, len: u64, append: bool, limit: libc::rlim_t) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.write(true).append(append);
     if limit == libc::RLIM_INFINITY || len == 0 {
-        let mut file = opts.create(true).truncate(!append).open(path)?;
-        return io::copy(&mut source, &mut file).map(|_| ());
+        return opts.create(true).truncate(!append).open(path);
     }
 
     // Avoid truncating an existing file, or creating a missing target, until
     // a write that cannot fit has been ruled out. Opening follows symlinks and
     // preserves an existing inode. A finite size limit does not apply to
     // devices or pipes, so check the opened descriptor's file type.
-    let mut file = match opts.open(path) {
+    let file = match opts.open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             check_save_size(0, len, limit)?;
@@ -482,7 +530,7 @@ fn write_save_file(
         }
     }
     // Other writers can still grow an append target after the size check.
-    io::copy(&mut source, &mut file).map(|_| ())
+    Ok(file)
 }
 
 fn check_save_size(offset: u64, len: u64, limit: nix::libc::rlim_t) -> std::io::Result<()> {
