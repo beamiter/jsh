@@ -82,6 +82,8 @@ fn summary_operations(prefix: &str) -> Option<Vec<Completion>> {
         ("--by", "Group by a column"),
         ("--runs", "Summarize consecutive equal keys"),
         ("count", "Count rows"),
+        ("first", "First value in each group"),
+        ("last", "Last value in each group"),
         ("sum", "Sum a numeric column"),
         ("avg", "Average a numeric column"),
         ("min", "Minimum"),
@@ -174,7 +176,7 @@ pub(super) fn pipeline_field_completions(
 fn infer_fields(commands: &[Command], state: &ShellState) -> Option<Fields> {
     let mut transforms = Vec::new();
     let mut fields = Fields::new();
-    for cmd in commands.iter().rev() {
+    for (index, cmd) in commands.iter().enumerate().rev() {
         let Command::Simple(simple) = cmd else { break };
         let simple = crate::executor::resolve_simple_aliases(simple, state)?;
         let name = head(&simple)?;
@@ -188,7 +190,8 @@ fn infer_fields(commands: &[Command], state: &ShellState) -> Option<Fields> {
         let words = &simple.words[1..];
         match name {
             "from-json" | "from-ndjson" | "from-yaml" | "from-csv" | "from-toml" | "open" => {
-                fields = source_fields(name, &simple, state).unwrap_or_default();
+                fields =
+                    source_fields(name, &simple, &commands[..index], state).unwrap_or_default();
                 break;
             }
             "where" | "sort-by" | "take" | "first" | "last" | "skip" | "drop" | "reverse"
@@ -261,44 +264,143 @@ fn infer_fields(commands: &[Command], state: &ShellState) -> Option<Fields> {
     Some(fields)
 }
 
-fn source_fields(name: &str, cmd: &SimpleCommand, state: &ShellState) -> Option<Fields> {
-    let args = preview(&cmd.words[1..], state)?;
-    let redirected;
-    let (path, format) = if name == "open" {
-        let (path, raw) = open_operand(&args)?;
-        if raw {
-            return None;
+/// Charge every occurrence before preview_word copies values or splits fields.
+fn inline_budget(parts: &[WordPart], state: &ShellState, mut left: usize) -> Option<usize> {
+    for part in parts {
+        let bytes = match part {
+            WordPart::Literal(text) | WordPart::SingleQuoted(text) | WordPart::Glob(text) => {
+                text.len()
+            }
+            WordPart::Escaped(ch) => ch.len_utf8(),
+            WordPart::DoubleQuoted(inner) => {
+                left = inline_budget(inner, state, left)?;
+                continue;
+            }
+            WordPart::Variable(name) => {
+                let crate::variables::VarValue::Scalar(value) = &state.find_variable(name)?.value
+                else {
+                    return None;
+                };
+                value.len()
+            }
+            _ => return None,
+        };
+        left = left.checked_sub(bytes)?;
+    }
+    Some(left)
+}
+
+/// Preview only simple byte producers with a known output spelling. Never
+/// invoke a builtin, run substitutions, or follow a redirect on the producer.
+fn inline_input(cmd: &SimpleCommand, upstream: &[Command], state: &ShellState) -> Option<String> {
+    let (mut text, newline) = match cmd.redirects.as_slice() {
+        [redirect]
+            if redirect.kind == RedirectKind::HereString
+                && redirect.fd.unwrap_or(0) == 0
+                && redirect.fd_var.is_none() =>
+        {
+            // Here-strings expand without globbing or IFS splitting.
+            inline_budget(&redirect.target, state, SAMPLE_BYTES - 1)?;
+            let quoted = vec![WordPart::DoubleQuoted(redirect.target.clone())];
+            (crate::expand::preview_word(&quoted, state)?.pop()?, true)
         }
-        (path, detect_format(path))
-    } else {
-        let source = reader_args(name, &args).ok()?;
-        let path = if let Some(path) = source.path {
-            path
-        } else {
-            let [redirect] = cmd.redirects.as_slice() else {
+        [] => {
+            let Command::Simple(previous) = upstream.last()? else {
                 return None;
             };
-            if !matches!(redirect.kind, RedirectKind::Input)
-                || redirect.fd.unwrap_or(0) != 0
-                || redirect.fd_var.is_some()
+            let previous = crate::executor::resolve_simple_aliases(previous, state)?;
+            let name = head(&previous)?;
+            if !matches!((name, previous.words.len()), ("echo", 2) | ("printf", 3))
+                || !previous.assignments.is_empty()
+                || !previous.redirects.is_empty()
+                || state.functions.contains_key(name)
+                || state.user_typed_fns.contains_key(name)
+                || !crate::builtins::is_enabled_builtin(name, state)
             {
                 return None;
             }
+            let words = &previous.words[1..];
+            words
+                .iter()
+                .try_fold(SAMPLE_BYTES, |left, word| inline_budget(word, state, left))?;
+            let mut args = preview(words, state)?;
+            let text = args.pop()?;
+            let newline = match (name, args.as_slice()) {
+                ("echo", []) if !text.starts_with('-') => true,
+                ("printf", [format]) if format == "%s" => false,
+                ("printf", [format]) if format == r"%s\n" => true,
+                _ => return None,
+            };
+            (text, newline)
+        }
+        _ => return None,
+    };
+    if text.len() > SAMPLE_BYTES - usize::from(newline) {
+        return None;
+    }
+    if newline {
+        text.push('\n');
+    }
+    Some(text)
+}
+
+fn source_fields(
+    name: &str,
+    cmd: &SimpleCommand,
+    upstream: &[Command],
+    state: &ShellState,
+) -> Option<Fields> {
+    let args = preview(&cmd.words[1..], state)?;
+    if name == "open" {
+        let (path, raw) = open_operand(&args)?;
+        return if raw {
+            None
+        } else {
+            file_fields(path, detect_format(path))
+        };
+    }
+
+    let source = reader_args(name, &args).ok()?;
+    let format = name.strip_prefix("from-")?;
+    let redirected;
+    let path = match (source.path, cmd.redirects.as_slice()) {
+        (Some(path), _) => path,
+        (None, [redirect])
+            if redirect.kind == RedirectKind::Input
+                && redirect.fd.unwrap_or(0) == 0
+                && redirect.fd_var.is_none() =>
+        {
             redirected = preview(std::slice::from_ref(&redirect.target), state)?;
             let [path] = redirected.as_slice() else {
                 return None;
             };
             path
-        };
-        if source.stream {
-            let bytes =
-                crate::io_guard::read_regular_file_prefix(Path::new(path), SAMPLE_BYTES).ok()?;
-            let member = crate::value_builtins::first_json_member(&bytes)?;
-            return Some(native_field_types(member)?.into_iter().collect());
         }
-        (path, name.strip_prefix("from-")?)
+        _ => {
+            let input = inline_input(cmd, upstream, state)?;
+            return if source.stream {
+                array_fields(input.as_bytes())
+            } else {
+                Some(structured_fields(&input, format)?.into_iter().collect())
+            };
+        }
     };
+    if source.stream {
+        let bytes =
+            crate::io_guard::read_regular_file_prefix(Path::new(path), SAMPLE_BYTES).ok()?;
+        return array_fields(&bytes);
+    }
     file_fields(path, format)
+}
+
+fn array_fields(bytes: &[u8]) -> Option<Fields> {
+    // A streamed member already represents one row. An array here is a list
+    // cell, even if it contains records of its own.
+    let member @ crate::value::Value::Record(_) = crate::value_builtins::first_json_member(bytes)?
+    else {
+        return None;
+    };
+    Some(native_field_types(member)?.into_iter().collect())
 }
 
 fn file_fields(path: &str, format: &str) -> Option<Fields> {
@@ -326,7 +428,25 @@ fn file_fields(path: &str, format: &str) -> Option<Fields> {
 /// Field names and value types from one structured document.
 pub(super) fn structured_fields(content: &str, format: &str) -> Option<Vec<(String, String)>> {
     let value: serde_json::Value = match format {
-        "json" => serde_json::from_str(content).ok()?,
+        "json" => match serde_json::from_str(content.trim()) {
+            Ok(value) => value,
+            Err(_) => {
+                // As in from-json, each line must be a complete JSON value.
+                // An array on one line is a row, not a list of records.
+                let mut first = None;
+                for line in content
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                {
+                    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+                    if first.is_none() && value.is_object() {
+                        first = Some(value);
+                    }
+                }
+                first?
+            }
+        },
         "ndjson" | "jsonl" => {
             let first = content.lines().find(|line| !line.trim().is_empty())?;
             serde_json::from_str(first).ok()?
@@ -366,7 +486,9 @@ pub(super) fn structured_fields(content: &str, format: &str) -> Option<Vec<(Stri
 
     // A list of records is the common shape; a bare record works too.
     let record = match &value {
-        serde_json::Value::Array(items) => items.iter().find(|item| item.is_object())?,
+        serde_json::Value::Array(items) if format == "json" => {
+            items.iter().find(|item| item.is_object())?
+        }
         other => other,
     };
     let object = record.as_object()?;
@@ -508,6 +630,109 @@ mod tests {
         );
         let runs = "range 1..5 | wrap k | summarize --runs --by k sum k | select sum_";
         assert!(candidates(runs, &mut state).contains(&"sum_k".into()));
+    }
+
+    #[test]
+    fn summary_first_and_last_complete_inputs_and_project_output_names() {
+        let mut state = ShellState::new(false);
+        let start = "range 1..3 | wrap k | insert foo 1 | summarize --by k";
+        for op in ["first", "last"] {
+            assert!(candidates(&format!("{start} "), &mut state).contains(&op.into()));
+            assert_eq!(candidates(&format!("{start} {op} fo"), &mut state), ["foo"]);
+        }
+        let line = format!("{start} first foo last foo | select last_");
+        assert_eq!(candidates(&line, &mut state), ["last_foo"]);
+    }
+
+    #[test]
+    fn inline_input_preserves_quoted_fields_and_supports_projections() {
+        let mut state = ShellState::new(false);
+        state.set_var("JSH_SAMPLE", r#"[{"user name": "Ada"}]"#);
+        for source in [
+            r#"echo '[{"user name":"Ada"}]' | from-json"#,
+            r#"printf '%s\n' "$JSH_SAMPLE" | from-json --stream"#,
+            r#"from-json <<< $JSH_SAMPLE"#,
+            r#"from-json --stream <<< '[{"user name":"Ada"}]'"#,
+            r#"from-csv <<< 'user name,total'"#,
+        ] {
+            let line = format!("{source} | select us");
+            assert_eq!(candidates(&line, &mut state), [r"user\ name"], "{line}");
+            let line = format!("{source} | rename 'user name' customer | sort-by cust");
+            assert_eq!(candidates(&line, &mut state), ["customer"], "{line}");
+        }
+    }
+
+    #[test]
+    fn inline_preview_charges_repeated_variables_before_ifs_splitting() {
+        let mut state = ShellState::new(false);
+        state.set_var("JSH_PAD", &" ".repeat(SAMPLE_BYTES / 2));
+        // Splitting would discard all padding and leave one small JSON word.
+        let line = r#"echo $JSH_PAD$JSH_PAD'{"inline_key":1}' | from-json | get inline_k"#;
+        assert!(!candidates(line, &mut state).contains(&"inline_key".into()));
+        state.set_var("JSH_PAD", " ");
+        assert!(candidates(line, &mut state).contains(&"inline_key".into()));
+    }
+
+    #[test]
+    fn streaming_readers_do_not_promote_nested_list_fields() {
+        let mut state = ShellState::new(false);
+        for source in [
+            r#"from-json --stream <<< '[[{"inner":1}]]'"#,
+            r#"from-ndjson <<< '[{"inner":1}]'"#,
+            r#"from-json <<< '[[{"inner":1}]]'"#,
+        ] {
+            let line = format!("{source} | select in");
+            assert!(
+                !candidates(&line, &mut state).contains(&"inner".into()),
+                "{line}"
+            );
+        }
+        let line = r#"from-json <<< '[{"inner":1}]' | select in"#;
+        assert!(candidates(line, &mut state).contains(&"inner".into()));
+    }
+
+    #[test]
+    fn json_document_completion_also_recognizes_valid_ndjson() {
+        let mut state = ShellState::new(false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("records");
+        let line = format!("from-json {} | get customer", path.display());
+        let rows = "[1,2]\n\n{\"customerName\":\"Ada\"}\n{\"customerName\":\"Lin\"}\n";
+        fs::write(&path, rows).unwrap();
+        assert_eq!(candidates(&line, &mut state), ["customerName"]);
+        fs::write(&path, format!("{rows}bad")).unwrap();
+        assert!(!candidates(&line, &mut state).contains(&"customerName".into()));
+    }
+
+    #[test]
+    fn inline_input_never_runs_substitutions_or_trusts_shadowed_producers() {
+        let mut state = ShellState::new(false);
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let json = r#"'{"inline_key":42}'"#;
+        for source in [
+            format!("echo {json}$(touch {}) | from-json", marker.display()),
+            format!("from-json <<< {json}$(touch {})", marker.display()),
+            format!("echo {json} > {} | from-json", marker.display()),
+            format!("from-json 3<<< {json}"),
+            format!("printf -v var %s {json} | from-json"),
+        ] {
+            let line = format!("{source} | get inline_k");
+            assert!(
+                !candidates(&line, &mut state).contains(&"inline_key".into()),
+                "{line}"
+            );
+            assert!(!marker.exists());
+        }
+        state.functions.insert(
+            "echo".into(),
+            crate::parser::ast::CompoundCommand::BraceGroup {
+                body: vec![],
+                redirects: vec![],
+            },
+        );
+        let line = format!("echo {json} | from-json | get inline_k");
+        assert!(!candidates(&line, &mut state).contains(&"inline_key".into()));
     }
 
     #[test]
