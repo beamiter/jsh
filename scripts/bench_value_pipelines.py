@@ -495,7 +495,7 @@ def main() -> None:
         if args.baseline:
             if args.case and "ndjson_to_wide_csv" in args.case:
                 workloads["ndjson_to_wide_csv"] = wide_csv_export(work, args.rows)
-            # Exercise the extra counting pass when almost all rows survive.
+            # Check the cost of last N when almost all rows survive.
             if args.case and "json_document_large_tail" in args.case:
                 workloads["json_document_large_tail"] = Case(
                     f"from-json | last {args.rows - 1} | count", number(args.rows - 1), "events.json"

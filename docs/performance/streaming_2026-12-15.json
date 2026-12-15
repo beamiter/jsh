@@ -1,0 +1,991 @@
+{
+  "baseline_ref": "b1697fb1d57a2a7fa8892f33877ea93868f1f274",
+  "system": "Linux x86_64",
+  "cpu_affinity_count": 5,
+  "method": "Alternate fresh processes. Wall time includes GNU time. Peak RSS uses %M. Verify SHA-256 after every run.",
+  "binary_sha256": {
+    "baseline": "b01c91772906509956765cc32fd6fc5ba2d3b3acc7c934f0dfeb99e8a02e455c",
+    "candidate": "b8436300a0fe692bd473e08e7833284963c152af0036bf6af084ee0bb9ad85c3"
+  },
+  "rows": 300000,
+  "warmups_per_binary": 1,
+  "samples_per_binary": 10,
+  "cases": {
+    "json_stream_stdin": {
+      "command": "from-json --stream | math sum n",
+      "stdin": "events.json",
+      "saved": null,
+      "candidate_command": "from-json --stream | math sum n",
+      "candidate_stdin": "events.json",
+      "reference_argv": null,
+      "output_sha256": "b1a0f07f18fd4f312f2d9b284f7649d3766edadb3b48e2476b5d7bb88aa34b1f",
+      "baseline": {
+        "median_ms": 310.135,
+        "median_peak_rss_kib": 7196.0,
+        "ms": [
+          227.475,
+          299.825,
+          279.742,
+          500.777,
+          433.686,
+          223.292,
+          173.045,
+          320.446,
+          652.592,
+          332.25
+        ],
+        "peak_rss_kib": [
+          7388,
+          7040,
+          7204,
+          6684,
+          6940,
+          7196,
+          7088,
+          7444,
+          7196,
+          7204
+        ]
+      },
+      "candidate": {
+        "median_ms": 132.176,
+        "median_peak_rss_kib": 6368.0,
+        "ms": [
+          133.415,
+          130.133,
+          124.046,
+          136.05,
+          150.869,
+          96.061,
+          115.652,
+          130.938,
+          366.981,
+          192.872
+        ],
+        "peak_rss_kib": [
+          6432,
+          6496,
+          6112,
+          6432,
+          6368,
+          6368,
+          6368,
+          6368,
+          6352,
+          6496
+        ]
+      }
+    },
+    "json_stream_count": {
+      "command": "from-json --stream events.json | count",
+      "stdin": null,
+      "saved": null,
+      "candidate_command": "from-json --stream events.json | count",
+      "candidate_stdin": null,
+      "reference_argv": null,
+      "output_sha256": "2d5c043a952d70ef9564858b25a01a30613abfb3d1562f67ef8d089646bbf786",
+      "baseline": {
+        "median_ms": 130.803,
+        "median_peak_rss_kib": 7262.0,
+        "ms": [
+          293.958,
+          340.408,
+          255.417,
+          124.039,
+          139.879,
+          121.322,
+          131.133,
+          115.59,
+          130.473,
+          123.219
+        ],
+        "peak_rss_kib": [
+          7260,
+          7508,
+          7096,
+          7264,
+          7132,
+          7412,
+          7388,
+          7132,
+          6880,
+          7388
+        ]
+      },
+      "candidate": {
+        "median_ms": 55.608,
+        "median_peak_rss_kib": 6400.0,
+        "ms": [
+          88.971,
+          94.926,
+          102.523,
+          70.314,
+          56.599,
+          42.82,
+          45.611,
+          43.955,
+          54.617,
+          43.334
+        ],
+        "peak_rss_kib": [
+          6612,
+          6240,
+          6240,
+          6352,
+          6432,
+          6240,
+          6496,
+          6368,
+          6492,
+          6432
+        ]
+      }
+    },
+    "json_stream_wide": {
+      "command": "from-json --stream wide.json | math sum n",
+      "stdin": null,
+      "saved": null,
+      "candidate_command": "from-json --stream wide.json | math sum n",
+      "candidate_stdin": null,
+      "reference_argv": null,
+      "output_sha256": "2beb2f61c161f6293de6f0ce0db0d3753d7d5a605d1688b7ce46e5a62cc314bc",
+      "baseline": {
+        "median_ms": 27.775,
+        "median_peak_rss_kib": 7086.0,
+        "ms": [
+          24.517,
+          28.29,
+          27.236,
+          29.622,
+          26.737,
+          27.26,
+          26.138,
+          28.627,
+          36.629,
+          38.476
+        ],
+        "peak_rss_kib": [
+          7040,
+          7156,
+          7256,
+          7068,
+          7024,
+          7104,
+          7028,
+          7168,
+          7276,
+          7000
+        ]
+      },
+      "candidate": {
+        "median_ms": 19.371,
+        "median_peak_rss_kib": 6400.0,
+        "ms": [
+          17.021,
+          17.753,
+          19.956,
+          19.395,
+          18.836,
+          19.347,
+          22.491,
+          18.669,
+          31.95,
+          40.35
+        ],
+        "peak_rss_kib": [
+          6352,
+          6432,
+          6368,
+          6240,
+          6496,
+          6368,
+          6496,
+          6352,
+          6496,
+          6496
+        ]
+      }
+    },
+    "ndjson_stream_sum": {
+      "command": "from-ndjson --strict | math sum n",
+      "stdin": "events.ndjson",
+      "saved": null,
+      "candidate_command": "from-ndjson --strict | math sum n",
+      "candidate_stdin": "events.ndjson",
+      "reference_argv": null,
+      "output_sha256": "b1a0f07f18fd4f312f2d9b284f7649d3766edadb3b48e2476b5d7bb88aa34b1f",
+      "baseline": {
+        "median_ms": 139.817,
+        "median_peak_rss_kib": 7042.0,
+        "ms": [
+          235.166,
+          158.333,
+          141.501,
+          148.826,
+          138.134,
+          149.337,
+          121.477,
+          130.01,
+          126.294,
+          122.562
+        ],
+        "peak_rss_kib": [
+          6940,
+          6856,
+          7432,
+          7200,
+          6940,
+          7076,
+          7268,
+          6896,
+          7324,
+          7008
+        ]
+      },
+      "candidate": {
+        "median_ms": 45.762,
+        "median_peak_rss_kib": 6144.0,
+        "ms": [
+          70.664,
+          55.221,
+          47.69,
+          60.759,
+          42.215,
+          43.36,
+          43.353,
+          49.078,
+          43.834,
+          40.486
+        ],
+        "peak_rss_kib": [
+          6112,
+          6240,
+          6112,
+          6304,
+          6112,
+          6108,
+          5984,
+          6240,
+          6240,
+          6176
+        ]
+      }
+    },
+    "ndjson_file_count": {
+      "command": "from-ndjson --strict events.ndjson | count",
+      "stdin": null,
+      "saved": null,
+      "candidate_command": "from-ndjson --strict events.ndjson | count",
+      "candidate_stdin": null,
+      "reference_argv": null,
+      "output_sha256": "2d5c043a952d70ef9564858b25a01a30613abfb3d1562f67ef8d089646bbf786",
+      "baseline": {
+        "median_ms": 123.306,
+        "median_peak_rss_kib": 7000.0,
+        "ms": [
+          227.441,
+          247.219,
+          158.038,
+          117.48,
+          117.451,
+          121.58,
+          122.493,
+          117.079,
+          129.313,
+          124.119
+        ],
+        "peak_rss_kib": [
+          6820,
+          6764,
+          7196,
+          7076,
+          7184,
+          6996,
+          7004,
+          7240,
+          6684,
+          6944
+        ]
+      },
+      "candidate": {
+        "median_ms": 45.526,
+        "median_peak_rss_kib": 6048.0,
+        "ms": [
+          136.85,
+          188.575,
+          53.164,
+          40.881,
+          38.901,
+          39.734,
+          43.145,
+          45.61,
+          76.03,
+          45.443
+        ],
+        "peak_rss_kib": [
+          6240,
+          5984,
+          6004,
+          6240,
+          5984,
+          6112,
+          6112,
+          6048,
+          6048,
+          6048
+        ]
+      }
+    },
+    "json_document_head": {
+      "command": "from-json | take 5 | to-json",
+      "stdin": "events.json",
+      "saved": null,
+      "candidate_command": "from-json | take 5 | to-json",
+      "candidate_stdin": "events.json",
+      "reference_argv": null,
+      "output_sha256": "74774c41b994d317a5cbdb757f8622efbed9a9857a39eab9bca89d88f11f7ae5",
+      "baseline": {
+        "median_ms": 122.31,
+        "median_peak_rss_kib": 16924.0,
+        "ms": [
+          125.991,
+          117.336,
+          226.785,
+          118.003,
+          132.197,
+          107.527,
+          122.565,
+          138.947,
+          118.776,
+          122.056
+        ],
+        "peak_rss_kib": [
+          16936,
+          16992,
+          16876,
+          16844,
+          16832,
+          17180,
+          16912,
+          17104,
+          16896,
+          17180
+        ]
+      },
+      "candidate": {
+        "median_ms": 36.881,
+        "median_peak_rss_kib": 16056.0,
+        "ms": [
+          42.104,
+          33.102,
+          155.966,
+          50.722,
+          35.466,
+          35.493,
+          44.556,
+          37.703,
+          36.059,
+          33.615
+        ],
+        "peak_rss_kib": [
+          16080,
+          16032,
+          16096,
+          16032,
+          16096,
+          16032,
+          16224,
+          16092,
+          16032,
+          16032
+        ]
+      }
+    },
+    "json_document_tail": {
+      "command": "from-json | last 5 | to-json",
+      "stdin": "events.json",
+      "saved": null,
+      "candidate_command": "from-json | last 5 | to-json",
+      "candidate_stdin": "events.json",
+      "reference_argv": null,
+      "output_sha256": "15289432cabf839fe2e5066cc8c14e82625396d71b634b86d91ddf1efb45b3cb",
+      "baseline": {
+        "median_ms": 109.468,
+        "median_peak_rss_kib": 16972.0,
+        "ms": [
+          124.82,
+          105.571,
+          106.367,
+          172.593,
+          283.33,
+          122.003,
+          108.575,
+          109.063,
+          109.873,
+          107.747
+        ],
+        "peak_rss_kib": [
+          16912,
+          16352,
+          16984,
+          17288,
+          17056,
+          16928,
+          16984,
+          16960,
+          16924,
+          17176
+        ]
+      },
+      "candidate": {
+        "median_ms": 61.235,
+        "median_peak_rss_kib": 16096.0,
+        "ms": [
+          62.592,
+          57.825,
+          59.739,
+          67.894,
+          112.171,
+          56.395,
+          70.248,
+          62.279,
+          56.719,
+          60.191
+        ],
+        "peak_rss_kib": [
+          16080,
+          16112,
+          16096,
+          16092,
+          16096,
+          16096,
+          16096,
+          16212,
+          16088,
+          16212
+        ]
+      }
+    },
+    "json_document_large_tail": {
+      "command": "from-json | last 299999 | count",
+      "stdin": "events.json",
+      "saved": null,
+      "candidate_command": "from-json | last 299999 | count",
+      "candidate_stdin": "events.json",
+      "reference_argv": null,
+      "output_sha256": "d2ccec4bbd4bd9639855b42f57a44aa8566aecfac0b7edfa6960a0b22c31412a",
+      "baseline": {
+        "median_ms": 230.334,
+        "median_peak_rss_kib": 187978.0,
+        "ms": [
+          858.311,
+          231.171,
+          221.603,
+          429.927,
+          662.167,
+          229.496,
+          216.591,
+          244.943,
+          220.025,
+          216.856
+        ],
+        "peak_rss_kib": [
+          187836,
+          187420,
+          187832,
+          188248,
+          188044,
+          187932,
+          188252,
+          187800,
+          188024,
+          188024
+        ]
+      },
+      "candidate": {
+        "median_ms": 252.642,
+        "median_peak_rss_kib": 187232.0,
+        "ms": [
+          221.975,
+          278.701,
+          206.92,
+          207.494,
+          252.735,
+          274.383,
+          235.15,
+          295.283,
+          252.786,
+          252.549
+        ],
+        "peak_rss_kib": [
+          187168,
+          187232,
+          187224,
+          187232,
+          187232,
+          187216,
+          187360,
+          187232,
+          187232,
+          187232
+        ]
+      }
+    },
+    "ndjson_to_csv": {
+      "command": "from-ndjson | to-csv",
+      "stdin": "events.ndjson",
+      "saved": null,
+      "candidate_command": "from-ndjson | to-csv",
+      "candidate_stdin": "events.ndjson",
+      "reference_argv": null,
+      "output_sha256": "e7ca521b671caae6602914643973d7ba7e19357b4ab786fc817bc594ead03a1a",
+      "baseline": {
+        "median_ms": 212.839,
+        "median_peak_rss_kib": 9100.0,
+        "ms": [
+          210.658,
+          236.98,
+          192.883,
+          220.284,
+          208.945,
+          424.09,
+          270.509,
+          215.019,
+          205.107,
+          195.34
+        ],
+        "peak_rss_kib": [
+          8560,
+          9376,
+          8680,
+          9076,
+          9208,
+          9044,
+          9020,
+          9288,
+          9124,
+          9260
+        ]
+      },
+      "candidate": {
+        "median_ms": 176.735,
+        "median_peak_rss_kib": 8134.0,
+        "ms": [
+          280.709,
+          200.15,
+          152.637,
+          185.494,
+          173.015,
+          161.425,
+          183.414,
+          160.777,
+          170.916,
+          180.455
+        ],
+        "peak_rss_kib": [
+          8212,
+          8168,
+          7976,
+          7980,
+          7976,
+          8216,
+          8100,
+          8036,
+          8232,
+          8356
+        ]
+      }
+    },
+    "ndjson_to_wide_csv": {
+      "command": "from-ndjson --strict metrics.jsonl | to-csv",
+      "stdin": null,
+      "saved": null,
+      "candidate_command": "from-ndjson --strict metrics.jsonl | to-csv",
+      "candidate_stdin": null,
+      "reference_argv": null,
+      "output_sha256": "a0372f1b751d54c49e44843b36e6150e953174673d9a65c0e237414e3122d5e4",
+      "baseline": {
+        "median_ms": 295.291,
+        "median_peak_rss_kib": 8432.0,
+        "ms": [
+          295.563,
+          291.48,
+          323.012,
+          361.181,
+          295.408,
+          267.962,
+          265.297,
+          304.915,
+          295.173,
+          278.234
+        ],
+        "peak_rss_kib": [
+          8400,
+          8148,
+          8540,
+          8300,
+          8248,
+          8300,
+          8480,
+          8464,
+          8588,
+          8488
+        ]
+      },
+      "candidate": {
+        "median_ms": 235.312,
+        "median_peak_rss_kib": 7644.0,
+        "ms": [
+          245.493,
+          236.162,
+          213.76,
+          528.483,
+          196.009,
+          198.495,
+          552.736,
+          331.889,
+          234.462,
+          228.875
+        ],
+        "peak_rss_kib": [
+          7464,
+          7396,
+          7656,
+          7636,
+          7652,
+          7660,
+          7772,
+          7648,
+          7528,
+          7640
+        ]
+      }
+    },
+    "ndjson_save_json": {
+      "command": "from-ndjson | save saved.json",
+      "stdin": "events.ndjson",
+      "saved": "saved.json",
+      "candidate_command": "from-ndjson | save saved.json",
+      "candidate_stdin": "events.ndjson",
+      "reference_argv": null,
+      "output_sha256": "c1e0c0e33b3faf4747c9a874a566a4e0ba7781f23dd2df630de2b44dc5c67b6b",
+      "baseline": {
+        "median_ms": 224.932,
+        "median_peak_rss_kib": 8464.0,
+        "ms": [
+          246.273,
+          191.992,
+          200.775,
+          520.144,
+          635.84,
+          195.453,
+          195.606,
+          318.587,
+          828.247,
+          203.591
+        ],
+        "peak_rss_kib": [
+          8444,
+          8280,
+          8460,
+          8540,
+          8532,
+          8348,
+          8484,
+          8392,
+          8588,
+          8468
+        ]
+      },
+      "candidate": {
+        "median_ms": 190.515,
+        "median_peak_rss_kib": 7632.0,
+        "ms": [
+          229.383,
+          193.369,
+          187.661,
+          186.757,
+          278.121,
+          167.303,
+          177.456,
+          181.884,
+          314.572,
+          197.841
+        ],
+        "peak_rss_kib": [
+          7328,
+          7764,
+          7648,
+          7632,
+          7648,
+          7632,
+          7392,
+          7392,
+          7520,
+          7648
+        ]
+      }
+    },
+    "json_grouped_summary": {
+      "command": "from-json | summarize --by service count sum n min n max n | to-json",
+      "stdin": "services.json",
+      "saved": null,
+      "candidate_command": "from-json | summarize --by service count sum n min n max n | to-json",
+      "candidate_stdin": "services.json",
+      "reference_argv": null,
+      "output_sha256": "c772acc6d463dcd4478f9a193cbe0075020f5fd84aa85695fad13e956374ec47",
+      "baseline": {
+        "median_ms": 149.48,
+        "median_peak_rss_kib": 15682.0,
+        "ms": [
+          138.909,
+          194.771,
+          458.855,
+          151.894,
+          155.712,
+          142.973,
+          145.474,
+          147.065,
+          180.793,
+          144.686
+        ],
+        "peak_rss_kib": [
+          15724,
+          15756,
+          15500,
+          15460,
+          15644,
+          15580,
+          15732,
+          15720,
+          15456,
+          15724
+        ]
+      },
+      "candidate": {
+        "median_ms": 162.738,
+        "median_peak_rss_kib": 14680.0,
+        "ms": [
+          136.394,
+          150.618,
+          280.298,
+          165.232,
+          171.455,
+          156.876,
+          160.243,
+          154.904,
+          553.744,
+          221.693
+        ],
+        "peak_rss_kib": [
+          14556,
+          14688,
+          14672,
+          14688,
+          14688,
+          14560,
+          14560,
+          14688,
+          14496,
+          14804
+        ]
+      }
+    },
+    "json_document_sum": {
+      "command": "from-json | math sum n",
+      "stdin": "events.json",
+      "saved": null,
+      "candidate_command": "from-json | math sum n",
+      "candidate_stdin": "events.json",
+      "reference_argv": null,
+      "output_sha256": "b1a0f07f18fd4f312f2d9b284f7649d3766edadb3b48e2476b5d7bb88aa34b1f",
+      "baseline": {
+        "median_ms": 36.746,
+        "median_peak_rss_kib": 16982.0,
+        "ms": [
+          42.0,
+          37.06,
+          35.404,
+          35.367,
+          35.801,
+          34.544,
+          39.836,
+          45.227,
+          42.242,
+          36.432
+        ],
+        "peak_rss_kib": [
+          16964,
+          17104,
+          17220,
+          17164,
+          16412,
+          16984,
+          17164,
+          16932,
+          16976,
+          16980
+        ]
+      },
+      "candidate": {
+        "median_ms": 36.258,
+        "median_peak_rss_kib": 15974.0,
+        "ms": [
+          47.33,
+          37.902,
+          36.467,
+          33.738,
+          34.302,
+          35.326,
+          36.05,
+          40.089,
+          37.026,
+          33.987
+        ],
+        "peak_rss_kib": [
+          16084,
+          16140,
+          15968,
+          15968,
+          15968,
+          15968,
+          16096,
+          15980,
+          16096,
+          15968
+        ]
+      }
+    },
+    "csv_sum": {
+      "command": "from-csv | math sum n",
+      "stdin": "events.csv",
+      "saved": null,
+      "candidate_command": "from-csv | math sum n",
+      "candidate_stdin": "events.csv",
+      "reference_argv": null,
+      "output_sha256": "b1a0f07f18fd4f312f2d9b284f7649d3766edadb3b48e2476b5d7bb88aa34b1f",
+      "baseline": {
+        "median_ms": 110.53,
+        "median_peak_rss_kib": 6954.0,
+        "ms": [
+          112.872,
+          139.026,
+          189.649,
+          111.427,
+          108.513,
+          107.608,
+          105.748,
+          109.633,
+          106.719,
+          127.335
+        ],
+        "peak_rss_kib": [
+          6964,
+          6964,
+          7140,
+          6864,
+          7212,
+          6988,
+          6944,
+          6780,
+          6428,
+          6932
+        ]
+      },
+      "candidate": {
+        "median_ms": 109.617,
+        "median_peak_rss_kib": 6170.0,
+        "ms": [
+          109.794,
+          105.82,
+          131.321,
+          100.651,
+          111.754,
+          109.705,
+          109.057,
+          109.529,
+          108.109,
+          127.025
+        ],
+        "peak_rss_kib": [
+          6236,
+          6232,
+          6112,
+          6112,
+          6228,
+          6112,
+          6240,
+          6096,
+          6112,
+          6368
+        ]
+      }
+    },
+    "ndjson_filtered_sum": {
+      "command": "from-ndjson | where n -gt 100000 | get n | math sum",
+      "stdin": "events.ndjson",
+      "saved": null,
+      "candidate_command": "from-ndjson | where n -gt 100000 | get n | math sum",
+      "candidate_stdin": "events.ndjson",
+      "reference_argv": null,
+      "output_sha256": "cf1c29f72ff7dd0ff8520b14e99cbbdadb951fa4fac9d9acd166a756bcbd7c51",
+      "baseline": {
+        "median_ms": 157.005,
+        "median_peak_rss_kib": 7502.0,
+        "ms": [
+          189.405,
+          154.959,
+          146.275,
+          156.767,
+          139.384,
+          157.608,
+          159.843,
+          204.794,
+          144.181,
+          157.244
+        ],
+        "peak_rss_kib": [
+          7500,
+          7564,
+          7564,
+          7448,
+          7504,
+          7624,
+          6940,
+          7356,
+          7708,
+          7200
+        ]
+      },
+      "candidate": {
+        "median_ms": 154.572,
+        "median_peak_rss_kib": 6584.0,
+        "ms": [
+          166.057,
+          145.869,
+          158.772,
+          150.373,
+          140.59,
+          146.498,
+          286.325,
+          243.426,
+          163.902,
+          147.253
+        ],
+        "peak_rss_kib": [
+          6608,
+          6624,
+          6752,
+          6616,
+          6368,
+          6496,
+          6432,
+          6432,
+          6560,
+          6752
+        ]
+      }
+    }
+  },
+  "reference_tools": {}
+}

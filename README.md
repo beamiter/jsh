@@ -237,7 +237,7 @@ from-ndjson --strict examples/pipelines/requests.jsonl | count
 ```
 
 The results are 126 and 6. Omitting `--strict` skips malformed NDJSON
-lines. A malformed array element always fails a streamed JSON query.
+lines. A streamed JSON query fails if it reaches a malformed array element.
 
 `to-ndjson` writes one compact JSON value per line. A final in-process
 stage can publish rows to a pipe or terminal as they arrive. A later error
@@ -1229,7 +1229,8 @@ Tab completes by what the word actually names, not by filename alone.
 
 History Up/Down preserves the current draft and cursor position, including
 empty and multiline drafts, in both Emacs and Vi editing modes.
-Ctrl-R and Vi `/` search leave the draft in place while you browse.
+Search history with Ctrl-R in Emacs or Vi insert mode and `/` in Vi
+normal mode. The draft stays in place while you browse.
 Paste a single-line query or type to filter, then press Enter to edit the
 selected command. Esc cancels the search. Backspace removes a full grapheme
 in search, completion and workflow input.
@@ -1273,8 +1274,9 @@ Larger drafts cannot be saved as undo or redo steps.
   For nested records try `get profile.ci<TAB>` or `get items.0.sk<TAB>`.
   Quoted negative indices also work, as in `get 'items[-1]' | get sk<TAB>`.
   A field named like an option needs the option terminator, as in
-  `get -- -i`. Nested samples have a 256 KiB budget. A parent field can
-  still be suggested when its children exceed the budget.
+  `get -- -i`. Each sampled record has a 256 KiB budget for the estimated
+  size of its nested fields. Tab can still suggest a parent field when
+  its children exceed that budget.
   In `join-by`, Tab offers the input key first and samples the lookup file
   for `--right-key` and the added fields. It samples up to
   256 KiB for CSV, NDJSON and streamed JSON arrays. Computed paths and unknown

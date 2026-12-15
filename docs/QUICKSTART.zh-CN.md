@@ -87,7 +87,7 @@ echo '{"items":[{"sku":"A7"}]}' | from-json | get items.0.sku
 echo '{"items":[{"sku":"A7"}]}' | from-json | get items | flatten | select sku | to-table
 ```
 
-补全依据有限样本推断字段。嵌套数据超出 256 KiB 预算时，可能只显示父字段。
+补全依据有限样本推断字段。每条样本记录的嵌套字段估算大小合计超过 256 KiB 时，可能只显示父字段。
 
 ## 试用编辑与计算
 
@@ -97,6 +97,6 @@ echo '{"items":[{"sku":"A7"}]}' | from-json | get items | flatten | select sku |
 - 用 Ctrl-_ 撤销，Alt-_ 重做。Vi 普通模式使用 `u` 和 Ctrl-R。连续输入算一步。浏览历史会保留草稿的编辑记录，新提示符会清空记录。每个方向最多保存 128 步、1 MiB 文本，超大草稿可能无法恢复。
 - 用 Alt-B、Alt-F 按词移动。光标在输入末尾且有建议时，Alt-F 接受建议中的下一个词。
 - 在支持括号粘贴的终端中，Windows 换行会转为可编辑的多行文本。检查内容后再按 Enter。
-- 连续按上下方向键经过短行时，编辑器会记住原来的显示列。按 Ctrl-R 可搜索历史，按 Esc 取消。
+- 连续按上下方向键经过短行时，编辑器会记住原来的显示列。搜索历史时，Emacs 和 Vi 插入模式按 Ctrl-R，Vi 普通模式按 `/`。按 Esc 取消搜索。
 - 在 Jsh 输入 `range 1..100 | par-each -t 4 {|n| $n * 2 + 1} | math sum`，结果为 `10200`。`-t 4` 设定线程上限，简单算术可以直接逐行计算。
 - 用 `help summarize` 或 `help where` 查看帮助。输入 `exit` 退出。
