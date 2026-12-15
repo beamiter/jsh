@@ -10,7 +10,9 @@
   projection. A member crossing the buffer boundary uses the full parser
   and then the same numeric conversion. Preserve both paths in tests.
 - Complete document `last N` may count and then revisit the buffered
-  input. Validate skipped members and preserve the NDJSON fallback.
+  input. For requests above 4,096 or at least one row per 64 input bytes,
+  use the single-pass rolling buffer. Compare `json_document_large_tail`
+  and `json_document_tail` together when adjusting that heuristic.
 - CSV publication must include bytes already prefetched by append header
   validation. Recover a file descriptor only if opening the destination
   fails with descriptor exhaustion. Keep the original staged data intact.

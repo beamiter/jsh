@@ -267,3 +267,35 @@ fn hidden_rows_in_document_slices_are_validated_before_publication() {
     success("[0,1,2,3,4,5,6,7,8,9]", "last 3", "7\n8\n9");
     success("[1, 2]", "last 100000000", "1\n2");
 }
+
+#[test]
+fn small_and_large_json_tails_keep_source_order_and_validate_skipped_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let records: Vec<_> = (0..5000)
+        .map(|i| format!(r#"{{"n":{i},"note":"{}"}}"#, "x".repeat(60)))
+        .collect();
+    let input = format!("[{}]", records.join(","));
+    for n in [1, 4096, 4097, 4999, 5000, 5001] {
+        let script = format!("from-json | last {n} | get n");
+        let (out, err) = run(dir.path(), &script, input.as_bytes());
+        let expected = (5000_usize.saturating_sub(n)..5000)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            out,
+            format!("{expected}\nstatus 0 0 0 0\n"),
+            "{script}: {err}"
+        );
+        assert!(err.is_empty(), "{err}");
+    }
+    let invalid = input.replacen(r#""n":0"#, r#""n":1e999"#, 1);
+    for n in [1, 4096, 4097] {
+        check(
+            invalid.as_bytes(),
+            &format!("last {n}"),
+            "status 1 1 1\n",
+            "number out of range",
+        );
+    }
+}

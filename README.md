@@ -213,10 +213,10 @@ For complete JSON arrays, `from-json` can retain the document bytes
 and decode one member at a time. This applies when the next in-process
 command has predictable arguments and is one of the following.
 
-- `take`, `first` or `last` constructs just the requested rows. Even
-  `take 0` validates the entire input in document mode. To find a tail,
-  `last N` can count members first and then revisit the same buffered
-  bytes. For large N this extra pass can cost more than a single scan.
+- `take`, `first` and `last` retain at most the requested number of rows.
+  Even `take 0` validates the entire input in document mode. Small tails
+  can use a counting pass over the buffered input to avoid constructing
+  earlier records. Large tails use a single pass with a rolling buffer.
 - `summarize` without `--runs` retains group keys and measures.
 - `count`, `length` and direct `math` reductions can skip constructing
   records. For example, `from-json events.json | math sum n` reads the

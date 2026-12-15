@@ -100,14 +100,8 @@ pub(crate) fn json_slice(bytes: &[u8], limit: usize, tail: bool, rows: &mut Vec<
         }
     }
 
-    // Every member requires at least a byte plus a delimiter. A request
-    // covering even the densest possible array needs no counting pass.
     let mut count = 0usize;
-    if tail
-        && limit > 0
-        && limit < bytes.len() / 2
-        && !NumberProjection::Skip.visit(bytes, |_| count += 1)
-    {
+    if tail && limit > 0 && !NumberProjection::Skip.visit(bytes, |_| count += 1) {
         return false;
     }
     visit_array(

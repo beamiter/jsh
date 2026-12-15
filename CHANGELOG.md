@@ -6,7 +6,8 @@
 
 - Extract numeric values directly for eligible streaming JSON and NDJSON
   counts and reductions. Keep validation and error reporting for all fields.
-  Complete document slices validate skipped rows without building them.
+  Small document slices validate skipped rows without building them.
+  Large tails use a single pass to avoid a second scan.
 - Reuse CSV column positions, publish staged files with fewer copies and
   recover when staging uses the last descriptor needed by a destination.
 - Add Ctrl-_ and Alt-_ for undo and redo, plus `u` and Ctrl-R in Vi normal

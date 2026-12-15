@@ -456,7 +456,22 @@ impl JsonReduction {
                 crate::value::visit_json_array(bytes, |row| groups.add(&row))
             }
             Reduction::Slice { rows, limit, tail } => {
-                crate::value::json_slice(bytes, *limit, *tail, rows)
+                // Counting before decoding helps small tails. For large
+                // requests or short documents the extra scan can cost
+                // more than just keeping the requested rows in one pass.
+                if *tail
+                    && *limit != 0
+                    && (*limit > 4096 || limit.saturating_mul(64) >= bytes.len())
+                {
+                    let mut recent = std::collections::VecDeque::new();
+                    let valid = crate::value::visit_json_array(bytes, |row| {
+                        super::push_last(&mut recent, *limit, row)
+                    });
+                    *rows = recent.into();
+                    valid
+                } else {
+                    crate::value::json_slice(bytes, *limit, *tail, rows)
+                }
             }
         };
         valid.then_some(self)

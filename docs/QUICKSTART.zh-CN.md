@@ -76,7 +76,7 @@ from-ndjson --strict examples/pipelines/requests.jsonl | math sum ms
 from-ndjson --strict examples/pipelines/requests.jsonl | count
 ```
 
-完整文档模式下，`last N` 可能先计数，再从已读入的字节中取最后 N 项。N 接近总行数时，额外扫描会增加耗时。
+完整文档模式下，只取末尾几项时，`last N` 可以先计数，再从已读入的字节中解析需要的记录。请求较多记录或文档很短时，Jsh 会扫描一次，随读随保留最后 N 项。
 
 ## 补全嵌套字段
 
