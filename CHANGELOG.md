@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### 2026-12-15 — streaming queries, undo and nested completion
+
+- Extract numeric values directly for eligible streaming JSON and NDJSON
+  counts and reductions. Keep validation and error reporting for all fields.
+  Complete document slices validate skipped rows without building them.
+- Reuse CSV column positions, publish staged files with fewer copies and
+  recover when staging uses the last descriptor needed by a destination.
+- Add Ctrl-_ and Alt-_ for undo and redo, plus `u` and Ctrl-R in Vi normal
+  mode. Preserve the draft while browsing history and discard tentative
+  completions before opening search and workflow panels.
+- Complete nested paths through `get`, `flatten`, `rename`, `select` and
+  `move`. Honor option terminators when a field name is also a `get` flag.
+- Apply arithmetic radix rules consistently to indexed array subscripts
+  and stop processing later `unset` operands on a fatal subscript error.
+  Preserve empty fields in nested list defaults.
+
 ### 2026-12-15 — numeric summaries and interactive editing
 
 - Add `median FIELD` and `product FIELD` to `summarize`, including grouped

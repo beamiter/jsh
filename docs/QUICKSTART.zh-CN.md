@@ -69,11 +69,32 @@ echo '[{"sku":"A","factor":2},{"sku":"A","factor":3}]' \
 
 完整文档与标准输入有 64 MiB 总量上限。更大的文件请直接给流式读取命令传文件名。单项记录也有大小限制。分组过多或选取很大的字段仍会占用较多内存。
 
+流式 JSON 数组和 NDJSON 后直接接 `count` 或 `math sum 字段` 时，Jsh 可以逐条提取所需数值。其余字段仍会校验。下列命令分别得到 126 毫秒和 6 条记录。
+
+```sh
+from-ndjson --strict examples/pipelines/requests.jsonl | math sum ms
+from-ndjson --strict examples/pipelines/requests.jsonl | count
+```
+
+完整文档模式下，`last N` 可能先计数，再从已读入的字节中取最后 N 项。N 接近总行数时，额外扫描会增加耗时。
+
+## 补全嵌套字段
+
+输入第一条命令到 `get items.0.sk` 时按 Tab，可补全 `sku`。第二条命令把列表展开后选取同一字段。键名与 `get` 选项重名时，可用 `get -- -i` 访问名为 `-i` 的字段。
+
+```sh
+echo '{"items":[{"sku":"A7"}]}' | from-json | get items.0.sku
+echo '{"items":[{"sku":"A7"}]}' | from-json | get items | flatten | select sku | to-table
+```
+
+补全依据有限样本推断字段。嵌套数据超出 256 KiB 预算时，可能只显示父字段。
+
 ## 试用编辑与计算
 
 - 在 `echo '[{"service":"api"}]' | from-json | get ser` 后按 Tab，可补全 `service`。
 - 试试 `~/`、`~+/`、`~-/`，分别补全主目录、当前目录、上一个目录。补全 `$DIR/` 时，路径含空格或通配符会自动为变量加引号。
 - 在 Emacs 或 Vi 插入模式下，Ctrl-U、Ctrl-K 分别剪切到行首、行尾。Ctrl-W 剪切前一个词，Alt-D 向后剪切。按 Ctrl-Y 可以在下一条命令中粘贴，连续剪切的内容会保持原顺序。
+- 用 Ctrl-_ 撤销，Alt-_ 重做。Vi 普通模式使用 `u` 和 Ctrl-R。连续输入算一步。浏览历史会保留草稿的编辑记录，新提示符会清空记录。每个方向最多保存 128 步、1 MiB 文本，超大草稿可能无法恢复。
 - 用 Alt-B、Alt-F 按词移动。光标在输入末尾且有建议时，Alt-F 接受建议中的下一个词。
 - 在支持括号粘贴的终端中，Windows 换行会转为可编辑的多行文本。检查内容后再按 Enter。
 - 连续按上下方向键经过短行时，编辑器会记住原来的显示列。按 Ctrl-R 可搜索历史，按 Esc 取消。

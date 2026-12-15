@@ -1,5 +1,25 @@
 # Engineering handoff
 
+## 2026-12-15 — streaming numeric readers and editing
+
+- A projected stream still yields one value per valid row. Null is a
+  placeholder for counts or a skipped numeric sample. Only choose this
+  path for a known direct numeric consumer. Let it pull after its argument
+  checks so errors keep the original stage and any pending signal wins.
+- The array reader verifies the delimiter before committing a buffered
+  projection. A member crossing the buffer boundary uses the full parser
+  and then the same numeric conversion. Preserve both paths in tests.
+- Complete document `last N` may count and then revisit the buffered
+  input. Validate skipped members and preserve the NDJSON fallback.
+- CSV publication must include bytes already prefetched by append header
+  validation. Recover a file descriptor only if opening the destination
+  fails with descriptor exhaustion. Keep the original staged data intact.
+- Keep tentative completion text out of the editor's undo and redo stacks.
+  Field previews track source order, including changes from `select`
+  and `move` before a colliding `rename`.
+- For transport cleanup tests, identify the stalled shell's own children
+  before killing it. A concurrent test can launch the same helper.
+
 ## 2026-12-15 — numeric projection and list expansion
 
 - Keep `NumberProjection` consistent with value decoding for duplicate

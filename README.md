@@ -213,8 +213,10 @@ For complete JSON arrays, `from-json` can retain the document bytes
 and decode one member at a time. This applies when the next in-process
 command has predictable arguments and is one of the following.
 
-- `take`, `first` or `last` retains at most the requested number of rows.
-  Even `take 0` validates the entire input in document mode.
+- `take`, `first` or `last` constructs just the requested rows. Even
+  `take 0` validates the entire input in document mode. To find a tail,
+  `last N` can count members first and then revisit the same buffered
+  bytes. For large N this extra pass can cost more than a single scan.
 - `summarize` without `--runs` retains group keys and measures.
 - `count`, `length` and direct `math` reductions can skip constructing
   records. For example, `from-json events.json | math sum n` reads the
@@ -223,6 +225,19 @@ command has predictable arguments and is one of the following.
 
 A failed parse still tries the ordinary NDJSON fallback. Use
 `from-json --stream` to read a larger file or stop at an early prefix.
+
+With an immediately following `count`, `length` or numeric `math` reduction,
+`from-json --stream` and `from-ndjson` can extract just the requested
+number as each record arrives. Unselected fields are still validated.
+For example, both of these queries consume the entire file.
+
+```sh
+from-ndjson --strict examples/pipelines/requests.jsonl | math sum ms
+from-ndjson --strict examples/pipelines/requests.jsonl | count
+```
+
+The results are 126 and 6. Omitting `--strict` skips malformed NDJSON
+lines. A malformed array element always fails a streamed JSON query.
 
 `to-ndjson` writes one compact JSON value per line. A final in-process
 stage can publish rows to a pipe or terminal as they arrive. A later error
@@ -1230,6 +1245,13 @@ Ctrl-Y restores the cut text, even at the next prompt. Consecutive cuts
 stay in their original order. The cut buffer is local to the editor.
 Cutting or pasting with these keys discards a tentative Tab preview first.
 
+Use Ctrl-_ to undo and Alt-_ to redo. In Vi normal mode use `u` and Ctrl-R.
+Consecutive typing forms one step. Paste, cuts and accepted completions
+can be undone separately. Undo cancels a tentative preview first.
+Browsing history preserves the draft's edit history. Each new prompt
+starts fresh. Each direction holds at most 128 steps and 1 MiB of text.
+Larger drafts cannot be saved as undo or redo steps.
+
 - **Commands and syntax**: builtins, functions, aliases, `PATH` entries and
   shell keywords; the word after `do`, `then`, `else`, `|`, `&&`, `` ` `` and
   `$(` is a command position; redirection targets are files, and `2>&` takes a
@@ -1248,6 +1270,11 @@ Cutting or pasting with these keys discards a tentative Tab preview first.
   TOML or CSV file. For example, `from-csv sales.csv | summarize --by region
   sum amount | sort-by -r su<TAB>` suggests `sum_amount`. Tab follows known
   projections, renames, joins and summaries without executing the pipeline.
+  For nested records try `get profile.ci<TAB>` or `get items.0.sk<TAB>`.
+  Quoted negative indices also work, as in `get 'items[-1]' | get sk<TAB>`.
+  A field named like an option needs the option terminator, as in
+  `get -- -i`. Nested samples have a 256 KiB budget. A parent field can
+  still be suggested when its children exceed the budget.
   In `join-by`, Tab offers the input key first and samples the lookup file
   for `--right-key` and the added fields. It samples up to
   256 KiB for CSV, NDJSON and streamed JSON arrays. Computed paths and unknown
@@ -1408,18 +1435,22 @@ Both scripts accept `GNU_TIME` as the path to a local GNU time executable.
 
 ## Current compatibility boundaries
 
-jsh's Bash compatibility is measured against Bash 5.2 with a corpus of 1,184
+jsh's Bash compatibility is measured against Bash 5.2 with a corpus of 1,197
 small scripts (`tests/data/bash_probes/`) covering arithmetic, builtins,
 variables and parameter expansion, execution and traps, error recovery, and
 coreutils-style commands. The comparison checks stdout and exit status.
-1,181 scripts must match. Two deliberate syntax differences and one
+1,194 scripts must match. Two deliberate syntax differences and one
 timing-dependent `SECONDS` probe are documented in
 [known_differences.txt](tests/data/bash_probes/known_differences.txt).
+Indexed arrays interpret `010` as octal 8. Associative arrays use the
+literal key `010`. The separate list expansion check compares 34,752 cases
+including nested defaults, empty arrays and custom field separators.
 A separate 26-case Linux gate checks Bash 5.2 stdout, stderr, status and
 selected output files with no exceptions. Run the comparisons with
 
 ```sh
 cargo test --test bash_differential_tests -- --ignored
+python3 scripts/check_list_splitting.py --jsh target/debug/jsh
 python3 scripts/bash_compat_gate.py --jsh target/debug/jsh
 ```
 
