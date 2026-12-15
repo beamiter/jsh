@@ -25,6 +25,7 @@ use crossterm::{
     terminal::{self, Clear, ClearType},
     ExecutableCommand, QueueableCommand,
 };
+use std::collections::VecDeque;
 use std::io::{self, stdout, Write};
 use std::sync::atomic::Ordering;
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
@@ -40,6 +41,47 @@ enum ViMode {
     Insert,
 }
 
+// Snapshot complete UTF-8 drafts so undo can restore either side of a
+// grapheme that merged during insertion or deletion. Bound each stack
+// by bytes as well as entries, including for large bracketed pastes.
+const MAX_EDIT_BYTES: usize = 1024 * 1024;
+const MAX_EDIT_STEPS: usize = 128;
+
+#[derive(Default)]
+struct EditStack {
+    states: VecDeque<(String, usize)>,
+    bytes: usize,
+}
+
+impl EditStack {
+    fn push(&mut self, mut text: String, cursor: usize) {
+        if text.len() > MAX_EDIT_BYTES {
+            *self = Self::default();
+            return;
+        }
+        while self.states.len() >= MAX_EDIT_STEPS || self.bytes + text.len() > MAX_EDIT_BYTES {
+            self.bytes -= self.states.pop_front().unwrap().0.len();
+        }
+        // A short line after a large cut can still have a huge allocation.
+        text.shrink_to_fit();
+        self.bytes += text.len();
+        self.states.push_back((text, cursor));
+    }
+
+    fn pop(&mut self) -> Option<(String, usize)> {
+        let state = self.states.pop_back()?;
+        self.bytes -= state.0.len();
+        Some(state)
+    }
+}
+
+#[derive(Default)]
+struct Edits {
+    undo: EditStack,
+    redo: EditStack,
+    typing: bool,
+}
+
 pub struct Editor {
     buffer: String,
     cursor: usize,                // byte position in buffer
@@ -47,7 +89,8 @@ pub struct Editor {
     // Readline-style cut text. Local to this editor, retained across prompts.
     kill_buffer: String,
     last_was_kill: bool,
-    history_draft: Option<(String, usize)>,
+    edits: Edits,
+    history_draft: Option<(String, usize, Edits)>,
     suggestion: Option<String>,
     terminal_width: u16,
     terminal_height: u16,
@@ -156,6 +199,7 @@ impl Editor {
             vertical_goal: None,
             kill_buffer: String::new(),
             last_was_kill: false,
+            edits: Edits::default(),
             history_draft: None,
             suggestion: None,
             terminal_width: w,
@@ -204,6 +248,7 @@ impl Editor {
         self.vertical_goal = None;
         self.last_was_kill = false;
         self.suggestion = None;
+        self.edits = Edits::default();
         self.history_draft = None;
         self.completion_menu = None;
         self.search_mode = None;
@@ -352,13 +397,9 @@ impl Editor {
                                 return Ok(Some(line));
                             }
                             KeyAction::Eof => {
-                                if self.buffer.is_empty() {
-                                    self.suggestion = None;
-                                    self.repaint_for_submit(state, stdout())?;
-                                    return Ok(None);
-                                } else {
-                                    self.delete_char();
-                                }
+                                self.suggestion = None;
+                                self.repaint_for_submit(state, stdout())?;
+                                return Ok(None);
                             }
                             KeyAction::Interrupt => {
                                 print!("^C\r\n");
@@ -425,6 +466,7 @@ impl Editor {
         // Replace an unaccepted completion preview with the original input.
         // Otherwise a later Enter or Tab would overwrite the pasted text.
         self.cancel_completion();
+        self.record_edit(self.draft());
         self.vertical_goal = None;
         self.last_was_kill = false;
         self.vi_pending = None;
@@ -435,7 +477,139 @@ impl Editor {
         }
     }
 
+    // While cycling completions the painted buffer contains a preview.
+    // Only the word actually typed belongs to the editable draft.
+    fn draft(&self) -> Option<(String, usize)> {
+        if let Some(menu) = &self.completion_menu {
+            let suffix = &self.buffer[self.cursor..];
+            let cursor = menu.word_start + menu.original_word.len();
+            if cursor + suffix.len() > MAX_EDIT_BYTES {
+                return None;
+            }
+            let mut text = String::with_capacity(cursor + suffix.len());
+            text.push_str(&self.buffer[..menu.word_start]);
+            text.push_str(&menu.original_word);
+            text.push_str(suffix);
+            Some((text, cursor))
+        } else {
+            (self.buffer.len() <= MAX_EDIT_BYTES).then(|| (self.buffer.clone(), self.cursor))
+        }
+    }
+
+    fn record_edit(&mut self, before: Option<(String, usize)>) {
+        self.edits.typing = false;
+        self.edits.redo = EditStack::default();
+        if let Some((text, cursor)) = before {
+            self.edits.undo.push(text, cursor);
+        } else {
+            self.edits.undo = EditStack::default();
+        }
+    }
+
+    fn restore_edit(&mut self, redo: bool, vi_normal: bool) {
+        self.edits.typing = false;
+        self.last_was_kill = false;
+        self.vertical_goal = None;
+        if self.completion_menu.is_some() {
+            self.cancel_completion();
+            return;
+        }
+        let (source, dest) = if redo {
+            (&mut self.edits.redo, &mut self.edits.undo)
+        } else {
+            (&mut self.edits.undo, &mut self.edits.redo)
+        };
+        if let Some((text, cursor)) = source.pop() {
+            let previous = std::mem::replace(&mut self.buffer, text);
+            dest.push(previous, self.cursor);
+            self.cursor = cursor;
+            self.suggestion = None;
+            if vi_normal {
+                self.clamp_vi_normal_cursor();
+            }
+        }
+    }
+
     fn handle_key(
+        &mut self,
+        key: KeyEvent,
+        state: &mut ShellState,
+        history: &mut History,
+    ) -> io::Result<KeyAction> {
+        let vi_normal = state.editing_mode == crate::environment::EditingMode::Vi
+            && self.vi_mode == ViMode::Normal;
+        let panel = self.search_mode.is_some() || self.workflow_mode.is_some();
+        let was_typing = std::mem::take(&mut self.edits.typing);
+        if !panel && self.vi_pending.is_none() {
+            let redo = match (key.code, key.modifiers) {
+                // A traditional terminal sends 0x1f for Ctrl-_, which
+                // the input decoder represents as Ctrl-7.
+                (KeyCode::Char('7' | '_'), KeyModifiers::CONTROL) => Some(false),
+                (KeyCode::Char('_'), KeyModifiers::ALT) => Some(true),
+                (KeyCode::Char('_' | '-'), mods)
+                    if mods == KeyModifiers::CONTROL | KeyModifiers::SHIFT =>
+                {
+                    Some(false)
+                }
+                (KeyCode::Char('_' | '-'), mods)
+                    if mods == KeyModifiers::ALT | KeyModifiers::SHIFT =>
+                {
+                    Some(true)
+                }
+                (KeyCode::Char('u'), KeyModifiers::NONE) if vi_normal => Some(false),
+                (KeyCode::Char('r'), KeyModifiers::CONTROL) if vi_normal => Some(true),
+                _ => None,
+            };
+            if let Some(redo) = redo {
+                self.restore_edit(redo, vi_normal);
+                return Ok(KeyAction::Continue);
+            }
+        }
+
+        // A run of ordinary text needs just one checkpoint. History
+        // navigation swaps out its own undo stack along with the draft.
+        let typing = !vi_normal
+            && !panel
+            && self.completion_menu.is_none()
+            && matches!(key.code, KeyCode::Char(c) if !crate::terminal_text::is_terminal_ambiguous(c))
+            && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT);
+        if typing && was_typing {
+            self.edits.typing = true;
+            return self.dispatch_key(key, state, history);
+        }
+        if self.completion_menu.is_none()
+            && self.vi_pending.is_none()
+            && (matches!(
+                key.code,
+                KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Home | KeyCode::End
+            ) || (vi_normal && matches!(key.code, KeyCode::Char('k' | 'j')))
+                || (key.code == KeyCode::Right && self.suggestion.is_none()))
+        {
+            return self.dispatch_key(key, state, history);
+        }
+        let before = self.draft();
+        let mut action = self.dispatch_key(key, state, history)?;
+        if matches!(action, KeyAction::Eof) && !self.buffer.is_empty() {
+            self.delete_char();
+            action = KeyAction::Continue;
+        }
+        // Progress markers are temporary. Only a completed AI response
+        // can replace the original draft.
+        if self.ai_saved_input.is_none() && matches!(action, KeyAction::Continue) {
+            let changed = match (&before, &self.completion_menu) {
+                (Some((text, _)), None) => text != &self.buffer,
+                (Some((text, _)), Some(_)) => self.draft().is_none_or(|(now, _)| now != *text),
+                (None, _) => true,
+            };
+            if changed {
+                self.record_edit(before);
+                self.edits.typing = typing;
+            }
+        }
+        Ok(action)
+    }
+
+    fn dispatch_key(
         &mut self,
         mut key: KeyEvent,
         state: &mut ShellState,
@@ -1736,7 +1910,11 @@ impl Editor {
                         Some("AI error: suggestion contained invisible terminal text".to_string());
                     return true;
                 }
-                self.ai_saved_input = None;
+                if let Some(saved) = self.ai_saved_input.take() {
+                    if !saved.buffer.is_empty() {
+                        self.record_edit(Some((saved.buffer, saved.cursor)));
+                    }
+                }
                 self.ai_explanation = None;
                 self.ai_error = None;
                 self.buffer.clear();
@@ -2728,8 +2906,9 @@ impl Editor {
             self.vertical_goal = None;
             // An empty draft is still a draft. Save it exactly once, before
             // replacing the buffer, even when the caret is in its middle.
+            let edits = std::mem::take(&mut self.edits);
             self.history_draft
-                .get_or_insert_with(|| (self.buffer.clone(), self.cursor));
+                .get_or_insert_with(|| (std::mem::take(&mut self.buffer), self.cursor, edits));
             self.buffer = entry.to_string();
             self.cursor = self.buffer.len();
         }
@@ -2743,9 +2922,11 @@ impl Editor {
         }
         self.vertical_goal = None;
         if let Some(entry) = history.next() {
+            self.edits = Edits::default();
             self.buffer = entry.to_string();
             self.cursor = self.buffer.len();
-        } else if let Some((buffer, cursor)) = self.history_draft.take() {
+        } else if let Some((buffer, cursor, edits)) = self.history_draft.take() {
+            self.edits = edits;
             self.buffer = buffer;
             self.cursor = cursor;
         }
@@ -4116,6 +4297,146 @@ mod tests {
         editor.previous_history(&mut history);
         assert_eq!(editor.buffer, "old command");
         assert!(editor.vertical_goal.is_none());
+    }
+
+    #[test]
+    fn undo_groups_typed_text_and_restores_unicode_carets_in_insert_modes() {
+        use crate::environment::EditingMode;
+        for mode in [EditingMode::Emacs, EditingMode::Vi] {
+            let (_dir, mut editor, mut state, mut history) = vi_test_editor("a雪", 1);
+            editor.vi_mode = ViMode::Insert;
+            state.editing_mode = mode;
+            let undo = KeyEvent::new(KeyCode::Char('7'), KeyModifiers::CONTROL);
+            let redo = KeyEvent::new(KeyCode::Char('_'), KeyModifiers::ALT);
+            for ch in "👍🏽e\u{301}".chars() {
+                editor
+                    .handle_key(KeyCode::Char(ch).into(), &mut state, &mut history)
+                    .unwrap();
+            }
+            let typed = (editor.buffer.clone(), editor.cursor);
+            assert_eq!(typed.0, "a👍🏽e\u{301}雪");
+            editor.handle_key(undo, &mut state, &mut history).unwrap();
+            assert_eq!((editor.buffer.as_str(), editor.cursor), ("a雪", 1));
+            editor.handle_key(redo, &mut state, &mut history).unwrap();
+            assert_eq!(
+                (editor.buffer.as_str(), editor.cursor),
+                (typed.0.as_str(), typed.1)
+            );
+            editor
+                .handle_key(KeyCode::Left.into(), &mut state, &mut history)
+                .unwrap();
+            editor.paste_command("🪴\r\n".into());
+            let pasted = (editor.buffer.clone(), editor.cursor);
+            editor.handle_key(undo, &mut state, &mut history).unwrap();
+            assert_eq!(editor.buffer, typed.0);
+            assert_eq!(editor.cursor, "a👍🏽".len());
+            editor.handle_key(redo, &mut state, &mut history).unwrap();
+            assert_eq!(
+                (editor.buffer.as_str(), editor.cursor),
+                (pasted.0.as_str(), pasted.1)
+            );
+            editor.handle_key(undo, &mut state, &mut history).unwrap();
+            editor
+                .handle_key(KeyCode::Char('!').into(), &mut state, &mut history)
+                .unwrap();
+            editor.handle_key(redo, &mut state, &mut history).unwrap();
+            assert_eq!(editor.buffer, "a👍🏽!e\u{301}雪");
+        }
+    }
+
+    #[test]
+    fn undo_discards_previews_and_only_restores_committed_completion_text() {
+        let (_dir, mut editor, mut state, mut history) = vi_test_editor("git checkout tail", 12);
+        editor.vi_mode = ViMode::Insert;
+        let undo = KeyEvent::new(KeyCode::Char('_'), KeyModifiers::CONTROL);
+        let redo = KeyEvent::new(KeyCode::Char('_'), KeyModifiers::ALT);
+        editor.completion_menu = Some(menu_of(&["checkout", "cherry-pick"], "ch"));
+        editor
+            .handle_key(KeyCode::Tab.into(), &mut state, &mut history)
+            .unwrap();
+        editor.handle_key(undo, &mut state, &mut history).unwrap();
+        assert!(editor.completion_menu.is_none());
+        assert_eq!((editor.buffer.as_str(), editor.cursor), ("git ch tail", 6));
+        assert!(editor.edits.undo.states.is_empty());
+
+        editor.completion_menu = Some(menu_of(&["checkout", "cherry-pick"], "ch"));
+        editor
+            .handle_key(KeyCode::Tab.into(), &mut state, &mut history)
+            .unwrap();
+        editor
+            .handle_key(KeyCode::Enter.into(), &mut state, &mut history)
+            .unwrap();
+        assert_eq!(editor.buffer, "git cherry-pick  tail");
+        editor.handle_key(undo, &mut state, &mut history).unwrap();
+        assert_eq!((editor.buffer.as_str(), editor.cursor), ("git ch tail", 6));
+        editor.handle_key(redo, &mut state, &mut history).unwrap();
+        assert_eq!(editor.buffer, "git cherry-pick  tail");
+    }
+
+    #[test]
+    fn history_edits_do_not_overwrite_the_drafts_undo_or_redo_stack() {
+        let (dir, mut editor, mut state, _) = vi_test_editor("echo ", 5);
+        let mut history = History::new_for_test(10, dir.path().join("history"));
+        history.add("old");
+        editor.vi_mode = ViMode::Insert;
+        let undo = KeyEvent::new(KeyCode::Char('_'), KeyModifiers::CONTROL);
+        let redo = KeyEvent::new(KeyCode::Char('_'), KeyModifiers::ALT);
+        editor.paste_command("a".into());
+        editor.paste_command("b".into());
+        editor.handle_key(undo, &mut state, &mut history).unwrap();
+        editor
+            .handle_key(KeyCode::Up.into(), &mut state, &mut history)
+            .unwrap();
+        editor.handle_key(undo, &mut state, &mut history).unwrap();
+        assert_eq!(editor.buffer, "old");
+        editor.paste_command("!".into());
+        editor.handle_key(undo, &mut state, &mut history).unwrap();
+        assert_eq!(editor.buffer, "old");
+        editor
+            .handle_key(KeyCode::Down.into(), &mut state, &mut history)
+            .unwrap();
+        assert_eq!(editor.buffer, "echo a");
+        editor.handle_key(redo, &mut state, &mut history).unwrap();
+        assert_eq!(editor.buffer, "echo ab");
+        for _ in 0..2 {
+            editor.handle_key(undo, &mut state, &mut history).unwrap();
+        }
+        assert_eq!(editor.buffer, "echo ");
+    }
+
+    #[test]
+    fn vi_undo_redo_preserves_pending_replacements_and_normal_mode_cursor() {
+        let (_dir, mut editor, mut state, mut history) = vi_test_editor("a👍🏽", 1);
+        state.editing_mode = crate::environment::EditingMode::Vi;
+        for c in ['r', 'u'] {
+            editor
+                .handle_key(KeyCode::Char(c).into(), &mut state, &mut history)
+                .unwrap();
+        }
+        assert_eq!(editor.buffer, "au");
+        editor
+            .handle_key(KeyCode::Char('u').into(), &mut state, &mut history)
+            .unwrap();
+        assert_eq!((editor.buffer.as_str(), editor.cursor), ("a👍🏽", 1));
+        let redo = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+        editor.handle_key(redo, &mut state, &mut history).unwrap();
+        assert_eq!((editor.buffer.as_str(), editor.cursor), ("au", 1));
+    }
+
+    #[test]
+    fn edit_stacks_bound_retained_bytes_and_drop_unreachable_states() {
+        let mut edits = EditStack::default();
+        for i in 0..MAX_EDIT_STEPS + 3 {
+            edits.push(i.to_string(), 0);
+        }
+        assert_eq!(edits.states.len(), MAX_EDIT_STEPS);
+        assert_eq!(edits.states.front().unwrap().0.as_str(), "3");
+        edits.push("x".repeat(MAX_EDIT_BYTES), 1);
+        assert_eq!(edits.states.len(), 1);
+        assert_eq!(edits.bytes, MAX_EDIT_BYTES);
+        edits.push("x".repeat(MAX_EDIT_BYTES + 1), 0);
+        assert!(edits.pop().is_none());
+        assert_eq!(edits.bytes, 0);
     }
 
     #[test]

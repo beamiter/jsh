@@ -209,6 +209,26 @@ fn editor_keeps_pasted_lines_editable_and_discards_completion_previews() {
 }
 
 #[test]
+fn editor_undo_redo_stays_within_the_prompt_and_preserves_cuts() {
+    let mut shell = TerminalShell::start();
+    // Ctrl-_ undoes the entire bracketed paste, Alt-_ restores it.
+    shell.send("echo a\x1b[200~雪👍🏽\x1b[201~\x1f\x1b_ > redone\r");
+    shell.expect(PROMPT_READY);
+    assert_eq!(
+        std::fs::read_to_string(shell.home.path().join("redone")).unwrap(),
+        "a雪👍🏽\n"
+    );
+    // An undo at a fresh prompt cannot bring back a submitted command.
+    // Ctrl-W cuts a word, undo restores the line and Ctrl-Y still has the cut.
+    shell.send("\x1fecho a 雪\x17\x1f\x19 > undone\r");
+    shell.expect(PROMPT_READY);
+    assert_eq!(
+        std::fs::read_to_string(shell.home.path().join("undone")).unwrap(),
+        "a 雪雪\n"
+    );
+}
+
+#[test]
 fn editor_yanks_consecutive_kills_across_prompts_and_preserves_word_order() {
     let mut shell = TerminalShell::start();
     // Alt-Backspace and Ctrl-W cut one path component each.
