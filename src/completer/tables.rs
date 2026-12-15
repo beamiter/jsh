@@ -230,6 +230,13 @@ pub(super) fn value_choices(
             ("--threads", "worker limit from 1 to 64"),
             ("--keep-empty", "keep null results"),
         ],
+        ("join-by", [_, _, ..], true) => &[
+            ("--right-key", "key column in the lookup file"),
+            ("--prefix", "prefix for added columns"),
+            ("--left", "also emit unmatched input rows"),
+            ("--semi", "keep matching input rows once"),
+            ("--anti", "keep unmatched input rows"),
+        ],
         ("sort-by", _, true) => &[("--reverse", "sort in descending order")],
         ("unique", _, true) => &[("--count", "include counts per distinct value")],
         ("get", [], true) => &[("--optional", "return null for a missing cell")],

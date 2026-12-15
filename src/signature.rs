@@ -480,6 +480,13 @@ const SIGS: &[Signature] = &[
         desc: "Sort rows by the listed fields in order. Use -r or --reverse for descending order and -- before literal field names that look like options.",
     },
     Signature {
+        name: "join-by",
+        input: Type::Table,
+        output: Type::Table,
+        params: &[p("field", Type::String), p("file", Type::Path), p_rest("options", Type::String)],
+        desc: "Match typed keys against a CSV, JSON or NDJSON file. Use join-by FIELD FILE [--right-key FIELD] [--left|--semi|--anti] [--prefix TEXT]. Default inner join emits all matches. Null keys never match.",
+    },
+    Signature {
         name: "group-by",
         input: Type::Table,
         output: Type::Record,
@@ -498,8 +505,8 @@ const SIGS: &[Signature] = &[
         name: "lines",
         input: Type::Stream,
         output: Type::List,
-        params: &[],
-        desc: "Split input bytes on newline.",
+        params: PARAMS_PATH_STR,
+        desc: "Split input on LF, keeping blank lines. Stream a regular file with lines FILE or read pipeline input with lines -.",
     },
     Signature {
         name: "split",
@@ -535,7 +542,7 @@ const SIGS: &[Signature] = &[
         input: Type::Table,
         output: Type::Table,
         params: &[p_rest("aggregates", Type::String)],
-        desc: "Summarize in one pass. Repeat --by FIELD to group, then count or sum/avg/min/max/variance/stddev FIELD. Defaults to count. Example: summarize --by service count avg ms max ms.",
+        desc: "Summarize in one pass. Repeat --by FIELD to group, then count or sum/avg/min/max/variance/stddev FIELD. Defaults to count. With --runs, summarize consecutive equal keys separately. Example: summarize --by service count avg ms max ms.",
     },
     Signature {
         name: "math",

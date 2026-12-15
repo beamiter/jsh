@@ -8,6 +8,7 @@ use super::{
 use crate::parser::ast::{Command, RedirectKind, SimpleCommand, Word, WordPart};
 use crate::value_builtins::{
     detect_format, math_reduces, open_operand, reader_args, summary_expects_field, summary_fields,
+    JoinPlan,
 };
 use indexmap::IndexMap;
 use std::path::Path;
@@ -79,6 +80,7 @@ fn field_position(name: &str, args: &[String]) -> bool {
 fn summary_operations(prefix: &str) -> Option<Vec<Completion>> {
     let choices = [
         ("--by", "Group by a column"),
+        ("--runs", "Summarize consecutive equal keys"),
         ("count", "Count rows"),
         ("sum", "Sum a numeric column"),
         ("avg", "Average a numeric column"),
@@ -108,6 +110,7 @@ pub(super) fn pipeline_field_completions(
             | "select"
             | "sort-by"
             | "group-by"
+            | "join-by"
             | "reject"
             | "get"
             | "unique"
@@ -139,10 +142,16 @@ pub(super) fn pipeline_field_completions(
     if cmd == "summarize" && !summary_expects_field(&args)? {
         return summary_operations(prefix);
     }
-    if !field_position(cmd, &args) || (prefix.starts_with('-') && !args.iter().any(|a| a == "--")) {
-        return None;
-    }
-    let fields = infer_fields(earlier, state)?;
+    let fields = if cmd == "join-by" && args.len() >= 3 && args.last()? == "--right-key" {
+        file_fields(&args[1], detect_format(&args[1]))?
+    } else {
+        if !field_position(cmd, &args)
+            || (prefix.starts_with('-') && !args.iter().any(|a| a == "--"))
+        {
+            return None;
+        }
+        infer_fields(earlier, state)?
+    };
     let skip_used = matches!(cmd, "select" | "reject" | "compact" | "sort-by" | "move");
     let completions: Vec<_> = fields
         .into_iter()
@@ -212,7 +221,7 @@ fn infer_fields(commands: &[Command], state: &ShellState) -> Option<Fields> {
             "update" | "insert" | "upsert" => {
                 transforms.push((name.to_owned(), preview(words.get(..1)?, state)?));
             }
-            "rename" | "select" | "reject" | "into" | "summarize" => {
+            "rename" | "select" | "reject" | "into" | "summarize" | "join-by" => {
                 transforms.push((name.to_owned(), preview(words, state)?));
             }
             _ => break,
@@ -236,6 +245,16 @@ fn infer_fields(commands: &[Command], state: &ShellState) -> Option<Fields> {
                 }
             }
             "summarize" => fields = summary_fields(&args, &fields)?,
+            "join-by" => {
+                let plan = JoinPlan::parse(&args).ok()?;
+                if plan.adds_columns() {
+                    for (name, kind) in file_fields(plan.path, detect_format(plan.path))? {
+                        if name != plan.right {
+                            fields.insert(plan.column(&name), kind);
+                        }
+                    }
+                }
+            }
             _ => return None,
         }
     }
@@ -279,6 +298,10 @@ fn source_fields(name: &str, cmd: &SimpleCommand, state: &ShellState) -> Option<
         }
         (path, name.strip_prefix("from-")?)
     };
+    file_fields(path, format)
+}
+
+fn file_fields(path: &str, format: &str) -> Option<Fields> {
     let path = Path::new(path);
     let sample;
     let text;
@@ -458,6 +481,33 @@ mod tests {
             },
         );
         assert!(!candidates("from-json --s", &mut state).contains(&"--stream".into()));
+    }
+
+    #[test]
+    fn join_completion_distinguishes_the_two_sides_and_projects_new_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("owner data.csv");
+        fs::write(&file, "id,team name\n1,ops\n").unwrap();
+        let mut state = ShellState::new(false);
+        let start = "range 1..3 | wrap key | join-by ";
+        assert!(candidates(start, &mut state).contains(&"key".into()));
+        let join = format!("{start}key '{}' ", file.display());
+        assert!(candidates(&format!("{join}--ri"), &mut state).contains(&"--right-key".into()));
+        assert!(candidates(&format!("{join}--right-key i"), &mut state).contains(&"id".into()));
+        let fields = candidates(
+            &format!("{join}--right-key id --prefix r_ | select "),
+            &mut state,
+        );
+        assert!(fields.contains(&"key".into()) && fields.contains(&r"r_team\ name".into()));
+        assert!(!fields.contains(&"r_id".into()));
+        let semi = format!("{join}--right-key id --semi | select ");
+        assert_eq!(candidates(&semi, &mut state), ["key"]);
+        assert!(
+            candidates("range 1..5 | wrap k | summarize --ru", &mut state)
+                .contains(&"--runs".into())
+        );
+        let runs = "range 1..5 | wrap k | summarize --runs --by k sum k | select sum_";
+        assert!(candidates(runs, &mut state).contains(&"sum_k".into()));
     }
 
     #[test]

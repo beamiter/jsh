@@ -249,6 +249,11 @@ fn tab_completes_options_and_columns_after_projection_rename_and_summary() {
         include_bytes!("../examples/pipelines/requests.jsonl"),
     )
     .unwrap();
+    fs::write(
+        cwd.join("owners.csv"),
+        include_bytes!("../examples/pipelines/owners.csv"),
+    )
+    .unwrap();
     let mut shell = Shell::start(&fixture, cwd, "completion-session");
     // Send real Tab keystrokes, then verify the result of the completed
     // command independently of the editor's prompt and repaint sequences.
@@ -264,6 +269,14 @@ fn tab_completes_options_and_columns_after_projection_rename_and_summary() {
         (
             "from-ndjson 'my events.jsonl' | rename ms duration | get dur\t | take 2",
             serde_json::json!([20, 35]),
+        ),
+        (
+            "from-ndjson 'my events.jsonl' | join-by serv\t owners.csv --ri\t serv\t | summarize --by tea\t count sum ms",
+            serde_json::json!([{"team":"platform","count":4,"sum_ms":76},{"team":"discovery","count":2,"sum_ms":50}]),
+        ),
+        (
+            "from-ndjson 'my events.jsonl' | summarize --ru\t --by serv\t sum ms | get sum_m\t",
+            serde_json::json!([20, 35, 40, 15, 16]),
         ),
     ]
     .into_iter()

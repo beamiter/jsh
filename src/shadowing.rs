@@ -523,7 +523,7 @@ pub(crate) fn stage_prefix_demand(
     let (source, _) = crate::builtins::resolved_value_adapter(&name, &args, state, false)?;
     if !matches!(
         source,
-        "range" | "from-json" | "from-ndjson" | "from-csv" | "open"
+        "range" | "from-json" | "from-ndjson" | "from-csv" | "open" | "lines"
     ) {
         return None;
     }
@@ -547,20 +547,36 @@ pub(crate) fn sort_limit(
 ) -> Option<crate::value_builtins::SortLimit> {
     use crate::value_builtins::{row_count, SortLimit};
     let mut skipped = 0usize;
+    let mut reversed = false;
+    let mut indexed = false;
     for cmd in downstream {
         let Command::Simple(simple) = cmd else {
             return None;
         };
         let name = literal_head(simple)?;
-        if !matches!(name, "skip" | "take" | "first" | "last") {
-            return None;
-        }
-        let count = row_count(&preview_args(Vec::new(), &simple.words[1..], state)?)?;
+        // Only look through total, one-to-one projections. Filters, fallible
+        // conversions and shell code can change which rows a slice observes.
+        // Even an unused argument may change a later count on expansion.
+        let args = preview_args(Vec::new(), &simple.words[1..], state)?;
         match name {
-            "skip" => skipped = skipped.checked_add(count)?,
-            "last" if skipped == 0 => return Some(SortLimit::Last(count)),
-            "last" => return None,
-            _ => return Some(SortLimit::First(skipped.checked_add(count)?)),
+            "select" | "reject" | "wrap" | "rename" | "move" => continue,
+            "enumerate" => indexed = true,
+            "reverse" if skipped == 0 && !indexed => reversed = !reversed,
+            "skip" => skipped = skipped.checked_add(row_count(&args)?)?,
+            "take" | "first" | "last" => {
+                // Dropping a prefix would change row numbers and the
+                // effect of skip. The slice itself still executes normally.
+                if name == "last" && (skipped != 0 || indexed) {
+                    return None;
+                }
+                let n = skipped.checked_add(row_count(&args)?)?;
+                return Some(if reversed != (name == "last") {
+                    SortLimit::Last(n)
+                } else {
+                    SortLimit::First(n)
+                });
+            }
+            _ => return None,
         }
     }
     None
@@ -641,6 +657,8 @@ fn pure_stage(cmd: &Command, state: &ShellState) -> Option<Stage> {
         "skip" | "enumerate" | "wrap" | "flatten" | "select" | "reject" | "compact" | "default"
         | "chunks" | "window" | "unique" | "drop" | "into" | "rename" | "move" | "lines"
         | "split" | "str" | "fill" | "parse" | "format" | "append" | "prepend" => Stage::Transform,
+        "join-by" => Stage::Transform,
+        "summarize" if crate::value_builtins::summary_streams(&args) => Stage::Transform,
         "math" if !crate::value_builtins::math_reduces(&args) => Stage::Transform,
         "to-ndjson" => Stage::Consume(StreamDemand::Live),
         "count" | "length" | "math" | "summarize" | "sort" | "sort-by" | "histogram"
@@ -689,7 +707,7 @@ pub(crate) fn redirected_value_output<'a>(
         if index == 0 {
             if !matches!(
                 name,
-                "range" | "open" | "from-json" | "from-ndjson" | "from-csv"
+                "range" | "open" | "from-json" | "from-ndjson" | "from-csv" | "lines"
             ) {
                 return None;
             }
@@ -1274,6 +1292,30 @@ mod tests {
             .first
             .commands
             .clone()
+    }
+
+    #[test]
+    fn sort_windows_look_through_position_preserving_stages_only() {
+        use crate::value_builtins::SortLimit::{First, Last};
+        let state = ShellState::new(false);
+        for (query, expected) in [
+            (
+                "select a b | rename b n | skip 2 | enumerate | take 5",
+                Some(First(7)),
+            ),
+            ("reject a | wrap row | last 4", Some(Last(4))),
+            ("reverse | skip 2 | select b | first", Some(Last(3))),
+            ("reverse | last 2", Some(First(2))),
+            ("reverse | reverse | take 1", Some(First(1))),
+            ("enumerate | last 1", None),
+            ("enumerate | reverse | take 1", None),
+            ("skip 2 | reverse | take 10", None),
+            ("where x -gt 0 | take 10", None),
+            ("select $(echo name) | take 1", None),
+            ("join-by a b.csv | take 2", None),
+        ] {
+            assert_eq!(sort_limit(&stages(query), &state), expected, "{query}");
+        }
     }
 
     #[test]

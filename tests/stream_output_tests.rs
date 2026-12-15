@@ -152,6 +152,7 @@ fn each_stream_row_is_visible_before_requesting_the_next_row() {
 fn mixed_structured_prefix_is_visible_before_input_eof() {
     let home = tempfile::tempdir().unwrap();
     for (script, input, expected) in [
+        ("cat | lines | take 1 | to-json", "hello\n", "[\n  \"hello\"\n]\n"),
         ("cat | from-csv | take 1 | to-json", "id\n7\n", "[\n  {\n    \"id\": 7\n  }\n]\n"),
         ("cat | from-ndjson --strict | take 1 | to-json", "1\n", "[\n  1\n]\n"),
         (
@@ -179,7 +180,27 @@ fn mixed_structured_prefix_is_visible_before_input_eof() {
 #[test]
 fn structured_prefix_is_visible_before_eof_and_leaves_unread_input() {
     let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("owners.csv"), "id,team\n1,ops\n1,qa\n").unwrap();
     for (pipeline, input, resumed, expected) in [
+        ("lines | take 0 | to-json", "", "next row\n", "[]\n"),
+        (
+            "lines | take 1 | to-json",
+            "a\nnext row\n",
+            "",
+            "[\n  \"a\"\n]\n",
+        ),
+        (
+            "from-csv | join-by id owners.csv | take 2 | get team | to-json",
+            "id\n0\n1\nnext row\n",
+            "",
+            "[\n  \"ops\",\n  \"qa\"\n]\n",
+        ),
+        (
+            "from-csv | summarize --runs --by k | take 1 | get count",
+            "k\na\na\nb\nnext row\n",
+            "",
+            "2\n",
+        ),
         ("from-csv | get 0.id", "id\r7\rnext row\n", "", "7\n"),
         (
             "from-csv | take 2 | math sum id",
@@ -623,6 +644,7 @@ fn text_builtins_leave_unread_records_on_shared_stdin() {
 fn terminal_row_transforms_do_not_wait_for_eof_or_a_full_batch() {
     let home = tempfile::tempdir().unwrap();
     for (script, start, first, second, end) in [
+        ("lines | str trim", "", " 1\n", " 2\n", ""),
         (
             "from-ndjson --strict | where n -gt 0 | get n",
             "",

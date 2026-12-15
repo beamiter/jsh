@@ -77,11 +77,7 @@ fn bytes_as_text(input: PipelineData) -> PipelineData {
     }
 }
 
-pub(super) fn vb_lines(
-    input: PipelineData,
-    _args: &[String],
-    _state: &mut ShellState,
-) -> Result<PipelineData, i32> {
+pub(super) fn lines(input: PipelineData) -> Result<PipelineData, i32> {
     split_rows(bytes_as_text(input), "\n".into(), true)
 }
 

@@ -48,12 +48,12 @@ fn usage(message: String) -> i32 {
 /// should fail immediately even if a parent still holds the pipe open.
 pub(crate) fn ignores_input_with_args(name: &str, args: &[String]) -> bool {
     super::ignores_input(name)
-        || (name.starts_with("from-")
+        || ((name.starts_with("from-") || name == "lines")
             && !matches!(reader_args(name, args), Ok(ReaderArgs { path: None, .. })))
 }
 
 pub(crate) fn streams_stdin(name: &str, args: &[String]) -> bool {
-    matches!(name, "from-ndjson" | "from-csv")
+    matches!(name, "from-ndjson" | "from-csv" | "lines")
         || (name == "from-json" && reader_args(name, args).is_ok_and(|args| args.stream))
 }
 
@@ -62,8 +62,16 @@ pub(crate) fn stream_from_stdin(
     args: &[String],
     read_ahead: bool,
 ) -> Result<PipelineData, i32> {
-    if name == "from-ndjson" {
-        return ndjson_from_stdin(args, read_ahead);
+    if matches!(name, "from-ndjson" | "lines") {
+        let options = reader_args(name, args).map_err(usage)?;
+        let format = if name == "lines" {
+            LineFormat::Text
+        } else {
+            LineFormat::Json {
+                strict: options.strict,
+            }
+        };
+        return Ok(lines_from_stdin(format, read_ahead));
     }
     let reader = crate::stream::BoundedFdReader::new(
         0,
@@ -156,7 +164,9 @@ pub(super) fn vb_from_ndjson(
     if let Some(path) = options.path {
         return ndjson_file("from-ndjson", path, options.strict);
     }
-    let parser = NdjsonParser::new(options.strict);
+    let parser = LineParser::new(LineFormat::Json {
+        strict: options.strict,
+    });
     let (bytes, values): (_, Option<ValueStream>) = match input.materialize_deferred_values()? {
         PipelineData::Empty => (Vec::new(), None),
         PipelineData::Bytes(bytes) => (bytes, None),
@@ -181,8 +191,23 @@ pub(super) fn ndjson_file(
     path: &str,
     strict: bool,
 ) -> Result<PipelineData, i32> {
+    file_lines(name, path, LineFormat::Json { strict })
+}
+
+pub(super) fn vb_lines(
+    input: PipelineData,
+    args: &[String],
+    _state: &mut ShellState,
+) -> Result<PipelineData, i32> {
+    match reader_args("lines", args).map_err(usage)?.path {
+        Some(path) => file_lines("lines", path, LineFormat::Text),
+        None => super::text::lines(input),
+    }
+}
+
+fn file_lines(name: &'static str, path: &str, format: LineFormat) -> Result<PipelineData, i32> {
     let mut reader = file_reader(name, path)?;
-    let mut parser = NdjsonParser::new(strict);
+    let mut parser = LineParser::new(format);
     let mut line = Vec::new();
     let records = std::iter::from_fn(move || {
         while !parser.finished && crate::signal::pending_status().is_none() {
@@ -212,11 +237,11 @@ pub(super) fn ndjson_file(
     Ok(PipelineData::Stream(Box::new(records.fuse())))
 }
 
-fn ndjson_from_stdin(args: &[String], read_ahead: bool) -> Result<PipelineData, i32> {
+fn lines_from_stdin(format: LineFormat, read_ahead: bool) -> PipelineData {
     use crate::pipeline_data::{record_stream_failure, MAX_VALUE_PIPE_INPUT_BYTES};
     use crate::stream::{RecordReadError, RecordReader};
 
-    let mut parser = NdjsonParser::new(reader_args("from-ndjson", args).map_err(usage)?.strict);
+    let mut parser = LineParser::new(format);
     let mut reader = RecordReader::new(0, read_ahead, MAX_VALUE_PIPE_INPUT_BYTES);
     let mut remaining = MAX_VALUE_PIPE_INPUT_BYTES;
     let records = std::iter::from_fn(move || {
@@ -244,7 +269,7 @@ fn ndjson_from_stdin(args: &[String], read_ahead: bool) -> Result<PipelineData, 
         }
         None
     });
-    Ok(PipelineData::Stream(Box::new(records.fuse())))
+    PipelineData::Stream(Box::new(records.fuse()))
 }
 
 /// Parse an owned byte buffer, or refill it with one typed value at a time.
@@ -253,26 +278,31 @@ struct NdjsonLines {
     offset: usize,
     values: Option<ValueStream>,
     final_segment: bool,
-    parser: NdjsonParser,
+    parser: LineParser,
 }
 
-struct NdjsonParser {
+enum LineFormat {
+    Text,
+    Json { strict: bool },
+}
+
+struct LineParser {
     line_number: usize,
-    strict: bool,
+    format: LineFormat,
     finished: bool,
 }
 
-impl NdjsonParser {
-    fn new(strict: bool) -> Self {
+impl LineParser {
+    fn new(format: LineFormat) -> Self {
         Self {
             line_number: 0,
-            strict,
+            format,
             finished: false,
         }
     }
 
     fn fail(&mut self, column: usize, detail: impl std::fmt::Display) {
-        if self.strict {
+        if matches!(self.format, LineFormat::Json { strict: true }) {
             self.finished = true;
             crate::pipeline_data::record_stream_failure(format!(
                 "from-ndjson: line {}, column {column}: {detail}",
@@ -283,6 +313,11 @@ impl NdjsonParser {
 
     fn parse_line(&mut self, bytes: &[u8]) -> Option<Value> {
         self.line_number += 1;
+        if matches!(self.format, LineFormat::Text) {
+            // Match the existing byte-to-text bridge, including empty lines,
+            // literal CRs, and replacement characters for invalid UTF-8.
+            return Some(Value::String(String::from_utf8_lossy(bytes).into_owned()));
+        }
         let line = match std::str::from_utf8(bytes) {
             Ok(line) => line,
             Err(error) => {
@@ -296,7 +331,7 @@ impl NdjsonParser {
         }
         match serde_json::from_str(line) {
             Ok(JsonValueInput(value)) => Some(value),
-            Err(error) if self.strict => {
+            Err(error) if matches!(self.format, LineFormat::Json { strict: true }) => {
                 let detail = error.to_string();
                 let detail = detail
                     .rsplit_once(" at line ")

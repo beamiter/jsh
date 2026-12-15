@@ -4651,10 +4651,11 @@ pub fn complete_pipe_targets(buf: &str, prefix: &str) -> Vec<Completion> {
     let suggestions: &[(&str, &str)] = match prev_cmd_base {
         "from-json" | "from-ndjson" | "from-yaml" | "from-csv" | "from-toml" | "from-xml"
         | "open" | "where" | "select" | "reject" | "wrap" | "update" | "upsert" | "insert"
-        | "sort-by" | "summarize" | "unique" | "rename" | "enumerate" | "parse" => &[
+        | "sort-by" | "summarize" | "join-by" | "unique" | "rename" | "enumerate" | "parse" => &[
             ("where", "Filter records"),
             ("select", "Choose columns"),
             ("summarize", "Aggregate by one or more keys"),
+            ("join-by", "Match rows against a lookup file"),
             ("sort-by", "Sort records by field"),
             ("get", "Extract a field or cell"),
             ("take", "Keep the first rows"),

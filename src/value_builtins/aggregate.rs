@@ -1,7 +1,7 @@
 //! Numeric reducers shared by math and grouped summaries. No reducer keeps
 //! an input row. Only the exact median needs all the projected numbers.
 use super::{NumericValue, PipelineData, ShellState, Value, ValueKey};
-use crate::pipeline_data::check_stream_completion;
+use crate::pipeline_data::{check_stream_completion, record_stream_failure};
 use indexmap::IndexMap;
 use std::collections::HashSet;
 
@@ -395,29 +395,38 @@ pub(super) fn vb_math(
     Ok(PipelineData::Values(vec![result]))
 }
 
-struct Metric<'a> {
-    field: Option<&'a str>,
+struct Metric {
+    field: Option<String>,
     output: String,
     fold: Fold,
 }
 
-struct Summary<'a> {
-    by: Vec<&'a str>,
-    metrics: Vec<Metric<'a>>,
+struct Summary {
+    by: Vec<String>,
+    metrics: Vec<Metric>,
+    runs: bool,
 }
 
-impl<'a> Summary<'a> {
-    fn parse(args: &'a [String]) -> Result<Self, String> {
+impl Summary {
+    fn parse(args: &[String]) -> Result<Self, String> {
+        let mut runs = false;
         let mut by = Vec::new();
         let mut metrics = Vec::new();
         let mut args = args.iter().map(String::as_str);
         while let Some(op) = args.next() {
+            if op == "--runs" {
+                if runs {
+                    return Err("duplicate --runs".into());
+                }
+                runs = true;
+                continue;
+            }
             if op == "--by" {
                 let key = args
                     .next()
                     .filter(|name| *name != "--by" && !name.is_empty())
                     .ok_or("--by requires a field")?;
-                by.push(key);
+                by.push(key.to_owned());
                 continue;
             }
             let fold = Fold::new(op).ok_or_else(|| format!("unknown aggregate '{op}'"))?;
@@ -428,13 +437,16 @@ impl<'a> Summary<'a> {
                     .next()
                     .filter(|name| *name != "--by" && !name.is_empty())
                     .ok_or_else(|| format!("{op} requires a field"))?;
-                (Some(field), format!("{op}_{field}"))
+                (Some(field.to_owned()), format!("{op}_{field}"))
             };
             metrics.push(Metric {
                 field,
                 output,
                 fold,
             });
+        }
+        if runs && by.is_empty() {
+            return Err("--runs requires --by FIELD".into());
         }
         if metrics.is_empty() {
             metrics.push(Metric {
@@ -444,16 +456,18 @@ impl<'a> Summary<'a> {
             });
         }
         let mut names = HashSet::new();
-        for name in by
-            .iter()
-            .copied()
-            .chain(metrics.iter().map(|m| m.output.as_str()))
-        {
+        for name in by.iter().chain(metrics.iter().map(|m| &m.output)) {
             if !names.insert(name) {
                 return Err(format!("duplicate output column '{name}'"));
             }
         }
-        Ok(Self { by, metrics })
+        Ok(Self { by, metrics, runs })
+    }
+
+    fn key<'a>(&'a self, row: &'a Value) -> impl Iterator<Item = ValueKey> + 'a {
+        self.by
+            .iter()
+            .map(|field| ValueKey::from(row.get(field).unwrap_or(&Value::Null)))
     }
 
     fn group(&self, row: &Value) -> Group {
@@ -470,13 +484,77 @@ impl<'a> Summary<'a> {
                 .collect(),
         }
     }
+
+    fn add(&self, group: &mut Group, row: &Value) {
+        for (metric, accumulator) in self.metrics.iter().zip(&mut group.values) {
+            if let Some(field) = &metric.field {
+                if let Some(value) = row.get(field).and_then(Value::as_number) {
+                    accumulator.add(value);
+                }
+            } else {
+                accumulator.n += 1;
+            }
+        }
+    }
+
+    fn finish(&self, group: Group) -> Result<Value, String> {
+        let mut record = IndexMap::with_capacity(self.by.len() + self.metrics.len());
+        for (field, key) in self.by.iter().zip(group.keys) {
+            record.insert(field.clone(), key);
+        }
+        for (metric, accumulator) in self.metrics.iter().zip(group.values) {
+            let value = accumulator
+                .finish()
+                .map_err(|detail| format!("summarize: {}: {detail}", metric.output))?;
+            record.insert(metric.output.clone(), value);
+        }
+        Ok(Value::Record(record))
+    }
+
+    /// Reduce the first row of the next run before publishing the previous
+    /// one. Only the key and accumulators survive between requests.
+    fn adjacent_runs(self, input: PipelineData) -> Result<PipelineData, i32> {
+        let mut rows = input.into_prefix_iter()?.fuse();
+        let mut current = None;
+        let mut keys = Vec::with_capacity(self.by.len());
+        let mut next = Vec::with_capacity(self.by.len());
+        let output = std::iter::from_fn(move || {
+            let finished = loop {
+                let Some(row) = rows.next() else {
+                    break current.take()?;
+                };
+                next.extend(self.key(&row));
+                let previous = if next != keys {
+                    std::mem::swap(&mut next, &mut keys);
+                    current.take()
+                } else {
+                    None
+                };
+                next.clear();
+                self.add(current.get_or_insert_with(|| self.group(&row)), &row);
+                if let Some(group) = previous {
+                    break group;
+                }
+            };
+            // A failed source did not establish the end of this run.
+            check_stream_completion().ok()?;
+            self.finish(finished).map_err(record_stream_failure).ok()
+        });
+        Ok(PipelineData::Stream(Box::new(output.fuse())))
+    }
+}
+
+/// Recognize the flag only in operation position. A column can be named
+/// `--runs` and a normal grouped summary must still drain the entire input.
+pub(crate) fn summary_streams(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "--runs") && Summary::parse(args).is_ok_and(|plan| plan.runs)
 }
 
 /// Inspect the argument grammar for Tab completion without evaluating rows.
 pub(crate) fn summary_expects_field(args: &[String]) -> Option<bool> {
     let mut args = args.iter();
     while let Some(op) = args.next() {
-        if op != "--by" && matches!(Fold::new(op)?, Fold::Count) {
+        if op == "--runs" || (op != "--by" && matches!(Fold::new(op)?, Fold::Count)) {
             continue;
         }
         if args.next().is_none() {
@@ -494,10 +572,8 @@ pub(crate) fn summary_fields(
     let plan = Summary::parse(args).ok()?;
     let mut fields = IndexMap::new();
     for key in plan.by {
-        fields.insert(
-            key.into(),
-            input.get(key).map_or("column", String::as_str).into(),
-        );
+        let kind = input.get(&key).map_or("column", String::as_str);
+        fields.insert(key, kind.into());
     }
     for metric in plan.metrics {
         let kind = match metric.fold {
@@ -505,6 +581,7 @@ pub(crate) fn summary_fields(
             Fold::Average(_) | Fold::Spread { .. } => "float",
             _ => metric
                 .field
+                .as_ref()
                 .and_then(|field| input.get(field))
                 .map_or("number", String::as_str),
         };
@@ -529,6 +606,9 @@ pub(super) fn vb_summarize(
         state.set_error(msg, 2);
         2
     })?;
+    if plan.runs {
+        return plan.adjacent_runs(input);
+    }
     let mut groups = IndexMap::new();
     if plan.by.is_empty() {
         // A global summary has a row even if its input is empty.
@@ -536,11 +616,7 @@ pub(super) fn vb_summarize(
     }
     let mut keys = Vec::with_capacity(plan.by.len());
     for row in input.into_value_iter()? {
-        keys.extend(
-            plan.by
-                .iter()
-                .map(|field| ValueKey::from(row.get(field).unwrap_or(&Value::Null))),
-        );
+        keys.extend(plan.key(&row));
         let group = if let Some(group) = groups.get_mut(&keys) {
             keys.clear();
             group
@@ -549,33 +625,16 @@ pub(super) fn vb_summarize(
                 .entry(std::mem::take(&mut keys))
                 .or_insert_with(|| plan.group(&row))
         };
-        for (metric, accumulator) in plan.metrics.iter().zip(&mut group.values) {
-            if let Some(field) = metric.field {
-                if let Some(value) = row.get(field).and_then(Value::as_number) {
-                    accumulator.add(value);
-                }
-            } else {
-                accumulator.n += 1;
-            }
-        }
+        plan.add(group, &row);
     }
     check_stream_completion()?;
     let mut result = Vec::with_capacity(groups.len());
     for group in groups.into_values() {
-        let mut record = IndexMap::with_capacity(plan.by.len() + plan.metrics.len());
-        for (field, key) in plan.by.iter().zip(group.keys) {
-            record.insert((*field).to_owned(), key);
-        }
-        for (metric, accumulator) in plan.metrics.iter().zip(group.values) {
-            let value = accumulator.finish().map_err(|detail| {
-                let msg = format!("summarize: {}: {detail}", metric.output);
-                eprintln!("{msg}");
-                state.set_error(msg, 1);
-                1
-            })?;
-            record.insert(metric.output.clone(), value);
-        }
-        result.push(Value::Record(record));
+        result.push(plan.finish(group).map_err(|msg| {
+            eprintln!("{msg}");
+            state.set_error(msg, 1);
+            1
+        })?);
     }
     Ok(PipelineData::Values(result))
 }

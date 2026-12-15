@@ -13,8 +13,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 mod aggregate;
-pub(crate) use aggregate::{math_reduces, summary_expects_field, summary_fields};
+pub(crate) use aggregate::{math_reduces, summary_expects_field, summary_fields, summary_streams};
 mod csv_output;
+mod join;
+pub(crate) use join::JoinPlan;
 mod json_array;
 pub(crate) use json_array::first_json_member;
 mod order;
@@ -27,8 +29,8 @@ mod writers;
 pub(crate) use order::{sort, SortLimit};
 use order::{vb_sort, vb_sort_by};
 pub(crate) use readers::{ignores_input_with_args, reader_args, stream_from_stdin, streams_stdin};
-use readers::{read_document, vb_from_csv, vb_from_json, vb_from_ndjson};
-use text::{vb_fill, vb_format, vb_lines, vb_parse, vb_split, vb_str};
+use readers::{read_document, vb_from_csv, vb_from_json, vb_from_ndjson, vb_lines};
+use text::{vb_fill, vb_format, vb_parse, vb_split, vb_str};
 pub(crate) use writers::{document_output, ndjson_output};
 use writers::{vb_save, vb_to_csv, vb_to_ndjson};
 
@@ -56,6 +58,7 @@ pub static VALUE_BUILTINS: Lazy<HashMap<&'static str, ValueBuiltin>> = Lazy::new
     m.insert("sort-by", vb_sort_by);
     m.insert("select", vb_select);
     m.insert("group-by", vb_group_by);
+    m.insert("join-by", join::vb_join_by);
     m.insert("unique", vb_unique);
     m.insert("count", vb_count);
     m.insert("math", aggregate::vb_math);

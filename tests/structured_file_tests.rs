@@ -719,3 +719,69 @@ fn shipped_summary_example_works_with_a_file_and_stdin_and_checks_the_tail() {
         assert!(String::from_utf8_lossy(&out.stderr).contains("line 7"));
     }
 }
+
+#[test]
+fn lines_reads_files_or_stdin_with_the_same_lf_and_utf8_rules() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let bytes = b"first\r\n\n\xff\nx\n";
+    fs::write(dir.join("-a log"), bytes).unwrap();
+    let expected = json!(["first\r", "", "�", "x"]);
+    assert_eq!(rows(dir, "lines -- '-a log'"), expected);
+    let (out, err, code) = run(dir, "lines - | to-json", bytes);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), expected);
+    fs::write(dir.join("log"), "one\n二").unwrap();
+    let (out, err, code) = run(
+        dir,
+        "lines log | count; read tail; echo \"$tail\"",
+        b"saved\n",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "2\nsaved\n");
+    let (out, err, code) = run(
+        dir,
+        "lines | take 2 | count; read tail; echo \"$tail\"",
+        b"a\nb\nremaining\n",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "2\nremaining\n");
+    assert_eq!(rows(dir, "/bin/cat log | lines | take 1"), json!(["one"]));
+    for bad in ["lines a b", "lines --bogus", "lines /dev/null"] {
+        let script = format!("{bad} | count; echo $?; read tail; echo \"$tail\"");
+        let (out, err, _) = run(dir, &script, b"saved\n");
+        assert!(
+            !err.is_empty() && matches!(out.as_str(), "1\nsaved\n" | "2\nsaved\n"),
+            "{bad}: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn projected_top_k_preserves_ties_indices_and_late_failures() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let data =
+        r#"[{"n":1,"v":"a"},{"n":3,"v":"b"},{"n":1,"v":"c"},{"n":2,"v":"d"},{"n":3,"v":"e"}]"#;
+    fs::write(dir.join("rows.json"), data).unwrap();
+    let base = "from-json --stream rows.json | sort-by n";
+    assert_eq!(
+        rows(
+            dir,
+            &format!("{base} | select v | enumerate | skip 1 | take 2")
+        ),
+        json!([{"index":1,"item":{"v":"c"}},{"index":2,"item":{"v":"d"}}])
+    );
+    assert_eq!(
+        rows(dir, &format!("{base} | reverse | reject n | take 2")),
+        json!([{"v":"e"},{"v":"b"}])
+    );
+    assert_eq!(
+        rows(dir, &format!("{base} | enumerate | last 1")),
+        json!([{"index":4,"item":{"n":3,"v":"e"}}])
+    );
+    fs::write(dir.join("rows.json"), format!("{data}broken")).unwrap();
+    let (out, err, code) = run(dir, &format!("{base} | select n | take 0 | to-json"), &[]);
+    assert_eq!(code, 1);
+    assert!(out.is_empty() && !err.is_empty());
+}
