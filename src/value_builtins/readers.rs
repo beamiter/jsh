@@ -100,7 +100,10 @@ fn file_reader(name: &str, path: &str) -> Result<BufReader<io::Take<PrivateFd>>,
             let end = crate::io_guard::stdout_alias_len(&file).unwrap_or(u64::MAX);
             Ok(PrivateFd::from_file(file)?.take(end))
         })
-        .map(BufReader::new)
+        .map(|file| match name {
+            "from-json" => BufReader::with_capacity(super::json_array::BUFFER_BYTES, file),
+            _ => BufReader::new(file),
+        })
         .map_err(|error| {
             eprintln!("{name}: {path}: {error}");
             1
