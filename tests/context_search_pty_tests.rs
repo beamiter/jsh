@@ -278,6 +278,14 @@ fn tab_completes_options_and_columns_after_projection_rename_and_summary() {
             "from-ndjson 'my events.jsonl' | summarize --ru\t --by serv\t sum ms | get sum_m\t",
             serde_json::json!([20, 35, 40, 15, 16]),
         ),
+        (
+            "echo '[{\"service\":\"api\"}]' | from-json | get serv\t",
+            serde_json::json!(["api"]),
+        ),
+        (
+            "from-json <<< '[{\"code\":200},{\"code\":503}]' | summarize fir\t cod\t las\t cod\t | get last_\t",
+            serde_json::json!([503]),
+        ),
     ]
     .into_iter()
     .enumerate()

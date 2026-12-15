@@ -106,6 +106,12 @@ def randomized(exe: Path, work: Path, trials: int, seed: int) -> None:
         assert decode("from-json --stream rows.json") == rows
         assert decode("from-json | math sum score", data) == [sum(r["score"] for r in rows)]
         assert decode("from-json rows.json | count") == [len(rows)]
+        assert decode("from-json | take 4", data) == rows[:4]
+        assert decode("from-json rows.json | last 4") == rows[-4:]
+        scores = [row["score"] for row in rows]
+        for stage in ["each", "par-each -t 4"]:
+            mapped = decode(f"from-json | {stage} {{|n| $n * 2 + 1}}", encode(scores))
+            assert mapped == [number * 2 + 1 for number in scores]
         shifted = [row["shifted"] for row in rows]
         spread = decode("from-json rows.json | math variance shifted")[0]
         assert math.isclose(spread, statistics.pvariance(shifted), abs_tol=1e-12, rel_tol=1e-12)
@@ -150,15 +156,29 @@ def randomized(exe: Path, work: Path, trials: int, seed: int) -> None:
         groups = {}
         for row in rows:
             # Serialized keys distinguish Python's equal True and 1.
-            groups.setdefault(json.dumps(row["tag"]), []).append(row["score"])
-        summaries = decode(
-            "from-json --stream | summarize --by tag count sum score avg score "
-            "min score max score stddev score variance score avg shifted",
-            data,
+            groups.setdefault(json.dumps(row["tag"]), []).append(row)
+        command = (
+            " | summarize --by tag count sum score avg score min score max score "
+            "stddev score variance score avg shifted first payload last payload"
         )
+        summaries = decode("from-json --stream" + command, data)
+        assert decode("from-json" + command, data) == summaries
+        consecutive = decode(
+            "from-json --stream | summarize --runs --by tag first id last id", data
+        )
+        expected_runs = []
+        for _, group in itertools.groupby(rows, key=tag):
+            batch = list(group)
+            expected_runs.append(
+                {"tag": batch[0]["tag"], "first_id": batch[0]["id"], "last_id": batch[-1]["id"]}
+            )
+        assert encode(consecutive) == encode(expected_runs)
         assert len(summaries) == len(groups)
         moments = {"stddev": statistics.pstdev, "variance": statistics.pvariance}
-        for summary, (key, values) in zip(summaries, groups.items(), strict=True):
+        for summary, (key, members) in zip(summaries, groups.items(), strict=True):
+            values = [member["score"] for member in members]
+            assert summary["first_payload"] == members[0]["payload"]
+            assert summary["last_payload"] == members[-1]["payload"]
             assert json.dumps(summary["tag"]) == key
             assert summary["count"] == len(values) and summary["sum_score"] == sum(values)
             exact = center + Fraction(sum(values), len(values))
@@ -281,7 +301,7 @@ def large(exe: Path, work: Path) -> None:
             lines.write(line + b"\n")
             csv_file.write(b"%d,g%d,%s\n" % (i, i % 10, text))
             document.write((b"," if i else b"") + line)
-            compact.write((b"," if i else b"") + b'{"n":%d}' % i)
+            compact.write((b"," if i else b"") + b'{"n":%d,"k":%d}' % (i, i % 10))
         document.write(b"]\n")
         compact.write(b"]\n")
 
@@ -326,6 +346,12 @@ def large(exe: Path, work: Path) -> None:
     # records would exceed the address space limit before the reducer runs.
     assert int(check("from-json compact.json | math sum n")) == n * (n - 1) // 2
     assert int(check("from-json compact.json | count")) == n
+    assert int(check("from-json compact.json | last | get n")) == n - 1
+    assert int(check("from-json compact.json | take 1 | get n")) == 0
+    summary = check("from-json compact.json | summarize --by k first n last n count | to-json")
+    assert json.loads(summary) == [
+        {"k": i, "first_n": i, "last_n": n - 10 + i, "count": n // 10} for i in range(10)
+    ]
     assert int(check("lines data.jsonl | count")) == n
     assert int(check("from-csv data.csv | summarize --runs --by n | count")) == n
     (work / "weights.csv").write_text("grp,weight\ng0,2\ng1,3\n", encoding="utf-8")

@@ -118,6 +118,10 @@ op show""",
             f"range 1..{5 * n} | par-each -t 4 {{|n| $n * 2 + 1}} | math sum",
             number(5 * n * (5 * n + 2)),
         ),
+        "parallel_branch": Case(
+            f"range 1..{5 * n} | par-each -t 4 {{|n| $n * 2 + $n}} | math sum",
+            number(3 * (5 * n) * (5 * n + 1) // 2),
+        ),
         "parallel_prefix": Case(
             f"range 1..{n} | par-each -t 4 {{|n| $n * 2}} | take 5 | to-json",
             pretty([2, 4, 6, 8, 10]),
@@ -164,6 +168,11 @@ op show""",
         ),
         "json_document_sum": Case("from-json | math sum n", number(total), "events.json"),
         "json_file_count": Case("from-json events.json | count", number(n)),
+        "json_document_head": Case("from-json | take 5 | to-json", pretty(first), "events.json"),
+        "json_document_tail": Case(
+            "from-json | last 5 | to-json", pretty(last[::-1]), "events.json"
+        ),
+        "json_stream_stdin": Case("from-json --stream | math sum n", number(total), "events.json"),
         "json_stream_sum": Case(
             "from-json | math sum n",
             number(total),
@@ -187,12 +196,30 @@ op show""",
     }
 
 
-def grouped_summary(directory: Path, n: int) -> Case:
-    # A new command has no baseline invocation. Independently derive each
-    # group's count, sum and extrema from its arithmetic progression.
-    with (directory / "services.jsonl").open("wb") as stream:
+def wide_json_array(directory: Path, n: int) -> Case:
+    # Keep this fixture below 32 MiB even for the million-row runs.
+    count = min(n, 30_000)
+    padding = b"x" * 1024
+    with (directory / "wide.json").open("wb") as stream:
+        stream.write(b"[")
+        for i in range(count):
+            stream.write((b"," if i else b"") + b'{"n":%d,"text":"%s"}' % (i, padding))
+        stream.write(b"]\n")
+    return Case("from-json --stream wide.json | math sum n", number(count * (count - 1) // 2))
+
+
+def grouped_summary(directory: Path, n: int, *, as_array: bool = False) -> Case:
+    # Derive each group's count, sum and extrema from its arithmetic progression.
+    path = "services.json" if as_array else "services.jsonl"
+    with (directory / path).open("wb") as stream:
+        if as_array:
+            stream.write(b"[")
         for i in range(n):
+            if as_array and i:
+                stream.write(b",")
             stream.write(b'{"service":"s%d","n":%d}\n' % (i % 32, i))
+        if as_array:
+            stream.write(b"]\n")
     expected = []
     for first in range(min(32, n)):
         count = (n - 1 - first) // 32 + 1
@@ -206,10 +233,11 @@ def grouped_summary(directory: Path, n: int) -> Case:
                 "max_n": last,
             }
         )
+    reader = "from-json" if as_array else "from-ndjson --strict"
     return Case(
-        "from-ndjson --strict | summarize --by service count sum n min n max n | to-json",
+        f"{reader} | summarize --by service count sum n min n max n | to-json",
         pretty(expected),
-        "services.jsonl",
+        path,
     )
 
 
@@ -440,6 +468,12 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="jsh-pipelines-") as root:
         work = Path(root)
         workloads = fixtures(work, args.rows)
+        if args.baseline:
+            if not args.case or "json_stream_wide" in args.case:
+                workloads["json_stream_wide"] = wide_json_array(work, args.rows)
+            # Older baseline binaries can lack summarize. Opt in to comparing it.
+            if args.case and "json_grouped_summary" in args.case:
+                workloads["json_grouped_summary"] = grouped_summary(work, args.rows, as_array=True)
         existing = set(workloads) if args.baseline else set()
         if args.references or args.nushell:
             workloads["grouped_summary"] = grouped_summary(work, args.rows)
