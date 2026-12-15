@@ -8,6 +8,7 @@ use crate::closure_expr::{MapSize, RowExpr};
 use crate::pipeline_data::{
     record_stream_failure, take_stream_error, take_stream_failure, StreamFailure,
 };
+use crate::value::NumericValue;
 use std::thread;
 
 const MAX_THREADS: usize = 64;
@@ -226,6 +227,16 @@ fn evaluate_batch(
         for (index, row) in chunk.iter_mut().enumerate() {
             if crate::signal::pending_status().is_some() {
                 break;
+            }
+            if let Value::Int(input) = row {
+                if let Some(result) = expression.evaluate_integer(*input) {
+                    match result {
+                        Ok(NumericValue::Int(n)) => *input = n,
+                        Ok(NumericValue::Float(n)) => *row = Value::Float(n),
+                        Err(message) => return Err((start + index, message.to_owned())),
+                    }
+                    continue;
+                }
             }
             *row = expression
                 .evaluate(row)

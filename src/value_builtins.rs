@@ -591,6 +591,15 @@ struct ClosureStage {
     finished: bool,
 }
 
+impl ClosureStage {
+    #[cold]
+    fn fail(&mut self, message: String) -> Option<Value> {
+        self.finished = true;
+        crate::pipeline_data::record_stream_failure(message);
+        None
+    }
+}
+
 impl Iterator for ClosureStage {
     type Item = Value;
 
@@ -604,16 +613,23 @@ impl Iterator for ClosureStage {
                 return None;
             }
             let row = self.source.next()?;
+            // A checked integer map can only yield a number or fail. Return
+            // the scalar directly without moving a full Value through RowEffect.
+            if let (ClosureStageMode::Map { .. }, Value::Int(input)) = (self.mode, &row) {
+                if let Some(result) = self.expression.evaluate_integer(*input) {
+                    return match result {
+                        Ok(NumericValue::Int(n)) => Some(Value::Int(n)),
+                        Ok(NumericValue::Float(n)) => Some(Value::Float(n)),
+                        Err(message) => self.fail(message.to_owned()),
+                    };
+                }
+            }
             let result = self.expression.evaluate(&row);
             match result.map(|value| closure_effect(self.mode, value)) {
                 Ok(RowEffect::Keep) => return Some(row),
                 Ok(RowEffect::Drop) => {}
                 Ok(RowEffect::Replace(value)) => return Some(value),
-                Err(message) => {
-                    self.finished = true;
-                    crate::pipeline_data::record_stream_failure(message);
-                    return None;
-                }
+                Err(message) => return self.fail(message),
             }
         }
     }

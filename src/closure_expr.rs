@@ -611,7 +611,22 @@ pub(crate) struct RowExpr {
 
 impl RowExpr {
     pub(crate) fn is_simple_arithmetic(&self) -> bool {
-        self.integer.is_some()
+        // Keep input-dependent right operands eligible for worker batches.
+        self.integer.as_ref().is_some_and(|chain| {
+            chain.steps[..chain.len]
+                .iter()
+                .all(|(_, rhs)| matches!(rhs, Operand::Literal(_)))
+        })
+    }
+
+    /// Return the checked numeric result directly to stream and batch maps.
+    /// Nothing in the specialized expression can produce an empty row.
+    #[inline]
+    pub(crate) fn evaluate_integer(
+        &self,
+        input: i64,
+    ) -> Option<Result<NumericValue, &'static str>> {
+        self.integer.as_ref().map(|chain| chain.evaluate(input))
     }
 
     pub(crate) fn map_size(&self) -> MapSize {
@@ -620,7 +635,10 @@ impl RowExpr {
 
     pub(crate) fn evaluate(&self, row: &Value) -> Result<Value, String> {
         if let (Some(chain), Value::Int(lhs)) = (&self.integer, row) {
-            return chain.evaluate(*lhs);
+            return chain
+                .evaluate(*lhs)
+                .map(number_value)
+                .map_err(str::to_owned);
         }
         self.expression
             .evaluate_with(|name| self.closure.lookup(std::slice::from_ref(row), name))
@@ -629,40 +647,59 @@ impl RowExpr {
 
 const MAX_CHAIN_STEPS: usize = 4;
 
-/// Each step combines the previous result with one integer literal.
-/// The bound keeps more complex expressions on the normal parallel path.
+#[derive(Clone, Copy)]
+enum Operand {
+    Literal(i64),
+    Input,
+}
+
+impl Operand {
+    fn resolve(self, input: i64) -> i64 {
+        match self {
+            Self::Literal(n) => n,
+            Self::Input => input,
+        }
+    }
+}
+
+/// Keep the original input separate from the running result. In `$n * 2 + $n`
+/// the second `$n` still denotes the input.
 struct IntegerChain {
-    steps: [(Bin, i64); MAX_CHAIN_STEPS],
+    steps: [(Bin, Operand); MAX_CHAIN_STEPS],
     len: usize,
 }
 
 impl IntegerChain {
     fn compile(mut expr: &Expr, closure: &ClosureData) -> Option<Self> {
-        let mut steps = [(Bin::Add, 0); MAX_CHAIN_STEPS];
+        // Match lookup_closure_binding: the last parameter shadows all
+        // earlier ones, and only an unbound $in denotes the implicit input.
+        let is_input = |expr: &Expr| {
+            let Expr::Var(name, path) = expr else {
+                return false;
+            };
+            path.is_empty()
+                && match closure.params.iter().rposition(|param| param == name) {
+                    Some(index) => index == 0,
+                    None => name == "in" && !closure.captured.contains_key(name),
+                }
+        };
+        let mut steps = [(Bin::Add, Operand::Literal(0)); MAX_CHAIN_STEPS];
         let mut len = 0;
         while let Expr::Bin(left, op, right) = expr {
             let rhs = match &**right {
-                Expr::Int(n) => *n,
+                Expr::Int(n) => Operand::Literal(*n),
                 Expr::Neg(inner) => match &**inner {
-                    Expr::Int(n) => n.checked_neg()?,
+                    Expr::Int(n) => Operand::Literal(n.checked_neg()?),
                     _ => return None,
                 },
+                operand if is_input(operand) => Operand::Input,
                 _ => return None,
             };
             *steps.get_mut(len)? = (*op, rhs);
             len += 1;
             expr = left;
         }
-        let Expr::Var(name, path) = expr else {
-            return None;
-        };
-        // Match lookup_closure_binding: the last parameter shadows all
-        // earlier ones, and only an unbound $in denotes the implicit input.
-        let is_row = match closure.params.iter().rposition(|param| param == name) {
-            Some(index) => index == 0,
-            None => name == "in" && !closure.captured.contains_key(name),
-        };
-        if len == 0 || !is_row || !path.is_empty() {
+        if len == 0 || !is_input(expr) {
             return None;
         }
         // Preserve the parsed order, including intermediate overflow checks.
@@ -670,16 +707,21 @@ impl IntegerChain {
         Some(Self { steps, len })
     }
 
-    fn evaluate(&self, lhs: i64) -> Result<Value, String> {
-        let mut number = NumericValue::Int(lhs);
-        for &(op, rhs) in &self.steps[..self.len] {
+    #[inline]
+    fn evaluate(&self, input: i64) -> Result<NumericValue, &'static str> {
+        // Every compiled chain has at least one instruction. Its left
+        // operand is always the integer input, so skip numeric dispatch.
+        let (op, rhs) = self.steps[0];
+        let mut number = integer_binary(input, op, rhs.resolve(input))?;
+        for &(op, rhs) in &self.steps[1..self.len] {
+            let rhs = rhs.resolve(input);
             number = match number {
                 NumericValue::Int(n) => integer_binary(n, op, rhs)?,
                 // Inexact division promotes all subsequent steps to float.
                 NumericValue::Float(n) => NumericValue::Float(float_binary(n, op, rhs as f64)?),
             };
         }
-        Ok(number_value(number))
+        Ok(number)
     }
 }
 
@@ -914,15 +956,16 @@ fn number_value(number: NumericValue) -> Value {
     }
 }
 
-fn integer_binary(a: i64, op: Bin, b: i64) -> Result<NumericValue, String> {
+#[inline]
+fn integer_binary(a: i64, op: Bin, b: i64) -> Result<NumericValue, &'static str> {
     let exact = match op {
         Bin::Add => a.checked_add(b),
         Bin::Sub => a.checked_sub(b),
         Bin::Mul => a.checked_mul(b),
-        Bin::Mod if b == 0 => return Err("modulo by zero".into()),
+        Bin::Mod if b == 0 => return Err("modulo by zero"),
         Bin::Mod if b == -1 => Some(0),
         Bin::Mod => Some(a % b),
-        Bin::Div if b == 0 => return Err("division by zero".into()),
+        Bin::Div if b == 0 => return Err("division by zero"),
         Bin::Div => {
             let quotient = a.checked_div(b).ok_or("integer overflow")?;
             if a % b == 0 {
@@ -931,19 +974,18 @@ fn integer_binary(a: i64, op: Bin, b: i64) -> Result<NumericValue, String> {
             return Ok(NumericValue::Float(a as f64 / b as f64));
         }
     };
-    exact
-        .map(NumericValue::Int)
-        .ok_or_else(|| "integer overflow".into())
+    exact.map(NumericValue::Int).ok_or("integer overflow")
 }
 
-fn float_binary(a: f64, op: Bin, b: f64) -> Result<f64, String> {
+#[inline]
+fn float_binary(a: f64, op: Bin, b: f64) -> Result<f64, &'static str> {
     Ok(match op {
         Bin::Add => a + b,
         Bin::Sub => a - b,
         Bin::Mul => a * b,
-        Bin::Div if b == 0.0 => return Err("division by zero".into()),
+        Bin::Div if b == 0.0 => return Err("division by zero"),
         Bin::Div => a / b,
-        Bin::Mod if b == 0.0 => return Err("modulo by zero".into()),
+        Bin::Mod if b == 0.0 => return Err("modulo by zero"),
         Bin::Mod => a % b,
     })
 }
@@ -1047,13 +1089,17 @@ fn eval<'a>(
             }
             // Evaluate each operand once, and keep integer operations exact.
             if let (Value::Int(a), Value::Int(b)) = (&lv, &rv) {
-                return integer_binary(*a, *op, *b).map(number_value);
+                return integer_binary(*a, *op, *b)
+                    .map(number_value)
+                    .map_err(str::to_owned);
             }
             let (a, b) = match (lv.as_f64(), rv.as_f64()) {
                 (Some(a), Some(b)) => (a, b),
                 _ => return Err(format!("non-numeric in arithmetic: {:?} {:?}", lv, rv)),
             };
-            float_binary(a, *op, b).map(Value::Float)
+            float_binary(a, *op, b)
+                .map(Value::Float)
+                .map_err(str::to_owned)
         }
     }
 }
@@ -1132,6 +1178,38 @@ mod tests {
                 assert_eq!(actual, expected, "{src} on {row:?}");
             }
         }
+    }
+
+    #[test]
+    fn repeated_input_preserves_binding_and_numeric_type_in_worker_chains() {
+        let source = compile("$n / 2 * $in").unwrap().unwrap();
+        let mut closure = ClosureData {
+            params: vec!["n".into()],
+            body_src: String::new(),
+            captured: HashMap::new(),
+        };
+        let expr = source.clone().bind_row(Arc::new(closure.clone()));
+        assert!(!expr.is_simple_arithmetic(), "keep worker batches enabled");
+        assert!(matches!(
+            expr.evaluate_integer(4),
+            Some(Ok(NumericValue::Int(8)))
+        ));
+        assert!(matches!(
+            expr.evaluate_integer(3),
+            Some(Ok(NumericValue::Float(4.5)))
+        ));
+
+        // A captured $in takes precedence over the implicit row. A missing
+        // second argument subsequently shadows the capture with null.
+        closure.captured.insert("in".into(), Value::Int(6));
+        let captured = source.clone().bind_row(Arc::new(closure.clone()));
+        assert!(captured.evaluate_integer(4).is_none());
+        assert_eq!(captured.evaluate(&Value::Int(4)).unwrap(), Value::Int(12));
+
+        closure.params.push("in".into());
+        let missing = source.bind_row(Arc::new(closure));
+        assert!(missing.evaluate_integer(4).is_none());
+        assert!(missing.evaluate(&Value::Int(4)).is_err());
     }
 
     #[test]
