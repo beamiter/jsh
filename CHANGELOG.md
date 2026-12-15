@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### 2026-12-15 — streaming joins, text input and interactive editing
+
+- Add `join-by FIELD FILE` with inner, left, semi and anti joins, typed
+  keys, duplicate matches, column prefixing and Tab completion on both sides.
+- Add `summarize --runs --by FIELD` to reduce one adjacent group at a time.
+  A recurring key starts a new group. Ordinary summaries still group globally.
+- Stream `lines [FILE]` on regular files and supported stdin pipelines.
+  Prefix reads can now leave later lines for another command. File operands
+  previously rejected by pipeline arity checking now select a named input.
+- Retain bounded sort windows across projections, reversal and safe uses
+  of `enumerate`. Preserve tie order, row indices and upstream errors.
+- Preserve drafts in Ctrl-R and Vi search. Keep the selection visible,
+  route pasted text to the query and handle wide and combined graphemes
+  during cursor movement, deletion, suggestion acceptance and wrapping.
+- Prevent stale history snapshots from restoring evicted entries. Retry
+  failed appends at save time, keep shared files intact when history is
+  disabled, and reduce decoding work when loading recent entries.
+- Support named character classes in shell patterns. Fix quoted patterns,
+  literal stars in input and Unicode offsets under `nocasematch`. Avoid
+  per-character recursion for repeated extended groups.
+- See the [upgrade report](docs/UPGRADE_2026-12-15.md) for examples,
+  compatibility details, measurements and validation.
+
 ### 2026-12-13 — Agent replay and locked dependencies
 
 - Pin jagent to [`8385f46`](https://github.com/beamiter/jagent/commit/8385f462d18de61fca277f139fba9ac71bad8c9d).

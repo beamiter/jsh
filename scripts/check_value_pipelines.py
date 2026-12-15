@@ -12,6 +12,7 @@ import csv
 from fractions import Fraction
 import hashlib
 import io
+import itertools
 import json
 import math
 import os
@@ -21,6 +22,8 @@ import statistics
 import subprocess
 import sys
 import tempfile
+
+GNU_TIME = Path(os.environ.get("GNU_TIME", "/usr/bin/time")).resolve()
 
 
 def encode(value: object) -> bytes:
@@ -112,6 +115,32 @@ def randomized(exe: Path, work: Path, trials: int, seed: int) -> None:
             assert decode(f"{pipeline} score | take {k}", data) == ascending[:k]
             assert decode(f"{pipeline} -r score | last {k}", data) == (descending[-k:] if k else [])
             assert decode(f"{pipeline} -r score | skip 2 | take {k}", data) == descending[2 : 2 + k]
+
+        projected = decode("from-json --stream | sort-by score | reverse | select id | take 5", data)
+        assert projected == [{"id": r["id"]} for r in ascending[::-1][:5]]
+
+        # Python compares True equal to 1. Serialize typed keys for both
+        # references so the expected groups and matches remain distinct.
+        def tag(row: dict) -> str:
+            return json.dumps(row["tag"])
+
+        runs = []
+        for key, group in itertools.groupby(rows, tag):
+            values = [r["score"] for r in group]
+            runs.append({"tag": json.loads(key), "count": len(values), "sum_score": sum(values)})
+        actual = decode("from-json --stream | summarize --runs --by tag count sum score", data)
+        assert encode(actual) == encode(runs)
+        lookup = [{"tag": r["tag"], "ref": r["id"]} for r in rows[:8]]
+        (work / "lookup.jsonl").write_bytes(b"\n".join(map(encode, lookup)))
+        matches = [
+            {"id": r["id"], "ref": other["ref"]}
+            for r in rows if r["tag"] is not None
+            for other in lookup if tag(other) == tag(r)
+        ]
+        assert decode("from-json --stream | join-by tag lookup.jsonl | select id ref", data) == matches
+        assert decode("lines | take 2", b"\n".join(map(encode, rows))) == [
+            encode(row).decode() for row in rows[:2]
+        ]
 
         groups = {}
         for row in rows:
@@ -253,7 +282,7 @@ def large(exe: Path, work: Path) -> None:
         source = work / oversized_stdin if oversized_stdin else Path(os.devnull)
         with source.open("rb") as stream:
             proc = subprocess.run(
-                ["/usr/bin/time", "-f", "%M", "-o", stats, exe, "--norc", "-c", script],
+                [GNU_TIME, "-f", "%M", "-o", stats, exe, "--norc", "-c", script],
                 stdin=stream,
                 cwd=work,
                 env=environment(work),
@@ -284,6 +313,12 @@ def large(exe: Path, work: Path) -> None:
         )
         assert json.loads(result) == expected
         check(f"{reader} | math sum n", oversized_stdin=path)
+    assert int(check("lines data.jsonl | count")) == n
+    assert int(check("from-csv data.csv | summarize --runs --by n | count")) == n
+    (work / "weights.csv").write_text("grp,weight\ng0,2\ng1,3\n", encoding="utf-8")
+    assert int(check("from-ndjson --strict data.jsonl | join-by grp weights.csv | math sum weight")) == n // 2
+    top = check("from-csv data.csv | sort-by n | reverse | select n | take 5 | to-json")
+    assert json.loads(top) == [{"n": n - 1 - i} for i in range(5)]
     assert not check("from-csv data.csv | save rows.jsonl")
     assert file_digest(work / "rows.jsonl") == file_digest(work / "data.jsonl")
     assert not check("from-ndjson --strict data.jsonl | to-csv >rows.csv")
@@ -309,8 +344,8 @@ def main() -> None:
         parser.error("this script requires Python assertions")
     if args.trials < 0 or not (args.trials or args.large or args.precision):
         parser.error("choose positive trials, --precision or --large")
-    if args.large and (not sys.platform.startswith("linux") or not Path("/usr/bin/time").is_file()):
-        parser.error("--large requires Linux and GNU /usr/bin/time")
+    if args.large and (not sys.platform.startswith("linux") or not GNU_TIME.is_file()):
+        parser.error("--large requires Linux and GNU time (set GNU_TIME to its path)")
     exe = args.jsh.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="jsh-pipeline-checks-") as root:
         work = Path(root)

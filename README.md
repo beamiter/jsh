@@ -16,8 +16,8 @@ local workflows, and optional AI-assisted command generation.
 - Structured JSON, YAML, TOML, XML, CSV, and NDJSON pipelines.
 - Typed values, `let` bindings, closures, typed `def` functions, and reusable
   modules through `use`.
-- Streaming CSV, NDJSON and JSON arrays, single-pass grouped summaries,
-  stable top-k queries and ordered parallel mapping with `par-each`.
+- Streaming text, CSV, NDJSON and JSON arrays, indexed file joins, grouped
+  summaries, stable top-k queries and ordered parallel mapping with `par-each`.
 - Interactive Emacs/Vi editing, fuzzy history search, Git-aware prompts,
   completions for common developer tools, bookmarks, directory frecency, and
   parameterized workflows.
@@ -175,8 +175,8 @@ help --record where
 
 ### Reading and writing files
 
-Each `from-*` reader accepts a single optional file. Omit it or use `-` to
-read the pipeline input. Use `--` before filenames starting with a dash,
+The `from-*` readers and `lines` accept a single optional file. Omit it or use
+`-` to read the pipeline input. Use `--` before filenames starting with a dash,
 including `-- -` for a literal file named `-`. A named file leaves stdin
 available to the next command. Use a regular file for a file operand.
 
@@ -184,19 +184,21 @@ available to the next command. Use a regular file for a file operand.
 from-csv sales.csv | summarize --by region count sum amount | save totals.csv
 from-json --stream orders.json | where total -gt 100 | take 10 | to-ndjson
 from-ndjson --strict events.jsonl | sort-by -r duration | take 5 | to-table
+lines server.log | take 5 | to-json
 from-yaml settings.yaml | to-json
 open --raw events.jsonl | save copy.bin
 ```
 
 | Reader | Input and validation |
 |---|---|
+| `lines` | One string per LF-delimited line. Keep blank lines and any CR before LF. Replace invalid UTF-8 with U+FFFD. A final LF adds no extra row. |
 | `from-ndjson [--strict]` | One JSON value per nonblank line. Skip malformed lines by default. `--strict` stops at the first one with its line and column. |
 | `from-json --stream` | A single top-level array. Read one member at a time, keeping nested arrays and objects intact. |
 | `from-csv` | A header and logical records, including quoted commas, quotes and newlines. Duplicate headers and extra cells fail. Missing cells become empty strings. |
 | `from-json` | Decode a complete JSON document or fall back to newline-delimited JSON. A top-level array supplies its members as rows. |
 | `from-yaml`, `from-toml`, `from-xml` | Decode a complete document. |
 
-`from-csv FILE`, `from-ndjson FILE` and `from-json --stream FILE` can
+`lines FILE`, `from-csv FILE`, `from-ndjson FILE` and `from-json --stream FILE` can
 process files larger than 64 MiB. Individual records or array members are
 limited to 64 MiB. Complete documents and input read from stdin have a
 64 MiB total budget. With a streaming reader, `take` can finish before EOF
@@ -218,6 +220,43 @@ CSV appends to a nonempty regular file require the same ordered header and
 write it only once. Both formats supply a missing line separator. Preformatted
 byte input to these two formats passes through unchanged.
 
+### Joining a stream to a lookup file
+
+Use `join-by FIELD FILE` to match an input column against a CSV, JSON or
+NDJSON lookup table. For example, group the sample requests by owning team
+from the repository root in jsh.
+
+```sh
+from-ndjson --strict examples/pipelines/requests.jsonl \
+  | join-by service examples/pipelines/owners.csv \
+  | summarize --by team count sum ms | sort-by -r sum_ms | to-table
+```
+
+The platform team owns the API and web services, with four requests totaling
+76 ms. Discovery owns search, with two requests totaling 50 ms.
+
+| Options after the file | Result |
+|---|---|
+| none | Emit a row for each match, in input order and then lookup order. |
+| `--left` | Also keep unmatched input rows unchanged. |
+| `--semi` | Keep each matching input row once, with its original columns. |
+| `--anti` | Keep only unmatched input rows, with their original columns. |
+| `--right-key NAME` | Use a different key name in the lookup file. |
+| `--prefix TEXT` | Prefix the added columns in an inner or left join. |
+
+Use one join mode at a time. Keys use typed identity, so the string `"1"`
+does not match the integer `1`. Null keys and missing input keys never match.
+Both sides must contain records and each lookup row must have the key.
+The added columns exclude the lookup key. A duplicate column is an error.
+For example, use `join-by user_id users.csv --right-key id --prefix user_`
+to add `user_name` alongside an existing `name` field.
+
+Put the smaller table on the right. The shell reads the complete lookup
+file before pulling matches from the left. It keeps matching data in memory,
+or just the distinct keys with `--semi` and `--anti`. CSV and strict NDJSON
+(`.jsonl` or `.ndjson`) are indexed incrementally. A `.json` lookup uses the
+whole-document reader. Downstream `take` can stop between duplicate matches.
+
 ### Transforming and summarizing rows
 
 `summarize` accepts repeated `--by FIELD` keys and any combination of `count`,
@@ -228,6 +267,17 @@ A missing group key shares the null bucket. Numeric measures skip missing
 or nonnumeric values and yield null when they have no numeric samples.
 Variance and standard deviation use the population convention.
 Memory grows with the number of groups and measures.
+
+For data already clustered by key, `summarize --runs --by FIELD` keeps the
+current group and reads one row ahead to detect its end. A later recurrence
+of the same key starts a new group. For example, the six sample requests
+below produce five runs because only the last two requests are adjacent
+requests to the same service. Omitting `--runs` produces three global groups.
+
+```sh
+from-ndjson --strict examples/pipelines/requests.jsonl \
+  | summarize --runs --by service count sum ms | to-table
+```
 
 Structured deduplication keeps value types and nested structure intact.
 `1`, `1.0`, `"1"`, `null`, and `""` remain distinct. `unique`,
@@ -254,8 +304,11 @@ without retaining every input row. `last N` retains only the final N rows.
 `math median` retains the projected numeric samples and selects the middle
 value or pair. A global `sort` or `sort-by` followed by `take N`, `first N`
 or `last N` can keep just the requested rows when N is known safely in
-advance. `skip M | take N` can bound this to M + N. Sorting still reads
-the whole source, including for `take 0`.
+advance. `skip M | take N` can bound this to M + N. The optimizer can look
+through column projections and reversal, so `sort-by score | reverse |
+select name score | take 5` retains at most five rows in the sort. Reversal
+also reverses ties. Use `sort-by -r score` to keep ties in source order.
+Sorting still reads the whole source, including for `take 0`.
 
 Field predicates (`where field op value`), `chunks N`, and
 `window N [--stride S]` also preserve streams. Chunk and window iterators retain
@@ -494,6 +547,13 @@ still assigns what it read. `-p` prompts only when the input is a terminal. One
 `read` collects at most 256 MiB, and `mapfile`/`readarray` likewise stores at
 most 256 MiB per call; input is read only up to what each call consumes, so
 the next reader of a pipe or file continues where it stopped.
+
+Patterns in `case`, `[[ ]]`, parameter expansion and file paths support
+named classes such as `[[:digit:]]` and `[[:alpha:]]`. For example,
+`${id//[[:digit:]]/X}` masks every ASCII digit. Extended patterns like
+`[[ $id == +([[:digit:]]) ]]` work without enabling `extglob` in conditionals.
+Class membership uses Unicode properties with ASCII digit and hexadecimal
+classes. Results can differ from Bash under locale-specific collation.
 
 An assignment-only command takes the status of its last command substitution,
 as in Bash: `out=$(false)` returns `1`. That status also reaches `ERR` traps and
@@ -1107,6 +1167,10 @@ Tab completes by what the word actually names, not by filename alone.
 
 History Up/Down preserves the current draft and cursor position, including
 empty and multiline drafts, in both Emacs and Vi editing modes.
+Ctrl-R and Vi `/` search leave the draft in place while you browse.
+Paste a single-line query or type to filter, then press Enter to edit the
+selected command. Esc cancels the search. Backspace removes a full grapheme
+in search, completion and workflow input.
 
 - **Commands and syntax**: builtins, functions, aliases, `PATH` entries and
   shell keywords; the word after `do`, `then`, `else`, `|`, `&&`, `` ` `` and
@@ -1125,7 +1189,9 @@ empty and multiline drafts, in both Emacs and Vi editing modes.
 - **Typed pipelines** can suggest fields and types from a JSON, NDJSON, YAML,
   TOML or CSV file. For example, `from-csv sales.csv | summarize --by region
   sum amount | sort-by -r su<TAB>` suggests `sum_amount`. Tab follows known
-  projections and renames without executing the pipeline. It samples up to
+  projections, renames, joins and summaries without executing the pipeline.
+  In `join-by`, Tab offers the input key first and samples the lookup file
+  for `--right-key` and the added fields. It samples up to
   256 KiB for CSV, NDJSON and streamed JSON arrays. Computed paths and unknown
   transformations can leave the fields unknown. A `def` function's parameters
   complete by their declared type.
@@ -1245,8 +1311,8 @@ cargo bench --bench bench_streaming
 ```
 
 The streaming benchmark compares individual operations on identical generated
-inputs. For whole-process measurements, see the [upgrade report](docs/UPGRADE_2026-12-12.md)
-and [raw samples](docs/performance/upgrade_2026-12-12.json).
+inputs. For whole-process measurements, see the [upgrade report](docs/UPGRADE_2026-12-15.md)
+and [raw samples](docs/performance/upgrade_2026-12-15.json).
 On Linux with GNU time, compare two local release binaries with
 
 ```sh
@@ -1270,19 +1336,20 @@ To check a single build against Python's JSON, CSV and statistics libraries, run
 python3 scripts/check_value_pipelines.py --jsh target/release/jsh
 ```
 
-The release build job runs the default 1,450 checks with a fixed seed
+The release build job runs the default 1,650 checks with a fixed seed
 and adds `--precision` to compare integer means with exact fractions
 and test mixed integer and floating-point values that nearly cancel.
 On Linux, `--large` also checks 1.1 million rows in each of three formats
 under a 96 MiB address space limit. Allow 1 GiB of temporary disk space.
+Both scripts accept `GNU_TIME` as the path to a local GNU time executable.
 
 ## Current compatibility boundaries
 
-jsh's Bash compatibility is measured against Bash 5.2 with a corpus of 1,180
+jsh's Bash compatibility is measured against Bash 5.2 with a corpus of 1,184
 small scripts (`tests/data/bash_probes/`) covering arithmetic, builtins,
 variables and parameter expansion, execution and traps, error recovery, and
 coreutils-style commands. The comparison checks stdout and exit status.
-1,177 scripts must match. Two deliberate syntax differences and one
+1,181 scripts must match. Two deliberate syntax differences and one
 timing-dependent `SECONDS` probe are documented in
 [known_differences.txt](tests/data/bash_probes/known_differences.txt).
 A separate 26-case Linux gate checks Bash 5.2 stdout, stderr, status and
@@ -1292,6 +1359,10 @@ selected output files with no exceptions. Run the comparisons with
 cargo test --test bash_differential_tests -- --ignored
 python3 scripts/bash_compat_gate.py --jsh target/debug/jsh
 ```
+
+On minimal hosts that lack an external `last`, set `JSH_BASH_PROBE_PATH`
+to a complete search path including its installation directory. Both shells
+use that path for the differential comparison.
 
 Known differences and limits:
 

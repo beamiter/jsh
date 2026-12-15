@@ -1,5 +1,28 @@
 # Engineering handoff
 
+## 2026-12-15 — file joins, adjacent groups and interactive reliability
+
+Based on `a6f08c78869b6ac81f7be9aed200d2f99a2ddf8f`. See the
+[upgrade report](docs/UPGRADE_2026-12-15.md) and the
+[lookup fixture](examples/pipelines/owners.csv).
+
+- `join-by` builds an immutable right index and owns a cursor for duplicate
+  matches. It uses the same typed identity as `unique`. Keep left-side
+  errors lazy and validate the right side before returning a stream.
+- The planner treats `summarize --runs` as a transform. The global form
+  still drains its input. Run boundaries need a single lookahead row.
+  Raw `lines` shares the NDJSON record framing. Preserve LF and UTF-8
+  behavior when changing the text bridge.
+- Tab and query execution share the join grammar. PTY tests cover both
+  new operators. Signal fixtures wait for the shell before starting their
+  timers. Run tests with a process reaper on minimal Linux containers.
+- History uses its locked file as the shared source of truth. Successful
+  appends must stay retired after another shell prunes the file. Only
+  failed local appends are candidates for a later retry.
+- Shell globbing uses character positions in the original input even with
+  case folding. Compare `tests/data/bash_probes/pattern_classes.txt` against
+  Bash after touching expansion or conditional parsing.
+
 ## 2026-12-12 — large structured files, startup and Bash execution
 
 Based on `a9a94b6ef971fe74a2aefe39c52fdc7ca67f03db`. See the

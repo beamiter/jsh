@@ -22,6 +22,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+GNU_TIME = Path(os.environ.get("GNU_TIME", "/usr/bin/time")).resolve()
+
 
 def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -139,6 +141,17 @@ op show""",
         "ndjson_top_five": Case(
             "from-ndjson | sort-by -r n | take 5 | to-json", pretty(last), "events.ndjson"
         ),
+        "projected_top_five": Case(
+            "from-ndjson | sort-by n | reverse | select n | take 5 | to-json",
+            pretty([{"n": row["n"]} for row in last]),
+            "events.ndjson",
+        ),
+        "text_prefix": Case(
+            "lines | take 5 | to-json",
+            pretty([json.dumps(row, separators=(",", ":")) for row in first]),
+            "events.ndjson",
+        ),
+        "text_count": Case("lines | count", number(n), "events.ndjson"),
         "ndjson_save_json": Case(
             "from-ndjson | save saved.json", full_json.hexdigest(), "events.ndjson", "saved.json"
         ),
@@ -330,7 +343,7 @@ def measure(
     if saved:
         saved.unlink(missing_ok=True)
     stats = directory / "rss"
-    args = ["/usr/bin/time", "-f", "%M", "-o", str(stats), *command]
+    args = [GNU_TIME, "-f", "%M", "-o", str(stats), *command]
     env = environment(directory)
     with input_path.open("rb") as stdin, output.open("wb") as stdout:
         start = time.perf_counter_ns()
@@ -400,8 +413,8 @@ def main() -> None:
         parser.error(
             "use positive samples, nonnegative warmups/startup samples and 5 to 1000000 rows"
         )
-    if not sys.platform.startswith("linux") or not Path("/usr/bin/time").is_file():
-        parser.error("this benchmark needs Linux and GNU /usr/bin/time")
+    if not sys.platform.startswith("linux") or not GNU_TIME.is_file():
+        parser.error("this benchmark needs Linux and GNU time (set GNU_TIME to its path)")
     binaries = {"baseline": args.baseline.resolve()} if args.baseline else {}
     binaries["candidate"] = args.candidate.resolve()
     cases = {}
