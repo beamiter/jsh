@@ -22,6 +22,11 @@
 - Support named character classes in shell patterns. Fix quoted patterns,
   literal stars in input and Unicode offsets under `nocasematch`. Avoid
   per-character recursion for repeated extended groups.
+- Reduce complete JSON arrays one record at a time for direct counts and
+  common numeric aggregates. Preserve whole-document validation, NDJSON
+  fallback and the originating stage of parse and arithmetic errors.
+- Bind simple integer arithmetic once per `each` or `par-each` stage.
+  Avoid thread setup for these expressions on streams.
 - See the [upgrade report](docs/UPGRADE_2026-12-15.md) for examples,
   compatibility details, measurements and validation.
 

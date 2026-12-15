@@ -1,5 +1,15 @@
 # Engineering handoff
 
+## 2026-12-15 — JSON document reductions and integer maps
+
+See the [follow-up measurements](docs/UPGRADE_2026-12-15.md#follow-up-measurements).
+JSON array reductions are tentative until the parser checks the end of
+the document. On failure, discard the accumulator and run the standard
+decoder on the same bytes. The next stage still expands and validates its
+arguments before finalizing the answer. Keep `RowExpr` bindings local to
+the stage. Compiled syntax can be shared between closures that bind the
+same name differently.
+
 ## 2026-12-15 — file joins, adjacent groups and interactive reliability
 
 Based on `a6f08c78869b6ac81f7be9aed200d2f99a2ddf8f`. See the

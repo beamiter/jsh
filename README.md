@@ -207,6 +207,14 @@ or `save` to check every record. Use `--strict` when validating NDJSON.
 `open` reads `.csv` as a complete document. It now streams `.jsonl` and
 `.ndjson` in strict mode. Use `open --raw` to keep the original bytes.
 
+For complete arrays, an in-process pipeline such as
+`from-json orders.json | math sum total` keeps the document bytes and
+decodes one member at a time. The same optimization applies to a direct
+`count`, `length` or `math` sum, average, minimum, maximum, variance or
+standard deviation when the arguments can be determined without running
+shell code. Errors anywhere in the document still fail the pipeline.
+For larger files, use `from-json --stream`.
+
 `to-ndjson` writes one compact JSON value per line. A final in-process
 stage can publish rows to a pipe or terminal as they arrive. A later error
 still fails the command. Regular file output, `to-json` and `to-csv` stage
@@ -338,9 +346,12 @@ the Bash-style `$((...))` syntax. Expression bodies are limited to 1,024 tokens
 and 128 nesting/evaluation levels.
 `par-each` shares that parsed expression across workers, preserves input
 order and uses the same parameter bindings as `each`. Use `-t N` to cap the
-workers (1–64). Full consumers can process bounded batches. Prefix and live
-consumers use one row at a time to avoid speculative reads. Shell-command
-bodies run sequentially in the foreground. In a pure in-process pipeline,
+workers (1–64). Full consumers can process bounded batches. For a stream
+with a single arithmetic operation such as `{|n| $n * 2}`, both mappers
+bind the row parameter once and work directly on each integer. This avoids
+thread setup for trivial maps. Prefix and live consumers use one row at a
+time to avoid speculative reads. Shell-command bodies run sequentially in
+the foreground. In a pure in-process pipeline,
 `PIPESTATUS` contains one status per stage. A failure marks its originating
 stage and every stage depending on it.
 

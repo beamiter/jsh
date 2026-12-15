@@ -104,6 +104,11 @@ def randomized(exe: Path, work: Path, trials: int, seed: int) -> None:
         (work / "rows.json").write_bytes(data)
         assert decode("from-json --stream", data) == rows
         assert decode("from-json --stream rows.json") == rows
+        assert decode("from-json | math sum score", data) == [sum(r["score"] for r in rows)]
+        assert decode("from-json rows.json | count") == [len(rows)]
+        shifted = [row["shifted"] for row in rows]
+        spread = decode("from-json rows.json | math variance shifted")[0]
+        assert math.isclose(spread, statistics.pvariance(shifted), abs_tol=1e-12, rel_tol=1e-12)
         assert decode("from-ndjson --strict", b"\n".join(map(encode, rows))) == rows
         output = run("from-json --stream | to-ndjson", data)
         assert list(map(json.loads, output.splitlines())) == rows
@@ -264,9 +269,11 @@ def large(exe: Path, work: Path) -> None:
     with (
         (work / "data.jsonl").open("wb") as lines,
         (work / "data.json").open("wb") as document,
+        (work / "compact.json").open("wb") as compact,
         (work / "data.csv").open("wb") as csv_file,
     ):
         document.write(b"[")
+        compact.write(b"[")
         csv_file.write(b"n,grp,note\n")
         text = b"abcdefghij" * 6
         for i in range(n):
@@ -274,7 +281,9 @@ def large(exe: Path, work: Path) -> None:
             lines.write(line + b"\n")
             csv_file.write(b"%d,g%d,%s\n" % (i, i % 10, text))
             document.write((b"," if i else b"") + line)
+            compact.write((b"," if i else b"") + b'{"n":%d}' % i)
         document.write(b"]\n")
+        compact.write(b"]\n")
 
     def check(command: str, oversized_stdin: str | None = None) -> bytes:
         script = "ulimit -v 98304 || exit 99; " + command
@@ -313,6 +322,10 @@ def large(exe: Path, work: Path) -> None:
         )
         assert json.loads(result) == expected
         check(f"{reader} | math sum n", oversized_stdin=path)
+    # This whole document fits the byte limit. Retaining all of its decoded
+    # records would exceed the address space limit before the reducer runs.
+    assert int(check("from-json compact.json | math sum n")) == n * (n - 1) // 2
+    assert int(check("from-json compact.json | count")) == n
     assert int(check("lines data.jsonl | count")) == n
     assert int(check("from-csv data.csv | summarize --runs --by n | count")) == n
     (work / "weights.csv").write_text("grp,weight\ng0,2\ng1,3\n", encoding="utf-8")

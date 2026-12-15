@@ -114,6 +114,10 @@ op show""",
             f"range 1..{5 * n} | par-each -t 4 {{|n| $n * 2}} | math sum",
             number(5 * n * (5 * n + 1)),
         ),
+        "parallel_compound": Case(
+            f"range 1..{5 * n} | par-each -t 4 {{|n| $n * 2 + 1}} | math sum",
+            number(5 * n * (5 * n + 2)),
+        ),
         "parallel_prefix": Case(
             f"range 1..{n} | par-each -t 4 {{|n| $n * 2}} | take 5 | to-json",
             pretty([2, 4, 6, 8, 10]),
@@ -159,6 +163,7 @@ op show""",
             "from-ndjson | to-csv", file_digest(directory / "events.csv"), "events.ndjson"
         ),
         "json_document_sum": Case("from-json | math sum n", number(total), "events.json"),
+        "json_file_count": Case("from-json events.json | count", number(n)),
         "json_stream_sum": Case(
             "from-json | math sum n",
             number(total),
@@ -390,6 +395,9 @@ def main() -> None:
     )
     parser.add_argument("--candidate", required=True, type=Path)
     parser.add_argument("--baseline-ref", default="local")
+    parser.add_argument(
+        "--case", action="append", metavar="NAME", help="run only this workload (repeatable)"
+    )
     parser.add_argument("--rows", type=int, default=300000)
     parser.add_argument("--warmups", type=int, default=1)
     parser.add_argument("--samples", type=int, default=6)
@@ -439,6 +447,14 @@ def main() -> None:
             workloads, comparisons = nushell_cases(workloads, args.rows)
         else:
             comparisons = references(workloads, args.rows) if args.references else {}
+        if args.case:
+            unknown = sorted(set(args.case) - workloads.keys())
+            if unknown:
+                parser.error(
+                    f"unknown workload: {', '.join(unknown)}. Choose from {', '.join(workloads)}"
+                )
+            workloads = {name: workloads[name] for name in args.case}
+            comparisons = {k: v for k, v in comparisons.items() if k in workloads}
         tools, paths = {}, {}
         for program in sorted({argv[0] for argv in comparisons.values()}):
             location = shutil.which(program)
