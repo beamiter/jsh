@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### 2026-12-15 — numeric summaries and interactive editing
+
+- Add `median FIELD` and `product FIELD` to `summarize`, including grouped
+  and consecutive runs. Exact median retains each group's numeric samples.
+- Read only the required numeric values for direct JSON array reductions
+  while validating the entire document. Reduce copying in line, CSV and
+  NDJSON readers and in checked integer maps that reuse the input.
+- Split large temporary exports under finite file size limits. Protect
+  staging files from writes through descriptor aliases.
+- Keep empty fields during custom IFS expansion and distinguish `$*` from
+  `${*}` when whitespace meets another delimiter.
+- Complete tilde shortcuts and variable directories containing spaces.
+  Add word movement, consecutive cuts and Ctrl-Y across editor prompts.
+
 ### 2026-12-15 — ordered summaries, JSON arrays and shell editing
 
 - Add `summarize first FIELD last FIELD` for whole groups and adjacent

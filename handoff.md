@@ -1,5 +1,18 @@
 # Engineering handoff
 
+## 2026-12-15 — numeric projection and list expansion
+
+- Keep `NumberProjection` consistent with value decoding for duplicate
+  keys, nonnumeric fields and invalid data anywhere in the document.
+  Exact median is the only numeric fold that retains all samples.
+- A CSV staging pass can use more bytes than the final document. Every
+  spill part obeys the file size limit, and device output can exceed it.
+  Preserve the buffered header reader's unread bytes on append.
+- `WordPart::BracedStar` preserves a distinction that matters during
+  splitting and when printing functions. Run
+  `python3 scripts/check_list_splitting.py --jsh target/release/jsh`
+  against Bash 5.2 alongside the general Bash differential suite.
+
 ## 2026-12-15 — ordered summary fields and document queries
 
 - `GroupedSummary` is shared by streamed summaries and whole-document

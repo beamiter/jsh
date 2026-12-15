@@ -40,6 +40,24 @@ from-ndjson --strict examples/pipelines/requests.jsonl | where status -ge 500 | 
 
 `first` 和 `last` 按输入顺序选取字段。数据若未按时间排序，请先用时间列排序。首尾记录缺少字段时结果为 `null`，不会继续找下一个非空值。只想合并相邻的同名服务时，可用 `summarize --runs --by service count`。本例按相邻片段得到五组，按全部记录汇总得到三组。
 
+## 计算分组中位数与乘积
+
+按服务查看耗时中位数和最大值。示例中 `api` 的两次耗时为 20 和 40 毫秒，中位数是 30 毫秒。
+
+```sh
+from-ndjson --strict examples/pipelines/requests.jsonl \
+  | summarize --by service median ms max ms | to-table
+```
+
+连续应用两个倍数时，用 `product` 算总倍数。下面的 `product_factor` 为 6。
+
+```sh
+echo '[{"sku":"A","factor":2},{"sku":"A","factor":3}]' \
+  | from-json | summarize --by sku product factor | to-table
+```
+
+分组计算会跳过缺失或无法转成数字的值。没有数值样本时结果为 `null`。精确中位数需要保留组内所有数值，`--runs` 只需保留当前连续组的样本。整数乘积超出 64 位有符号整数范围时会报错。
+
 ## 按输入格式选择读取方式
 
 | 输入和目标 | 示例 | 读到哪里 |
@@ -54,6 +72,9 @@ from-ndjson --strict examples/pipelines/requests.jsonl | where status -ge 500 | 
 ## 试用编辑与计算
 
 - 在 `echo '[{"service":"api"}]' | from-json | get ser` 后按 Tab，可补全 `service`。
+- 试试 `~/`、`~+/`、`~-/`，分别补全主目录、当前目录、上一个目录。补全 `$DIR/` 时，路径含空格或通配符会自动为变量加引号。
+- 在 Emacs 或 Vi 插入模式下，Ctrl-U、Ctrl-K 分别剪切到行首、行尾。Ctrl-W 剪切前一个词，Alt-D 向后剪切。按 Ctrl-Y 可以在下一条命令中粘贴，连续剪切的内容会保持原顺序。
+- 用 Alt-B、Alt-F 按词移动。光标在输入末尾且有建议时，Alt-F 接受建议中的下一个词。
 - 在支持括号粘贴的终端中，Windows 换行会转为可编辑的多行文本。检查内容后再按 Enter。
 - 连续按上下方向键经过短行时，编辑器会记住原来的显示列。按 Ctrl-R 可搜索历史，按 Esc 取消。
 - 在 Jsh 输入 `range 1..100 | par-each -t 4 {|n| $n * 2 + 1} | math sum`，结果为 `10200`。`-t 4` 设定线程上限，简单算术可以直接逐行计算。

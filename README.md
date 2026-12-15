@@ -216,8 +216,10 @@ command has predictable arguments and is one of the following.
 - `take`, `first` or `last` retains at most the requested number of rows.
   Even `take 0` validates the entire input in document mode.
 - `summarize` without `--runs` retains group keys and measures.
-- `count`, `length` or `math` sum, average, minimum, maximum, variance or
-  standard deviation keeps a fixed-size accumulator.
+- `count`, `length` and direct `math` reductions can skip constructing
+  records. For example, `from-json events.json | math sum n` reads the
+  numeric value of `n` and validates every other field. The last occurrence
+  of a duplicate key wins. Only `math median` keeps all numeric samples.
 
 A failed parse still tries the ordinary NDJSON fallback. Use
 `from-json --stream` to read a larger file or stop at an early prefix.
@@ -229,6 +231,10 @@ the result before publication. `save` checks the upstream result before
 opening its destination, so an input error leaves the destination intact.
 Shell redirection (`>`) can truncate a file before the pipeline runs.
 Destination write errors can still leave partial data.
+Large staged results can spill to temporary files. With a finite file size
+limit, Jsh splits temporary data into parts that fit the limit. A very small
+limit, scarce file descriptors or more than 16 parts per staging buffer
+can require extra memory. The limit on the destination still applies.
 
 Use `save --append events.jsonl` or `save -a rows.csv` to append typed rows.
 CSV appends to a nonempty regular file require the same ordered header and
@@ -276,13 +282,24 @@ whole-document reader. Downstream `take` can stop between duplicate matches.
 
 `summarize` accepts repeated `--by FIELD` keys and any combination of `count`,
 `first FIELD`, `last FIELD`, `sum FIELD`, `avg FIELD`, `min FIELD`, `max FIELD`,
-`variance FIELD` and `stddev FIELD`. With no measures it counts rows.
+`median FIELD`, `product FIELD`, `variance FIELD` and `stddev FIELD`.
+With no measures it counts rows.
 Output names are `count` and `OP_FIELD`. Groups appear in first-seen order
 and retain typed keys.
 A missing group key shares the null bucket. Numeric measures skip missing
 or nonnumeric values and yield null when they have no numeric samples.
 Variance and standard deviation use the population convention.
-Memory grows with the number of groups and measures.
+Memory grows with the number of groups and measures. Exact median keeps
+each numeric sample in its group. With `--runs` only the current group's
+samples are retained. An integer product outside the signed 64-bit range
+reports an error.
+
+```sh
+from-ndjson --strict examples/pipelines/requests.jsonl \
+  | summarize --by service median ms max ms | to-table
+echo '[{"sku":"A","factor":2},{"sku":"A","factor":3}]' \
+  | from-json | summarize --by sku product factor | to-table
+```
 
 `first` and `last` use the first and last **row in input order** for each
 group. They preserve the selected value's type, including a list or record.
@@ -1202,6 +1219,17 @@ Paste a single-line query or type to filter, then press Enter to edit the
 selected command. Esc cancels the search. Backspace removes a full grapheme
 in search, completion and workflow input.
 
+In Emacs and Vi insert modes, Ctrl-B moves left one grapheme and Ctrl-H
+acts as Backspace. Alt-B and Alt-F move by word, with a slash as a word
+boundary. At the end of the input, Alt-F accepts the next word of a visible
+suggestion.
+
+Ctrl-U cuts to the start of the current line and Ctrl-K cuts to its end.
+Ctrl-W or Alt-Backspace cuts the preceding word. Alt-D cuts forward.
+Ctrl-Y restores the cut text, even at the next prompt. Consecutive cuts
+stay in their original order. The cut buffer is local to the editor.
+Cutting or pasting with these keys discards a tentative Tab preview first.
+
 - **Commands and syntax**: builtins, functions, aliases, `PATH` entries and
   shell keywords; the word after `do`, `then`, `else`, `|`, `&&`, `` ` `` and
   `$(` is a command position; redirection targets are files, and `2>&` takes a
@@ -1240,6 +1268,11 @@ Generated Git and path suggestions escape shell metacharacters, including
 spaces, semicolons and dollar signs, so accepting a suggestion preserves the
 argument's spelling. Generated arguments containing hidden terminal controls
 are omitted.
+
+Complete `~/`, `~+/` and `~-/` for the home, current and previous directories.
+For `$DIR/` and `${DIR}/`, completion can quote the variable when its value
+contains a field separator or wildcard. The variable still expands when
+the command runs. Completion does not evaluate parameter operators.
 
 Path completion preserves quoting when inserting filenames containing dollar
 signs, command-substitution text, backticks, quotes, or backslashes. Names with
