@@ -167,6 +167,12 @@ op show""",
             "from-ndjson | to-csv", file_digest(directory / "events.csv"), "events.ndjson"
         ),
         "json_document_sum": Case("from-json | math sum n", number(total), "events.json"),
+        "json_document_median": Case(
+            "from-json | math median n | to-json",
+            pretty([(n - 1) // 2 if n % 2 else (n - 1) / 2]),
+            "events.json",
+        ),
+        "json_document_product": Case("from-json | math product v", number(1), "events.json"),
         "json_file_count": Case("from-json events.json | count", number(n)),
         "json_document_head": Case("from-json | take 5 | to-json", pretty(first), "events.json"),
         "json_document_tail": Case(
@@ -469,6 +475,13 @@ def main() -> None:
         work = Path(root)
         workloads = fixtures(work, args.rows)
         if args.baseline:
+            if not args.case or {"lines_wide_file", "lines_wide_stdin"}.intersection(args.case):
+                count = min(args.rows, 30_000)
+                with (work / "wide.txt").open("wb") as stream:
+                    for _ in range(count):
+                        stream.write(b"x" * 1024 + b"\n")
+                workloads["lines_wide_file"] = Case("lines wide.txt | count", number(count))
+                workloads["lines_wide_stdin"] = Case("lines | count", number(count), "wide.txt")
             if not args.case or "json_stream_wide" in args.case:
                 workloads["json_stream_wide"] = wide_json_array(work, args.rows)
             # Older baseline binaries can lack summarize. Opt in to comparing it.

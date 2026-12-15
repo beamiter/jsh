@@ -109,9 +109,13 @@ def randomized(exe: Path, work: Path, trials: int, seed: int) -> None:
         assert decode("from-json | take 4", data) == rows[:4]
         assert decode("from-json rows.json | last 4") == rows[-4:]
         scores = [row["score"] for row in rows]
+        assert decode("from-json | math median score", data) == [statistics.median(scores)]
+        assert decode("from-json | math product score", encode(rows[:10])) == [math.prod(scores[:10])]
         for stage in ["each", "par-each -t 4"]:
             mapped = decode(f"from-json | {stage} {{|n| $n * 2 + 1}}", encode(scores))
             assert mapped == [number * 2 + 1 for number in scores]
+            reused = decode(f"from-json | {stage} {{|n| $n * 2 + $n}}", encode(scores))
+            assert reused == [number * 3 for number in scores]
         shifted = [row["shifted"] for row in rows]
         spread = decode("from-json rows.json | math variance shifted")[0]
         assert math.isclose(spread, statistics.pvariance(shifted), abs_tol=1e-12, rel_tol=1e-12)
@@ -141,6 +145,17 @@ def randomized(exe: Path, work: Path, trials: int, seed: int) -> None:
             runs.append({"tag": json.loads(key), "count": len(values), "sum_score": sum(values)})
         actual = decode("from-json --stream | summarize --runs --by tag count sum score", data)
         assert encode(actual) == encode(runs)
+        # Bound the largest possible product independently of the number of trials.
+        products = decode(
+            "from-json --stream | summarize --runs --by tag median score product score",
+            encode(rows[:10]),
+        )
+        expected_products = []
+        for key, group in itertools.groupby(rows[:10], tag):
+            values = [r["score"] for r in group]
+            expected_products.append((key, statistics.median(values), math.prod(values)))
+        actual_products = [(tag(r), r["median_score"], r["product_score"]) for r in products]
+        assert actual_products == expected_products
         lookup = [{"tag": r["tag"], "ref": r["id"]} for r in rows[:8]]
         (work / "lookup.jsonl").write_bytes(b"\n".join(map(encode, lookup)))
         matches = [
@@ -159,7 +174,7 @@ def randomized(exe: Path, work: Path, trials: int, seed: int) -> None:
             groups.setdefault(json.dumps(row["tag"]), []).append(row)
         command = (
             " | summarize --by tag count sum score avg score min score max score "
-            "stddev score variance score avg shifted first payload last payload"
+            "stddev score variance score avg shifted median shifted first payload last payload"
         )
         summaries = decode("from-json --stream" + command, data)
         assert decode("from-json" + command, data) == summaries
@@ -184,6 +199,9 @@ def randomized(exe: Path, work: Path, trials: int, seed: int) -> None:
             exact = center + Fraction(sum(values), len(values))
             expected = int(exact) if exact.denominator == 1 else float(exact)
             assert summary["avg_shifted"] == expected, (trial, key, exact, summary)
+            middle = center + Fraction(statistics.median(values))
+            expected = int(middle) if middle.denominator == 1 else float(middle)
+            assert summary["median_shifted"] == expected, (trial, key, middle, summary)
             assert summary["min_score"] == min(values) and summary["max_score"] == max(values)
             for op, reference in {"avg": statistics.mean, **moments}.items():
                 actual = summary[f"{op}_score"]
@@ -352,16 +370,23 @@ def large(exe: Path, work: Path) -> None:
     assert json.loads(summary) == [
         {"k": i, "first_n": i, "last_n": n - 10 + i, "count": n // 10} for i in range(10)
     ]
+    medians = check("from-json compact.json | summarize --by k median n | to-json")
+    assert json.loads(medians) == [
+        {"k": i, "median_n": (n - 10) // 2 + i} for i in range(10)
+    ]
     assert int(check("lines data.jsonl | count")) == n
     assert int(check("from-csv data.csv | summarize --runs --by n | count")) == n
     (work / "weights.csv").write_text("grp,weight\ng0,2\ng1,3\n", encoding="utf-8")
     assert int(check("from-ndjson --strict data.jsonl | join-by grp weights.csv | math sum weight")) == n // 2
     top = check("from-csv data.csv | sort-by n | reverse | select n | take 5 | to-json")
     assert json.loads(top) == [{"n": n - 1 - i} for i in range(5)]
-    assert not check("from-csv data.csv | save rows.jsonl")
-    assert file_digest(work / "rows.jsonl") == file_digest(work / "data.jsonl")
-    assert not check("from-ndjson --strict data.jsonl | to-csv >rows.csv")
-    assert file_digest(work / "rows.csv") == file_digest(work / "data.csv")
+    # Both exports fit the 128 MiB file limit. Staging either entirely in
+    # memory would exceed the 96 MiB address-space limit during growth.
+    for limits in ("", "ulimit -f 131072 || exit 98; "):
+        assert not check(limits + "from-csv data.csv | save rows.jsonl")
+        assert file_digest(work / "rows.jsonl") == file_digest(work / "data.jsonl")
+        assert not check(limits + "from-ndjson --strict data.jsonl | to-csv >rows.csv")
+        assert file_digest(work / "rows.csv") == file_digest(work / "data.csv")
     assert not check("from-json --stream data.json | save final.json")
     assert int(check("from-json --stream final.json | math sum n")) == n * (n - 1) // 2
     print(f"Verified {n} rows per format under a 96 MiB address space limit")

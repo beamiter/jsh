@@ -57,3 +57,11 @@ report ${z:-"$@"}$x
 report $x${z:-"$@"}
 report "$@"$x
 report "$@"${z:-"$@"}$x
+
+### list_function_roundtrip
+show() { printf '[%s]' $* ${*} "${*}" ; echo; }
+definition=$(declare -f show)
+unset -f show
+eval "$definition"
+IFS=': '
+show ' :k' b
