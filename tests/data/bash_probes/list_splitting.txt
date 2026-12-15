@@ -1,0 +1,40 @@
+### list_custom_ifs
+report() { printf '%s' "$#"; printf '[%s]' "$@"; echo; }
+IFS=:
+set -- 'a:' '' b :c ''
+a=("$@")
+report $@
+report p$*q
+report ${a[@]}
+report ${a[*]/b/B}
+report "${a[@]}"
+report "${a[*]}"
+report ${@:2:3}
+
+### list_mixed_ifs
+report() { printf '%s' "$#"; printf '[%s]' "$@"; echo; }
+set -- ' ' ':a' 'b:' '' ' c'
+a=("$@")
+for delim in ': ' ' :' '' ' '; do
+    IFS=$delim
+    report $@
+    report p${a[*]}q
+    report ${a[@]}
+done
+
+### list_default_ifs
+report() { printf '%s' "$#"; printf '[%s]' "$@"; echo; }
+unset missing
+set -- 'a:b' '' c
+a=("$@")
+for delim in : ': ' '' ; do
+    IFS=$delim
+    report ${missing:-$@}
+    report ${missing:-${a[@]}}
+    report ${missing:-$*}
+    report "${missing:-$@}"
+done
+IFS=
+set -- '' a '' b ''
+report p${missing:-$*}q
+report p${missing:-$@}q

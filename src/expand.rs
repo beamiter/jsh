@@ -61,11 +61,13 @@ pub fn expand_word(word: &Word, state: &mut ShellState) -> Vec<String> {
 
 fn split_fields(builder: FieldBuilder, state: &ShellState) -> Vec<Field> {
     let mut fields = Vec::new();
+    let contains_at = builder.contains_at;
     for pending in builder.finish() {
         fields.extend(ifs_split(
             &pending.field,
             &pending.splittable,
             &pending.quoted_empty,
+            contains_at,
             state,
         ));
     }
@@ -182,6 +184,7 @@ fn ifs_split(
     input: &Field,
     mask: &[bool],
     quoted_empty: &[usize],
+    contains_at: bool,
     state: &ShellState,
 ) -> Vec<Field> {
     let s = input.text.as_str();
@@ -226,9 +229,17 @@ fn ifs_split(
     let mut field_pending = false;
     let mut i = 0;
 
-    // Trim leading IFS whitespace.
+    // With an @ expansion Bash treats initial IFS whitespace followed
+    // by a non-space IFS character as one leading delimiter. A scalar
+    // instead trims just the whitespace, leaving an empty first field.
     while i < n && split_at(i) && is_ws(chars[i].1) {
         i += 1;
+    }
+    if contains_at && i > 0 && i < n && split_at(i) {
+        i += 1;
+        while i < n && split_at(i) && is_ws(chars[i].1) {
+            i += 1;
+        }
     }
 
     while i < n {
@@ -898,6 +909,7 @@ enum FieldContext {
 struct FieldBuilder {
     done: Vec<PendingField>,
     current: Option<PendingField>,
+    contains_at: bool,
 }
 
 impl FieldBuilder {
@@ -940,19 +952,62 @@ impl FieldBuilder {
         }
     }
 
-    fn push_list(&mut self, items: Vec<String>, star: bool, quoted: bool, state: &ShellState) {
+    fn push_list(
+        &mut self,
+        body: &str,
+        items: Vec<String>,
+        star: bool,
+        context: FieldContext,
+        state: &ShellState,
+    ) {
+        let quoted = context == FieldContext::Quoted;
         if quoted && star {
             // "$*" and "${a[*]}" are one field, joined with IFS's first char.
             self.push(&items.join(&ifs_first(state)), false, false, true);
             return;
         }
-        for (i, item) in items.iter().enumerate() {
+        // Direct unquoted lists use @ splitting. The parser represents
+        // $* and ${*} identically, so prefer the common $* behavior when
+        // initial IFS whitespace adjoins a non-whitespace delimiter.
+        let positional_star = body.starts_with('*');
+        self.contains_at |=
+            !star || (context == FieldContext::Unquoted && (!positional_star || body == "*"));
+
+        // With a non-whitespace IFS delimiter, an unquoted list behaves
+        // as one expansion separated by the first IFS character. Splitting
+        // each element independently loses empty fields and fails to merge
+        // adjacent IFS whitespace. Keep hard boundaries for quoted @, empty
+        // IFS, and the common whitespace-only case where they are equivalent.
+        let ifs = state.get_var("IFS").unwrap_or(" ");
+        // In an unquoted default operand like `${u:-$@}`, Bash protects
+        // the list elements and inserts splittable spaces between them
+        // if the first IFS character is something other than a space.
+        let operand_at = context == FieldContext::ParameterOperand
+            && !star
+            && !ifs.is_empty()
+            && !ifs.starts_with(' ');
+        let separator = if operand_at {
+            Some(" ")
+        } else if !quoted && ifs.contains(|c| !matches!(c, ' ' | '\t' | '\n')) {
+            ifs.chars().next().map(|first| &ifs[..first.len_utf8()])
+        } else {
+            None
+        };
+        // With an empty IFS a selected ${u:-$*} discards null positional
+        // parameters before any prefix or suffix attaches to the list.
+        let drop_empty =
+            context == FieldContext::ParameterOperand && positional_star && ifs.is_empty();
+        let protected = quoted || operand_at;
+        let items = items.iter().filter(|item| !drop_empty || !item.is_empty());
+        for (i, item) in items.enumerate() {
             if i > 0 {
-                self.break_field();
+                if let Some(separator) = separator {
+                    self.push(separator, false, true, false);
+                } else {
+                    self.break_field();
+                }
             }
-            // Unquoted, every element is still subject to splitting and
-            // globbing: `arr=('*'); echo ${arr[@]}` globs, as in bash.
-            self.push(item, !quoted, !quoted, quoted);
+            self.push(item, !protected, !protected, protected);
         }
     }
 
@@ -1018,7 +1073,7 @@ impl FieldBuilder {
                     ParamResult::Scalar(value) => self.push(&value, !quoted, !quoted, quoted),
                     ParamResult::List { items, star } => {
                         let produced = !items.is_empty() || (quoted && star);
-                        self.push_list(items, star, quoted, state);
+                        self.push_list(body, items, star, context, state);
                         return produced;
                     }
                     ParamResult::Word(operand) => {

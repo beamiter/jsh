@@ -365,3 +365,79 @@ fn command_substitution_strips_newlines_but_preserves_carriage_returns() {
     assert_eq!(run(r#"x=$(printf '\r'); printf '<%s>' "$x""#), "<\r>");
     assert_eq!(run(r#"x=$(printf '\n\n'); printf '<%s>' "$x""#), "<>");
 }
+
+#[test]
+fn custom_ifs_preserves_list_delimiters_until_word_splitting() {
+    assert_eq!(
+        run(r#"
+            report() { printf '%s' "$#"; printf '[%s]' "$@"; echo; }
+            IFS=:
+            set -- 'a:' '' b :c ''
+            a=("$@")
+            report $@
+            report p$*q
+            report ${a[@]}
+            report ${a[*]/b/B}
+            report "${a[@]}"
+            report "${a[*]}"
+            report ${@:2:3}
+        "#),
+        concat!(
+            "6[a][][][b][][c]\n7[pa][][][b][][c][q]\n",
+            "6[a][][][b][][c]\n6[a][][][B][][c]\n",
+            "5[a:][][b][:c][]\n1[a:::b::c:]\n4[][b][][c]\n"
+        )
+    );
+}
+
+#[test]
+fn list_boundaries_merge_with_ifs_whitespace_but_not_quoted_data() {
+    assert_eq!(
+        run(r#"
+            report() { printf '%s' "$#"; printf '[%s]' "$@"; echo; }
+            set -- ' ' ':a' 'b:' '' ' c'
+            a=("$@")
+            for delim in ': ' ' :' '' ' '; do
+                IFS=$delim
+                report $@
+                report p${a[*]}q
+                report ${a[@]}
+            done
+        "#),
+        concat!(
+            "6[][a][b][][][c]\n7[p][][a][b][][][cq]\n6[][a][b][][][c]\n",
+            "3[a][b][c]\n4[p][a][b][cq]\n3[a][b][c]\n",
+            "4[ ][:a][b:][ c]\n4[p ][:a][b:][ cq]\n4[ ][:a][b:][ c]\n",
+            "3[:a][b:][c]\n4[p][:a][b:][cq]\n3[:a][b:][c]\n"
+        )
+    );
+}
+
+#[test]
+fn list_expansions_inside_a_selected_default_preserve_quoting() {
+    assert_eq!(
+        run(r#"
+            report() { printf '%s' "$#"; printf '[%s]' "$@"; echo; }
+            unset missing
+            set -- 'a:b' '' c
+            a=("$@")
+            for delim in : ': ' '' ; do
+                IFS=$delim
+                report ${missing:-$@}
+                report ${missing:-${a[@]}}
+                report ${missing:-$*}
+                report "${missing:-$@}"
+            done
+            IFS=
+            set -- '' a '' b ''
+            report p${missing:-$*}q
+            report p${missing:-$@}q
+        "#),
+        concat!(
+            "1[a:b  c]\n1[a:b  c]\n4[a][b][][c]\n3[a:b][][c]\n",
+            "3[a:b][][c]\n3[a:b][][c]\n4[a][b][][c]\n3[a:b][][c]\n",
+            "2[a:b][c]\n2[a:b][c]\n2[a:b][c]\n3[a:b][][c]\n",
+            "2[pa][bq]\n4[p][a][b][q]\n"
+        )
+    );
+}
