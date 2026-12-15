@@ -3,7 +3,7 @@
 use super::{NumericValue, PipelineData, ShellState, Value, ValueKey};
 use crate::pipeline_data::{check_stream_completion, record_stream_failure};
 use indexmap::IndexMap;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
 #[derive(Clone, Copy)]
 enum Total {
@@ -324,43 +324,79 @@ pub(crate) fn math_reduces(args: &[String]) -> bool {
     })
 }
 
-/// A fixed-size reduction that can be computed while decoding an array.
-/// Finalize it only at the consumer stage, after argument validation, so
-/// that empty or overflowing inputs fail at math, never at from-json.
-pub(crate) struct JsonReduction {
-    accumulator: Accumulator,
-    field: Option<String>,
+/// Only publish a reduction after the entire document has parsed and
+/// the next command has validated its arguments. Preserve the originating
+/// stage for parse errors, empty numeric input and arithmetic overflow.
+pub(crate) struct JsonReduction(Reduction);
+
+enum Reduction {
+    Numeric(Accumulator, Option<String>),
+    Groups(Box<GroupedSummary>),
+    Slice {
+        rows: VecDeque<Value>,
+        limit: usize,
+        tail: bool,
+    },
 }
 
 impl JsonReduction {
     pub(crate) fn new(name: &str, args: &[String]) -> Option<Self> {
-        let fold = match (name, args) {
-            ("count" | "length", []) => Fold::Count,
-            ("math", [op] | [op, _]) if op != "count" => Fold::new(op)?,
+        let reduction = match (name, args) {
+            ("count" | "length", []) => Reduction::Numeric(Accumulator::new(Fold::Count), None),
+            ("math", [op] | [op, _]) if op != "count" => {
+                Reduction::Numeric(Accumulator::new(Fold::new(op)?), args.get(1).cloned())
+            }
+            ("summarize", _) => {
+                let plan = Summary::parse(args).ok()?;
+                if plan.runs {
+                    // Run summaries are lazy. A downstream prefix may skip
+                    // arithmetic errors in unrequested runs.
+                    return None;
+                }
+                Reduction::Groups(Box::new(GroupedSummary::new(plan)))
+            }
+            ("take" | "first" | "last", _) => Reduction::Slice {
+                rows: VecDeque::new(),
+                limit: super::row_count(args)?,
+                tail: name == "last",
+            },
             _ => return None,
         };
-        Some(Self {
-            accumulator: Accumulator::new(fold),
-            field: args.get(1).cloned(),
-        })
+        Some(Self(reduction))
     }
 
     pub(crate) fn decode(mut self, bytes: &[u8]) -> Option<Self> {
-        crate::value::visit_json_array(bytes, |row| {
-            if matches!(self.accumulator.fold, Fold::Count) {
-                self.accumulator.n += 1;
-            } else if let Some(value) = numeric_sample(&row, self.field.as_deref()) {
-                self.accumulator.add(value);
+        crate::value::visit_json_array(bytes, |row| match &mut self.0 {
+            Reduction::Numeric(acc, field) => {
+                if matches!(acc.fold, Fold::Count) {
+                    acc.n += 1;
+                } else if let Some(value) = numeric_sample(&row, field.as_deref()) {
+                    acc.add(value);
+                }
+            }
+            Reduction::Groups(groups) => groups.add(&row),
+            Reduction::Slice { rows, limit, tail } => {
+                if *tail {
+                    super::push_last(rows, *limit, row);
+                } else if rows.len() < *limit {
+                    rows.push_back(row);
+                }
             }
         })
         .then_some(self)
     }
 
     pub(crate) fn finish(self, state: &mut ShellState) -> Result<PipelineData, i32> {
-        if self.accumulator.n == 0 && !matches!(self.accumulator.fold, Fold::Count) {
-            return no_numbers();
+        match self.0 {
+            Reduction::Numeric(acc, _) => {
+                if acc.n == 0 && !matches!(acc.fold, Fold::Count) {
+                    return no_numbers();
+                }
+                math_result(acc.finish(), state)
+            }
+            Reduction::Groups(groups) => groups.finish(state),
+            Reduction::Slice { rows, .. } => Ok(PipelineData::Values(rows.into())),
         }
-        math_result(self.accumulator.finish(), state)
     }
 }
 
@@ -705,34 +741,61 @@ pub(super) fn vb_summarize(
     if plan.runs {
         return plan.adjacent_runs(input);
     }
-    let mut groups = IndexMap::new();
-    if plan.by.is_empty() {
-        // A global summary has a row even if its input is empty.
-        groups.insert(Vec::new(), plan.group(&Value::Null));
-    }
-    let mut keys = Vec::with_capacity(plan.by.len());
+    let mut groups = GroupedSummary::new(plan);
     for row in input.into_value_iter()? {
-        keys.extend(plan.key(&row));
-        let group = if let Some(group) = groups.get_mut(&keys) {
-            keys.clear();
-            group
-        } else {
-            groups
-                .entry(std::mem::take(&mut keys))
-                .or_insert_with(|| plan.group(&row))
-        };
-        plan.add(group, &row);
+        groups.add(&row);
     }
     check_stream_completion()?;
-    let mut result = Vec::with_capacity(groups.len());
-    for group in groups.into_values() {
-        result.push(plan.finish(group).map_err(|msg| {
-            eprintln!("{msg}");
-            state.set_error(msg, 1);
-            1
-        })?);
+    groups.finish(state)
+}
+
+/// The stream and document paths use the same key identity, group order
+/// and finalization. Reuse the scratch key allocation on a hit.
+struct GroupedSummary {
+    plan: Summary,
+    groups: IndexMap<Vec<ValueKey>, Group>,
+    keys: Vec<ValueKey>,
+}
+
+impl GroupedSummary {
+    fn new(plan: Summary) -> Self {
+        let mut groups = IndexMap::new();
+        if plan.by.is_empty() {
+            // A global summary has a row even if its input is empty.
+            groups.insert(Vec::new(), plan.group(&Value::Null));
+        }
+        let keys = Vec::with_capacity(plan.by.len());
+        Self { plan, groups, keys }
     }
-    Ok(PipelineData::Values(result))
+
+    fn add(&mut self, row: &Value) {
+        let group = if self.plan.by.is_empty() {
+            &mut self.groups[0]
+        } else {
+            self.keys.extend(self.plan.key(row));
+            if let Some(group) = self.groups.get_mut(&self.keys) {
+                self.keys.clear();
+                group
+            } else {
+                self.groups
+                    .entry(std::mem::take(&mut self.keys))
+                    .or_insert_with(|| self.plan.group(row))
+            }
+        };
+        self.plan.add(group, row);
+    }
+
+    fn finish(self, state: &mut ShellState) -> Result<PipelineData, i32> {
+        let mut result = Vec::with_capacity(self.groups.len());
+        for group in self.groups.into_values() {
+            result.push(self.plan.finish(group).map_err(|msg| {
+                eprintln!("{msg}");
+                state.set_error(msg, 1);
+                1
+            })?);
+        }
+        Ok(PipelineData::Values(result))
+    }
 }
 
 /// Multiply exactly while every input is an integer, like `math sum`.

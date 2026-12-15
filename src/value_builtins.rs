@@ -846,15 +846,19 @@ fn vb_last(
 fn last_rows(values: ValueStream, n: usize) -> std::collections::VecDeque<Value> {
     let mut tail = std::collections::VecDeque::new();
     for value in values {
-        if n == 0 {
-            continue;
-        }
-        if tail.len() == n {
-            tail.pop_front();
-        }
-        tail.push_back(value);
+        push_last(&mut tail, n, value);
     }
     tail
+}
+
+fn push_last(tail: &mut std::collections::VecDeque<Value>, n: usize, value: Value) {
+    if n == 0 {
+        return;
+    }
+    if tail.len() == n {
+        tail.pop_front();
+    }
+    tail.push_back(value);
 }
 
 fn vb_reverse(

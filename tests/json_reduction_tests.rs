@@ -142,3 +142,50 @@ fn dynamic_math_arguments_expand_once_only_after_a_successful_parse() {
     assert_eq!(out, "7\nstatus 0 0 0\n", "{err}");
     assert_eq!(fs::read(dir.path().join("log")).unwrap(), b"of");
 }
+
+#[test]
+fn complete_document_slices_validate_the_tail_and_retain_the_selected_rows() {
+    for stage in ["first", "take 0", "last 1", "summarize --by n count"] {
+        check(b"[1,2,]", stage, "status 1 1 1\n", "trailing comma");
+        check(b"[1,2]\nbad", stage, "status 1 1 1\n", "record on line 2");
+    }
+    success("[1,2,3]", "first", "1");
+    success("[1,2,3]", "take 2", "1\n2");
+    success("[1,2,3]", "last 2", "2\n3");
+    success("[1,2,3]", &format!("last {}", usize::MAX), "1\n2\n3");
+    success("[1,2]\n3\n4", "last 2", "3\n4");
+    check(b"[1,2]", "last 0", "status 0 0 0\n", "");
+    check(b"[]", "take 8", "status 0 0 0\n", "");
+}
+
+#[test]
+fn document_groups_keep_the_same_order_as_a_drained_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = br#"[{"k":1,"x":7},{"k":"1","x":"2"},{"k":1,"x":5},{"x":3},{}]"#;
+    let tail = " | summarize --by k count first x last x sum x | to-ndjson";
+    let direct = run(dir.path(), &format!("from-json{tail}"), input);
+    let streamed = run(dir.path(), &format!("from-json --stream{tail}"), input);
+    assert_eq!(direct, streamed);
+    assert!(direct.1.is_empty(), "{direct:?}");
+    assert_eq!(
+        direct.0,
+        concat!(
+            "{\"k\":1,\"count\":2,\"first_x\":7,\"last_x\":5,\"sum_x\":12}\n",
+            "{\"k\":\"1\",\"count\":1,\"first_x\":\"2\",\"last_x\":\"2\",\"sum_x\":2}\n",
+            "{\"k\":null,\"count\":2,\"first_x\":3,\"last_x\":null,\"sum_x\":3}\n",
+            "status 0 0 0 0\n"
+        )
+    );
+    let (out, err) = run(
+        dir.path(),
+        "from-json | summarize count | get count",
+        b"[1,2]\n3\n4",
+    );
+    assert_eq!(out, "3\nstatus 0 0 0 0\n", "{err}");
+    check(
+        br#"[{"n":9223372036854775807},{"n":1}]"#,
+        "summarize sum n",
+        "status 1 0 1\n",
+        "summarize: sum_n:",
+    );
+}

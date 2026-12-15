@@ -548,7 +548,10 @@ pub(crate) fn json_reduction(
         return None;
     };
     let name = literal_head(simple)?;
-    if !matches!(name, "math" | "count" | "length") {
+    if !matches!(
+        name,
+        "math" | "count" | "length" | "summarize" | "take" | "first" | "last"
+    ) {
         return None;
     }
     let args = preview_args(Vec::new(), &simple.words[1..], state)?;
