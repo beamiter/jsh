@@ -206,3 +206,114 @@ fn par_each_shell_body_still_uses_sequential_fallback() {
     .unwrap();
     assert_eq!(output, expected);
 }
+
+#[test]
+fn integer_maps_bind_each_closure_independently_and_preserve_other_row_types() {
+    let rows = vec![Value::Int(1), Value::Float(1.25), Value::String("n".into())];
+    let captured = HashMap::from([("in".to_owned(), Value::Int(99))]);
+    for (params, captures, expected) in [
+        (
+            vec!["in"],
+            captured.clone(),
+            vec![
+                Value::Int(3),
+                Value::Float(3.25),
+                Value::String("n2".into()),
+            ],
+        ),
+        (vec!["x"], captured, vec![Value::Int(101); 3]),
+        (
+            vec![],
+            HashMap::new(),
+            vec![
+                Value::Int(3),
+                Value::Float(3.25),
+                Value::String("n2".into()),
+            ],
+        ),
+    ] {
+        let output = run(
+            "par-each",
+            rows.clone(),
+            &params,
+            "$in + 2",
+            captures,
+            false,
+            4,
+        )
+        .unwrap();
+        assert_eq!(output, expected);
+    }
+    // The second parameter is missing and shadows the first.
+    assert!(run(
+        "par-each",
+        vec![Value::Int(1)],
+        &["in", "in"],
+        "$in + 2",
+        HashMap::new(),
+        false,
+        4,
+    )
+    .is_err());
+}
+
+#[test]
+fn ordered_integer_batches_match_regular_arithmetic_at_the_boundaries() {
+    let mut rows: Vec<_> = (-2048..=2048).map(Value::Int).collect();
+    rows.extend([Value::Int(i64::MIN), Value::Int(i64::MAX)]);
+    for body in ["$x / 2", "$x % -1", "$x * 1", "$x - 0", "$x + 0"] {
+        let result = run(
+            "par-each",
+            rows.clone(),
+            &["x"],
+            body,
+            HashMap::new(),
+            false,
+            4,
+        )
+        .unwrap();
+        let expected = run("each", rows.clone(), &["x"], body, HashMap::new(), false, 1).unwrap();
+        assert_eq!(result, expected, "{body}");
+        if body == "$x / 2" {
+            assert!(matches!(result[0], Value::Int(-1024)));
+            assert!(matches!(result[1], Value::Float(-1023.5)));
+        }
+    }
+    for body in ["$x / -1", "$x % 0", "$x - 1", "$x * 2"] {
+        assert!(
+            run(
+                "par-each",
+                rows.clone(),
+                &["x"],
+                body,
+                HashMap::new(),
+                false,
+                4
+            )
+            .is_err(),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn streamed_integer_maps_keep_checked_arithmetic_and_failure_attribution() {
+    for command in ["each", "par-each -t 4"] {
+        let script = format!(
+            r#"range 1..100000 | {command} {{|n| $n * 2}} | math sum
+               range 1..3 | {command} {{|n| $n + 9223372036854775806}} | take 1 | to-ndjson
+               range 1..3 | {command} {{|n| $n + 9223372036854775806}} | math sum
+               echo "$?" "${{PIPESTATUS[*]}}""#
+        );
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_jsh"))
+            .args(["--norc", "-c", &script])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.stdout, b"10000100000\n9223372036854775807\n1 0 1 1\n",
+            "{out:?}"
+        );
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(err.matches("integer overflow").count(), 1, "{err}");
+    }
+}

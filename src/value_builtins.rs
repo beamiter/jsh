@@ -573,8 +573,7 @@ fn lazy_closure_stage(
     };
     Ok(Ok(PipelineData::Stream(Box::new(ClosureStage {
         source,
-        closure: Arc::clone(closure),
-        expression,
+        expression: expression.bind_row(Arc::clone(closure)),
         mode,
         finished: false,
     }))))
@@ -582,8 +581,7 @@ fn lazy_closure_stage(
 
 struct ClosureStage {
     source: crate::pipeline_data::ValueStream,
-    closure: Arc<ClosureData>,
-    expression: crate::closure_expr::CompiledExpr,
+    expression: crate::closure_expr::RowExpr,
     mode: ClosureStageMode,
     /// Set after a failure so no further row is pulled or evaluated.
     finished: bool,
@@ -602,10 +600,7 @@ impl Iterator for ClosureStage {
                 return None;
             }
             let row = self.source.next()?;
-            let closure = &self.closure;
-            let result = self
-                .expression
-                .evaluate_with(|name| closure.lookup(std::slice::from_ref(&row), name));
+            let result = self.expression.evaluate(&row);
             match result.map(|value| closure_effect(self.mode, value)) {
                 Ok(RowEffect::Keep) => return Some(row),
                 Ok(RowEffect::Drop) => {}

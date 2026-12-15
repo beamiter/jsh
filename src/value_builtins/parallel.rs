@@ -1,14 +1,13 @@
 //! Ordered parallel maps over pure expressions. Each batch is joined before
 //! the iterator yields, so no worker can survive into shell code or a fork.
 use super::{
-    lookup_closure, vb_each, ClosureData, ClosureStage, ClosureStageMode, PipelineData, ShellState,
-    Value, ValueStream,
+    lookup_closure, vb_each, ClosureStage, ClosureStageMode, PipelineData, ShellState, Value,
+    ValueStream,
 };
-use crate::closure_expr::{CompiledExpr, MapSize};
+use crate::closure_expr::{MapSize, RowExpr};
 use crate::pipeline_data::{
     record_stream_failure, take_stream_error, take_stream_failure, StreamFailure,
 };
-use std::sync::Arc;
 use std::thread;
 
 const MAX_THREADS: usize = 64;
@@ -102,20 +101,25 @@ pub(crate) fn par_each(
             return Err(1);
         }
     };
-    let threads = options.threads.unwrap_or_else(|| {
-        thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(MAX_THREADS)
-    });
+    let expression = expression.bind_row(closure);
     let keep_empty = options.keep_empty;
     let streamed = input.is_stream();
     let source = input.into_value_iter()?;
-    if streamed && (!batch || threads == 1) {
-        // Never pull a later row for a speculative batch in front of take,
-        // zip, a live output stream, or an unknown consumer.
+    // One checked operation per integer is cheaper to execute directly
+    // than to stage, distribute and join. Keep prefix and live streams
+    // sequential too, so no later row is read speculatively.
+    let threads = if streamed && (!batch || expression.is_simple_arithmetic()) {
+        1
+    } else {
+        options.threads.unwrap_or_else(|| {
+            thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(MAX_THREADS)
+        })
+    };
+    if streamed && threads == 1 {
         return Ok(PipelineData::Stream(Box::new(ClosureStage {
             source,
-            closure,
             expression,
             mode: ClosureStageMode::Map { keep_empty },
             finished: false,
@@ -123,8 +127,7 @@ pub(crate) fn par_each(
     }
     let mapped = ParallelMap {
         source,
-        size: expression.map_size(&closure),
-        closure,
+        size: expression.map_size(),
         expression,
         threads,
         keep_empty,
@@ -150,8 +153,7 @@ pub(crate) fn par_each(
 struct ParallelMap {
     source: ValueStream,
     size: MapSize,
-    closure: Arc<ClosureData>,
-    expression: CompiledExpr,
+    expression: RowExpr,
     threads: usize,
     keep_empty: bool,
     rows: Vec<Value>,
@@ -205,12 +207,8 @@ impl ParallelMap {
         if self.rows.is_empty() || crate::signal::pending_status().is_some() {
             return;
         }
-        if let Err((index, error)) = evaluate_batch(
-            &mut self.rows,
-            self.threads,
-            &self.expression,
-            &self.closure,
-        ) {
+        if let Err((index, error)) = evaluate_batch(&mut self.rows, self.threads, &self.expression)
+        {
             self.rows.truncate(index);
             self.error = Some(error.into());
             self.finished = true;
@@ -221,8 +219,7 @@ impl ParallelMap {
 fn evaluate_batch(
     rows: &mut [Value],
     threads: usize,
-    expression: &CompiledExpr,
-    closure: &ClosureData,
+    expression: &RowExpr,
 ) -> Result<(), (usize, String)> {
     let workers = threads.min(rows.len().div_ceil(ROWS_PER_WORKER));
     let evaluate = |start: usize, chunk: &mut [Value]| {
@@ -231,7 +228,7 @@ fn evaluate_batch(
                 break;
             }
             *row = expression
-                .evaluate_with(|name| closure.lookup(std::slice::from_ref(row), name))
+                .evaluate(row)
                 .map_err(|message| (start + index, message))?;
         }
         Ok(())
@@ -273,7 +270,9 @@ fn evaluate_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::value::ClosureData;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     #[test]
     fn large_captured_results_limit_the_batch_before_mapping() {

@@ -14,7 +14,7 @@ use crate::parser::ast::PathSeg;
 ///   mul := unary (('*'|'/'|'%') unary)*
 ///   unary := ('!'|'-') unary | primary
 ///   primary := number | string | true|false|null | '$' name path? | '(' or ')'
-use crate::value::Value;
+use crate::value::{ClosureData, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -601,9 +601,71 @@ impl MapSize {
     }
 }
 
+/// A single-argument stage can specialize the cached syntax for its own
+/// bindings. Other closures with identical source can bind the name differently.
+pub(crate) struct RowExpr {
+    expression: CompiledExpr,
+    closure: Arc<ClosureData>,
+    integer: Option<(Bin, i64)>,
+}
+
+impl RowExpr {
+    pub(crate) fn is_simple_arithmetic(&self) -> bool {
+        self.integer.is_some()
+    }
+
+    pub(crate) fn map_size(&self) -> MapSize {
+        self.expression.map_size(&self.closure)
+    }
+
+    pub(crate) fn evaluate(&self, row: &Value) -> Result<Value, String> {
+        if let (Some((op, rhs)), Value::Int(lhs)) = (self.integer, row) {
+            return integer_binary(*lhs, op, rhs);
+        }
+        self.expression
+            .evaluate_with(|name| self.closure.lookup(std::slice::from_ref(row), name))
+    }
+}
+
 impl CompiledExpr {
-    pub(crate) fn map_size(&self, closure: &crate::value::ClosureData) -> MapSize {
-        fn size(expr: &Expr, closure: &crate::value::ClosureData) -> MapSize {
+    pub(crate) fn bind_row(self, closure: Arc<ClosureData>) -> RowExpr {
+        let integer = self.integer_operation(&closure);
+        RowExpr {
+            expression: self,
+            closure,
+            integer,
+        }
+    }
+
+    fn integer_operation(&self, closure: &ClosureData) -> Option<(Bin, i64)> {
+        let Expr::Bin(left, op, right) = &*self.0 else {
+            return None;
+        };
+        let Expr::Var(name, path) = &**left else {
+            return None;
+        };
+        // Match lookup_closure_binding: the last parameter shadows all
+        // earlier ones, and only an unbound $in denotes the implicit input.
+        let is_row = match closure.params.iter().rposition(|param| param == name) {
+            Some(index) => index == 0,
+            None => name == "in" && !closure.captured.contains_key(name),
+        };
+        if !is_row || !path.is_empty() {
+            return None;
+        }
+        let rhs = match &**right {
+            Expr::Int(n) => *n,
+            Expr::Neg(inner) => match &**inner {
+                Expr::Int(n) => n.checked_neg()?,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some((*op, rhs))
+    }
+
+    pub(crate) fn map_size(&self, closure: &ClosureData) -> MapSize {
+        fn size(expr: &Expr, closure: &ClosureData) -> MapSize {
             let fixed = match expr {
                 Expr::Literal(value) => value.estimated_size(),
                 Expr::Str(text) => text.len(),
@@ -816,6 +878,28 @@ fn has_shell_syntax(src: &str) -> bool {
     false
 }
 
+fn integer_binary(a: i64, op: Bin, b: i64) -> Result<Value, String> {
+    let exact = match op {
+        Bin::Add => a.checked_add(b),
+        Bin::Sub => a.checked_sub(b),
+        Bin::Mul => a.checked_mul(b),
+        Bin::Mod if b == 0 => return Err("modulo by zero".into()),
+        Bin::Mod if b == -1 => Some(0),
+        Bin::Mod => Some(a % b),
+        Bin::Div if b == 0 => return Err("division by zero".into()),
+        Bin::Div => {
+            let quotient = a.checked_div(b).ok_or("integer overflow")?;
+            if a % b == 0 {
+                return Ok(Value::Int(quotient));
+            }
+            return Ok(Value::Float(a as f64 / b as f64));
+        }
+    };
+    exact
+        .map(Value::Int)
+        .ok_or_else(|| "integer overflow".into())
+}
+
 fn eval<'a>(
     e: &Expr,
     vars: &impl Fn(&str) -> Option<&'a Value>,
@@ -915,25 +999,7 @@ fn eval<'a>(
             }
             // Evaluate each operand once, and keep integer operations exact.
             if let (Value::Int(a), Value::Int(b)) = (&lv, &rv) {
-                let exact = match op {
-                    Bin::Add => a.checked_add(*b),
-                    Bin::Sub => a.checked_sub(*b),
-                    Bin::Mul => a.checked_mul(*b),
-                    Bin::Mod if *b == 0 => return Err("modulo by zero".into()),
-                    Bin::Mod if *b == -1 => Some(0),
-                    Bin::Mod => Some(a % b),
-                    Bin::Div if *b == 0 => return Err("division by zero".into()),
-                    Bin::Div => {
-                        let quotient = a.checked_div(*b).ok_or("integer overflow")?;
-                        if a % b == 0 {
-                            return Ok(Value::Int(quotient));
-                        }
-                        return Ok(Value::Float(*a as f64 / *b as f64));
-                    }
-                };
-                return exact
-                    .map(Value::Int)
-                    .ok_or_else(|| "integer overflow".into());
+                return integer_binary(*a, *op, *b);
             }
             let (a, b) = match (lv.as_f64(), rv.as_f64()) {
                 (Some(a), Some(b)) => (a, b),
