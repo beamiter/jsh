@@ -132,6 +132,81 @@ fn quoted_variable_prefix_stays_expandable_but_generated_names_do_not() {
 }
 
 #[test]
+fn variable_directories_still_expand_as_one_argument_with_spaces_globs_or_custom_ifs() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut state = ShellState::new(false);
+    let name = "file $literal.txt";
+    for (directory, ifs) in [("my dir", " "), ("item[1]", " "), ("one:two", ":")] {
+        let base = temp.path().join(directory);
+        fs::create_dir(&base).unwrap();
+        fs::write(base.join(name), "").unwrap();
+        // An unquoted [1] would select a different directory.
+        if directory == "item[1]" {
+            fs::create_dir(temp.path().join("item1")).unwrap();
+            fs::write(temp.path().join("item1").join(name), "").unwrap();
+        }
+        state.set_var("JSH_PATH_ROOT", base.to_str().unwrap());
+        state.set_var("IFS", ifs);
+        for token in [
+            "$JSH_PATH_ROOT",
+            "${JSH_PATH_ROOT}",
+            "$JSH_PATH_ROOT\"",
+            "$JSH_PATH_ROOT\\",
+            "${JSH_PATH_ROOT}'",
+        ] {
+            let items = candidates(&format!("cat {token}/fi"), &mut state);
+            assert_eq!(items.len(), 1, "{items:?}");
+            let text = &items[0].text;
+            assert!(text.starts_with(r#""$"#), "{text}");
+            let output = Command::new(env!("CARGO_BIN_EXE_jsh"))
+                .args([
+                    "--norc",
+                    "-c",
+                    &format!("IFS='{ifs}'; printf '<%s>' {text}"),
+                ])
+                .env("JSH_PATH_ROOT", &base)
+                .env("literal", "unexpected")
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{text}: {output:?}");
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                format!("<{}>", base.join(name).display())
+            );
+        }
+    }
+}
+
+#[test]
+fn bare_tilde_shortcuts_keep_the_scanned_directory_when_inserted() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut state = ShellState::new(false);
+    for (shortcut, root, variable) in [
+        ("~", "my home", "HOME"),
+        ("~+", "here", "PWD"),
+        ("~-", "there", "OLDPWD"),
+    ] {
+        let base = temp.path().join(root);
+        fs::create_dir(&base).unwrap();
+        fs::write(base.join("file name"), "").unwrap();
+        if shortcut == "~" {
+            state.home_dir = base.clone();
+        }
+        state.globals.insert(
+            variable.into(),
+            jsh::variables::Variable::exported(base.display().to_string()),
+        );
+        for suffix in ["", "/fi"] {
+            let line = format!("cat {shortcut}{suffix}");
+            let items = candidates(&line, &mut state);
+            assert_eq!(items.len(), 1, "{line}: {items:?}");
+            assert_eq!(items[0].text, format!(r"{shortcut}/file\ name"));
+        }
+    }
+}
+
+#[test]
 fn quoted_and_escaped_leading_tildes_are_literal_directories() {
     let temp = tempfile::Builder::new()
         .prefix("~jsh-completion-")

@@ -673,49 +673,58 @@ fn apply_completion_spec(
     completions
 }
 
-/// Resolve the leading `~`, `~user` or `$VAR` of a path being completed to
-/// the directory that must actually be scanned. The candidate text keeps the
-/// spelling the user typed — a `$HOME/` stays `$HOME/` in the command line —
-/// so only the lookup is expanded here.
+/// Only a complete, plain variable name is safe to look up during Tab.
+/// In particular, never evaluate parameter operators or a subscript.
+fn path_variable<'a>(token: &str, state: &'a ShellState) -> Option<&'a str> {
+    let token = token.strip_prefix('$')?;
+    let name = if let Some(braced) = token.strip_prefix('{') {
+        braced.strip_suffix('}')?
+    } else {
+        token
+    };
+    if !crate::environment::is_valid_identifier(name) {
+        return None;
+    }
+    state.get_var(name)
+}
+
+/// Resolve the leading path segment for directory lookup only. Keep the
+/// variable or tilde spelling in the editor and avoid copying oversized values.
 fn expand_completion_prefix(lookup_prefix: &str, state: &ShellState) -> Option<String> {
-    if let Some(rest) = lookup_prefix.strip_prefix('~') {
-        let home = state.home_dir.to_string_lossy();
-        if rest.is_empty() {
-            return Some(format!("{home}/"));
+    let (root, rest) = if lookup_prefix == "~" {
+        ("~", "")
+    } else {
+        lookup_prefix.split_once('/')?
+    };
+    let home;
+    let base = match root {
+        "~" => state.home_dir.to_str()?,
+        "~+" => state.get_var("PWD")?,
+        "~-" => state.get_var("OLDPWD")?,
+        variable if variable.starts_with('$') => path_variable(variable, state)?,
+        user => {
+            home = passwd_home_dir(user.strip_prefix('~')?)?;
+            &home
         }
-        if let Some(rest) = rest.strip_prefix('/') {
-            return Some(format!("{home}/{rest}"));
-        }
-        // `~user/...`: the home directory comes from the user database.
-        let (user, rest) = rest.split_once('/')?;
-        let home = passwd_home_dir(user)?;
-        return Some(format!("{}/{}", home.trim_end_matches('/'), rest));
+    };
+    if base.len().saturating_add(rest.len()) >= MAX_COMPLETION_TEXT_BYTES {
+        return None;
     }
+    Some(format!("{}/{rest}", base.trim_end_matches('/')))
+}
 
-    // `$VAR/...` and `${VAR}/...`. Only a whole leading segment is resolved:
-    // `$HOME` is a directory to scan, while `pre$VAR` is a pattern this
-    // completion has no way to invert.
-    if let Some(rest) = lookup_prefix.strip_prefix('$') {
-        let (name, rest) = match rest.strip_prefix('{') {
-            Some(braced) => {
-                let (name, rest) = braced.split_once('}')?;
-                (name, rest)
-            }
-            None => {
-                let end = rest
-                    .find(|ch: char| !ch.is_alphanumeric() && ch != '_')
-                    .unwrap_or(rest.len());
-                rest.split_at(end)
-            }
-        };
-        if !rest.starts_with('/') {
-            return None;
-        }
-        let value = state.get_var(name)?;
-        return Some(format!("{}{}", value.trim_end_matches('/'), rest));
-    }
-
-    Some(lookup_prefix.to_string())
+/// Unquoted path variables can turn a single candidate into several argv
+/// entries. Quote just that token so an expandable directory stays expandable.
+fn quote_path_variable(token: &str, state: &ShellState) -> bool {
+    let Some(value) = path_variable(token, state) else {
+        return false;
+    };
+    let ifs = state.get_var("IFS").unwrap_or(" \t\n");
+    // For an unusually large IFS, quote conservatively instead of a nested scan.
+    ifs.len() > 64
+        || value.chars().any(|ch| ifs.contains(ch))
+        || value.contains(['*', '?', '['])
+        || (state.shell_opts.extglob && value.contains('('))
 }
 
 /// The home directory recorded for one user, or `None` when the user is not
@@ -4216,6 +4225,17 @@ fn format_file_size(bytes: u64) -> String {
 }
 
 fn complete_path(prefix: &str, state: &ShellState) -> Vec<Completion> {
+    if prefix.len() > MAX_COMPLETION_TEXT_BYTES {
+        return Vec::new();
+    }
+    // A bare tilde shortcut scans a directory. The inserted path must
+    // retain that directory even though the user hasn't typed the slash.
+    let prefix = match prefix {
+        "~" => "~/",
+        "~+" => "~+/",
+        "~-" => "~-/",
+        other => other,
+    };
     let lookup_prefix = unescape_shell_word(prefix);
     let expansion = leading_path_expansion(prefix);
 
@@ -4230,13 +4250,15 @@ fn complete_path(prefix: &str, state: &ShellState) -> Vec<Completion> {
         }
     }
 
+    let resolved;
     let expanded = if expansion.is_some() {
-        expand_completion_prefix(&lookup_prefix, state)
+        let Some(path) = expand_completion_prefix(&lookup_prefix, state) else {
+            return Vec::new();
+        };
+        resolved = path;
+        &resolved
     } else {
-        Some(lookup_prefix)
-    };
-    let Some(expanded) = expanded else {
-        return Vec::new();
+        &lookup_prefix
     };
 
     let (dir, file_prefix) = if expanded.ends_with('/') {
@@ -4248,11 +4270,23 @@ fn complete_path(prefix: &str, state: &ShellState) -> Vec<Completion> {
         }
     };
 
-    // The part of the word the user has already typed, up to and including
-    // the last separator. Candidates are built by appending to it verbatim.
     let typed_directory = match prefix.rfind('/') {
         Some(pos) => &prefix[..=pos],
         None => "",
+    };
+    // Locate the variable in the decoded path: the slash itself can be
+    // quoted or escaped, as in `$BASE"/fi` or `$BASE\/fi`. Preserve that
+    // syntax and leave already-quoted variables alone.
+    let quoted;
+    let typed_directory = match lookup_prefix.split_once('/') {
+        Some((token, _))
+            if typed_directory.starts_with(token) && quote_path_variable(token, state) =>
+        {
+            let tail = &typed_directory[token.len()..];
+            quoted = format!(r#""{token}"{tail}"#);
+            &quoted
+        }
+        _ => typed_directory,
     };
     let directory_quote = trailing_quote_context(typed_directory);
     let quote = directory_quote.or_else(|| trailing_quote_context(prefix));
@@ -4289,10 +4323,8 @@ fn complete_path(prefix: &str, state: &ShellState) -> Vec<Completion> {
             let is_dir = entry
                 .file_type()
                 .is_ok_and(|kind| kind.is_dir() || (kind.is_symlink() && entry.path().is_dir()));
-            // Keep everything the user already typed exactly as they typed
-            // it — their own quoting, a `~user`, a `$VAR` — and escape only
-            // the name being appended. Re-escaping the typed part would turn
-            // `$HOME/` into a literal `\$HOME/`.
+            // Escape only the discovered name. Re-escaping the directory
+            // would turn `$HOME/` into a literal `\$HOME/`.
             let mut text = typed_directory.to_string();
             if let Some(quote) = quote {
                 if directory_quote.is_none() {
@@ -6626,6 +6658,22 @@ mod tests {
         let buffer = "ls ~roo";
         let (_, completions) = complete(buffer, buffer.len(), &mut state);
         assert!(completions.iter().any(|item| item.text == "~root/"));
+    }
+
+    #[test]
+    fn path_lookup_declines_large_and_computed_variables() {
+        let mut state = ShellState::new(false);
+        state.set_var("JSH_BIG_ROOT", &"/".repeat(MAX_COMPLETION_TEXT_BYTES + 1));
+        for prefix in [
+            "$JSH_BIG_ROOT/file",
+            "${HOME:-other}/file",
+            "${array[0]}/file",
+        ] {
+            assert!(
+                expand_completion_prefix(prefix, &state).is_none(),
+                "{prefix}"
+            );
+        }
     }
 
     #[test]
