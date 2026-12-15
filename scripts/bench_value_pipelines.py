@@ -160,6 +160,11 @@ op show""",
             "events.ndjson",
         ),
         "text_count": Case("lines | count", number(n), "events.ndjson"),
+        "ndjson_stream_sum": Case(
+            "from-ndjson --strict | math sum n", number(total), "events.ndjson"
+        ),
+        "ndjson_file_count": Case("from-ndjson --strict events.ndjson | count", number(n)),
+        "json_stream_count": Case("from-json --stream events.json | count", number(n)),
         "ndjson_save_json": Case(
             "from-ndjson | save saved.json", full_json.hexdigest(), "events.ndjson", "saved.json"
         ),
@@ -200,6 +205,19 @@ op show""",
             candidate_command="from-csv events.csv | math sum n",
         ),
     }
+
+
+def wide_csv_export(directory: Path, n: int) -> Case:
+    # Keep the input and independent reference bounded even on million-row runs.
+    columns = [f"field_{i}" for i in range(12)]
+    expected = hashlib.sha256((",".join(columns) + "\n").encode())
+    with (directory / "metrics.jsonl").open("wb") as stream:
+        for i in range(min(n, 100_000)):
+            values = range(i, i + len(columns))
+            record = dict(zip(columns, values, strict=True))
+            stream.write(json.dumps(record, separators=(",", ":")).encode() + b"\n")
+            expected.update((",".join(map(str, values)) + "\n").encode())
+    return Case("from-ndjson --strict metrics.jsonl | to-csv", expected.hexdigest())
 
 
 def wide_json_array(directory: Path, n: int) -> Case:
@@ -475,6 +493,8 @@ def main() -> None:
         work = Path(root)
         workloads = fixtures(work, args.rows)
         if args.baseline:
+            if args.case and "ndjson_to_wide_csv" in args.case:
+                workloads["ndjson_to_wide_csv"] = wide_csv_export(work, args.rows)
             if not args.case or {"lines_wide_file", "lines_wide_stdin"}.intersection(args.case):
                 count = min(args.rows, 30_000)
                 with (work / "wide.txt").open("wb") as stream:

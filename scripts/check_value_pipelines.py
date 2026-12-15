@@ -119,7 +119,13 @@ def randomized(exe: Path, work: Path, trials: int, seed: int) -> None:
         shifted = [row["shifted"] for row in rows]
         spread = decode("from-json rows.json | math variance shifted")[0]
         assert math.isclose(spread, statistics.pvariance(shifted), abs_tol=1e-12, rel_tol=1e-12)
-        assert decode("from-ndjson --strict", b"\n".join(map(encode, rows))) == rows
+        ndjson = b"\n".join(map(encode, rows))
+        assert decode("from-ndjson --strict", ndjson) == rows
+        for reader, source in (("from-ndjson --strict", ndjson), ("from-json --stream", data)):
+            assert decode(f"{reader} | count", source) == [len(rows)]
+            assert decode(f"{reader} | math sum score", source) == [sum(scores)]
+            assert decode(f"{reader} | math median score", source) == [statistics.median(scores)]
+            assert decode(f"{reader} | math max shifted", source) == [max(shifted)]
         output = run("from-json --stream | to-ndjson", data)
         assert list(map(json.loads, output.splitlines())) == rows
 
@@ -359,6 +365,8 @@ def large(exe: Path, work: Path) -> None:
             f"{reader} {path} | summarize --by grp count sum n | sort-by -r sum_n | take 3 | to-json"
         )
         assert json.loads(result) == expected
+        assert int(check(f"{reader} {path} | math sum n")) == n * (n - 1) // 2
+        assert int(check(f"{reader} {path} | count")) == n
         check(f"{reader} | math sum n", oversized_stdin=path)
     # This whole document fits the byte limit. Retaining all of its decoded
     # records would exceed the address space limit before the reducer runs.
