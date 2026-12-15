@@ -535,7 +535,7 @@ fn a_transport_child_does_not_outlive_a_hard_killed_shell() {
     // Positive control first. Asserting only that no transport survives would
     // pass just as happily if one had never started, which would make this test
     // prove nothing at all.
-    let before = transport_pids();
+    let before = transport_pids(shell.id());
     if before.is_empty() {
         let _ = shell.kill();
         let _ = shell.wait();
@@ -550,10 +550,17 @@ fn a_transport_child_does_not_outlive_a_hard_killed_shell() {
     shell.wait().expect("await killed shell");
 
     let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline && !transport_pids().is_empty() {
+    // The transport is reparented when its shell dies. Follow only the
+    // children observed before the kill. Other tests can start their own
+    // requests at any time, including between two reads of /proc.
+    let mut after = before;
+    loop {
+        after.retain(|pid| is_live_transport(pid));
+        if after.is_empty() || Instant::now() >= deadline {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let after = transport_pids();
 
     let _ = release_tx.send(());
     server.join().expect("stalled provider thread");
@@ -566,7 +573,7 @@ fn a_transport_child_does_not_outlive_a_hard_killed_shell() {
 /// PIDs of live transport children, read from `/proc` rather than matched
 /// against `ps` output: a substring search finds the test harness's own command
 /// line, which mentions the flag, and would report a child that does not exist.
-fn transport_pids() -> Vec<String> {
+fn transport_pids(shell: u32) -> Vec<String> {
     let mut found = Vec::new();
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return found;
@@ -577,17 +584,28 @@ fn transport_pids() -> Vec<String> {
         if !pid.bytes().all(|byte| byte.is_ascii_digit()) {
             continue;
         }
-        let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+        if !is_live_transport(pid) {
+            continue;
+        }
+        let Ok(status) = std::fs::read_to_string(entry.path().join("status")) else {
             continue;
         };
-        let mut fields = cmdline.split(|byte| *byte == 0);
-        let executable = fields.next().unwrap_or_default();
-        let flag = fields.next().unwrap_or_default();
-        if executable.ends_with(b"/jsh") && flag == FLAG.as_bytes() {
+        let parent = status.lines().find_map(|line| line.strip_prefix("PPid:"));
+        if parent.and_then(|value| value.trim().parse::<u32>().ok()) == Some(shell) {
             found.push(pid.to_string());
         }
     }
     found
+}
+
+fn is_live_transport(pid: &str) -> bool {
+    let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    let mut fields = cmdline.split(|byte| *byte == 0);
+    let executable = fields.next().unwrap_or_default();
+    let flag = fields.next().unwrap_or_default();
+    executable.ends_with(b"/jsh") && flag == FLAG.as_bytes()
 }
 
 #[test]
