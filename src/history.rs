@@ -7,7 +7,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const HISTORY_RECORD_VERSION: u32 = 1;
@@ -66,9 +66,6 @@ struct StoredHistoryEntry {
     entry: HistoryEntry,
     encoded_size: usize,
     original_line: Option<Box<str>>,
-    // save(&self) can retry a failed append. Only the flag changes, under the
-    // file lock, and a successful save must also retire the retry.
-    pending: AtomicBool,
 }
 
 impl StoredHistoryEntry {
@@ -77,7 +74,6 @@ impl StoredHistoryEntry {
             entry,
             encoded_size,
             original_line: None,
-            pending: AtomicBool::new(false),
         }
     }
 
@@ -92,7 +88,6 @@ impl StoredHistoryEntry {
             entry,
             encoded_size: line.len() + 1,
             original_line: Some(line.into()),
-            pending: AtomicBool::new(false),
         })
     }
 
@@ -108,6 +103,9 @@ impl StoredHistoryEntry {
 
 pub struct History {
     entries: VecDeque<StoredHistoryEntry>,
+    // Failed writes always form a suffix. Only the file-lock holder can
+    // retire it from save(&self), so concurrent saves cannot replay it.
+    pending: AtomicUsize,
     // Sum of the retained records' encoded sizes, including their newlines.
     encoded_bytes: usize,
     max_size: usize,
@@ -197,6 +195,7 @@ impl History {
     fn new_with_path(max_size: usize, file_path: PathBuf) -> Self {
         let mut h = History {
             entries: VecDeque::new(),
+            pending: AtomicUsize::new(0),
             encoded_bytes: 0,
             max_size: max_size.min(MAX_HISTORY_ENTRIES),
             file_path,
@@ -306,21 +305,13 @@ impl History {
         // Successfully appended and loaded rows already went through the
         // shared file. A peer may since have pruned them. Replaying a stale
         // snapshot can evict newer commands with the same second timestamp.
-        let pending: Vec<_> = self
+        let first = self.entries.len() - self.pending.load(Ordering::Relaxed);
+        let pending = self
             .entries
-            .iter()
-            .filter(|stored| stored.pending.load(Ordering::Relaxed))
-            .collect();
-        compact_history(
-            &self.file_path,
-            self.max_size,
-            pending
-                .iter()
-                .map(|stored| StoredHistoryEntry::new(stored.entry.clone(), stored.encoded_size)),
-        )?;
-        for stored in pending {
-            stored.pending.store(false, Ordering::Relaxed);
-        }
+            .range(first..)
+            .map(|stored| StoredHistoryEntry::new(stored.entry.clone(), stored.encoded_size));
+        compact_history(&self.file_path, self.max_size, pending)?;
+        self.pending.store(0, Ordering::Relaxed);
         Ok(())
     }
 
@@ -367,12 +358,23 @@ impl History {
             }
         };
 
-        let append_result = append_entry(&self.file_path, &he, &record, self.max_size);
         let stored = StoredHistoryEntry::new(he, record.len());
-        stored
-            .pending
-            .store(append_result.is_err(), Ordering::Relaxed);
-        self.push(stored);
+        let pending = *self.pending.get_mut();
+        let append_result = if pending == 0 {
+            let result = append_entry(&self.file_path, &stored.entry, &record, self.max_size);
+            self.push(stored);
+            if result.is_err() {
+                *self.pending.get_mut() = 1;
+            }
+            result
+        } else {
+            // A later successful append must never pass a failed one. A
+            // delayed retry could reorder commands from the same second.
+            // Publish the retained suffix and new command in one rewrite.
+            self.push(stored);
+            *self.pending.get_mut() = (pending + 1).min(self.entries.len());
+            self.save_inner()
+        };
 
         if let Err(error) = append_result {
             warn_history_io("append", &self.file_path, &error);
@@ -717,13 +719,16 @@ fn append_entry(
         .saturating_add(record.len())
         <= MAX_HISTORY_FILE_BYTES
     {
-        if !needs_separator {
-            return file.write_all(record);
-        }
-        let mut append_record = Vec::with_capacity(record.len() + 1);
-        append_record.push(b'\n');
-        append_record.extend_from_slice(record);
-        return file.write_all(&append_record);
+        let mut separated;
+        let bytes = if needs_separator {
+            separated = Vec::with_capacity(record.len() + 1);
+            separated.push(b'\n');
+            separated.extend_from_slice(record);
+            separated.as_slice()
+        } else {
+            record
+        };
+        return append_record_with(path, &mut file, current_bytes, bytes, File::write);
     }
 
     drop(file);
@@ -732,6 +737,47 @@ fn append_entry(
         max_entries,
         [StoredHistoryEntry::new(entry.clone(), record.len())],
     )
+}
+
+// Caller holds the history lock. Track short writes so a reported failure
+// cannot leave half a UTF-8 character or a record that a retry duplicates.
+// Rollback is best effort: a crash, a failed truncate or an uncoordinated
+// writer can still leave a partial record. Never reopen the pathname.
+fn append_record_with(
+    path: &Path,
+    file: &mut File,
+    start: usize,
+    bytes: &[u8],
+    mut write: impl FnMut(&mut File, &[u8]) -> io::Result<usize>,
+) -> io::Result<()> {
+    let mut written = 0;
+    while written < bytes.len() {
+        let error = match write(file, &bytes[written..]) {
+            Ok(0) => io::Error::from(io::ErrorKind::WriteZero),
+            Ok(n) => {
+                written += n;
+                continue;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => error,
+        };
+        if written > 0 {
+            let rollback = ensure_regular_file(file, path).and_then(|()| {
+                if file.metadata()?.len() != (start + written) as u64 {
+                    return Err(io::Error::other("history size changed during append"));
+                }
+                file.set_len(start as u64)
+            });
+            if let Err(failure) = rollback {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("{error}, history rollback failed: {failure}"),
+                ));
+            }
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 // Caller holds the shared history lock. Preserve insertion order for equal
@@ -1360,6 +1406,50 @@ mod tests {
     }
 
     #[test]
+    fn a_recovered_append_publishes_the_failed_suffix_in_order_before_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history");
+        let mut history = load_test_history(&path, 10);
+        history.add("already persisted");
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        history.add_with_cwd("pending one", Some("/project"));
+        history.add("pending two");
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, "peer\n").unwrap();
+
+        history.add("newest");
+        // A different shell must see all three before this shell calls save.
+        let peer = load_test_history(&path, 10);
+        assert_eq!(
+            peer.entries(),
+            ["peer", "pending one", "pending two", "newest"]
+        );
+        assert_eq!(peer.commands_in_cwd("/project"), ["pending one"]);
+        history.save_inner().unwrap();
+        assert_eq!(load_test_history(&path, 10).entries(), peer.entries());
+    }
+
+    #[test]
+    fn retrying_a_full_history_only_keeps_the_retained_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history");
+        let mut history = load_test_history(&path, 2);
+        fs::create_dir(&path).unwrap();
+        for command in ["first", "second", "third"] {
+            history.add(command);
+        }
+        fs::remove_dir(&path).unwrap();
+        history.add("fourth");
+        assert_eq!(load_test_history(&path, 10).entries(), ["third", "fourth"]);
+
+        // A peer can prune the recovered suffix without a later save replaying it.
+        fs::write(&path, "peer\n").unwrap();
+        history.save_inner().unwrap();
+        assert_eq!(load_test_history(&path, 10).entries(), ["peer"]);
+    }
+
+    #[test]
     fn disabled_history_does_not_erase_a_shared_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history");
@@ -1385,6 +1475,60 @@ mod tests {
             restored.entries(),
             vec!["legacy tail without newline", "echo after-tail"]
         );
+    }
+
+    #[test]
+    fn failed_short_append_restores_the_original_tail_and_allows_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history");
+        let original = b"legacy tail";
+        fs::write(&path, original).unwrap();
+        let mut history = load_test_history(&path, 10);
+        {
+            let _lock = lock_history_file(&path).unwrap();
+            let mut file = open_regular_file(&path, true, true, false).unwrap();
+            let bytes = "\n中文\n".as_bytes();
+            let error =
+                append_record_with(&path, &mut file, original.len(), bytes, |file, rest| {
+                    if rest.len() == bytes.len() {
+                        // The added separator and one byte of a multibyte character.
+                        file.write_all(&rest[..2])?;
+                        Ok(2)
+                    } else {
+                        Err(io::Error::from_raw_os_error(nix::libc::ENOSPC))
+                    }
+                })
+                .unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(nix::libc::ENOSPC));
+            assert_eq!(fs::read(&path).unwrap(), original);
+        }
+        history.add("中文");
+        history.save_inner().unwrap();
+        assert_eq!(
+            load_test_history(&path, 10).entries(),
+            ["legacy tail", "中文"]
+        );
+    }
+
+    #[test]
+    fn failed_short_append_never_truncates_an_unexpected_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history");
+        let _lock = lock_history_file(&path).unwrap();
+        let mut file = open_regular_file(&path, true, true, true).unwrap();
+        let error = append_record_with(&path, &mut file, 0, b"one\n", |file, rest| {
+            if rest.len() == 4 {
+                file.write_all(&rest[..1])?;
+                Ok(1)
+            } else {
+                open_regular_file(&path, false, true, false)?.write_all(b"peer\n")?;
+                Ok(0)
+            }
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+        assert!(error.to_string().contains("history rollback failed"));
+        assert_eq!(fs::read(&path).unwrap(), b"opeer\n");
     }
 
     #[test]
