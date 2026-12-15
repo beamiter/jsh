@@ -4,6 +4,7 @@ use super::csv_output::write_csv;
 use super::{detect_format, PipelineData, SerializableValue, ShellState, Value, ValueStream};
 use crate::pipeline_data::{check_stream_completion, record_stream_failure, write_pretty_json};
 use nix::libc;
+use std::collections::VecDeque;
 use std::fs::OpenOptions;
 use std::io::{self, Read, Seek, Write};
 use std::path::Path;
@@ -31,10 +32,8 @@ pub(crate) fn document_output(name: &str, input: PipelineData) -> Result<Pipelin
     let mut staged = stage_rows(format, rows, limit, false).map_err(report)?;
     check_stream_completion()?;
     if limit != libc::RLIM_INFINITY {
-        let len = staged.stream_position().map_err(report)?;
-        check_stdout_size(&mut output, len, limit).map_err(report)?;
+        check_stdout_size(&mut output, staged.remaining, limit).map_err(report)?;
     }
-    staged.rewind().map_err(report)?;
     io::copy(&mut staged, &mut output).map_err(report)?;
     Ok(PipelineData::Empty)
 }
@@ -179,11 +178,11 @@ pub(super) fn vb_save(
         }
         other => {
             let values = other.into_value_iter()?;
-            let mut staged = stage_rows(format, values, limit, true).map_err(report)?;
-            let len = staged.stream_position().map_err(report)?;
-            staged.rewind().map_err(report)?;
+            let staged = stage_rows(format, values, limit, true).map_err(report)?;
+            let len = staged.remaining;
             // Never replace, append or create a file after a late stream error.
             check_stream_completion()?;
+            staged.check_destination(path).map_err(report)?;
             if append && len > 0 && matches!(format, "csv" | "ndjson") {
                 append_records(path, format, staged, len, limit).map_err(report)?;
             } else {
@@ -194,15 +193,153 @@ pub(super) fn vb_save(
     Ok(PipelineData::Empty)
 }
 
-pub(super) fn spool(limit: libc::rlim_t) -> tempfile::SpooledTempFile {
-    // A spill file also obeys RLIMIT_FSIZE. Keep the existing in-memory
-    // path under finite limits so a write to a device remains possible.
-    let threshold = if limit == libc::RLIM_INFINITY {
-        1024 * 1024
-    } else {
-        usize::MAX
-    };
-    tempfile::spooled_tempfile(threshold)
+// A finite RLIMIT_FSIZE applies to each spill file too. CSV staging can
+// require two usize lengths per row, even for empty rows. Separate parts
+// let this metadata exceed the final file limit without raising SIGXFSZ.
+const MEMORY_BYTES: usize = 1024 * 1024;
+const MAX_PARTS: usize = 16;
+
+pub(super) struct Spool {
+    part_size: u64,
+    space: u64,
+    parts: Vec<tempfile::SpooledTempFile>,
+    tail: Vec<u8>,
+    written: u64,
+}
+
+pub(super) struct Staged {
+    parts: VecDeque<tempfile::SpooledData>,
+    tail: io::Cursor<Vec<u8>>,
+    remaining: u64,
+}
+
+pub(super) fn spool(limit: libc::rlim_t) -> Spool {
+    // With a low descriptor limit preserve the old memory-only path
+    // under finite file limits. Leave room for the destination and for
+    // two independent sets of parts when exporting a CSV table.
+    let mut fds = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+    let spill = limit == libc::RLIM_INFINITY
+        || (limit > MEMORY_BYTES as u64 && {
+            // SAFETY: getrlimit initializes fds on success.
+            unsafe {
+                libc::getrlimit(libc::RLIMIT_NOFILE, fds.as_mut_ptr()) == 0
+                    && fds.assume_init().rlim_cur >= (4 * MAX_PARTS) as u64
+            }
+        });
+    Spool {
+        part_size: if spill { limit } else { 0 },
+        space: 0,
+        parts: Vec::new(),
+        tail: Vec::new(),
+        written: 0,
+    }
+}
+
+impl Write for Spool {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        if self.space == 0 && self.part_size != 0 && self.parts.len() < MAX_PARTS {
+            self.parts.push(tempfile::spooled_tempfile(MEMORY_BYTES));
+            self.space = self.part_size;
+        }
+        let n = if self.space == 0 {
+            // Devices can accept output even at a zero limit. Keep the
+            // in-memory fallback fallible and never open unbounded files.
+            let tail = &mut self.tail;
+            tail.try_reserve(bytes.len()).map_err(io::Error::other)?;
+            tail.extend_from_slice(bytes);
+            bytes.len()
+        } else {
+            let n = self.space.min(bytes.len() as u64) as usize;
+            let part = self.parts.last_mut().unwrap();
+            match part.write(&bytes[..n]) {
+                Ok(written) => {
+                    self.space -= written as u64;
+                    written
+                }
+                Err(error)
+                    if !part.is_rolled()
+                        && matches!(error.raw_os_error(), Some(libc::ENFILE | libc::EMFILE)) =>
+                {
+                    // No part of this write reached the spill file.
+                    self.space = 0;
+                    self.part_size = 0;
+                    return self.write(bytes);
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Some(last) = self.parts.last_mut() {
+            last.flush()?;
+        }
+        Ok(())
+    }
+}
+
+impl Spool {
+    pub(super) fn finish(mut self) -> io::Result<Staged> {
+        for part in &mut self.parts {
+            part.rewind()?;
+        }
+        Ok(Staged {
+            parts: self
+                .parts
+                .into_iter()
+                .map(tempfile::SpooledTempFile::into_inner)
+                .collect(),
+            remaining: self.written,
+            tail: io::Cursor::new(self.tail),
+        })
+    }
+}
+
+impl Staged {
+    fn check_destination(&self, path: &Path) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        // A previously closed /dev/fd/N (or a symlink to it) can now
+        // name a temporary spill file. Never truncate or append to it.
+        let Ok(target) = path.metadata() else {
+            return Ok(());
+        };
+        for part in &self.parts {
+            if let tempfile::SpooledData::OnDisk(file) = part {
+                let spill = file.metadata()?;
+                if (target.dev(), target.ino()) == (spill.dev(), spill.ino()) {
+                    return Err(io::Error::other("destination refers to staged output"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Read for Staged {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        while let Some(part) = self.parts.front_mut() {
+            let n = match part {
+                tempfile::SpooledData::OnDisk(file) => file.read(bytes)?,
+                tempfile::SpooledData::InMemory(cursor) => cursor.read(bytes)?,
+            };
+            if n != 0 {
+                self.remaining -= n as u64;
+                return Ok(n);
+            }
+            self.parts.pop_front();
+        }
+        let n = self.tail.read(bytes)?;
+        self.remaining -= n as u64;
+        Ok(n)
+    }
 }
 
 fn stage_rows(
@@ -210,7 +347,7 @@ fn stage_rows(
     values: ValueStream,
     limit: libc::rlim_t,
     saving: bool,
-) -> io::Result<tempfile::SpooledTempFile> {
+) -> io::Result<Staged> {
     let mut staged = spool(limit);
     let mut output = io::BufWriter::new(&mut staged);
     match format {
@@ -231,7 +368,7 @@ fn stage_rows(
     }
     output.flush()?;
     drop(output);
-    Ok(staged)
+    staged.finish()
 }
 
 fn file_size_limit() -> io::Result<libc::rlim_t> {
@@ -249,7 +386,7 @@ fn file_size_limit() -> io::Result<libc::rlim_t> {
 fn append_records(
     path: &Path,
     format: &str,
-    staged: tempfile::SpooledTempFile,
+    staged: Staged,
     len: u64,
     limit: libc::rlim_t,
 ) -> io::Result<()> {
@@ -285,7 +422,8 @@ fn append_records(
         file.read_exact_at(&mut last, offset - 1)?;
         newline = last[0] != b'\n' && !(format == "csv" && last[0] == b'\r');
     }
-    let remaining = len - input.stream_position()?;
+    // The CSV header reader may have prefetched part of the first row.
+    let remaining = input.get_ref().remaining + input.buffer().len() as u64;
     check_save_size(offset, remaining + u64::from(newline), limit)?;
     if newline {
         file.write_all(b"\n")?;
@@ -352,4 +490,42 @@ fn check_save_size(offset: u64, len: u64, limit: nix::libc::rlim_t) -> std::io::
         return Err(std::io::Error::from_raw_os_error(nix::libc::EFBIG));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finite_limits_spill_to_disk_and_preserve_part_boundaries() {
+        let limit = MEMORY_BYTES + 13;
+        let mut output = spool(libc::RLIM_INFINITY);
+        output.part_size = limit as u64;
+        let bytes = vec![b'a'; limit];
+        output.write_all(&bytes).unwrap();
+        output.write_all(b"second part").unwrap();
+        assert_eq!(output.parts.len(), 2);
+        assert!(output.parts[0].is_rolled());
+        let mut input = output.finish().unwrap();
+        assert_eq!(input.read(&mut []).unwrap(), 0);
+        let mut result = Vec::new();
+        input.read_to_end(&mut result).unwrap();
+        assert_eq!(result[..limit], bytes);
+        assert_eq!(&result[limit..], b"second part");
+        assert_eq!(input.remaining, 0);
+    }
+
+    #[test]
+    fn device_sized_staging_caps_open_parts_and_keeps_the_tail() {
+        let mut output = spool(0);
+        // Exercise the per-spool part cap without opening large files.
+        output.part_size = 3;
+        let bytes = b"abcdefghijklmnopqrstuvwxyz".repeat(3);
+        output.write_all(&bytes).unwrap();
+        assert_eq!(output.parts.len(), MAX_PARTS);
+        let mut input = output.finish().unwrap();
+        let mut result = Vec::new();
+        input.read_to_end(&mut result).unwrap();
+        assert_eq!(result, bytes);
+    }
 }

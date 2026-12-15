@@ -4,7 +4,7 @@
 use super::{writers::spool, Value, ValueStream};
 use indexmap::IndexSet;
 use nix::libc;
-use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 
 fn cell(bytes: &mut Vec<u8>, text: &str, single: bool) {
     // A one-cell empty row must be distinguishable from a blank line.
@@ -88,8 +88,7 @@ pub(super) fn write_csv(
     encode_line(&mut line, &names, None);
     output.write_all(&line)?;
     output.write_all(b"\n")?;
-    body.rewind()?;
-    let mut body = BufReader::new(body);
+    let mut body = BufReader::new(body.finish()?);
     for _ in 0..count {
         if crate::signal::pending_status().is_some() {
             return Err(io::ErrorKind::Interrupted.into());

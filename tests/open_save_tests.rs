@@ -347,6 +347,22 @@ fn save_preserves_existing_links_and_inode_under_a_file_limit() {
 }
 
 #[test]
+fn csv_staging_can_exceed_the_file_limit_when_the_final_rows_fit() {
+    let dir = tempfile::tempdir().unwrap();
+    // At 16 metadata bytes per row, each CSV stage spans two spill
+    // files on 64-bit hosts. The final CSV including both batches fits.
+    let (out, err, status) = run_in(
+        dir.path(),
+        r#"ulimit -f 1025 || exit 99
+        range 1..70000 | wrap n | save rows.csv || exit 98
+        range 70001..130000 | wrap n | save -a rows.csv || exit 97
+        from-csv rows.csv | math sum n"#,
+    );
+    assert_eq!(status, 0, "{err}");
+    assert_eq!(out.trim(), "8450065000");
+}
+
+#[test]
 fn save_can_write_to_a_device_under_a_zero_file_limit() {
     let dir = tempfile::tempdir().unwrap();
     let (_, err, code) = run_with_stdin(
@@ -654,4 +670,42 @@ fn round_trip_json_to_yaml_to_json() {
     assert_eq!(code, 0, "stderr: {}", err);
     let p: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
     assert_eq!(p, serde_json::json!([{"k":"v"}]));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn finite_staging_preserves_output_with_tight_descriptor_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    for script in [
+        "ulimit -n 10 || exit 98; ulimit -f 1025 || exit 99; range 1..500000 | to-csv",
+        "ulimit -n 4 || exit 98; ulimit -f 1025 || exit 99; range 1..200000 | save /dev/null",
+    ] {
+        let out = Command::new(jsh_bin())
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .args(["--norc", "-c", script])
+            .stdout(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && out.stderr.is_empty(),
+            "{script}: {out:?}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn save_never_writes_back_into_a_spill_file_through_a_descriptor_alias() {
+    let dir = tempfile::tempdir().unwrap();
+    let query = "ulimit -f 2560 || exit 99; range 1..200000 | save /dev/fd/3";
+    let (_, err, status) = run_in(dir.path(), &format!("exec 3>&- || exit 98; {query}"));
+    assert_eq!(status, 1, "{err}");
+    assert!(err.contains("save: /dev/fd/3:"), "{err}");
+
+    // A descriptor that the caller opened deliberately is still usable.
+    let (_, err, status) = run_in(dir.path(), &format!("exec 3>kept || exit 98; {query}"));
+    assert_eq!(status, 0, "{err}");
+    let records = std::fs::read_to_string(dir.path().join("kept")).unwrap();
+    assert_eq!(records.lines().count(), 200000);
 }
