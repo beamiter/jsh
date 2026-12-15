@@ -379,18 +379,25 @@ fn parse_csv_record(mut rest: &str) -> Result<(CsvRecord<'_>, &str), &'static st
     let mut fields = Vec::new();
     let mut blank = true;
     let remaining = loop {
-        if let Some(quoted) = rest.trim_start_matches(csv_padding).strip_prefix('"') {
+        rest = rest.trim_start_matches(csv_padding);
+        if let Some(quoted) = rest.strip_prefix('"') {
             let (field, remaining) = parse_quoted_csv_field(quoted)?;
             fields.push(field);
             rest = remaining.trim_start_matches(csv_padding);
             blank = false;
         } else {
-            let end = rest.find([',', '"', '\r', '\n']).unwrap_or(rest.len());
+            // All structural characters are ASCII, so a match is always a
+            // UTF-8 boundary. The leading padding has already been removed.
+            let end = rest
+                .as_bytes()
+                .iter()
+                .position(|byte| matches!(byte, b',' | b'"' | b'\r' | b'\n'))
+                .unwrap_or(rest.len());
             let (field, remaining) = rest.split_at(end);
             if remaining.starts_with('"') {
                 return Err("quote inside an unquoted field");
             }
-            let field = field.trim();
+            let field = field.trim_end();
             fields.push(Cow::Borrowed(field));
             rest = remaining;
             blank &= field.is_empty();

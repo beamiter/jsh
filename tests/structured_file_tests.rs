@@ -134,6 +134,62 @@ fn csv_file_preserves_multiline_cells_headers_and_record_numbers() {
 }
 
 #[test]
+fn buffered_lines_and_split_lines_keep_exact_bytes_and_strict_diagnostics() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    // The second line spans many file buffers. Later short records can
+    // be parsed directly in the buffer, including empty and invalid lines.
+    let large = "猫".repeat(24_000);
+    let mut data = format!("1\r\n\"{large}\"\n\n2\n").into_bytes();
+    data.extend_from_slice(b"\"\xff\"\na\0b\r\n3");
+    fs::write(dir.join("input"), &data).unwrap();
+    assert_eq!(
+        rows(dir, "lines input"),
+        json!([
+            "1\r",
+            format!("\"{large}\""),
+            "",
+            "2",
+            "\"�\"",
+            "a\0b\r",
+            "3"
+        ])
+    );
+    assert_eq!(rows(dir, "from-ndjson input"), json!([1, large, 2, 3]));
+    assert_eq!(
+        rows(dir, "from-ndjson --strict input | take 3"),
+        json!([1, large, 2])
+    );
+    for (source, stdin) in [
+        ("from-ndjson --strict input", &[][..]),
+        ("from-ndjson --strict", data.as_slice()),
+    ] {
+        let (out, err, status) = run(dir, &format!("{source} | count"), stdin);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{source}: {out}");
+        assert!(
+            err.contains("line 5, column 2: invalid UTF-8"),
+            "{source}: {err}"
+        );
+    }
+}
+
+#[test]
+fn csv_trims_unicode_padding_only_outside_quotes_and_keeps_empty_records_distinct() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = "\u{2003}列\u{a0}, n \r\n\tα\u{2003},\t42\r\n\u{2003}\n\u{a0} \" 行,\r\n二 \" \t,\u{2003}3\r\n,";
+    fs::write(dir.path().join("data.csv"), csv).unwrap();
+    let expected = json!([
+        {"列":"α","n":42},
+        {"列":" 行,\r\n二 ","n":3},
+        {"列":"","n":""}
+    ]);
+    for script in ["from-csv data.csv", "open data.csv"] {
+        assert_eq!(rows(dir.path(), script), expected, "{script}");
+    }
+}
+
+#[test]
 fn file_prefix_can_stop_before_bad_records_beyond_the_document_limit() {
     let dir = tempfile::tempdir().unwrap();
     for (file, input, script) in [

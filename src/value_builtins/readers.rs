@@ -214,6 +214,18 @@ fn file_lines(name: &'static str, path: &str, format: LineFormat) -> Result<Pipe
     let mut line = Vec::new();
     let records = std::iter::from_fn(move || {
         while !parser.finished && crate::signal::pending_status().is_none() {
+            // Parse complete buffered lines in place. A refill, a split
+            // line or a final line without LF still uses bounded read_until.
+            let bytes = reader.buffer();
+            if let Some(end) = memchr::memchr(b'\n', &bytes[..bytes.len().min(MAX_OPEN_FILE_BYTES)])
+            {
+                let value = parser.parse_line(&bytes[..end]);
+                reader.consume(end + 1);
+                if value.is_some() {
+                    return value;
+                }
+                continue;
+            }
             line.clear();
             let mut bounded = reader.by_ref().take(MAX_OPEN_FILE_BYTES as u64 + 1);
             match bounded.read_until(b'\n', &mut line) {
@@ -319,7 +331,11 @@ impl LineParser {
         if matches!(self.format, LineFormat::Text) {
             // Match the existing byte-to-text bridge, including empty lines,
             // literal CRs, and replacement characters for invalid UTF-8.
-            return Some(Value::String(String::from_utf8_lossy(bytes).into_owned()));
+            let text = match std::str::from_utf8(bytes) {
+                Ok(line) => line.to_owned(),
+                Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+            };
+            return Some(Value::String(text));
         }
         let line = match std::str::from_utf8(bytes) {
             Ok(line) => line,
@@ -370,7 +386,7 @@ impl Iterator for NdjsonLines {
                 self.final_segment = true;
             }
             let rest = &self.bytes[self.offset..];
-            let (line, advance) = match rest.iter().position(|&byte| byte == b'\n') {
+            let (line, advance) = match memchr::memchr(b'\n', rest) {
                 Some(end) => (&rest[..end], end + 1),
                 None => {
                     self.final_segment = false;
@@ -449,13 +465,13 @@ fn read_csv_record(reader: &mut impl BufRead, record: &mut Vec<u8>) -> io::Resul
         if bytes.is_empty() {
             return Ok(!record.is_empty());
         }
-        let end = bytes.iter().position(|byte| match byte {
-            b'"' => {
+        let end = memchr::memchr3_iter(b'"', b'\n', b'\r', bytes).find(|&index| {
+            if bytes[index] == b'"' {
                 quoted = !quoted;
                 false
+            } else {
+                !quoted
             }
-            b'\n' | b'\r' => !quoted,
-            _ => false,
         });
         let length = end.map_or(bytes.len(), |index| index + 1);
         if length > MAX_OPEN_FILE_BYTES - record.len() {

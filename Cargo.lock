@@ -611,6 +611,7 @@ dependencies = [
  "glob",
  "indexmap",
  "jagent",
+ "memchr",
  "nix",
  "once_cell",
  "quick-xml",

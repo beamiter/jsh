@@ -115,10 +115,7 @@ impl RecordReader {
         loop {
             let buffered = self.buffer.len() - self.start;
             let scan_end = self.start + buffered.min(scan_limit);
-            if let Some(offset) = self.buffer[scanned..scan_end]
-                .iter()
-                .position(|&byte| byte == delimiter)
-            {
+            if let Some(offset) = memchr::memchr(delimiter, &self.buffer[scanned..scan_end]) {
                 let end = scanned + offset + 1;
                 let record = &self.buffer[self.start..end];
                 self.start = end;
