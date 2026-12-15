@@ -1,3 +1,6 @@
+#[path = "support/signal.rs"]
+mod signal;
+
 use std::io::{Read, Write};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -160,7 +163,12 @@ fn harmless_signals_do_not_extend_timeout_and_termination_wins() {
     use nix::unistd::Pid;
     for options in ["-t 0.15", "-t 0.15 -n 20", "-t 0.15 -N 20"] {
         for signal in [Signal::SIGWINCH, Signal::SIGTERM, Signal::SIGINT] {
-            let mut child = spawn_read(options);
+            let mut child = signal::spawn_ready(
+                Command::new(env!("CARGO_BIN_EXE_jsh"))
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped()),
+                &format!(r#"value=old; read {options} value; printf '%s:<%s>' "$?" "$value""#),
+            );
             let mut input = child.stdin.take().unwrap();
             input.write_all(b"x").unwrap();
             input.flush().unwrap();

@@ -5,18 +5,21 @@
 //! Ctrl-C and SIGTERM until it finished, and a pipeline starting with `range`
 //! read the shell's stdin to EOF first: it hung on an idle open stdin and
 //! swallowed the input of an enclosing `while read` loop.
+#[path = "support/signal.rs"]
+mod signal;
+
 use std::io::Write;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-fn spawn(script: &str, stdin: Stdio) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_jsh"))
-        .args(["--norc", "-c", script])
-        .stdin(stdin)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn jsh")
+fn spawn_interruptible(script: &str, dir: &std::path::Path) -> Child {
+    signal::spawn_ready(
+        Command::new(env!("CARGO_BIN_EXE_jsh"))
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null()),
+        script,
+    )
 }
 
 /// Signal the child until it exits (a single early signal could land before
@@ -43,7 +46,7 @@ fn signal_until_exit(mut child: Child, signal: nix::sys::signal::Signal) -> Opti
 fn assert_interrupted(script: &str) {
     use nix::sys::signal::Signal;
     for (signal, status) in [(Signal::SIGTERM, 143), (Signal::SIGINT, 130)] {
-        let child = spawn(script, Stdio::null());
+        let child = spawn_interruptible(script, std::path::Path::new("."));
         assert_eq!(
             signal_until_exit(child, signal),
             Some(status),
@@ -66,14 +69,7 @@ fn an_interrupted_save_leaves_the_destination_untouched() {
         "set -o pipefail; range 0..100000000000 | save data.txt 2>/dev/null",
     ] {
         std::fs::write(&path, b"original\n").unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_jsh"))
-            .args(["--norc", "-c", script])
-            .current_dir(dir.path())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn jsh");
+        let child = spawn_interruptible(script, dir.path());
 
         assert_eq!(
             signal_until_exit(child, nix::sys::signal::Signal::SIGTERM),
