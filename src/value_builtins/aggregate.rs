@@ -1,5 +1,5 @@
-//! Numeric reducers shared by math and grouped summaries. No reducer keeps
-//! an input row. Only the exact median needs all the projected numbers.
+//! Numeric reducers shared by math and grouped summaries. First and last
+//! retain one selected field per group. Exact median keeps all the samples.
 use super::{NumericValue, PipelineData, ShellState, Value, ValueKey};
 use crate::pipeline_data::{check_stream_completion, record_stream_failure};
 use indexmap::IndexMap;
@@ -450,10 +450,54 @@ fn math_result(
     Ok(PipelineData::Values(vec![result]))
 }
 
+/// Keep row order distinct from numeric ordering. For first, Some(Null)
+/// means the first row lacked the field and must not be skipped.
+#[derive(Clone)]
+enum Measure {
+    Numeric(Accumulator),
+    First(Option<Value>),
+    Last(Value),
+}
+
+impl Measure {
+    fn new(op: &str) -> Option<Self> {
+        Some(match op {
+            "first" => Self::First(None),
+            "last" => Self::Last(Value::Null),
+            _ => Self::Numeric(Accumulator::new(Fold::new(op)?)),
+        })
+    }
+
+    fn add(&mut self, row: &Value, field: Option<&str>) {
+        let selected = || field.and_then(|name| row.get(name)).unwrap_or(&Value::Null);
+        match self {
+            Self::First(slot) => {
+                slot.get_or_insert_with(|| selected().clone());
+            }
+            Self::Last(slot) => slot.clone_from(selected()),
+            Self::Numeric(accumulator) => {
+                if field.is_none() {
+                    accumulator.n += 1;
+                } else if let Some(number) = selected().as_number() {
+                    accumulator.add(number);
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> Result<Value, &'static str> {
+        match self {
+            Self::First(value) => Ok(value.unwrap_or(Value::Null)),
+            Self::Last(value) => Ok(value),
+            Self::Numeric(accumulator) => accumulator.finish(),
+        }
+    }
+}
+
 struct Metric {
     field: Option<String>,
     output: String,
-    fold: Fold,
+    initial: Measure,
 }
 
 struct Summary {
@@ -484,8 +528,8 @@ impl Summary {
                 by.push(key.to_owned());
                 continue;
             }
-            let fold = Fold::new(op).ok_or_else(|| format!("unknown aggregate '{op}'"))?;
-            let (field, output) = if matches!(fold, Fold::Count) {
+            let initial = Measure::new(op).ok_or_else(|| format!("unknown aggregate '{op}'"))?;
+            let (field, output) = if op == "count" {
                 (None, "count".to_owned())
             } else {
                 let field = args
@@ -497,7 +541,7 @@ impl Summary {
             metrics.push(Metric {
                 field,
                 output,
-                fold,
+                initial,
             });
         }
         if runs && by.is_empty() {
@@ -507,7 +551,7 @@ impl Summary {
             metrics.push(Metric {
                 field: None,
                 output: "count".into(),
-                fold: Fold::Count,
+                initial: Measure::Numeric(Accumulator::new(Fold::Count)),
             });
         }
         let mut names = HashSet::new();
@@ -532,23 +576,13 @@ impl Summary {
                 .iter()
                 .map(|field| row.get(field).cloned().unwrap_or(Value::Null))
                 .collect(),
-            values: self
-                .metrics
-                .iter()
-                .map(|m| Accumulator::new(m.fold))
-                .collect(),
+            values: self.metrics.iter().map(|m| m.initial.clone()).collect(),
         }
     }
 
     fn add(&self, group: &mut Group, row: &Value) {
         for (metric, accumulator) in self.metrics.iter().zip(&mut group.values) {
-            if let Some(field) = &metric.field {
-                if let Some(value) = row.get(field).and_then(Value::as_number) {
-                    accumulator.add(value);
-                }
-            } else {
-                accumulator.n += 1;
-            }
+            accumulator.add(row, metric.field.as_deref());
         }
     }
 
@@ -609,8 +643,11 @@ pub(crate) fn summary_streams(args: &[String]) -> bool {
 pub(crate) fn summary_expects_field(args: &[String]) -> Option<bool> {
     let mut args = args.iter();
     while let Some(op) = args.next() {
-        if op == "--runs" || (op != "--by" && matches!(Fold::new(op)?, Fold::Count)) {
+        if op == "--runs" || op == "count" {
             continue;
+        }
+        if op != "--by" {
+            Measure::new(op)?;
         }
         if args.next().is_none() {
             return Some(true);
@@ -631,14 +668,18 @@ pub(crate) fn summary_fields(
         fields.insert(key, kind.into());
     }
     for metric in plan.metrics {
-        let kind = match metric.fold {
-            Fold::Count => "int",
-            Fold::Average(_) | Fold::Spread { .. } => "float",
-            _ => metric
-                .field
-                .as_ref()
-                .and_then(|field| input.get(field))
-                .map_or("number", String::as_str),
+        let field_type = metric
+            .field
+            .as_ref()
+            .and_then(|name| input.get(name))
+            .map(String::as_str);
+        let kind = match metric.initial {
+            Measure::First(_) | Measure::Last(_) => field_type.unwrap_or("column"),
+            Measure::Numeric(acc) => match acc.fold {
+                Fold::Count => "int",
+                Fold::Average(_) | Fold::Spread { .. } => "float",
+                _ => field_type.unwrap_or("number"),
+            },
         };
         fields.insert(metric.output, kind.to_owned());
     }
@@ -647,7 +688,7 @@ pub(crate) fn summary_fields(
 
 struct Group {
     keys: Vec<Value>,
-    values: Vec<Accumulator>,
+    values: Vec<Measure>,
 }
 
 pub(super) fn vb_summarize(

@@ -215,3 +215,67 @@ fn delayed_overflow_reports_the_summary_stage_and_discards_staged_output() {
         "{error}"
     );
 }
+
+#[test]
+fn first_and_last_preserve_order_and_types_in_groups_and_runs() {
+    let data = br#"[
+        {"k":"a","v":{"n":1},"x":1},
+        {"k":"a","v":[2,"z"],"x":2},
+        {"k":"b","x":3},
+        {"k":"b","v":false,"x":4},
+        {"k":"a","v":"007","x":5}
+    ]"#;
+    let args = ["--by", "k", "first", "v", "last", "v", "sum", "x", "count"];
+    for runs in [false, true] {
+        let mut ops = args.to_vec();
+        if runs {
+            ops.push("--runs");
+        }
+        let rows = summarize(PipelineData::Bytes(data.to_vec()), &ops)
+            .unwrap()
+            .into_values()
+            .unwrap();
+        assert_eq!(rows.len(), if runs { 3 } else { 2 });
+        assert_eq!(
+            rows[1].to_json(),
+            json!({"k":"b","first_v":null,"last_v":false,"sum_x":7,"count":2})
+        );
+        if runs {
+            assert_eq!(
+                rows[0].to_json(),
+                json!({"k":"a","first_v":{"n":1},"last_v":[2,"z"],"sum_x":3,"count":2})
+            );
+            assert_eq!(
+                rows[2].to_json(),
+                json!({"k":"a","first_v":"007","last_v":"007","sum_x":5,"count":1})
+            );
+        } else {
+            assert_eq!(
+                rows[0].to_json(),
+                json!({"k":"a","first_v":{"n":1},"last_v":"007","sum_x":8,"count":3})
+            );
+        }
+    }
+}
+
+#[test]
+fn first_and_last_keep_missing_endpoints_and_validate_the_output_schema() {
+    for data in [b"[]".as_slice(), br#"[{"v":null},{"v":4},{}]"#] {
+        let values = summarize(
+            PipelineData::Bytes(data.to_vec()),
+            &["first", "v", "last", "v"],
+        )
+        .unwrap()
+        .into_values()
+        .unwrap();
+        assert_eq!(values[0].to_json(), json!({"first_v":null,"last_v":null}));
+    }
+    for args in [
+        &["first"][..],
+        &["last", "--by", "k"],
+        &["last", "v", "last", "v"],
+        &["--by", "first_v", "first", "v"],
+    ] {
+        assert!(matches!(summarize(PipelineData::Empty, args), Err(2)));
+    }
+}
