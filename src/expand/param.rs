@@ -746,19 +746,20 @@ impl Replacement {
             Some(rest) => (true, rest),
             None => (false, spec),
         };
-        let (anchor, spec) = if let Some(rest) = spec.strip_prefix('#') {
+        // Only the single-slash operator admits an anchor. In
+        // `${v//#x/y}` the '#' is part of the pattern.
+        let (anchor, spec) = if global {
+            (Anchor::None, spec)
+        } else if let Some(rest) = spec.strip_prefix('#') {
             (Anchor::Start, rest)
         } else if let Some(rest) = spec.strip_prefix('%') {
             (Anchor::End, rest)
         } else {
             (Anchor::None, spec)
         };
-        let (pattern, replacement) = split_at_unquoted_slash(spec);
-        let pattern = expand_pattern_text(pattern, state);
-        let pieces = split_at_unquoted_ampersand(replacement)
-            .into_iter()
-            .map(|piece| expand_word_to_string(&crate::parser::parse_word_parts(&piece), state))
-            .collect();
+        let (pattern, replacement) = replacement_words(spec);
+        let pattern = expand_pattern_word(&pattern, state);
+        let pieces = replacement_pieces(&replacement, state);
         Replacement {
             pattern,
             pieces,
@@ -895,64 +896,108 @@ impl Replacement {
     }
 }
 
-/// Split `pat/rep` at the first `/` that is not escaped or quoted.
-fn split_at_unquoted_slash(spec: &str) -> (&str, &str) {
-    let mut quote: Option<char> = None;
-    let mut chars = spec.char_indices();
-    while let Some((i, c)) = chars.next() {
-        match (quote, c) {
-            (None, '\\') => {
-                chars.next();
+/// Split only on a top-level, unquoted slash. Parsing the word first
+/// keeps slashes inside `${...}`, `$(...)` and arithmetic intact, without
+/// evaluating the pattern or the replacement during the search.
+fn replacement_words(spec: &str) -> (Word, Word) {
+    let mut parts = crate::parser::parse::parse_parameter_operand(spec).into_iter();
+    let mut pattern = Word::new();
+    while let Some(part) = parts.next() {
+        if let WordPart::Literal(text) = &part {
+            if let Some((left, right)) = text.split_once('/') {
+                if !left.is_empty() {
+                    pattern.push(WordPart::Literal(left.to_owned()));
+                }
+                // Only a leading tilde prefix can expand here. A colon
+                // terminates that prefix but does not start another as it
+                // would in an assignment. A following glob, quote or
+                // variable part does not terminate the prefix.
+                let mut replacement = Word::new();
+                let mut tail = right;
+                if let Some(user) = right.strip_prefix('~') {
+                    let end = user.find(['/', ':']).unwrap_or(user.len());
+                    if end < user.len() || parts.len() == 0 {
+                        replacement.push(WordPart::Tilde(user[..end].to_owned()));
+                        tail = &user[end..];
+                    }
+                }
+                if !tail.is_empty() {
+                    replacement.push(WordPart::Literal(tail.to_owned()));
+                }
+                replacement.extend(parts);
+                return (pattern, replacement);
             }
-            (Some('"'), '\\') => {
-                chars.next();
-            }
-            (None, '\'' | '"') => quote = Some(c),
-            (Some(q), c) if c == q => quote = None,
-            (None, '/') => return (&spec[..i], &spec[i + 1..]),
-            _ => {}
         }
+        pattern.push(part);
     }
-    (spec, "")
+    (pattern, Word::new())
 }
 
-/// Split a replacement at every unquoted, unescaped `&`. A `\&` becomes a
-/// literal `&` in the piece it belongs to.
-fn split_at_unquoted_ampersand(rep: &str) -> Vec<String> {
-    let mut pieces = vec![String::new()];
-    let mut quote: Option<char> = None;
-    let mut chars = rep.chars().peekable();
+/// Bash 5.2 expands the replacement once before interpreting its `&`s.
+/// Preserve quoting across word parts by escaping only the two special
+/// characters in quoted text. An unquoted variable can supply either one.
+fn expand_replacement(parts: &[WordPart], state: &mut ShellState, out: &mut String) {
+    for part in parts {
+        if let WordPart::Variable(body) = part {
+            // A selected default operand can itself mix quotes and active
+            // markers, e.g. `${v/x/${missing:-"&"&}}`. Keep its parts until
+            // this step rather than flattening or re-parsing its value.
+            if !super::subscript_is_malformed(body)
+                && parse_spec(body).is_some_and(|spec| is_default_operator(spec.op))
+            {
+                match expand_param(body, state) {
+                    ParamResult::Word(operand) => expand_replacement(
+                        &crate::parser::parse::parse_parameter_operand(&operand),
+                        state,
+                        out,
+                    ),
+                    result => out.push_str(&result.into_string(state)),
+                }
+                continue;
+            }
+        }
+        let text = super::expand_part(part, state);
+        if matches!(
+            part,
+            WordPart::Escaped(_)
+                | WordPart::SingleQuoted(_)
+                | WordPart::DoubleQuoted(_)
+                | WordPart::Interpolated(_)
+        ) {
+            for c in text.chars() {
+                if matches!(c, '\\' | '&') {
+                    out.push('\\');
+                }
+                out.push(c);
+            }
+        } else {
+            out.push_str(&text);
+        }
+    }
+}
+
+fn replacement_pieces(parts: &[WordPart], state: &mut ShellState) -> Vec<String> {
+    if state.shell_opts.shopt_opts.get("patsub_replacement") == Some(&false) {
+        return vec![expand_word_to_string(parts, state)];
+    }
+    let mut text = String::new();
+    expand_replacement(parts, state, &mut text);
+    if !text.contains(['&', '\\']) {
+        return vec![text];
+    }
+    let mut pieces = Vec::new();
+    let mut piece = String::new();
+    let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
-        let piece = pieces.last_mut().expect("never empty");
-        match (quote, c) {
-            (None, '\\') => match chars.next() {
-                // The backslash only protected the ampersand; the piece is
-                // re-parsed, so keep the escape for anything else.
-                Some('&') => piece.push('&'),
-                Some(other) => {
-                    piece.push('\\');
-                    piece.push(other);
-                }
-                None => piece.push('\\'),
-            },
-            (Some('"'), '\\') => {
-                piece.push('\\');
-                if let Some(next) = chars.next() {
-                    piece.push(next);
-                }
+        match c {
+            '&' => pieces.push(std::mem::take(&mut piece)),
+            '\\' if matches!(chars.peek(), Some('\\' | '&')) => {
+                piece.push(chars.next().expect("peeked"));
             }
-            (None, '\'' | '"') => {
-                quote = Some(c);
-                piece.push(c);
-            }
-            (Some(q), c) if c == q => {
-                quote = None;
-                piece.push(c);
-            }
-            (None, '&') => pieces.push(String::new()),
             _ => piece.push(c),
         }
     }
+    pieces.push(piece);
     pieces
 }
 

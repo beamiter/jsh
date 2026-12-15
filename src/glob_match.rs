@@ -148,9 +148,11 @@ pub fn escape_pattern(text: &str) -> String {
 }
 
 pub(crate) fn push_pattern_literal(out: &mut String, c: char) {
+    // Quoted text can appear inside an active bracket expression, where
+    // '^' can negate a class and '-' can turn two members into a range.
     if matches!(
         c,
-        '*' | '?' | '[' | ']' | '\\' | '(' | ')' | '|' | '!' | '@' | '+'
+        '*' | '?' | '[' | ']' | '\\' | '(' | ')' | '|' | '!' | '@' | '+' | '^' | '-'
     ) {
         out.push('\\');
     }

@@ -1,0 +1,21 @@
+### patsub_replacement_quotes
+v=aBcDe
+rep='<&>'
+for opt in -s -u; do
+    shopt "$opt" patsub_replacement
+    printf '%s\n' "${v//[[:upper:]]/$rep}" "${v//[[:upper:]]/"$rep"}" "${v/B/\&}" "${v/B/\\&}" "${v/B/<&>}"
+done
+
+### patsub_nested_words
+v=xaax
+unset missing
+i=0
+printf '%s\n' "${v//x/${missing:-"&"&}}" "${v//x/$((5 & 3))}" "${v//x/$(printf '<&>')}" "${v//x/$((++i))&}"
+echo "$i"
+
+### patsub_nested_slashes
+v='a/b/c'
+unset delim
+printf '%s\n' "${v//${delim:-/}/|}" "${v//$(printf /)/|}" "${v//\//|}" "${v//"a/b"/&!}"
+v='xx#x%x'
+printf '%s\n' "${v//#x/Y}" "${v//%x/Y}" "${v/#x/Y}" "${v/%x/Y}"

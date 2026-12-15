@@ -89,3 +89,79 @@ fn expanded_conditional_operands_are_not_control_tokens() {
         "<!><(><)><]]><==><&&><||><*>matched\nnegated\n"
     );
 }
+
+#[test]
+fn patsub_replacement_respects_quotes_escapes_and_shopt() {
+    assert_eq!(
+        run(r#"
+            v=aBcDe
+            rep='<&>'
+            slash='\'
+            for opt in -s -u; do
+                shopt "$opt" patsub_replacement
+                printf '%s\n' "${v//[[:upper:]]/$rep}" "${v//[[:upper:]]/"$rep"}" \
+                    "${v/B/\&}" "${v/B/\\&}" "${v/B/<&>}" "${v/B/$slash&}"
+            done
+        "#),
+        concat!(
+            "a<B>c<D>e\na<&>c<&>e\na&cDe\na\\BcDe\na<B>cDe\na&cDe\n",
+            "a<&>c<&>e\na<&>c<&>e\na&cDe\na\\&cDe\na<&>cDe\na\\&cDe\n",
+        )
+    );
+}
+
+#[test]
+fn nested_replacement_words_are_expanded_once_before_matching() {
+    assert_eq!(
+        run(r#"
+            v=xaax
+            unset missing
+            i=0
+            printf '%s\n' "${v//x/${missing:-"&"&}}" "${v//x/$((5 & 3))}" \
+                "${v//x/$(printf '<&>')}" "${v//x/$((++i))&}"
+            echo "$i"
+        "#),
+        "&xaa&x\n1aa1\n<x>aa<x>\n1xaa1x\n1\n"
+    );
+}
+
+#[test]
+fn replacement_delimiters_and_anchors_are_only_active_at_top_level() {
+    assert_eq!(
+        run(r#"
+            v='a/b/c'
+            unset delim
+            printf '%s\n' "${v//${delim:-/}/|}" "${v//$(printf /)/|}" "${v//\//|}" "${v//"a/b"/&!}"
+            v='xx#x%x'
+            printf '%s\n' "${v//#x/Y}" "${v//%x/Y}" "${v/#x/Y}" "${v/%x/Y}"
+        "#),
+        "a|b|c\na|b|c\na|b|c\na/b!/c\nxxY%x\nxx#xY\nYx#x%x\nxx#x%Y\n"
+    );
+}
+
+#[test]
+fn replacement_only_expands_a_complete_leading_tilde_prefix() {
+    let output = run(r#"
+        v=x
+        suffix=tail
+        printf '%s\n' "$HOME" "${v/x/~}" "${v/x/~/dir}" "${v/x/~:~}" \
+            "${v/x/~*}" "${v/x/~?}" "${v/x/~[abc]}" "${v/x/~$suffix}" "${v/x/~'quoted'}"
+    "#);
+    let (home, values) = output.split_once('\n').unwrap();
+    assert_eq!(
+        values,
+        format!("{home}\n{home}/dir\n{home}:~\n~*\n~?\n~[abc]\n~tail\n~quoted\n")
+    );
+}
+
+#[test]
+fn quoted_bracket_members_do_not_negate_or_create_ranges() {
+    assert_eq!(
+        run(r#"
+            v='ab^-c'
+            printf '%s\n' "${v//[\^a]/R}" "${v//[a\-c]/R}" "${v//["^"a]/R}" \
+                "${v//[a"-"c]/R}" "${v//[^a]/R}" "${v//[a-c]/R}"
+        "#),
+        "RbR-c\nRb^RR\nRbR-c\nRb^RR\naRRRR\nRR^-R\n"
+    );
+}
