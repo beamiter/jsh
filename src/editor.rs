@@ -44,6 +44,9 @@ pub struct Editor {
     buffer: String,
     cursor: usize,                // byte position in buffer
     vertical_goal: Option<usize>, // display column before consecutive vertical motions
+    // Readline-style cut text. Local to this editor, retained across prompts.
+    kill_buffer: String,
+    last_was_kill: bool,
     history_draft: Option<(String, usize)>,
     suggestion: Option<String>,
     terminal_width: u16,
@@ -151,6 +154,8 @@ impl Editor {
             buffer: String::new(),
             cursor: 0,
             vertical_goal: None,
+            kill_buffer: String::new(),
+            last_was_kill: false,
             history_draft: None,
             suggestion: None,
             terminal_width: w,
@@ -197,6 +202,7 @@ impl Editor {
         self.buffer.clear();
         self.cursor = 0;
         self.vertical_goal = None;
+        self.last_was_kill = false;
         self.suggestion = None;
         self.history_draft = None;
         self.completion_menu = None;
@@ -334,38 +340,6 @@ impl Editor {
                         // command buffer intact.
                         self.ai_error = None;
                         self.ai_explanation = None;
-                        // Typing with the menu open narrows it rather than
-                        // closing it: the list was opened *because* the word
-                        // was ambiguous, and the natural way to resolve that
-                        // is to keep typing. Arrows and Tab move within it;
-                        // anything else ends it.
-                        let narrowing = matches!(key.code, KeyCode::Char(_) | KeyCode::Backspace)
-                            && !key.modifiers.contains(KeyModifiers::CONTROL)
-                            && !key.modifiers.contains(KeyModifiers::ALT);
-                        // Narrowing consumes the keystroke: the character
-                        // is already on the line, and letting the normal
-                        // insert path run would type it twice.
-                        if narrowing && self.completion_menu.is_some() {
-                            self.narrow_completion_menu(key.code);
-                            self.update_suggestion(history, state);
-                            self.repaint(state)?;
-                            continue;
-                        }
-                        if !matches!(
-                            key.code,
-                            KeyCode::Tab
-                                | KeyCode::BackTab
-                                | KeyCode::Enter
-                                | KeyCode::Up
-                                | KeyCode::Down
-                        ) {
-                            if key.code == KeyCode::Esc {
-                                self.cancel_completion();
-                            } else {
-                                self.completion_menu = None;
-                            }
-                        }
-
                         match self.handle_key(key, state, history)? {
                             KeyAction::Continue => {}
                             KeyAction::Submit => {
@@ -444,10 +418,7 @@ impl Editor {
         if text.contains('\r') {
             text = text.replace("\r\n", "\n").replace('\r', "\n");
         }
-        if text
-            .chars()
-            .any(|ch| ch != '\n' && crate::terminal_text::is_terminal_ambiguous(ch))
-        {
+        if !is_editable_text(&text) {
             self.ai_error = Some("Paste rejected: invisible or terminal-control text".to_string());
             return;
         }
@@ -455,6 +426,7 @@ impl Editor {
         // Otherwise a later Enter or Tab would overwrite the pasted text.
         self.cancel_completion();
         self.vertical_goal = None;
+        self.last_was_kill = false;
         self.vi_pending = None;
         self.buffer.insert_str(self.cursor, &text);
         self.cursor += text.len();
@@ -465,10 +437,43 @@ impl Editor {
 
     fn handle_key(
         &mut self,
-        key: KeyEvent,
+        mut key: KeyEvent,
         state: &mut ShellState,
         history: &mut History,
     ) -> io::Result<KeyAction> {
+        // Terminals using BS for erase send Ctrl-H. Normalize it before
+        // dispatch so panels and the completion menu see Backspace too.
+        let vi_normal = state.editing_mode == crate::environment::EditingMode::Vi
+            && self.vi_mode == ViMode::Normal;
+        if key.code == KeyCode::Char('h')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && (!vi_normal || self.search_mode.is_some() || self.workflow_mode.is_some())
+        {
+            key.code = KeyCode::Backspace;
+            key.modifiers.remove(KeyModifiers::CONTROL);
+        }
+        if self.completion_menu.is_some() {
+            match (key.code, key.modifiers) {
+                // Narrowing updates the word itself, consuming the key.
+                (KeyCode::Char(_) | KeyCode::Backspace, mods)
+                    if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    self.narrow_completion_menu(key.code);
+                    return Ok(KeyAction::Continue);
+                }
+                (
+                    KeyCode::Tab | KeyCode::BackTab | KeyCode::Enter | KeyCode::Up | KeyCode::Down,
+                    _,
+                ) => {}
+                // A tentative candidate must never enter a cut or yank.
+                (KeyCode::Esc, _)
+                | (KeyCode::Char('u' | 'k' | 'w' | 'y'), KeyModifiers::CONTROL)
+                | (KeyCode::Backspace | KeyCode::Char('d'), KeyModifiers::ALT) => {
+                    self.cancel_completion();
+                }
+                _ => self.completion_menu = None,
+            }
+        }
         let vertical = matches!(key.code, KeyCode::Up | KeyCode::Down)
             || (self.vi_mode == ViMode::Normal
                 && key.modifiers == KeyModifiers::NONE
@@ -555,6 +560,7 @@ impl Editor {
         state: &mut ShellState,
         history: &mut History,
     ) -> io::Result<KeyAction> {
+        let consecutive = std::mem::take(&mut self.last_was_kill);
         match (key.code, key.modifiers) {
             (KeyCode::Enter, _) => return Ok(self.handle_enter(state, history, true)),
             (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
@@ -586,15 +592,20 @@ impl Editor {
                 {
                     end -= 1;
                 }
-                self.delete_grapheme_range(self.cursor, end);
+                self.kill_to(end, consecutive);
             }
             (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
-                let start = self.last_line_start();
-                self.delete_grapheme_range(start, self.cursor);
+                self.kill_to(self.last_line_start(), consecutive);
             }
-            (KeyCode::Char('w'), KeyModifiers::CONTROL) => {
-                let new_pos = self.prev_word_boundary();
-                self.delete_grapheme_range(new_pos, self.cursor);
+            (KeyCode::Char('w'), KeyModifiers::CONTROL)
+            | (KeyCode::Backspace, KeyModifiers::ALT) => {
+                self.kill_to(self.prev_word_boundary(), consecutive);
+            }
+            (KeyCode::Char('d'), KeyModifiers::ALT) => {
+                self.kill_to(self.forward_word_end(), consecutive);
+            }
+            (KeyCode::Char('y'), KeyModifiers::CONTROL) => {
+                self.yank();
             }
             (KeyCode::Char('r'), KeyModifiers::CONTROL) => {
                 self.search_mode = Some(SearchMode::default());
@@ -634,7 +645,7 @@ impl Editor {
                     self.move_right();
                 }
             }
-            (KeyCode::Left, KeyModifiers::NONE) => {
+            (KeyCode::Char('b'), KeyModifiers::CONTROL) | (KeyCode::Left, KeyModifiers::NONE) => {
                 self.move_left();
             }
             (KeyCode::Home, _) => {
@@ -692,7 +703,10 @@ impl Editor {
                     self.cursor = new_pos;
                 }
             }
-            (KeyCode::Left, KeyModifiers::ALT) | (KeyCode::Left, KeyModifiers::CONTROL) => {
+            (KeyCode::Char('f'), KeyModifiers::ALT) => self.cursor = self.forward_word_end(),
+            (KeyCode::Char('b'), KeyModifiers::ALT)
+            | (KeyCode::Left, KeyModifiers::ALT)
+            | (KeyCode::Left, KeyModifiers::CONTROL) => {
                 // Move cursor backward by one word
                 let new_pos = self.prev_word_boundary();
                 self.cursor = new_pos;
@@ -733,6 +747,7 @@ impl Editor {
     ) -> io::Result<KeyAction> {
         match (key.code, key.modifiers) {
             (KeyCode::Esc, _) => {
+                self.last_was_kill = false;
                 self.vi_mode = ViMode::Normal;
                 // Move cursor back one if possible (vi behavior)
                 if self.cursor > self.last_line_start() {
@@ -1279,6 +1294,7 @@ impl Editor {
     }
 
     fn open_workflow(&mut self, state: &ShellState) {
+        self.last_was_kill = false;
         let results = state.workflow_registry.all().into_iter().cloned().collect();
         self.workflow_mode = Some(WorkflowMode {
             query: String::new(),
@@ -1326,7 +1342,7 @@ impl Editor {
             KeyCode::Char(ch) if !crate::terminal_text::is_terminal_ambiguous(ch) => word.push(ch),
             KeyCode::Backspace => {
                 if !pop_grapheme(&mut word) {
-                    self.completion_menu = None;
+                    self.cancel_completion();
                     return;
                 }
             }
@@ -1373,11 +1389,7 @@ impl Editor {
         let Some(suggestion) = &self.suggestion else {
             return;
         };
-        let end = suggestion
-            .grapheme_indices(true)
-            .skip_while(|(_, g)| g.starts_with(Self::is_suggestion_gap))
-            .find(|(_, g)| g.starts_with(Self::is_suggestion_gap))
-            .map_or(suggestion.len(), |(index, _)| index);
+        let end = word_end(suggestion, Self::is_suggestion_gap);
         self.accept_suggestion_prefix(end);
     }
 
@@ -2771,7 +2783,11 @@ impl Editor {
     // by Unicode (e.g. preceding regional indicators or an emoji ZWJ chain).
     // The caret is a UTF-8 boundary; a complete buffer cannot need another chunk.
     fn next_grapheme_boundary(&self) -> usize {
-        GraphemeCursor::new(self.cursor, self.buffer.len(), true)
+        self.next_grapheme_boundary_from(self.cursor)
+    }
+
+    fn next_grapheme_boundary_from(&self, pos: usize) -> usize {
+        GraphemeCursor::new(pos, self.buffer.len(), true)
             .next_boundary(&self.buffer, 0)
             .expect("complete editor buffer at a UTF-8 boundary")
             .unwrap_or(self.buffer.len())
@@ -2791,30 +2807,34 @@ impl Editor {
         }
     }
 
+    fn is_word_gap(c: char) -> bool {
+        c.is_whitespace() || c == '/'
+    }
+
+    fn forward_word_end(&self) -> usize {
+        let start = self.grapheme_start_at_cursor();
+        start + word_end(&self.buffer[start..], Self::is_word_gap)
+    }
+
     fn prev_word_boundary(&self) -> usize {
         // Include complete context if insertion left the caret inside a cluster.
-        let end = if self.grapheme_start_at_cursor() == self.cursor {
+        let start = self.grapheme_start_at_cursor();
+        let end = if start == self.cursor {
             self.cursor
+        } else if self.buffer[start..].starts_with(Self::is_word_gap) {
+            return start;
         } else {
             self.next_grapheme_boundary()
         };
-        let mut graphemes = self.buffer[..end].grapheme_indices(true).rev().peekable();
-        while graphemes
-            .peek()
-            .is_some_and(|(_, g)| g.chars().next().is_some_and(char::is_whitespace))
-        {
-            graphemes.next();
-        }
-        for (offset, g) in graphemes {
-            if g.starts_with([' ', '\t', '/']) {
-                return if offset + g.len() > self.cursor {
-                    offset
-                } else {
-                    offset + g.len()
-                };
-            }
-        }
-        0
+        // A trailing slash belongs to the preceding path component.
+        // Stopping just after it would make the next Ctrl-W a no-op.
+        self.buffer[..end]
+            .grapheme_indices(true)
+            .rev()
+            .skip_while(|(_, g)| g.starts_with(char::is_whitespace))
+            .skip_while(|(_, g)| g.starts_with('/'))
+            .find(|(_, g)| g.starts_with(Self::is_word_gap))
+            .map_or(0, |(offset, g)| offset + g.len())
     }
 
     fn next_word_boundary(&self) -> usize {
@@ -2823,7 +2843,7 @@ impl Editor {
         // the base character to preserve path/whitespace word semantics.
         let mut found_sep = false;
         for (offset, g) in self.buffer[start..].grapheme_indices(true) {
-            if g.starts_with([' ', '\t', '/']) {
+            if g.starts_with(Self::is_word_gap) {
                 found_sep = true;
             } else if found_sep {
                 return start + offset;
@@ -2834,21 +2854,24 @@ impl Editor {
 
     fn delete_char(&mut self) {
         if self.cursor < self.buffer.len() {
-            let start = self.grapheme_start_at_cursor();
-            let end = self.next_grapheme_boundary();
-            self.buffer.drain(start..end);
-            self.cursor = start;
-            self.cursor = self.grapheme_start_at_cursor();
+            self.remove_range(
+                self.grapheme_start_at_cursor(),
+                self.next_grapheme_boundary(),
+            );
         }
     }
 
     fn grapheme_start_at_cursor(&self) -> usize {
-        let mut cursor = GraphemeCursor::new(self.cursor, self.buffer.len(), true);
+        self.grapheme_start_at(self.cursor)
+    }
+
+    fn grapheme_start_at(&self, pos: usize) -> usize {
+        let mut cursor = GraphemeCursor::new(pos, self.buffer.len(), true);
         if cursor
             .is_boundary(&self.buffer, 0)
             .expect("complete editor buffer at a UTF-8 boundary")
         {
-            self.cursor
+            pos
         } else {
             cursor
                 .prev_boundary(&self.buffer, 0)
@@ -2857,24 +2880,55 @@ impl Editor {
         }
     }
 
-    /// Kill commands must not leave fragments when completion/insertion left
-    /// the caret inside a cluster, or a word delimiter belongs to a cluster.
-    fn delete_grapheme_range(&mut self, start: usize, end: usize) {
-        if start == end {
+    fn grapheme_end_at(&self, pos: usize) -> usize {
+        if self.grapheme_start_at(pos) == pos {
+            pos
+        } else {
+            self.next_grapheme_boundary_from(pos)
+        }
+    }
+
+    fn kill_to(&mut self, target: usize, consecutive: bool) {
+        if target == self.cursor {
             return;
         }
-        self.cursor = start;
-        let start = self.grapheme_start_at_cursor();
-        self.cursor = end;
-        let end = if self.grapheme_start_at_cursor() == end {
-            end
+        let start = self.grapheme_start_at(self.cursor.min(target));
+        let end = self.grapheme_end_at(self.cursor.max(target));
+        let cut = &self.buffer[start..end];
+        // Consecutive kills form a single yank in the original text order.
+        if !consecutive {
+            self.kill_buffer.clear();
+        }
+        if target < self.cursor {
+            self.kill_buffer.insert_str(0, cut);
         } else {
-            self.next_grapheme_boundary()
-        };
+            self.kill_buffer.push_str(cut);
+        }
+        self.remove_range(start, end);
+        self.last_was_kill = self.cursor == start;
+    }
+
+    fn yank(&mut self) {
+        if self.kill_buffer.is_empty() || !is_editable_text(&self.kill_buffer) {
+            return;
+        }
+        let start = self.grapheme_start_at_cursor();
+        self.buffer.insert_str(start, &self.kill_buffer);
+        self.cursor = self.grapheme_end_at(start + self.kill_buffer.len());
+    }
+
+    /// Keep edits atomic even if completion or insertion joined the two
+    /// graphemes surrounding the caret.
+    fn delete_grapheme_range(&mut self, start: usize, end: usize) {
+        if start != end {
+            self.remove_range(self.grapheme_start_at(start), self.grapheme_end_at(end));
+        }
+    }
+
+    fn remove_range(&mut self, start: usize, end: usize) {
         self.buffer.drain(start..end);
-        self.cursor = start;
         // Removing a separator can join the surviving neighbors into a cluster.
-        self.cursor = self.grapheme_start_at_cursor();
+        self.cursor = self.grapheme_start_at(start);
     }
 
     fn delete_previous_grapheme(&mut self) {
@@ -2882,14 +2936,7 @@ impl Editor {
         // Insertion or completion can join neighboring graphemes and leave
         // the byte caret inside one (notably regional indicators). Never
         // delete just the prefix of that newly formed grapheme.
-        let end = if self.grapheme_start_at_cursor() == self.cursor {
-            self.cursor
-        } else {
-            self.next_grapheme_boundary()
-        };
-        self.buffer.drain(start..end);
-        self.cursor = start;
-        self.cursor = self.grapheme_start_at_cursor();
+        self.remove_range(start, self.grapheme_end_at(self.cursor));
     }
 
     // Multiline cursor movement
@@ -3131,6 +3178,18 @@ fn compute_indent(buffer: &str) -> usize {
         }
     }
     depth.max(0) as usize
+}
+
+fn is_editable_text(text: &str) -> bool {
+    text.chars()
+        .all(|ch| ch == '\n' || !crate::terminal_text::is_terminal_ambiguous(ch))
+}
+
+fn word_end(text: &str, gap: fn(char) -> bool) -> usize {
+    text.grapheme_indices(true)
+        .skip_while(|(_, g)| g.starts_with(gap))
+        .find(|(_, g)| g.starts_with(gap))
+        .map_or(text.len(), |(index, _)| index)
 }
 
 fn pop_grapheme(text: &mut String) -> bool {
@@ -3722,6 +3781,127 @@ mod tests {
             assert_eq!(editor.cursor, expected_cursor);
             assert_eq!(editor.cursor, editor.grapheme_start_at_cursor());
         }
+    }
+
+    #[test]
+    fn consecutive_kills_yank_in_source_order_in_both_insert_modes() {
+        use crate::environment::EditingMode;
+        for mode in [EditingMode::Emacs, EditingMode::Vi] {
+            let input = "before\n雪 e\u{301}👍🏽 tail\nafter";
+            let caret = "before\n雪 e\u{301}".len();
+            let (_dir, mut editor, mut state, mut history) = vi_test_editor(input, caret);
+            state.editing_mode = mode;
+            editor.vi_mode = ViMode::Insert;
+            for c in ['k', 'u'] {
+                editor
+                    .handle_key(
+                        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL),
+                        &mut state,
+                        &mut history,
+                    )
+                    .unwrap();
+            }
+            assert_eq!(editor.buffer, "before\n\nafter");
+            assert_eq!(editor.kill_buffer, "雪 e\u{301}👍🏽 tail");
+            let action = editor
+                .handle_key(
+                    KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+                    &mut state,
+                    &mut history,
+                )
+                .unwrap();
+            assert!(matches!(action, KeyAction::Continue));
+            assert_eq!(editor.buffer, input);
+            assert_eq!(editor.cursor, "before\n雪 e\u{301}👍🏽 tail".len());
+        }
+    }
+
+    #[test]
+    fn word_kills_move_across_paths_and_stop_at_line_breaks() {
+        let control = KeyModifiers::CONTROL;
+        let alt = KeyModifiers::ALT;
+        for backspace in [
+            KeyEvent::new(KeyCode::Char('w'), control),
+            KeyEvent::new(KeyCode::Backspace, alt),
+            KeyEvent::new(KeyCode::Char('h'), alt | control),
+        ] {
+            let input = "previous line\n目录/雪/👍🏽/";
+            let (_dir, mut editor, mut state, mut history) = vi_test_editor(input, input.len());
+            state.editing_mode = crate::environment::EditingMode::Emacs;
+            for expected in [
+                "previous line\n目录/雪/",
+                "previous line\n目录/",
+                "previous line\n",
+            ] {
+                editor
+                    .handle_key(backspace, &mut state, &mut history)
+                    .unwrap();
+                assert_eq!(editor.buffer, expected);
+            }
+            editor
+                .handle_emacs_key(
+                    KeyEvent::new(KeyCode::Char('y'), control),
+                    &mut state,
+                    &mut history,
+                )
+                .unwrap();
+            assert_eq!(editor.buffer, input);
+            assert_eq!(editor.cursor, input.len());
+        }
+    }
+
+    #[test]
+    fn word_motion_and_forward_kills_do_not_split_clusters_or_reuse_old_kills() {
+        let input = "echo e\u{301}/中文 👍🏽";
+        let (_dir, mut editor, mut state, mut history) = vi_test_editor(input, 0);
+        let alt = KeyModifiers::ALT;
+        let control = KeyModifiers::CONTROL;
+        for (key, mods, before) in [
+            ('f', alt, "echo"),
+            ('d', alt, "echo"),
+            ('d', alt, "echo"),
+            ('y', control, "echo e\u{301}/中文"),
+            ('b', alt, "echo e\u{301}/"),
+            ('b', control, "echo e\u{301}"),
+            ('b', control, "echo "),
+            ('d', alt, "echo "),
+        ] {
+            editor
+                .handle_emacs_key(
+                    KeyEvent::new(KeyCode::Char(key), mods),
+                    &mut state,
+                    &mut history,
+                )
+                .unwrap();
+            assert_eq!(&editor.buffer[..editor.cursor], before, "{key}");
+        }
+        assert_eq!(editor.kill_buffer, "e\u{301}");
+        assert_eq!(editor.buffer, "echo /中文 👍🏽");
+    }
+
+    #[test]
+    fn yank_is_local_to_insert_mode_and_cannot_insert_terminal_controls() {
+        let (_dir, mut editor, mut state, mut history) = vi_test_editor("ls", 0);
+        let yank = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+        editor.kill_buffer = "echo ".into();
+        editor
+            .handle_vi_key(yank, &mut state, &mut history)
+            .unwrap();
+        assert_eq!(editor.buffer, "ls");
+        editor.vi_mode = ViMode::Insert;
+        for forbidden in ["\x1b[31m", "\u{202e}", "a\rb"] {
+            editor.kill_buffer = forbidden.into();
+            editor
+                .handle_vi_key(yank, &mut state, &mut history)
+                .unwrap();
+            assert_eq!(editor.buffer, "ls");
+        }
+        editor.kill_buffer = "echo\n".into();
+        let action = editor
+            .handle_vi_key(yank, &mut state, &mut history)
+            .unwrap();
+        assert!(matches!(action, KeyAction::Continue));
+        assert_eq!(editor.buffer, "echo\nls");
     }
 
     #[test]
@@ -4829,6 +5009,75 @@ mod tests {
     }
 
     #[test]
+    fn cuts_and_yanks_work_on_typed_text_under_the_completion_preview() {
+        use crate::environment::EditingMode;
+        let ctrl = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
+        let alt = |code| KeyEvent::new(code, KeyModifiers::ALT);
+        for mode in [EditingMode::Emacs, EditingMode::Vi] {
+            let (_dir, mut editor, mut state, mut history) = vi_test_editor("", 0);
+            state.editing_mode = mode;
+            editor.vi_mode = ViMode::Insert;
+            for (key, before, after, cut) in [
+                (ctrl('u'), "", " tail end", "git ch"),
+                (ctrl('k'), "git ch", "", " tail end"),
+                (ctrl('w'), "git ", " tail end", "ch"),
+                (alt(KeyCode::Backspace), "git ", " tail end", "ch"),
+                (alt(KeyCode::Char('d')), "git ch", " end", " tail"),
+                (ctrl('y'), "git ch雪", " tail end", "雪"),
+            ] {
+                editor.buffer = "git checkout tail end".into();
+                editor.cursor = "git checkout".len();
+                editor.completion_menu = Some(menu_of(&["checkout", "cherry-pick"], "ch"));
+                editor.kill_buffer = "雪".into();
+                editor.last_was_kill = false;
+                editor.handle_key(key, &mut state, &mut history).unwrap();
+                assert!(editor.completion_menu.is_none());
+                assert_eq!(
+                    editor.buffer.split_at(editor.cursor),
+                    (before, after),
+                    "{key:?}"
+                );
+                assert_eq!(editor.kill_buffer, cut, "{key:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn ctrl_h_erases_the_query_or_typed_prefix_and_respects_vi_normal_mode() {
+        use crate::environment::EditingMode;
+        let erase = KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL);
+        let (_dir, mut editor, mut state, mut history) = vi_test_editor("draft", 2);
+        state.editing_mode = EditingMode::Vi;
+        editor.handle_key(erase, &mut state, &mut history).unwrap();
+        assert_eq!(editor.buffer, "draft");
+        assert_eq!(editor.cursor, 2);
+
+        for (mode, search) in [
+            (EditingMode::Vi, KeyCode::Char('/').into()),
+            (
+                EditingMode::Emacs,
+                KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            ),
+        ] {
+            state.editing_mode = mode;
+            editor.handle_key(search, &mut state, &mut history).unwrap();
+            editor.search_mode.as_mut().unwrap().query = "a👍🏽".into();
+            editor.handle_key(erase, &mut state, &mut history).unwrap();
+            assert_eq!(editor.search_mode.take().unwrap().query, "a");
+            assert_eq!(editor.buffer, "draft");
+        }
+
+        editor.vi_mode = ViMode::Insert;
+        editor.buffer = "git checkout".into();
+        editor.cursor = editor.buffer.len();
+        editor.completion_menu = Some(menu_of(&["checkout", "cherry-pick"], "ch"));
+        editor.handle_key(erase, &mut state, &mut history).unwrap();
+        assert_eq!(editor.completion_menu.as_ref().unwrap().original_word, "c");
+        editor.cancel_completion();
+        assert_eq!(editor.buffer, "git c");
+    }
+
+    #[test]
     fn typing_narrows_the_open_menu_instead_of_closing_it() {
         let mut editor = Editor::new();
         editor.buffer = "git checkout".to_string();
@@ -4868,12 +5117,14 @@ mod tests {
     #[test]
     fn backspacing_an_empty_word_closes_the_menu() {
         let mut editor = Editor::new();
-        editor.buffer = "git ".to_string();
+        editor.buffer = "git add".to_string();
         editor.cursor = editor.buffer.len();
         editor.completion_menu = Some(menu_of(&["add", "commit"], ""));
 
         editor.narrow_completion_menu(KeyCode::Backspace);
         assert!(editor.completion_menu.is_none());
+        assert_eq!(editor.buffer, "git ");
+        assert_eq!(editor.cursor, editor.buffer.len());
     }
 
     #[test]

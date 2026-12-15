@@ -209,6 +209,33 @@ fn editor_keeps_pasted_lines_editable_and_discards_completion_previews() {
 }
 
 #[test]
+fn editor_yanks_consecutive_kills_across_prompts_and_preserves_word_order() {
+    let mut shell = TerminalShell::start();
+    // Alt-Backspace and Ctrl-W cut one path component each.
+    shell.send("echo α/雪/👍🏽/\x1b\x7f\x17 > cut\r");
+    shell.expect(PROMPT_READY);
+    assert_eq!(
+        std::fs::read_to_string(shell.home.path().join("cut")).unwrap(),
+        "α/\n"
+    );
+
+    shell.send("echo \x19 > yanked\r");
+    shell.expect(PROMPT_READY);
+    assert_eq!(
+        std::fs::read_to_string(shell.home.path().join("yanked")).unwrap(),
+        "雪/👍🏽/\n"
+    );
+
+    // Ctrl-A, Alt-F, Alt-D, Ctrl-E, Ctrl-Y move the first argument to the end.
+    shell.send("echo alpha beta\x01\x1bf\x1bd\x05\x19 > moved\r");
+    shell.expect(PROMPT_READY);
+    assert_eq!(
+        std::fs::read_to_string(shell.home.path().join("moved")).unwrap(),
+        "beta alpha\n"
+    );
+}
+
+#[test]
 fn foreground_job_reads_input_queued_after_editor_crlf() {
     let mut shell = TerminalShell::start();
     // Submit and queue the job's first input line in the same PTY write.
