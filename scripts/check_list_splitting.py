@@ -50,6 +50,23 @@ COMBINED = (
     ),
 )
 
+# Test each default operator directly and inside a selected default.
+# The latter changes how Bash preserves null @ members for custom IFS.
+DEFAULTS = (
+    (" ", ":", ": ", " :", "", "*,"),
+    ((), ("",), ("", ""), ("a",), ("a", "b"), (" ", "b")),
+    tuple(
+        "${" + ref + op + "q}"
+        for ref, op in product(("@", "*", "a[@]", "a[*]"), ("+", ":+", "-", ":-"))
+    ),
+    (
+        "{0}", '"{0}"', "p{0}q", '"p{0}q"', "{0}$x", "$x{0}", '"{0}"$x', '$x"{0}"',
+        "${{u:-{0}}}", '"${{u:-{0}}}"', '${{u:-"{0}"}}', "p${{u:-{0}}}q",
+        '"p${{u:-{0}}}q"', '${{u:-"{0}"}}$x', "${{u:-{0}}}$x", 'p${{u:-"{0}"}}q',
+    ),
+)
+
+
 def run(shell: Path, script: str, work: Path) -> list[str]:
     result = subprocess.run(
         [shell, "--norc", "-c", script],
@@ -73,14 +90,15 @@ def check(args: argparse.Namespace, work: Path) -> int:
     print(f"Bash {version} ({bash}) vs {jsh} with LC_ALL=C.UTF-8")
 
     total = differences = 0
-    for name, (delimiters, lists, forms, contexts) in [("direct", DIRECT), ("combined", COMBINED)]:
+    matrices = [("direct", DIRECT), ("combined", COMBINED), ("defaults", DEFAULTS)]
+    for name, (delimiters, lists, forms, contexts) in matrices:
         counts = Counter()
         checked = 0
         for ifs in delimiters:
             # One process per IFS. The count distinguishes no fields from one
             # empty field, which printf alone would render identically.
             lines = [
-                "set -f; unset u z",
+                "set -f; unset u z; x=' :k'",
                 """report() { printf '%s' "$#"; printf '[%s]' "$@"; echo; }""",
                 "unset IFS" if ifs is None else f"IFS={shlex.quote(ifs)}",
             ]

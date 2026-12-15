@@ -20,6 +20,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::environment::{remove_env_checked, set_env_checked, AbortKind, ShellState};
+use crate::expand::constant_index;
 use crate::parser::ast::Word;
 
 /// Names the process environment may hold: everything inherited at startup
@@ -868,13 +869,10 @@ impl ShellState {
     /// themselves; this is the read-only fallback `&self` lookups can afford.
     fn literal_index(&self, subscript: &str) -> Option<i64> {
         let text = subscript.trim();
-        if let Ok(n) = text.parse::<i64>() {
-            return Some(n);
-        }
         if crate::environment::is_valid_identifier(text) {
-            return self.get_var(text).and_then(|v| v.trim().parse().ok());
+            return self.get_var(text).and_then(constant_index);
         }
-        None
+        constant_index(text)
     }
 
     /// Element `index` of indexed array `name` (negative counts from the end),
@@ -1405,7 +1403,7 @@ impl ShellState {
     }
 
     fn eval_assignment_index(&mut self, subscript: &str) -> AssignmentResult<i64> {
-        if let Ok(n) = subscript.trim().parse::<i64>() {
+        if let Some(n) = constant_index(subscript) {
             return Ok(n);
         }
         self.eval_integer_assignment(subscript)
@@ -2218,9 +2216,14 @@ impl ShellState {
                 if subscript == "@" || subscript == "*" {
                     return self.unset_exact(name);
                 }
-                let Some(raw) = self.eval_index(subscript) else {
-                    return Ok(());
-                };
+                // A malformed arithmetic subscript aborts the current
+                // input line with the same status as an indexed assignment.
+                let raw = self
+                    .eval_assignment_index(subscript)
+                    .map_err(|(message, kind)| {
+                        self.abort_program(kind);
+                        message
+                    })?;
                 let var = self.var_at_mut(slot, name).expect("located above");
                 match &mut var.value {
                     VarValue::Indexed(a) => match a.resolve(raw) {

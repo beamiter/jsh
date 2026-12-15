@@ -913,6 +913,10 @@ pub fn unset(args: &[String], state: &mut ShellState) -> i32 {
         if let Err(message) = result {
             eprintln!("jsh: unset: {message}");
             status = 1;
+            // A fatal subscript error also stops processing later names.
+            if state.abort_current_program {
+                break;
+            }
         }
     }
     status

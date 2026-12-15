@@ -12,7 +12,7 @@ use crate::variables::{
 
 use super::{
     expand_arithmetic, expand_pattern_word, expand_subscript_text, expand_word_to_string,
-    ifs_first, parameter_value,
+    ifs_first, parameter_value, FieldContext,
 };
 
 /// What a `${...}` expansion produced.
@@ -178,14 +178,24 @@ impl Base {
         }
     }
 
-    /// The colon operators treat a null value like an unset one. A list is
-    /// null when it would expand to the empty string as `"$*"`.
-    fn is_null(&self) -> bool {
+    /// A quoted star (or one in a string context) joins elements before
+    /// testing for null, so an empty IFS can collapse several empty items.
+    fn is_null(&self, context: FieldContext, state: &ShellState) -> bool {
         match self {
             Base::Unset => true,
             Base::Scalar(s) => s.is_empty(),
             Base::List(list) => {
-                list.items.is_empty() || (list.items.len() == 1 && list.items[0].is_empty())
+                let ifs = state.get_var("IFS").unwrap_or(" ");
+                match list.items.as_slice() {
+                    [] => true,
+                    [item] => item.is_empty() && (list.star || !context.protects_at(ifs)),
+                    items => {
+                        list.star
+                            && context == FieldContext::Quoted
+                            && ifs.is_empty()
+                            && items.iter().all(String::is_empty)
+                    }
+                }
             }
         }
     }
@@ -220,7 +230,11 @@ fn bad_substitution(body: &str, state: &mut ShellState) -> ParamResult {
 }
 
 /// Expand the body of `${...}` (or of `$name`).
-pub(super) fn expand_param(body: &str, state: &mut ShellState) -> ParamResult {
+pub(super) fn expand_param(
+    body: &str,
+    state: &mut ShellState,
+    context: FieldContext,
+) -> ParamResult {
     let Some(spec) = parse_spec(body) else {
         return bad_substitution(body, state);
     };
@@ -317,7 +331,7 @@ pub(super) fn expand_param(body: &str, state: &mut ShellState) -> ParamResult {
         });
     }
 
-    apply_operator(body, &spec, base, state)
+    apply_operator(body, &spec, base, state, context)
 }
 
 /// Is `op` one of `-`, `=`, `?`, `+` (with or without a colon), which are
@@ -404,9 +418,9 @@ fn element_value(name: &str, subscript: &str, state: &mut ShellState) -> Result<
     }
     // The subscript is an arithmetic expression. A malformed one is an
     // expansion error, fatal for the command as in bash.
-    let index = match key.trim().parse::<i64>() {
-        Ok(n) => n,
-        Err(_) => {
+    let index = match super::constant_index(&key) {
+        Some(n) => n,
+        None => {
             let Some(text) = crate::expand::expand_arithmetic_text(&key, state) else {
                 return Ok(Base::Unset);
             };
@@ -469,7 +483,13 @@ fn indirect_base(spec: &Spec<'_>, state: &mut ShellState) -> Result<Base, String
 }
 
 /// Apply the operator in `spec.op` to `base`.
-fn apply_operator(body: &str, spec: &Spec<'_>, base: Base, state: &mut ShellState) -> ParamResult {
+fn apply_operator(
+    body: &str,
+    spec: &Spec<'_>,
+    base: Base,
+    state: &mut ShellState,
+    context: FieldContext,
+) -> ParamResult {
     let op = spec.op;
     if op.is_empty() {
         return base.into_result();
@@ -487,7 +507,7 @@ fn apply_operator(body: &str, spec: &Spec<'_>, base: Base, state: &mut ShellStat
     {
         let operand = &rest[1..];
         let missing = if colon {
-            base.is_null()
+            base.is_null(context, state)
         } else {
             !base.is_set()
         };
@@ -501,15 +521,9 @@ fn apply_operator(body: &str, spec: &Spec<'_>, base: Base, state: &mut ShellStat
             }
             '+' => {
                 if missing {
-                    // An absent list stays a list: `"${a[@]+x}"` on an empty
-                    // array is no field at all, like `"${a[@]}"`.
-                    match base {
-                        Base::List(list) => ParamResult::List {
-                            items: Vec::new(),
-                            star: list.star,
-                        },
-                        _ => ParamResult::Unset,
-                    }
+                    // Quoted @ distinguishes an absent list (no fields)
+                    // from a list containing one null item (one empty field).
+                    base.into_result()
                 } else {
                     ParamResult::Word(operand.to_string())
                 }
@@ -945,7 +959,7 @@ fn expand_replacement(parts: &[WordPart], state: &mut ShellState, out: &mut Stri
             if !super::subscript_is_malformed(body)
                 && parse_spec(body).is_some_and(|spec| is_default_operator(spec.op))
             {
-                match expand_param(body, state) {
+                match expand_param(body, state, FieldContext::Quoted) {
                     ParamResult::Word(operand) => expand_replacement(
                         &crate::parser::parse::parse_parameter_operand(&operand),
                         state,

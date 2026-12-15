@@ -1,0 +1,52 @@
+### array_index_constants
+a=([010]=eight [10]=ten [13]=end)
+i=010
+declare -n ref='a[010]' via='a[i]'
+printf '[%s]' "${a[8]}" "${a[010]}" "${a[+010]}" "${a[0x8]}" "${a[2#1000]}"
+printf '[%s]' "${a[$i]}" "${a[i]}" "${a[ 010 ]}" "$ref" "$via"
+a[010]+=!
+printf '[%s]' "${a[8]}" "${a[10]}"
+a[-010]=six
+printf '[%s]' "${a[6]}" "${a[-010]}" "${!a[@]}"
+unset 'a[010]'
+printf '[%s]' "${a[8]-gone}" "${a[10]}"
+declare -A b=([010]=literal [8]=eight [08]=text)
+printf '[%s]' "${b[010]}" "${b[8]}" "${b[08]}"
+echo
+
+### quoted_list_null_defaults
+report() { printf '%s' "$#"; printf '[%s]' "$@"; echo; }
+set --
+a=()
+report "${@:+yes}" "${a[@]:+yes}"
+set -- ''
+a=('')
+report "${@:+yes}" "${a[@]:+yes}" "${@+yes}" "${a[@]+yes}"
+unset u
+IFS=:
+report ${u:-${@:+yes}} ${u:-${a[@]:-empty}} "${u:-${@:+yes}}" "${u:-${a[@]:-empty}}"
+set -- '' ''
+a=("$@")
+IFS=
+report "${*:-empty}" "${a[*]:-empty}" "${*:+yes}" "${a[*]:+yes}"
+report ${*:-empty} ${a[*]:-empty} ${*:+yes} ${a[*]:+yes}
+report "${@:+yes}" "${a[@]:+yes}"
+v=${*:-empty}
+w="${a[*]:-empty}"
+report "$v" "$w"
+IFS=:
+report "${*:+yes}" "${a[*]:-empty}"
+
+### array_invalid_octal_read
+a=([8]=unexpected)
+echo "${a[08]}"; echo unexpected
+
+### array_invalid_octal_write
+a=()
+a[08]=unexpected; echo unexpected
+
+### array_invalid_octal_unset
+a=([8]=unexpected)
+b=kept
+trap 'echo "status=$? b=${b-unset}"' EXIT
+unset 'a[08]' b; echo unexpected

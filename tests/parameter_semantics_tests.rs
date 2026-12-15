@@ -470,3 +470,85 @@ fn mixed_ifs_distinguishes_braced_star_and_empty_quoted_defaults() {
         )
     );
 }
+
+#[test]
+fn indexed_subscripts_use_arithmetic_constants_but_associative_keys_stay_literal() {
+    assert_eq!(
+        run(r#"
+            a=([010]=eight [10]=ten [13]=end)
+            i=010
+            declare -n ref='a[010]' via='a[i]'
+            printf '[%s]' "${a[8]}" "${a[010]}" "${a[+010]}" "${a[0x8]}" "${a[2#1000]}"
+            printf '[%s]' "${a[$i]}" "${a[i]}" "${a[ 010 ]}" "$ref" "$via"
+            a[010]+=!
+            printf '[%s]' "${a[8]}" "${a[10]}"
+            a[-010]=six
+            printf '[%s]' "${a[6]}" "${a[-010]}" "${!a[@]}"
+            unset 'a[010]'
+            printf '[%s]' "${a[8]-gone}" "${a[10]}"
+            declare -A b=([010]=literal [8]=eight [08]=text)
+            printf '[%s]' "${b[010]}" "${b[8]}" "${b[08]}"
+            echo
+        "#),
+        concat!(
+            "[eight][eight][eight][eight][eight]",
+            "[eight][eight][eight][eight][eight]",
+            "[eight!][ten][six][six][6][8][10][13][gone][ten]",
+            "[literal][eight][text]\n"
+        )
+    );
+}
+
+#[test]
+fn invalid_octal_indices_stop_the_command_line() {
+    for operation in [r#"echo "${a[08]}""#, "a[08]=bad", "unset 'a[08]' b"] {
+        let script = format!(
+            r#"a=([8]=unexpected); b=kept; trap 'echo "status=$? b=${{b-unset}}"' EXIT; {operation}; echo unexpected"#
+        );
+        let output = Command::new(env!("CARGO_BIN_EXE_jsh"))
+            .args(["--norc", "-c", &script])
+            .stdin(Stdio::null())
+            .output()
+            .expect("run jsh");
+        assert_eq!(output.status.code(), Some(1), "{script}: {output:?}");
+        assert_eq!(output.stdout, b"status=1 b=kept\n", "{script}: {output:?}");
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            err.contains("value too great for base") && err.contains("08"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn list_defaults_distinguish_empty_lists_null_elements_and_empty_star_joins() {
+    assert_eq!(
+        run(r#"
+            report() { printf '%s' "$#"; printf '[%s]' "$@"; echo; }
+            set --
+            a=()
+            report "${@:+yes}" "${a[@]:+yes}"
+            set -- ''
+            a=('')
+            report "${@:+yes}" "${a[@]:+yes}" "${@+yes}" "${a[@]+yes}"
+            unset u
+            IFS=:
+            report ${u:-${@:+yes}} ${u:-${a[@]:-empty}} "${u:-${@:+yes}}" "${u:-${a[@]:-empty}}"
+            set -- '' ''
+            a=("$@")
+            IFS=
+            report "${*:-empty}" "${a[*]:-empty}" "${*:+yes}" "${a[*]:+yes}"
+            report ${*:-empty} ${a[*]:-empty} ${*:+yes} ${a[*]:+yes}
+            report "${@:+yes}" "${a[@]:+yes}"
+            v=${*:-empty}
+            w="${a[*]:-empty}"
+            report "$v" "$w"
+            IFS=:
+            report "${*:+yes}" "${a[*]:-empty}"
+        "#),
+        concat!(
+            "0[]\n4[][][yes][yes]\n4[yes][][][empty]\n4[empty][empty][][]\n",
+            "2[yes][yes]\n2[yes][yes]\n2[empty][empty]\n2[yes][:]\n"
+        )
+    );
+}

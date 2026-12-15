@@ -902,6 +902,15 @@ enum FieldContext {
     ParameterOperand,
 }
 
+impl FieldContext {
+    /// In an unquoted default operand like `${u:-$@}`, Bash protects the
+    /// elements and inserts splittable spaces when IFS starts with a
+    /// character other than a space. This also preserves null elements.
+    fn protects_at(self, ifs: &str) -> bool {
+        self == Self::ParameterOperand && !ifs.is_empty() && !ifs.starts_with(' ')
+    }
+}
+
 /// Builds the fields of one word. Most parts append to the current field;
 /// list expansions (`"$@"`, `"${a[@]}"`) start a new field per element, and a
 /// quoted empty list contributes no field at all.
@@ -972,13 +981,7 @@ impl FieldBuilder {
         // adjacent IFS whitespace. Keep hard boundaries for quoted @, empty
         // IFS, and the common whitespace-only case where they are equivalent.
         let ifs = state.get_var("IFS").unwrap_or(" ");
-        // In an unquoted default operand like `${u:-$@}`, Bash protects
-        // the list elements and inserts splittable spaces between them
-        // if the first IFS character is something other than a space.
-        let operand_at = context == FieldContext::ParameterOperand
-            && !star
-            && !ifs.is_empty()
-            && !ifs.starts_with(' ');
+        let operand_at = !star && context.protects_at(ifs);
         let separator = if operand_at {
             Some(" ")
         } else if !quoted && ifs.contains(|c| !matches!(c, ' ' | '\t' | '\n')) {
@@ -1068,7 +1071,7 @@ impl FieldBuilder {
                     state.expansion_error = Some(format!("${{{}}}: bad substitution", body));
                     return true;
                 }
-                match param::expand_param(body, state) {
+                match param::expand_param(body, state, context) {
                     ParamResult::Unset => {
                         if quoted {
                             self.push("", false, false, true);
@@ -1316,7 +1319,7 @@ fn expand_variable(name: &str, state: &mut ShellState) -> String {
 
 /// `${...}` in a context that wants one string (see `param` for the forms).
 fn expand_parameter(name: &str, state: &mut ShellState) -> String {
-    match param::expand_param(name, state) {
+    match param::expand_param(name, state, FieldContext::Quoted) {
         // Phase 5a: an unset name falls back to typed let-bindings.
         ParamResult::Unset => state
             .let_vars
@@ -2212,6 +2215,12 @@ fn parse_arith_literal(text: &str) -> Result<i64, String> {
 /// Characters that may follow `base#` in an integer constant.
 fn is_arith_digit(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'@' || c == b'_'
+}
+
+/// Array indices follow the same radix and wrapping rules as arithmetic
+/// expressions. Leave invalid constants to the full evaluator for diagnostics.
+pub(crate) fn constant_index(text: &str) -> Option<i64> {
+    plain_integer_value(text)?.ok()
 }
 
 /// The integer a variable's text holds when it is a plain constant with an
