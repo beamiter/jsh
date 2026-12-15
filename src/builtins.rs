@@ -3794,11 +3794,12 @@ fn builtin_dirs(args: &[String], state: &mut ShellState) -> i32 {
 // ============================================================
 
 fn builtin_double_bracket(args: &[String], state: &mut ShellState) -> i32 {
-    let args: Vec<&str> = args
-        .iter()
-        .map(|s| s.as_str())
-        .filter(|s| *s != "]]")
-        .collect();
+    // Only the final token closes the conditional. An expansion in an
+    // operand can also yield the string "]]".
+    let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if args.last() == Some(&"]]") {
+        args.pop();
+    }
     if args.is_empty() {
         return 1;
     }
@@ -3856,6 +3857,18 @@ impl Conditional<'_, '_> {
         let Some(&word) = args.get(self.pos) else {
             return 1;
         };
+        // A binary operator in the middle wins over reading the left operand
+        // as a unary operator, negation or grouping. In `[[ $1 == -v ]]`
+        // even a `$1` containing `-n`, `!` or `(` is an operand.
+        if self.pos + 2 < args.len() && is_cond_binary_op(args[self.pos + 1]) {
+            let (left, op, right) = (word, args[self.pos + 1], args[self.pos + 2]);
+            self.pos += 3;
+            return if evaluate {
+                self.binary(left, op, right)
+            } else {
+                0
+            };
+        }
         if word == "!" && self.pos + 1 < args.len() {
             self.pos += 1;
             return match self.primary(evaluate) {
@@ -3871,19 +3884,6 @@ impl Conditional<'_, '_> {
                 self.pos += 1;
             }
             return result;
-        }
-        // A binary operator in the middle wins over reading the left operand
-        // as a unary operator: in `[[ $1 == -v ]]` with `$1` = `-n`, the `-n`
-        // is an operand. The operators reach us as expanded strings, so this is
-        // the order that keeps option-like values working.
-        if self.pos + 2 < args.len() && is_cond_binary_op(args[self.pos + 1]) {
-            let (left, op, right) = (word, args[self.pos + 1], args[self.pos + 2]);
-            self.pos += 3;
-            return if evaluate {
-                self.binary(left, op, right)
-            } else {
-                0
-            };
         }
         if self.pos + 1 < args.len() && is_unary_test_op(word) {
             let operand = args[self.pos + 1];
@@ -3906,8 +3906,8 @@ impl Conditional<'_, '_> {
     fn binary(&mut self, left: &str, op: &str, right: &str) -> i32 {
         let status = |value: bool| if value { 0 } else { 1 };
         match op {
-            // The expander turned quoted characters of the right operand into
-            // literal bracket expressions, so it is always a pattern here.
+            // The expander escaped quoted metacharacters on the right,
+            // so this operand can always be interpreted as a pattern.
             "==" | "=" => status(cond_pattern_match(right, left, self.state)),
             "!=" => status(!cond_pattern_match(right, left, self.state)),
             "<" => status(left < right),
@@ -4027,28 +4027,21 @@ fn eval_regex_match(left: &str, right: &str, state: &mut ShellState) -> i32 {
     }
 }
 
-/// The right operand of `[[ x == pat ]]`. Bash always treats it as a pattern;
-/// matching literally when it holds no metacharacter is just the cheap path to
-/// the same answer. `[` counts as one ; `[[ a == [ab] ]]` is true ; and so do
-/// the extended-glob openers once `shopt -s extglob` is on.
+/// Bash enables extended patterns inside `[[ ]]` independently of the
+/// shell option. Keep the original characters for [:upper:] and [:lower:].
 fn cond_pattern_match(pattern: &str, text: &str, state: &ShellState) -> bool {
-    // `shopt -s nocasematch` folds case for `[[ == ]]` as it does for `case`.
-    if crate::expand::nocasematch(state) {
-        let (pattern, text) = (pattern.to_lowercase(), text.to_lowercase());
-        return cond_pattern_match_exact(&pattern, &text, state);
+    let nocase = crate::expand::nocasematch(state);
+    if !nocase && !pattern.contains(['*', '?', '[', '(', '\\']) {
+        return pattern == text;
     }
-    cond_pattern_match_exact(pattern, text, state)
-}
-
-fn cond_pattern_match_exact(pattern: &str, text: &str, state: &ShellState) -> bool {
-    let extglob = state.shell_opts.extglob;
-    let is_pattern = pattern.contains(['*', '?', '['])
-        || (extglob && crate::glob_match::contains_extglob(pattern));
-    if is_pattern {
-        crate::glob_match::pattern_match(pattern, text, extglob)
-    } else {
-        pattern == text
-    }
+    crate::glob_match::pattern_match_with(
+        pattern,
+        text,
+        crate::glob_match::MatchOptions {
+            extglob: true,
+            nocase,
+        },
+    )
 }
 
 // ============================================================

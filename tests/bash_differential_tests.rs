@@ -8,7 +8,9 @@
 //! `tests/data/bash_probes/known_differences.txt`.
 //!
 //! The comparison depends on the host (bash version, installed programs,
-//! timing), so it does not run by default:
+//! timing), so it does not run by default. Set JSH_BASH_PROBE_PATH to
+//! provide both shells with the same user-installed tools on minimal hosts
+//! (for example, one lacking the external login-history program `last`).
 //!
 //! ```sh
 //! cargo test --test bash_differential_tests -- --ignored
@@ -117,7 +119,11 @@ fn run_shell(program: &str, leading: &[&str], script: &str) -> Outcome {
         .arg(script)
         .current_dir(dir.path())
         .env_clear()
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env(
+            "PATH",
+            std::env::var_os("JSH_BASH_PROBE_PATH")
+                .unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into()),
+        )
         .env("HOME", dir.path())
         .env("LANG", "C.UTF-8")
         .env("LC_ALL", "C.UTF-8")

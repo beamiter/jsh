@@ -1,0 +1,30 @@
+### pattern_all_ascii_classes
+for name in alnum alpha blank cntrl digit graph lower print punct space upper xdigit ascii word; do
+  p="[[:${name}:]]"
+  x=$'0AaFzZ* _&.-\t\n'
+  printf '%s <%s>\n' "$name" "${x//$p/!}"
+done
+
+### pattern_quoted_named_classes
+p='[[:digit:]]'
+[[ 7 == $p ]] && echo active
+[[ 7 != "$p" ]] && echo quoted
+[[ '[[:digit:]]' == "$p" ]] && echo literal
+[[ 12 == +([[:digit:]]) ]] && echo extended
+case '7' in [[:digit:]]) echo digit;; esac
+case '*rest' in *t) echo wildcard;; esac
+
+### pattern_preserve_offsets
+shopt -s nocasematch
+x=İzİ
+printf '%s\n' "${x//?/X}" "${x//i/Y}" "${x//z/Z}" "${x/[[:upper:]]/A}" "${x//[[:lower:]]/L}"
+[[ A == [[:upper:]] ]] && echo upper
+[[ A != [[:lower:]] ]] && echo lower
+[[ A == [a-z] ]] && echo range
+
+### pattern_class_paths
+mkdir d1 dA d.
+touch d1/A.rs d1/1.rs dA/2.log d./2.log
+printf '%s\n' d[[:digit:]]/[[:alpha:]].rs d[[:alpha:]]/ d[![:digit:]]/*.log d1/"[[:digit:]]".rs
+shopt -s extglob
+printf '%s\n' d[[:digit:]]/@([[:alpha:]]|[[:digit:]]).rs

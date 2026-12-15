@@ -2650,6 +2650,19 @@ fn parse_word_parts_with_escapes(raw: &str, preserve_escapes: bool) -> Word {
                         glob.push(c2);
                         chars.next();
                         if c2 == ']' {
+                            // In [[:alpha:]_] the inner ']' terminates a
+                            // class name. In []a] it is a literal member.
+                            // An unclosed class must not swallow later
+                            // expansions, e.g. the $x in []$x.
+                            let member = matches!(glob.as_str(), "[]" | "[!]" | "[^]")
+                                || glob.strip_suffix(":]").is_some_and(|prefix| {
+                                    prefix[1..].rsplit_once("[:").is_some_and(|(_, name)| {
+                                        name.bytes().all(|b| b.is_ascii_alphabetic())
+                                    })
+                                });
+                            if member && chars.clone().any(|c| c == ']') {
+                                continue;
+                            }
                             break;
                         }
                     }

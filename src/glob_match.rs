@@ -6,12 +6,12 @@ pub fn glob_match(pattern: &str, value: &str) -> bool {
     if pattern == "*" {
         return true;
     }
-    if pattern == value {
+    if pattern == value && !pattern.contains('[') {
         return true;
     }
     let p: Vec<char> = pattern.chars().collect();
     let v: Vec<char> = value.chars().collect();
-    glob_match_iter(&p, &v, false)
+    glob_match_iter(&p, &v, false, false)
 }
 
 /// How [`pattern_match_with`] matches.
@@ -32,17 +32,8 @@ pub struct MatchOptions {
 /// in bash. [`glob_match`] and [`pattern_match`] keep treating a backslash as
 /// an ordinary character for their existing callers.
 pub fn pattern_match_with(pattern: &str, value: &str, options: MatchOptions) -> bool {
-    let (pattern, value): (std::borrow::Cow<str>, std::borrow::Cow<str>) = if options.nocase {
-        (pattern.to_lowercase().into(), value.to_lowercase().into())
-    } else {
-        (pattern.into(), value.into())
-    };
-    if options.extglob && contains_extglob(&pattern) {
-        return extglob_match(&pattern, &value);
-    }
-    let p: Vec<char> = pattern.chars().collect();
-    let v: Vec<char> = value.chars().collect();
-    glob_match_iter(&p, &v, true)
+    let pattern = CompiledPattern::new(pattern, options);
+    pattern.matches(&pattern.prepare(value))
 }
 
 /// A pattern prepared once for matching against many candidate substrings, as
@@ -61,13 +52,8 @@ pub struct CompiledPattern {
 impl CompiledPattern {
     /// `pattern` is in the backslash-escaped form of [`pattern_match_with`].
     pub fn new(pattern: &str, options: MatchOptions) -> Self {
-        let text = if options.nocase {
-            pattern.to_lowercase()
-        } else {
-            pattern.to_string()
-        };
-        let extglob = options.extglob && contains_extglob(&text);
-        let chars: Vec<char> = text.chars().collect();
+        let extglob = options.extglob && contains_extglob(pattern);
+        let chars: Vec<char> = pattern.chars().collect();
         let fixed_len = if extglob {
             None
         } else {
@@ -81,32 +67,37 @@ impl CompiledPattern {
         }
     }
 
-    /// Decode a value for matching (lower-cased under `nocase`).
+    /// Preserve one position per input character. Unicode lowercasing can
+    /// change that count (İ → i plus combining dot). Substitutions must use
+    /// positions in the original string, and named classes need its case.
     pub fn prepare(&self, value: &str) -> Vec<char> {
-        if self.options.nocase {
-            value.to_lowercase().chars().collect()
-        } else {
-            value.chars().collect()
-        }
+        value.chars().collect()
     }
 
     /// The literal character every match starts with, if the pattern
     /// begins with one; lets a caller skip positions that cannot match.
     pub fn first_literal(&self) -> Option<char> {
-        match self.chars.first()? {
+        let first = match self.chars.first()? {
             '\\' => self.chars.get(1).copied(),
             '*' | '?' | '[' => None,
             c if self.extglob && matches!(c, '+' | '@' | '!') => None,
             c => Some(*c),
-        }
+        };
+        first.filter(|c| !self.options.nocase || !c.is_alphabetic())
     }
 
     /// Does the pattern match all of `value` (from [`Self::prepare`])?
     pub fn matches(&self, value: &[char]) -> bool {
         if self.extglob {
-            match_from(&self.chars, 0, value, 0, false)
+            match_from(
+                &self.chars,
+                0,
+                value,
+                0,
+                MatchMode::new(self.options.nocase, false),
+            )
         } else {
-            glob_match_iter(&self.chars, value, true)
+            glob_match_iter(&self.chars, value, true, self.options.nocase)
         }
     }
 
@@ -116,7 +107,13 @@ impl CompiledPattern {
         if dotglob || value.first() != Some(&'.') {
             self.matches(value)
         } else if self.extglob {
-            match_from(&self.chars, 0, value, 0, true)
+            match_from(
+                &self.chars,
+                0,
+                value,
+                0,
+                MatchMode::new(self.options.nocase, true),
+            )
         } else {
             self.first_literal() == Some('.') && self.matches(value)
         }
@@ -132,14 +129,7 @@ fn fixed_match_len(pattern: &[char]) -> Option<usize> {
         match pattern[i] {
             '*' => return None,
             '\\' if i + 1 < pattern.len() => i += 2,
-            '[' => {
-                let mut end = i;
-                if match_char_class(pattern, &mut end).is_some() {
-                    i = end;
-                } else {
-                    i += 1;
-                }
-            }
+            '[' => i += bracket_match(&pattern[i..], '\0', true, false).map_or(1, |(len, _)| len),
             _ => i += 1,
         }
         len += 1;
@@ -167,142 +157,122 @@ pub(crate) fn push_pattern_literal(out: &mut String, c: char) {
     out.push(c);
 }
 
-/// Parse a `[...]` character class starting at `pattern[pi]` (which must be `[`).
-/// Returns `Some((negated, ranges))` where each range is `(start, end)` inclusive,
-/// and advances `*pi` past the closing `]`.
-/// Returns `None` if there is no closing `]` (treat `[` as literal).
-fn match_char_class(pattern: &[char], pi: &mut usize) -> Option<(bool, Vec<(char, char)>)> {
-    let start = *pi;
-    // Must start with '['
-    if pattern[start] != '[' {
-        return None;
+/// Bash compares characters one at a time under nocasematch. In particular
+/// the simple lowercase mapping for dotted capital I is a single i.
+fn folded(c: char, nocase: bool) -> char {
+    if !nocase {
+        c
+    } else if c.is_ascii() {
+        c.to_ascii_lowercase()
+    } else {
+        c.to_lowercase().next().unwrap_or(c)
     }
-    let mut i = start + 1;
-    if i >= pattern.len() {
-        return None;
-    }
+}
 
-    // Check for negation
-    let negated = pattern[i] == '!' || pattern[i] == '^';
-    if negated {
-        i += 1;
+/// Match a POSIX named class. As elsewhere in jsh these are Unicode
+/// character properties independent of the host's locale. Bash also
+/// accepts `word` and `ascii`.
+fn named_class(name: &[char], c: char) -> bool {
+    match name {
+        ['a', 'l', 'n', 'u', 'm'] => c.is_alphanumeric(),
+        ['a', 'l', 'p', 'h', 'a'] => c.is_alphabetic(),
+        ['a', 's', 'c', 'i', 'i'] => c.is_ascii(),
+        ['b', 'l', 'a', 'n', 'k'] => matches!(c, ' ' | '\t'),
+        ['c', 'n', 't', 'r', 'l'] => c.is_control(),
+        ['d', 'i', 'g', 'i', 't'] => c.is_ascii_digit(),
+        ['g', 'r', 'a', 'p', 'h'] => !c.is_control() && !c.is_whitespace(),
+        ['l', 'o', 'w', 'e', 'r'] => c.is_lowercase(),
+        ['p', 'r', 'i', 'n', 't'] => !c.is_control(),
+        ['p', 'u', 'n', 'c', 't'] => !c.is_alphanumeric() && !c.is_control() && !c.is_whitespace(),
+        ['s', 'p', 'a', 'c', 'e'] => c.is_whitespace(),
+        ['u', 'p', 'p', 'e', 'r'] => c.is_uppercase(),
+        ['w', 'o', 'r', 'd'] => c.is_alphanumeric() || c == '_',
+        ['x', 'd', 'i', 'g', 'i', 't'] => c.is_ascii_hexdigit(),
+        _ => false,
     }
+}
 
-    // If ']' appears right after '[' or '[!' / '[^', treat it as a literal char in the class
-    let mut ranges: Vec<(char, char)> = Vec::new();
-    let mut first = true;
-    while i < pattern.len() {
-        let c = pattern[i];
-        if c == ']' && !first {
-            // Found closing bracket
-            *pi = i + 1; // advance past ']'
-            return Some((negated, ranges));
+/// Parse a bracket expression in place, returning its width and whether
+/// it matches. The closing bracket in a named class such as [:digit:]
+/// belongs to the member. An unclosed outer bracket is a literal '['.
+fn bracket_match(p: &[char], c: char, escapes: bool, nocase: bool) -> Option<(usize, bool)> {
+    let negated = matches!(p.get(1), Some('!' | '^'));
+    let first = 1 + usize::from(negated);
+    let mut i = first;
+    let mut found = false;
+    let literal = |i: &mut usize| {
+        if escapes && p[*i] == '\\' && *i + 1 < p.len() {
+            *i += 1;
         }
-        first = false;
-        // Check for range: a-z
-        if i + 2 < pattern.len() && pattern[i + 1] == '-' && pattern[i + 2] != ']' {
-            let range_start = c;
-            let range_end = pattern[i + 2];
-            ranges.push((range_start, range_end));
-            i += 3;
-        } else {
-            ranges.push((c, c));
+        *i += 1;
+        folded(p[*i - 1], nocase)
+    };
+    let target = folded(c, nocase);
+    while i < p.len() {
+        if p[i] == ']' && i != first {
+            return Some((i + 1, found != negated));
+        }
+        if p[i..].starts_with(&['[', ':']) {
+            let start = i + 2;
+            let end = start
+                + p[start..]
+                    .iter()
+                    .take_while(|c| c.is_ascii_alphabetic())
+                    .count();
+            if p[end..].starts_with(&[':', ']']) {
+                found |= named_class(&p[start..end], c);
+                i = end + 2;
+                continue;
+            }
+        }
+        let lo = literal(&mut i);
+        if i + 1 < p.len() && p[i] == '-' && p[i + 1] != ']' {
             i += 1;
+            let hi = literal(&mut i);
+            found |= (lo..=hi).contains(&target);
+        } else {
+            found |= lo == target;
         }
     }
-
-    // No closing ']' found -- treat '[' as literal
     None
 }
 
-/// Check if a character matches a parsed character class.
-fn char_in_class(ch: char, negated: bool, ranges: &[(char, char)]) -> bool {
-    let mut found = false;
-    for &(lo, hi) in ranges {
-        let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
-        if ch >= lo && ch <= hi {
-            found = true;
-            break;
-        }
-    }
-    if negated {
-        !found
-    } else {
-        found
+/// Match one character and return the number of pattern characters it
+/// consumed. Stars and extended groups are handled by the caller.
+fn match_one(p: &[char], c: char, escapes: bool, nocase: bool) -> Option<usize> {
+    match p {
+        ['?', ..] => Some(1),
+        ['\\', next, ..] if escapes => (folded(*next, nocase) == folded(c, nocase)).then_some(2),
+        ['[', ..] => match bracket_match(p, c, escapes, nocase) {
+            Some((width, matches)) => matches.then_some(width),
+            None => (c == '[').then_some(1),
+        },
+        [literal, ..] => (folded(*literal, nocase) == folded(c, nocase)).then_some(1),
+        [] => None,
     }
 }
 
-/// Iterative two-pointer glob matching (O(n*m) worst case, no stack overflow).
-/// Supports `*`, `?`, and `[...]` character classes, and with `escapes` a
-/// backslash that makes the next pattern character literal.
-fn glob_match_iter(pattern: &[char], value: &[char], escapes: bool) -> bool {
-    let mut pi = 0;
-    let mut vi = 0;
-    let mut star_pi: Option<usize> = None;
-    let mut star_vi = 0;
-
+/// Iterative two-pointer glob matching. Always interpret an active star
+/// before comparing characters, even when the input itself contains '*'.
+fn glob_match_iter(pattern: &[char], value: &[char], escapes: bool, nocase: bool) -> bool {
+    let (mut pi, mut vi) = (0, 0);
+    let mut star = None;
     while vi < value.len() {
-        if escapes && pi + 1 < pattern.len() && pattern[pi] == '\\' {
-            if pattern[pi + 1] == value[vi] {
-                pi += 2;
-                vi += 1;
-            } else if let Some(sp) = star_pi {
-                pi = sp + 1;
-                star_vi += 1;
-                vi = star_vi;
-            } else {
-                return false;
-            }
-        } else if pi < pattern.len() && pattern[pi] == '[' {
-            let mut tmp_pi = pi;
-            if let Some((negated, ranges)) = match_char_class(pattern, &mut tmp_pi) {
-                if char_in_class(value[vi], negated, &ranges) {
-                    pi = tmp_pi;
-                    vi += 1;
-                    continue;
-                }
-                // Didn't match the class -- try star backtrack
-                if let Some(sp) = star_pi {
-                    pi = sp + 1;
-                    star_vi += 1;
-                    vi = star_vi;
-                    continue;
-                }
-                return false;
-            }
-            // No closing ']' -- treat '[' as literal
-            if pattern[pi] == value[vi] {
-                pi += 1;
-                vi += 1;
-            } else if let Some(sp) = star_pi {
-                pi = sp + 1;
-                star_vi += 1;
-                vi = star_vi;
-            } else {
-                return false;
-            }
-        } else if pi < pattern.len() && (pattern[pi] == '?' || pattern[pi] == value[vi]) {
+        if pattern.get(pi) == Some(&'*') {
             pi += 1;
+            star = Some((pi, vi));
+        } else if let Some(length) = match_one(&pattern[pi..], value[vi], escapes, nocase) {
+            pi += length;
             vi += 1;
-        } else if pi < pattern.len() && pattern[pi] == '*' {
-            star_pi = Some(pi);
-            star_vi = vi;
-            pi += 1;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_vi += 1;
-            vi = star_vi;
+        } else if let Some((after_star, start)) = &mut star {
+            *start += 1;
+            pi = *after_star;
+            vi = *start;
         } else {
             return false;
         }
     }
-
-    // Consume trailing stars
-    while pi < pattern.len() && pattern[pi] == '*' {
-        pi += 1;
-    }
-
-    pi == pattern.len()
+    pattern[pi..].iter().all(|&c| c == '*')
 }
 
 // ============================================================
@@ -312,38 +282,18 @@ fn glob_match_iter(pattern: &[char], value: &[char], escapes: bool) -> bool {
 
 /// Check if a pattern contains extglob syntax
 pub fn contains_extglob(pattern: &str) -> bool {
-    let mut escaped = false;
-    let mut i = 0;
-    let chars: Vec<char> = pattern.chars().collect();
-
-    while i < chars.len() {
-        if escaped {
-            escaped = false;
-            i += 1;
-            continue;
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            chars.next();
+        } else if matches!(c, '!' | '?' | '*' | '+' | '@') && chars.peek() == Some(&'(') {
+            return true;
         }
-
-        if chars[i] == '\\' {
-            escaped = true;
-            i += 1;
-            continue;
-        }
-
-        // Check for extglob patterns: !(, ?(, *(, +(, @(
-        if i + 1 < chars.len() && chars[i + 1] == '(' {
-            match chars[i] {
-                '!' | '?' | '*' | '+' | '@' => return true,
-                _ => {}
-            }
-        }
-
-        i += 1;
     }
-
     false
 }
 
-/// Match `value` against a shell pattern the way `case`, `[[ == ]]` and
+/// Match `value` against a shell pattern the way `case` and
 /// `${var#pat}` do: `@(a|b)` and friends are patterns only while
 /// `shopt -s extglob` is on, and plain glob syntax otherwise.
 pub fn pattern_match(pattern: &str, value: &str, extglob: bool) -> bool {
@@ -370,56 +320,55 @@ pub fn extglob_match(pattern: &str, value: &str) -> bool {
     }
     let p: Vec<char> = pattern.chars().collect();
     let v: Vec<char> = value.chars().collect();
-    match_from(&p, 0, &v, 0, false)
+    match_from(&p, 0, &v, 0, MatchMode::default())
 }
 
-/// True when `p[pi..]` matches all of `v[vi..]`. A hidden filename may
-/// require the first dot to come from a literal rather than a wildcard.
-fn match_from(p: &[char], pi: usize, v: &[char], vi: usize, literal_dot: bool) -> bool {
-    if pi >= p.len() {
-        return !literal_dot && vi >= v.len();
+#[derive(Clone, Copy, Default)]
+struct MatchMode {
+    nocase: bool,
+    literal_dot: bool,
+}
+
+impl MatchMode {
+    fn new(nocase: bool, literal_dot: bool) -> Self {
+        Self {
+            nocase,
+            literal_dot,
+        }
     }
 
-    if let Some((kind, alts, end)) = parse_extglob_group(p, pi) {
-        return match_group(kind, &alts, p, end, v, vi, literal_dot);
+    fn following(self) -> Self {
+        Self {
+            literal_dot: false,
+            ..self
+        }
     }
+}
 
-    if literal_dot {
-        let length = match &p[pi..] {
-            ['.', ..] => 1,
-            ['\\', '.', ..] => 2,
-            _ => return false,
+/// Match the remaining pattern at the current position. When matching a
+/// hidden filename only its first character needs a literal dot.
+fn match_from(p: &[char], mut pi: usize, v: &[char], mut vi: usize, mut mode: MatchMode) -> bool {
+    while pi < p.len() {
+        if let Some((kind, alts, end)) = parse_extglob_group(p, pi) {
+            return match_group(kind, &alts, p, end, v, vi, mode);
+        }
+        if mode.literal_dot && !matches!(&p[pi..], ['.', ..] | ['\\', '.', ..]) {
+            return false;
+        }
+        if p[pi] == '*' {
+            return (vi..=v.len()).any(|k| match_from(p, pi + 1, v, k, mode));
+        }
+        let Some(len) = v
+            .get(vi)
+            .and_then(|&c| match_one(&p[pi..], c, true, mode.nocase))
+        else {
+            return false;
         };
-        return v.get(vi) == Some(&'.') && match_from(p, pi + length, v, vi + 1, false);
+        pi += len;
+        vi += 1;
+        mode = mode.following();
     }
-
-    match p[pi] {
-        '\\' if pi + 1 < p.len() => {
-            if vi < v.len() && v[vi] == p[pi + 1] {
-                match_from(p, pi + 2, v, vi + 1, false)
-            } else {
-                false
-            }
-        }
-        '*' => {
-            // Every split point, shortest first.
-            (vi..=v.len()).any(|k| match_from(p, pi + 1, v, k, false))
-        }
-        '?' => vi < v.len() && match_from(p, pi + 1, v, vi + 1, false),
-        '[' => {
-            let mut after = pi;
-            match match_char_class(p, &mut after) {
-                Some((negated, ranges)) => {
-                    vi < v.len()
-                        && char_in_class(v[vi], negated, &ranges)
-                        && match_from(p, after, v, vi + 1, false)
-                }
-                // An unclosed `[` is a literal, as in a plain glob.
-                None => vi < v.len() && v[vi] == '[' && match_from(p, pi + 1, v, vi + 1, false),
-            }
-        }
-        c => vi < v.len() && v[vi] == c && match_from(p, pi + 1, v, vi + 1, false),
-    }
+    !mode.literal_dot && vi == v.len()
 }
 
 /// The five group operators, by their leading character.
@@ -440,28 +389,31 @@ fn match_group(
     end: usize,
     v: &[char],
     vi: usize,
-    literal_dot: bool,
+    mode: MatchMode,
 ) -> bool {
     let once = || {
-        (vi..=v.len())
-            .any(|k| alts_match(alts, &v[vi..k], literal_dot) && match_from(p, end, v, k, false))
+        (vi..=v.len()).any(|k| {
+            alts_match(alts, &v[vi..k], mode) && match_from(p, end, v, k, mode.following())
+        })
     };
     match kind {
         GroupKind::Not => {
-            !literal_dot
-                && (vi..=v.len())
-                    .any(|k| !alts_match(alts, &v[vi..k], false) && match_from(p, end, v, k, false))
+            !mode.literal_dot
+                && (vi..=v.len()).any(|k| {
+                    !alts_match(alts, &v[vi..k], mode.following())
+                        && match_from(p, end, v, k, mode.following())
+                })
         }
         GroupKind::ExactlyOne => once(),
-        GroupKind::ZeroOrOne => match_from(p, end, v, vi, literal_dot) || once(),
-        GroupKind::ZeroOrMore => match_repeat(alts, p, end, v, vi, true, literal_dot),
-        GroupKind::OneOrMore => match_repeat(alts, p, end, v, vi, false, literal_dot),
+        GroupKind::ZeroOrOne => match_from(p, end, v, vi, mode) || once(),
+        GroupKind::ZeroOrMore => match_repeat(alts, p, end, v, vi, true, mode),
+        GroupKind::OneOrMore => match_repeat(alts, p, end, v, vi, false, mode),
     }
 }
 
-/// Match zero (or one, when `allow_empty` is false) or more repetitions of
-/// `alts`, then the rest of the pattern. Each repetition must consume at least
-/// one character, which is what keeps `*(a|)` from looping forever.
+/// Visit each reachable repetition boundary once. A recursive call per
+/// character overflows the stack on long +([[:digit:]]) inputs and tries
+/// exponentially many equivalent splits for patterns like +(a|aa)b.
 fn match_repeat(
     alts: &[Vec<char>],
     p: &[char],
@@ -469,20 +421,53 @@ fn match_repeat(
     v: &[char],
     vi: usize,
     allow_empty: bool,
-    literal_dot: bool,
+    mode: MatchMode,
 ) -> bool {
-    if allow_empty && match_from(p, end, v, vi, literal_dot) {
+    if (allow_empty || alts_match(alts, &[], mode)) && match_from(p, end, v, vi, mode) {
         return true;
     }
-    (vi + 1..=v.len()).any(|k| {
-        alts_match(alts, &v[vi..k], literal_dot) && match_repeat(alts, p, end, v, k, true, false)
-    })
+    // Plain alternatives without a star have a single possible length.
+    let lengths: Vec<_> = alts
+        .iter()
+        .map(|alt| {
+            if alt.contains(&'(') {
+                None
+            } else {
+                fixed_match_len(alt)
+            }
+        })
+        .collect();
+    let mut reachable = vec![false; v.len() - vi + 1];
+    reachable[0] = true;
+    for start in vi..v.len() {
+        if !reachable[start - vi] {
+            continue;
+        }
+        let current = if start == vi { mode } else { mode.following() };
+        for (alt, &length) in alts.iter().zip(&lengths) {
+            let remaining = v.len() - start;
+            // An empty match cannot reach a new boundary.
+            let lengths = match length {
+                Some(len) => len.max(1)..=len.min(remaining),
+                None => 1..=remaining,
+            };
+            for len in lengths {
+                let next = start + len;
+                if !reachable[next - vi] && match_from(alt, 0, &v[start..next], 0, current) {
+                    if match_from(p, end, v, next, mode.following()) {
+                        return true;
+                    }
+                    reachable[next - vi] = true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// True when one alternative matches the whole of `value`.
-fn alts_match(alts: &[Vec<char>], value: &[char], literal_dot: bool) -> bool {
-    alts.iter()
-        .any(|alt| match_from(alt, 0, value, 0, literal_dot))
+fn alts_match(alts: &[Vec<char>], value: &[char], mode: MatchMode) -> bool {
+    alts.iter().any(|alt| match_from(alt, 0, value, 0, mode))
 }
 
 /// Parse the extended-glob group starting at `pattern[start]`, if there is one.
@@ -710,6 +695,13 @@ mod tests {
         assert!(!extglob_match("!(test)", "test"));
         assert!(extglob_match("!(*.txt)", "file.rs"));
         assert!(!extglob_match("!(*.txt)", "file.txt"));
+    }
+
+    #[test]
+    fn repeated_patterns_keep_stack_usage_independent_of_input_length() {
+        assert!(extglob_match("+([[:digit:]])", &"1".repeat(50_000)));
+        assert!(!extglob_match("+(a|aa)b", &"a".repeat(50_000)));
+        assert!(extglob_match("+(a|)x", "x"));
     }
 
     #[test]

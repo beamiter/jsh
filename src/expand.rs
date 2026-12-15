@@ -530,8 +530,8 @@ fn pathname_component_kind(
     Some(
         if state.shell_opts.globstar && text == "**" && globbable == [true, true] {
             PathnameComponentKind::Recursive
-        } else if extended {
-            PathnameComponentKind::Extended(extglob_pattern_for(text, globbable, state))
+        } else if extended || has_named_class(text, globbable) {
+            PathnameComponentKind::Extended(shell_pattern_for(text, globbable, state))
         } else if let Some(pattern) = glob_pattern_for(text, globbable, state.shell_opts.globstar) {
             PathnameComponentKind::Wildcard(glob::Pattern::new(&pattern).ok()?)
         } else {
@@ -758,9 +758,22 @@ fn glob_field(field: &Field, state: &mut ShellState) -> Vec<String> {
         ..glob::MatchOptions::new()
     };
     let terminal = terminal_globstar_paths(field, state, options);
-    if terminal.is_none() && state.shell_opts.extglob {
-        if let Some(file_start) = extglob_file_start(field) {
-            let matches = extglob_paths(field, file_start, state, options).unwrap_or_default();
+    if terminal.is_none() {
+        let extended = state
+            .shell_opts
+            .extglob
+            .then(|| extglob_file_start(field))
+            .flatten();
+        let file_start = extended.or_else(|| {
+            has_named_class(expanded, &field.globbable).then(|| {
+                expanded
+                    .trim_end_matches('/')
+                    .rfind('/')
+                    .map_or(0, |i| i + 1)
+            })
+        });
+        if let Some(file_start) = file_start {
+            let matches = shell_glob_paths(field, file_start, state, options).unwrap_or_default();
             return finish_pathname_matches(matches, state, expanded);
         }
     }
@@ -1517,7 +1530,12 @@ fn push_pattern_part(part: &WordPart, state: &mut ShellState, quoted: bool, out:
                 push_pattern_part(p, state, true, out);
             }
         }
-        WordPart::Variable(_) | WordPart::CommandSub(_) | WordPart::Arithmetic(_) if !quoted => {
+        WordPart::Variable(_)
+        | WordPart::CommandSub(_)
+        | WordPart::Arithmetic(_)
+        | WordPart::VariablePath { .. }
+            if !quoted =>
+        {
             out.push_str(&expand_part(part, state));
         }
         _ => out.push_str(&escape_pattern(&expand_part(part, state))),
@@ -2768,7 +2786,14 @@ fn field_contains_glob(field: &Field) -> bool {
     })
 }
 
-fn extglob_pattern_for(
+/// The glob crate only understands plain bracket ranges. Use jsh's
+/// component matcher when a nested [:name:] can be active.
+fn has_named_class(text: &str, globbable: &[bool]) -> bool {
+    text.match_indices("[:")
+        .any(|(i, _)| globbable[i] && text[..i].match_indices('[').any(|(j, _)| globbable[j]))
+}
+
+fn shell_pattern_for(
     text: &str,
     globbable: &[bool],
     state: &ShellState,
@@ -2786,20 +2811,24 @@ fn extglob_pattern_for(
     CompiledPattern::new(
         &pattern,
         MatchOptions {
-            extglob: true,
+            extglob: state.shell_opts.extglob,
             nocase: state.shell_opts.nocaseglob,
         },
     )
 }
 
-/// Resolve an extended pathname pattern, then match its final component.
-fn extglob_paths(
+/// Resolve a shell pathname pattern, then match its final component.
+fn shell_glob_paths(
     field: &Field,
     file_start: usize,
     state: &ShellState,
     options: glob::MatchOptions,
 ) -> Option<Vec<String>> {
-    let (end, extended) = extglob_component_end(field, file_start);
+    let (end, extended) = if state.shell_opts.extglob {
+        extglob_component_end(field, file_start)
+    } else {
+        (field.text.trim_end_matches('/').len(), false)
+    };
     let text = &field.text[file_start..end];
     let kind = pathname_component_kind(text, &field.globbable[file_start..end], extended, state)?;
     let (prefixes, _) = pathname_prefixes(field, &field.text[..file_start], state, options, false)?;
@@ -2900,8 +2929,8 @@ pub fn expand_words(words: &[Word], state: &mut ShellState) -> Vec<String> {
 /// `[[ $x == a* ]]` globs, and a quoted `=~` operand (or quoted part of one) is
 /// a literal string inside the regex. Quote characters are gone by the time the
 /// evaluator sees the operands, so the quoted characters are made literal here,
-/// where the parts are still known: glob metacharacters become one-character
-/// bracket expressions (`*` → `[*]`) and regex text goes through
+/// where the parts are still known: glob metacharacters are escaped as in
+/// `case` and regex text goes through
 /// `regex::escape`. The evaluator therefore always treats these operands as
 /// patterns.
 pub fn expand_conditional_words(words: &[Word], state: &mut ShellState) -> Vec<String> {
@@ -2944,66 +2973,30 @@ fn conditional_pattern_operator(word: &Word) -> Option<ConditionalPattern> {
     }
 }
 
-/// Can the expanded text of `part` act as a glob pattern? Quoted parts never
-/// can; unquoted globs and expansions can.
-fn part_is_globbable(part: &WordPart, quoted: bool) -> bool {
-    if quoted {
-        return false;
-    }
-    matches!(
-        part,
-        WordPart::Glob(_)
-            | WordPart::Variable(_)
-            | WordPart::VariablePath { .. }
-            | WordPart::CommandSub(_)
-            | WordPart::Arithmetic(_)
-    )
-}
-
 /// Expand a `[[ ]]` pattern operand, making every quoted character literal.
 fn expand_conditional_pattern(
     word: &Word,
     kind: ConditionalPattern,
     state: &mut ShellState,
 ) -> String {
+    if kind == ConditionalPattern::Glob {
+        return expand_pattern_word(word, state);
+    }
     let mut pattern = String::new();
     for part in word {
         let text = expand_part(part, state);
-        let active = match kind {
-            // Exactly the characters a pathname expansion may glob with.
-            ConditionalPattern::Glob => part_is_globbable(part, false),
-            // The regex operand's unquoted text arrives as literal parts (the
-            // parser protects only glob and brace characters in it), so here
-            // only real quoting makes text literal.
-            ConditionalPattern::Regex => !matches!(
-                part,
-                WordPart::Escaped(_)
-                    | WordPart::SingleQuoted(_)
-                    | WordPart::DoubleQuoted(_)
-                    | WordPart::Interpolated(_)
-            ),
-        };
-        // Unquoted text is a literal part too (only `*?[` get parts of their
-        // own), and its `(`, `|` and `)` are extglob syntax.
-        let quoted = !matches!(part, WordPart::Literal(_));
-        if active {
-            pattern.push_str(&text);
-        } else if kind == ConditionalPattern::Regex {
+        // The regex operand's unquoted text arrives as literal parts, so
+        // only real quoting makes text literal.
+        if matches!(
+            part,
+            WordPart::Escaped(_)
+                | WordPart::SingleQuoted(_)
+                | WordPart::DoubleQuoted(_)
+                | WordPart::Interpolated(_)
+        ) {
             pattern.push_str(&regex::escape(&text));
         } else {
-            for c in text.chars() {
-                // A one-character bracket expression is literal in both the
-                // plain and the extglob matcher; `\` needs one because the
-                // extglob matcher treats it as an escape, and a quoted `(` so
-                // it cannot open an extglob group.
-                if matches!(c, '*' | '?' | '[' | '\\') || (quoted && c == '(') {
-                    pattern.push('[');
-                    pattern.push(c);
-                    pattern.push(']');
-                } else {
-                    pattern.push(c);
-                }
-            }
+            pattern.push_str(&text);
         }
     }
     pattern

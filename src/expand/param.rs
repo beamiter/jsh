@@ -648,10 +648,6 @@ fn expand_pattern_text(raw: &str, state: &mut ShellState) -> String {
     expand_pattern_word(&crate::parser::parse_word_parts(raw), state)
 }
 
-fn matches(pattern: &str, text: &str, options: crate::glob_match::MatchOptions) -> bool {
-    crate::glob_match::pattern_match_with(pattern, text, options)
-}
-
 /// The text a pattern matches when it has no pattern characters at all, with
 /// its escapes removed. Such patterns (`${v//-/_}`, `${p%.txt}`) are the
 /// common case and are answered by plain string search instead of trying a
@@ -693,18 +689,19 @@ fn strip_pattern(
     let chars = compiled.prepare(value);
     let bounds = char_bounds(value);
     let n = chars.len();
-    // Candidate cut points, in the order the operator prefers them.
-    let cuts: Vec<usize> = match compiled.fixed_len {
-        Some(len) if len <= n => vec![if prefix { len } else { n - len }],
-        Some(_) => Vec::new(),
-        None => match (prefix, longest) {
-            (true, false) => (0..=n).collect(),
-            (true, true) => (0..=n).rev().collect(),
-            (false, false) => (0..=n).rev().collect(),
-            (false, true) => (0..=n).collect(),
-        },
+    // Iterate the requested lengths directly. A fixed-width pattern
+    // needs only one comparison, even when the value is very large.
+    let lengths = match compiled.fixed_len {
+        Some(len) => len..=len.min(n),
+        None => 0..=n,
     };
-    for cut in cuts {
+    for length in lengths {
+        let length = if longest && compiled.fixed_len.is_none() {
+            n - length
+        } else {
+            length
+        };
+        let cut = if prefix { length } else { n - length };
         let candidate = if prefix { &chars[..cut] } else { &chars[cut..] };
         if compiled.matches(candidate) {
             return if prefix {
@@ -804,37 +801,53 @@ impl Replacement {
             return self.apply_literal(value, &literal);
         }
         let compiled = crate::glob_match::CompiledPattern::new(&self.pattern, options);
+        // A one-character class, wildcard or case-insensitive literal
+        // can scan the original UTF-8 string without offset tables.
+        if self.anchor == Anchor::None && compiled.fixed_len == Some(1) {
+            let mut out = String::with_capacity(value.len());
+            let mut start = 0;
+            for (i, c) in value.char_indices() {
+                if compiled.matches(&[c]) {
+                    out.push_str(&value[start..i]);
+                    out.push_str(&self.pieces[0]);
+                    for piece in &self.pieces[1..] {
+                        out.push(c);
+                        out.push_str(piece);
+                    }
+                    start = i + c.len_utf8();
+                    if !self.global {
+                        break;
+                    }
+                }
+            }
+            out.push_str(&value[start..]);
+            return out;
+        }
         let chars = compiled.prepare(value);
         let bounds = char_bounds(value);
         let n = chars.len();
-        // Ends to try for a match starting at `start`, longest first.
-        let ends = |start: usize| -> Vec<usize> {
+        // Longest first. Avoid allocating a vector of every candidate
+        // end offset at each position in a global replacement.
+        let lengths = |remaining: usize| {
             match compiled.fixed_len {
-                Some(len) if start + len <= n => vec![start + len],
-                Some(_) => Vec::new(),
-                None => (start..=n).rev().collect(),
+                Some(len) => len..=len.min(remaining),
+                None => 0..=remaining,
             }
+            .rev()
         };
         match self.anchor {
-            Anchor::Start => {
-                for end in ends(0) {
-                    if compiled.matches(&chars[..end]) {
-                        let matched = &value[..bounds[end]];
-                        return format!("{}{}", self.render(matched), &value[bounds[end]..]);
-                    }
-                }
-                value.to_string()
-            }
-            Anchor::End => {
-                let starts: Vec<usize> = match compiled.fixed_len {
-                    Some(len) if len <= n => vec![n - len],
-                    Some(_) => Vec::new(),
-                    None => (0..=n).collect(),
-                };
-                for start in starts {
-                    if compiled.matches(&chars[start..]) {
-                        let matched = &value[bounds[start]..];
-                        return format!("{}{}", &value[..bounds[start]], self.render(matched));
+            Anchor::Start | Anchor::End => {
+                for len in lengths(n) {
+                    let start = if self.anchor == Anchor::Start {
+                        0
+                    } else {
+                        n - len
+                    };
+                    let end = start + len;
+                    if compiled.matches(&chars[start..end]) {
+                        let (left, tail) = value.split_at(bounds[start]);
+                        let (matched, right) = tail.split_at(bounds[end] - bounds[start]);
+                        return format!("{left}{}{right}", self.render(matched));
                     }
                 }
                 value.to_string()
@@ -859,9 +872,9 @@ impl Replacement {
                             None
                         } else {
                             // The longest non-empty match starting here.
-                            ends(i)
-                                .into_iter()
-                                .filter(|end| *end > i)
+                            lengths(n - i)
+                                .filter(|&len| len > 0)
+                                .map(|len| i + len)
                                 .find(|end| compiled.matches(&chars[i..*end]))
                         };
                     match found {
@@ -952,10 +965,10 @@ fn convert_case(
     pattern: Option<&str>,
     options: crate::glob_match::MatchOptions,
 ) -> String {
+    let compiled = pattern.map(|p| crate::glob_match::CompiledPattern::new(p, options));
     let mut out = String::with_capacity(value.len());
     for (idx, c) in value.chars().enumerate() {
-        let eligible = (all || idx == 0)
-            && pattern.is_none_or(|p| matches(p, c.encode_utf8(&mut [0u8; 4]), options));
+        let eligible = (all || idx == 0) && compiled.as_ref().is_none_or(|p| p.matches(&[c]));
         if !eligible {
             out.push(c);
             continue;
