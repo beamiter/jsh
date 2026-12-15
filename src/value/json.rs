@@ -10,6 +10,38 @@ use std::fmt;
 #[derive(Debug)]
 pub(crate) struct JsonValueInput(pub(crate) Value);
 
+/// Visit one complete array with the normal JSON number, nesting and
+/// duplicate-key rules. Callers must discard tentative work on failure:
+/// even a valid closing bracket may be followed by more input (NDJSON).
+pub(crate) fn visit_json_array(bytes: &[u8], visit: impl FnMut(Value)) -> bool {
+    struct Rows<F>(F);
+
+    impl<'de, F: FnMut(Value)> Visitor<'de> for Rows<F> {
+        type Value = ();
+
+        fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+            out.write_str("a JSON array")
+        }
+
+        fn visit_seq<S: SeqAccess<'de>>(mut self, mut seq: S) -> Result<(), S::Error> {
+            while let Some(JsonValueInput(row)) = seq.next_element()? {
+                (self.0)(row);
+            }
+            Ok(())
+        }
+    }
+
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let text = text.trim();
+    if !text.starts_with('[') {
+        return false;
+    }
+    let mut parser = serde_json::Deserializer::from_str(text);
+    parser.deserialize_seq(Rows(visit)).is_ok() && parser.end().is_ok()
+}
+
 impl<'de> Deserialize<'de> for JsonValueInput {
     fn deserialize<D: Deserializer<'de>>(parser: D) -> Result<Self, D::Error> {
         parser.deserialize_any(JsonVisitor).map(Self)

@@ -107,7 +107,7 @@ fn file_reader(name: &str, path: &str) -> Result<BufReader<io::Take<PrivateFd>>,
         })
 }
 
-pub(super) fn document_bytes(
+pub(crate) fn document_bytes(
     name: &str,
     input: PipelineData,
     args: &[String],

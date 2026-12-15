@@ -901,6 +901,7 @@ fn execute_value_pipeline(cmds: &[Command], state: &mut ShellState) -> Result<()
 
     let mut stdin_demand = None;
     let mut data = PipelineData::Empty;
+    let mut prepared = None::<crate::value_builtins::JsonReduction>;
     for (i, cmd) in cmds.iter().enumerate() {
         let simple = match cmd {
             Command::Simple(s) => s,
@@ -959,7 +960,31 @@ fn execute_value_pipeline(cmds: &[Command], state: &mut ShellState) -> Result<()
                 }
             }
         }
-        let result = if i == 0 && stdin_demand.is_some() {
+        let reduction = if name == "from-json"
+            && crate::value_builtins::reader_args(name, args).is_ok_and(|reader| {
+                !reader.stream && (reader.path.is_some() || matches!(data, PipelineData::Bytes(_)))
+            }) {
+            cmds.get(i + 1)
+                .and_then(|next| crate::shadowing::json_reduction(next, state))
+        } else {
+            None
+        };
+        let result = if let Some(reducer) = prepared.take() {
+            reducer.finish(state)
+        } else if let Some(reducer) = reduction {
+            let bytes = crate::value_builtins::document_bytes(name, data, args)
+                .map_err(|code| (i, code))?;
+            prepared = reducer.decode(&bytes);
+            if prepared.is_some() {
+                Ok(PipelineData::Empty)
+            } else {
+                // Reuse the same input for NDJSON fallback and the original
+                // diagnostics. A file operand must never be opened twice.
+                PipelineData::Bytes(bytes)
+                    .into_values()
+                    .map(PipelineData::Values)
+            }
+        } else if i == 0 && stdin_demand.is_some() {
             crate::value_builtins::stream_from_stdin(
                 name,
                 args,

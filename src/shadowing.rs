@@ -538,6 +538,23 @@ pub(crate) fn stage_prefix_demand(
     None
 }
 
+/// Only inspect a direct, already resolved builtin consumer. Substitutions
+/// and other words that could have side effects must wait for the full parse.
+pub(crate) fn json_reduction(
+    next: &Command,
+    state: &ShellState,
+) -> Option<crate::value_builtins::JsonReduction> {
+    let Command::Simple(simple) = next else {
+        return None;
+    };
+    let name = literal_head(simple)?;
+    if !matches!(name, "math" | "count" | "length") {
+        return None;
+    }
+    let args = preview_args(Vec::new(), &simple.words[1..], state)?;
+    crate::value_builtins::JsonReduction::new(name, &args)
+}
+
 /// A sort can retain just the rows that a following slice will inspect.
 /// Only used after resolving the in-process builtin pipeline. Previewing a
 /// count must never run a substitution, expand a glob, or advance RANDOM.

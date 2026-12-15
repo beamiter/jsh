@@ -324,6 +324,58 @@ pub(crate) fn math_reduces(args: &[String]) -> bool {
     })
 }
 
+/// A fixed-size reduction that can be computed while decoding an array.
+/// Finalize it only at the consumer stage, after argument validation, so
+/// that empty or overflowing inputs fail at math, never at from-json.
+pub(crate) struct JsonReduction {
+    accumulator: Accumulator,
+    field: Option<String>,
+}
+
+impl JsonReduction {
+    pub(crate) fn new(name: &str, args: &[String]) -> Option<Self> {
+        let fold = match (name, args) {
+            ("count" | "length", []) => Fold::Count,
+            ("math", [op] | [op, _]) if op != "count" => Fold::new(op)?,
+            _ => return None,
+        };
+        Some(Self {
+            accumulator: Accumulator::new(fold),
+            field: args.get(1).cloned(),
+        })
+    }
+
+    pub(crate) fn decode(mut self, bytes: &[u8]) -> Option<Self> {
+        crate::value::visit_json_array(bytes, |row| {
+            if matches!(self.accumulator.fold, Fold::Count) {
+                self.accumulator.n += 1;
+            } else if let Some(value) = numeric_sample(&row, self.field.as_deref()) {
+                self.accumulator.add(value);
+            }
+        })
+        .then_some(self)
+    }
+
+    pub(crate) fn finish(self, state: &mut ShellState) -> Result<PipelineData, i32> {
+        if self.accumulator.n == 0 && !matches!(self.accumulator.fold, Fold::Count) {
+            return no_numbers();
+        }
+        math_result(self.accumulator.finish(), state)
+    }
+}
+
+fn numeric_sample(row: &Value, field: Option<&str>) -> Option<NumericValue> {
+    match field {
+        Some(field) => row.get(field)?.as_number(),
+        None => row.as_number(),
+    }
+}
+
+fn no_numbers() -> Result<PipelineData, i32> {
+    eprintln!("math: no numeric values");
+    Err(1)
+}
+
 pub(super) fn vb_math(
     input: PipelineData,
     args: &[String],
@@ -358,18 +410,14 @@ pub(super) fn vb_math(
         eprintln!("math: unknown op '{op}'");
         return Err(1);
     }
-    let field = args.get(1);
+    let field = args.get(1).map(String::as_str);
     let mut nums = input
         .into_value_iter()?
-        .filter_map(|row| match field {
-            Some(field) => row.get(field).and_then(Value::as_number),
-            None => row.as_number(),
-        })
+        .filter_map(|row| numeric_sample(&row, field))
         .peekable();
     if nums.peek().is_none() {
         check_stream_completion()?;
-        eprintln!("math: no numeric values");
-        return Err(1);
+        return no_numbers();
     }
     let answer = match op {
         "product" => numeric_product(nums).map(numeric_math_result),
@@ -387,6 +435,13 @@ pub(super) fn vb_math(
         }
     };
     check_stream_completion()?;
+    math_result(answer, state)
+}
+
+fn math_result(
+    answer: Result<Value, &'static str>,
+    state: &mut ShellState,
+) -> Result<PipelineData, i32> {
     let result = answer.map_err(|message| {
         eprintln!("{message}");
         state.set_error(message.to_owned(), 1);
