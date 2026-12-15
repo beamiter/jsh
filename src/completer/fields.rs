@@ -5,15 +5,33 @@ use super::{
     Completion, CompletionKind, ShellState, MAX_COMPLETION_ITEMS,
     MAX_COMPLETION_PROJECT_FILE_BYTES, MAX_COMPLETION_TEXT_BYTES,
 };
-use crate::parser::ast::{Command, RedirectKind, SimpleCommand, Word, WordPart};
+use crate::parser::ast::{Command, PathSeg, RedirectKind, SimpleCommand, Word, WordPart};
+use crate::value::{JsonValueInput, Value};
 use crate::value_builtins::{
-    detect_format, math_reduces, open_operand, reader_args, summary_expects_field, summary_fields,
-    JoinPlan,
+    coerce_string_to_value, detect_format, get_arguments, math_reduces, open_operand,
+    parse_cell_path, reader_args, summary_expects_field, summary_fields, JoinPlan,
 };
 use indexmap::IndexMap;
 use std::path::Path;
 
-type Fields = IndexMap<String, String>;
+type Fields = IndexMap<String, Column>;
+
+/// Keep a bounded nested sample for cell paths and downstream projections.
+/// Scalar columns retain only the type, never the actual string or number.
+struct Column {
+    kind: String,
+    sample: Option<Value>,
+}
+
+impl From<&str> for Column {
+    fn from(kind: &str) -> Self {
+        Self {
+            kind: kind.to_owned(),
+            sample: None,
+        }
+    }
+}
+
 const SAMPLE_BYTES: usize = 256 * 1024;
 
 fn last_pipeline(source: &str) -> Option<Vec<Command>> {
@@ -41,6 +59,7 @@ pub(super) fn previous_command(source: &str) -> Option<String> {
 
 fn preview(words: &[Word], state: &ShellState) -> Option<Vec<String>> {
     let mut result = Vec::new();
+    let mut left = SAMPLE_BYTES;
     for word in words {
         if let [WordPart::Tilde(user), rest @ ..] = word.as_slice() {
             let home = expand_completion_prefix(&format!("~{user}/"), state)?;
@@ -48,9 +67,14 @@ fn preview(words: &[Word], state: &ShellState) -> Option<Vec<String>> {
                 home.trim_end_matches('/').to_owned(),
             )];
             path.extend_from_slice(rest);
+            left = inline_budget(&path, state, left)?;
             result.extend(crate::expand::preview_word(&path, state)?);
         } else {
+            left = inline_budget(word, state, left)?;
             result.extend(crate::expand::preview_word(word, state)?);
+        }
+        if result.len() > MAX_COMPLETION_ITEMS {
+            return None;
         }
     }
     Some(result)
@@ -114,6 +138,7 @@ pub(super) fn pipeline_field_completions(
             | "select"
             | "sort-by"
             | "group-by"
+            | "split-by"
             | "join-by"
             | "reject"
             | "get"
@@ -146,7 +171,7 @@ pub(super) fn pipeline_field_completions(
     if cmd == "summarize" && !summary_expects_field(&args)? {
         return summary_operations(prefix);
     }
-    let fields = if cmd == "join-by" && args.len() >= 3 && args.last()? == "--right-key" {
+    let mut fields = if cmd == "join-by" && args.len() >= 3 && args.last()? == "--right-key" {
         file_fields(&args[1], detect_format(&args[1]))?
     } else {
         if !field_position(cmd, &args)
@@ -156,15 +181,39 @@ pub(super) fn pipeline_field_completions(
         }
         infer_fields(earlier, state)?
     };
+    let decoded = unescape_shell_word(prefix);
+    let (parent, prefix) = if cmd == "get" {
+        if let Some((parent, leaf)) = decoded.rsplit_once('.') {
+            fields = project(fields, parent, false)?;
+            (&decoded[..=parent.len()], leaf)
+        } else {
+            ("", decoded.as_str())
+        }
+    } else {
+        ("", decoded.as_str())
+    };
     let skip_used = matches!(cmd, "select" | "reject" | "compact" | "sort-by" | "move");
     let completions: Vec<_> = fields
         .into_iter()
         .filter(|(name, _)| !name.is_empty() && (!skip_used || !args.contains(name)))
-        .map(|(name, kind)| Completion::new(name, CompletionKind::Other).with_desc(&kind))
+        .filter(|(name, _)| {
+            // These names cannot be addressed as field segments by get.
+            cmd != "get" || (!name.contains(['.', '[', ']']) && name.parse::<i64>().is_err())
+        })
+        .map(|(name, column)| Completion::new(name, CompletionKind::Other).with_desc(&column.kind))
         .collect();
-    let mut ranked = rank_prefix_then_fuzzy(completions, &unescape_shell_word(prefix));
+    let mut ranked = rank_prefix_then_fuzzy(completions, prefix);
+    let parent = escape_shell_word(parent);
+    // A long path prefix repeated for every candidate can dwarf the
+    // original sample. Cap that amplification before building the strings.
+    if !parent.is_empty() {
+        ranked.truncate(SAMPLE_BYTES / parent.len());
+    }
     for completion in &mut ranked {
         completion.text = escape_shell_word(&completion.text);
+        if !parent.is_empty() {
+            completion.text.insert_str(0, &parent);
+        }
         if completion.text.starts_with('~') {
             completion.text.insert(0, '\\');
         }
@@ -226,14 +275,33 @@ fn infer_fields(commands: &[Command], state: &ShellState) -> Option<Fields> {
             "update" | "insert" | "upsert" => {
                 transforms.push((name.to_owned(), preview(words.get(..1)?, state)?));
             }
-            "rename" | "select" | "reject" | "into" | "summarize" | "join-by" => {
+            "get" | "flatten" | "default" | "rename" | "select" | "reject" | "into"
+            | "summarize" | "join-by" => {
                 transforms.push((name.to_owned(), preview(words, state)?));
             }
             _ => break,
         }
     }
-    for (name, args) in transforms.into_iter().rev() {
+    let mut transforms = transforms.into_iter().rev().peekable();
+    while let Some((name, args)) = transforms.next() {
         match name.as_str() {
+            "get" => {
+                let (path, _) = get_arguments(&args)?;
+                let flatten = transforms.peek().is_some_and(|(name, _)| name == "flatten");
+                fields = project(fields, path, flatten)?;
+            }
+            // Flatten preserves records. A list projected by get above
+            // supplies a representative row only at this explicit boundary.
+            "flatten" => {}
+            "default" => {
+                let fallback = coerce_string_to_value(args.first()?);
+                for name in &args[1..] {
+                    let column = fields.entry(name.clone()).or_insert_with(|| "null".into());
+                    if column.kind == "null" {
+                        *column = value_kind(&fallback).into();
+                    }
+                }
+            }
             "select" => fields.retain(|field, _| args.contains(field)),
             "reject" => fields.retain(|field, _| !args.contains(field)),
             "rename" => {
@@ -245,11 +313,20 @@ fn infer_fields(commands: &[Command], state: &ShellState) -> Option<Fields> {
                 fields.insert(args.first()?.clone(), "value".into());
             }
             "into" => {
-                if let Some(kind) = fields.get_mut(args.get(1)?) {
-                    kind.clone_from(&args[0]);
+                if let Some(column) = fields.get_mut(args.get(1)?) {
+                    *column = args[0].as_str().into();
                 }
             }
-            "summarize" => fields = summary_fields(&args, &fields)?,
+            "summarize" => {
+                let kinds = fields
+                    .into_iter()
+                    .map(|(name, column)| (name, column.kind))
+                    .collect();
+                fields = summary_fields(&args, &kinds)?
+                    .into_iter()
+                    .map(|(name, kind)| (name, Column { kind, sample: None }))
+                    .collect();
+            }
             "join-by" => {
                 let plan = JoinPlan::parse(&args).ok()?;
                 if plan.adds_columns() {
@@ -264,6 +341,30 @@ fn infer_fields(commands: &[Command], state: &ShellState) -> Option<Fields> {
         }
     }
     Some(fields)
+}
+
+/// A leading index selects a pipeline row. All other indices address
+/// list values inside that row, using the same rules as the get builtin.
+fn project(mut fields: Fields, path: &str, flatten: bool) -> Option<Fields> {
+    let path = parse_cell_path(path);
+    let parts = match path.as_slice() {
+        [PathSeg::Index(_)] => return Some(fields),
+        [PathSeg::Index(_), rest @ ..] => rest,
+        parts => parts,
+    };
+    let [PathSeg::Field(name), rest @ ..] = parts else {
+        return None;
+    };
+    let value = fields.swap_remove(name)?.sample?;
+    let value = if rest.is_empty() {
+        value
+    } else {
+        crate::expand::resolve_cell_path(&value, rest)?.clone()
+    };
+    if !flatten && !value.is_record() {
+        return None;
+    }
+    native_fields(value)
 }
 
 /// Charge every occurrence before preview_word copies values or splits fields.
@@ -383,7 +484,7 @@ fn source_fields(
             return if source.stream {
                 array_fields(input.as_bytes())
             } else {
-                Some(structured_fields(&input, format)?.into_iter().collect())
+                structured_columns(&input, format)
             };
         }
     };
@@ -402,7 +503,7 @@ fn array_fields(bytes: &[u8]) -> Option<Fields> {
     else {
         return None;
     };
-    Some(native_field_types(member)?.into_iter().collect())
+    native_fields(member)
 }
 
 fn file_fields(path: &str, format: &str) -> Option<Fields> {
@@ -424,41 +525,61 @@ fn file_fields(path: &str, format: &str) -> Option<Fields> {
         text = crate::io_guard::read_regular_text(path, MAX_COMPLETION_PROJECT_FILE_BYTES).ok()?;
         &text
     };
-    Some(structured_fields(content, format)?.into_iter().collect())
+    structured_columns(content, format)
+}
+
+#[cfg(test)]
+pub(super) fn structured_fields(content: &str, format: &str) -> Option<Vec<(String, String)>> {
+    Some(
+        structured_columns(content, format)?
+            .into_iter()
+            .map(|(name, column)| (name, column.kind))
+            .collect(),
+    )
 }
 
 /// Field names and value types from one structured document.
-pub(super) fn structured_fields(content: &str, format: &str) -> Option<Vec<(String, String)>> {
-    let value: serde_json::Value = match format {
-        "json" => match serde_json::from_str(content.trim()) {
-            Ok(value) => value,
-            Err(_) => {
-                // As in from-json, each line must be a complete JSON value.
-                // An array on one line is a row, not a list of records.
-                let mut first = None;
+fn structured_columns(content: &str, format: &str) -> Option<Fields> {
+    let value = match format {
+        "json" => {
+            // Validate every member without retaining the entire decoded array.
+            let mut first = None;
+            if crate::value::visit_json_array(content.as_bytes(), |row| {
+                if first.is_none() && row.is_record() {
+                    first = Some(row);
+                }
+            }) {
+                first?
+            } else if let Ok(JsonValueInput(value)) = serde_json::from_str(content.trim()) {
+                value
+            } else {
+                // Each NDJSON line is a single row, even when it's a list.
+                first = None;
                 for line in content
                     .lines()
                     .map(str::trim)
                     .filter(|line| !line.is_empty())
                 {
-                    let value: serde_json::Value = serde_json::from_str(line).ok()?;
-                    if first.is_none() && value.is_object() {
-                        first = Some(value);
+                    let JsonValueInput(row) = serde_json::from_str(line).ok()?;
+                    if first.is_none() && row.is_record() {
+                        first = Some(row);
                     }
                 }
                 first?
             }
-        },
+        }
         "ndjson" | "jsonl" => {
             let first = content.lines().find(|line| !line.trim().is_empty())?;
-            serde_json::from_str(first).ok()?
+            let JsonValueInput(row) = serde_json::from_str(first).ok()?;
+            if !row.is_record() {
+                return None;
+            }
+            row
         }
-        "yaml" | "yml" => {
-            return native_field_types(crate::yaml::from_slice_value(content.as_bytes()).ok()?);
-        }
+        "yaml" | "yml" => crate::yaml::from_slice_value(content.as_bytes()).ok()?,
         "toml" => {
             let parsed: toml::Value = toml::from_str(content).ok()?;
-            return native_field_types(crate::value_builtins::value_from_toml(parsed));
+            crate::value_builtins::value_from_toml(parsed)
         }
         "csv" => {
             // Use the same logical header and row boundaries as CSV import.
@@ -478,7 +599,7 @@ pub(super) fn structured_fields(content: &str, format: &str) -> Option<Vec<(Stri
                             ),
                             None => "column",
                         };
-                        (name.into_owned(), kind.to_string())
+                        (name.into_owned(), kind.into())
                     })
                     .collect(),
             );
@@ -486,26 +607,10 @@ pub(super) fn structured_fields(content: &str, format: &str) -> Option<Vec<(Stri
         _ => return None,
     };
 
-    // A list of records is the common shape; a bare record works too.
-    let record = match &value {
-        serde_json::Value::Array(items) if format == "json" => {
-            items.iter().find(|item| item.is_object())?
-        }
-        other => other,
-    };
-    let object = record.as_object()?;
-    Some(
-        object
-            .iter()
-            .map(|(name, value)| (name.clone(), json_value_kind(value).to_string()))
-            .take(MAX_COMPLETION_ITEMS)
-            .collect(),
-    )
+    native_fields(value)
 }
 
-fn native_field_types(value: crate::value::Value) -> Option<Vec<(String, String)>> {
-    use crate::value::Value;
-
+fn native_fields(value: Value) -> Option<Fields> {
     let fields = match value {
         Value::Record(fields) => fields,
         Value::List(rows) => rows.into_iter().find_map(|row| match row {
@@ -514,37 +619,36 @@ fn native_field_types(value: crate::value::Value) -> Option<Vec<(String, String)
         })?,
         _ => return None,
     };
+    let mut budget = SAMPLE_BYTES;
     Some(
         fields
             .into_iter()
             .take(MAX_COMPLETION_ITEMS)
             .map(|(name, value)| {
-                let kind = match value {
-                    Value::Null => "null",
-                    Value::Bool(_) => "bool",
-                    Value::Int(_) => "int",
-                    Value::Float(_) => "float",
-                    Value::String(_) => "string",
-                    Value::List(_) => "list",
-                    Value::Record(_) => "record",
-                    Value::Binary(_) => "binary",
-                    Value::Closure(_) => "closure",
-                };
-                (name, kind.to_owned())
+                let mut column = Column::from(value_kind(&value));
+                if matches!(value, Value::Record(_) | Value::List(_)) {
+                    if let Some(left) = budget.checked_sub(value.estimated_size()) {
+                        budget = left;
+                        column.sample = Some(value);
+                    }
+                }
+                (name, column)
             })
             .collect(),
     )
 }
 
-fn json_value_kind(value: &serde_json::Value) -> &'static str {
+fn value_kind(value: &Value) -> &'static str {
     match value {
-        serde_json::Value::Null => "null",
-        serde_json::Value::Bool(_) => "bool",
-        serde_json::Value::Number(number) if number.is_i64() => "int",
-        serde_json::Value::Number(_) => "float",
-        serde_json::Value::String(_) => "string",
-        serde_json::Value::Array(_) => "list",
-        serde_json::Value::Object(_) => "record",
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Int(_) => "int",
+        Value::Float(_) => "float",
+        Value::String(_) => "string",
+        Value::List(_) => "list",
+        Value::Record(_) => "record",
+        Value::Binary(_) => "binary",
+        Value::Closure(_) => "closure",
     }
 }
 
@@ -571,6 +675,95 @@ mod tests {
             .into_iter()
             .map(|item| item.text)
             .collect()
+    }
+
+    #[test]
+    fn get_completes_nested_records_and_indices_with_shell_quoting() {
+        let mut state = ShellState::new(false);
+        let sample =
+            r#"[{"user profile":{"city name":"Ada","zip":1},"items":[{"sku":"A"},{"price":3}]}]"#;
+        for source in ["from-json", "from-json --stream"] {
+            for (query, expected) in [
+                (r"get user\ profile.ci", r"user\ profile.city\ name"),
+                (r#"get "user profile.ci"#, r#""user profile.city name""#),
+                ("get -i 0.items.0.sk", "0.items.0.sku"),
+                ("get items[-1].pr", r"items\[-1\].price"),
+                ("get items[0].sk", r"items\[0\].sku"),
+                ("get 'user profile' | select zi", "zip"),
+                ("rename 'user profile' owner | get owner.zi", "owner.zip"),
+                ("get 0 | get items.1.pr", "items.1.price"),
+                ("get items | flatten | select sk", "sku"),
+                ("get --optional items.0 | get sk", "sku"),
+                ("get items | flatten | summarize --by sk", "sku"),
+            ] {
+                let line = format!("{source} <<< '{sample}' | {query}");
+                assert_eq!(candidates(&line, &mut state), [expected], "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn nested_samples_do_not_cross_type_changes_or_run_substitutions() {
+        let mut state = ShellState::new(false);
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("never");
+        let sample = r#"{"items":[{"secret_sku":1}],"info":{"secret_sku":1}}"#;
+        for query in [
+            "get items | select secret_s",
+            "get items.secret_s",
+            "get items.4.secret_s",
+            "reject info | get info.secret_s",
+            "update info cleared | get info.secret_s",
+            "into string info | get info.secret_s",
+            "get info | unknown | select secret_s",
+        ] {
+            let line = format!("from-ndjson <<< '{sample}' | {query}");
+            assert!(candidates(&line, &mut state).is_empty(), "{line}");
+        }
+        let line = format!(
+            "from-json <<< '{sample}' | get $(touch {}; echo info) | select secret_s",
+            marker.display()
+        );
+        assert!(candidates(&line, &mut state).is_empty());
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn default_preserves_fields_and_supplies_missing_columns_and_kinds() {
+        let mut state = ShellState::new(false);
+        let input =
+            r#"from-json <<< '{"user":{"name":"Ada"},"missing":null}' | default 0 missing visits"#;
+        for (cmd, expected) in [
+            ("get user.na", "user.name"),
+            ("split-by vis", "visits"),
+            ("where miss", "missing"),
+        ] {
+            let line = format!("{input} | {cmd}");
+            assert_eq!(candidates(&line, &mut state), [expected], "{line}");
+        }
+        let line = format!("{input} | select ");
+        let fields = complete(&line, line.len(), &mut state).1;
+        for name in ["missing", "visits"] {
+            let column = fields.iter().find(|item| item.text == name).unwrap();
+            assert_eq!(column.description.as_deref(), Some("int"));
+        }
+    }
+
+    #[test]
+    fn nested_file_samples_are_bounded_and_validate_the_entire_document() {
+        let mut state = ShellState::new(false);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("users.json");
+        let line = format!("open {} | get profile.ci", file.display());
+        fs::write(&file, r#"[{"profile":{"city":"Ada"}}]"#).unwrap();
+        assert_eq!(candidates(&line, &mut state), ["profile.city"]);
+        fs::write(&file, r#"[{"profile":{"city":"Ada"}},bad]"#).unwrap();
+        assert!(!candidates(&line, &mut state).contains(&"profile.city".to_owned()));
+        let huge = "x".repeat(SAMPLE_BYTES);
+        fs::write(&file, format!(r#"{{"profile":{{"city":"{huge}"}}}}"#)).unwrap();
+        assert!(!candidates(&line, &mut state).contains(&"profile.city".to_owned()));
+        let parent = format!("open {} | get prof", file.display());
+        assert_eq!(candidates(&parent, &mut state), ["profile"]);
     }
 
     #[test]
@@ -671,7 +864,10 @@ mod tests {
         // Splitting would discard all padding and leave one small JSON word.
         let line = r#"echo $JSH_PAD$JSH_PAD'{"inline_key":1}' | from-json | get inline_k"#;
         assert!(!candidates(line, &mut state).contains(&"inline_key".into()));
+        let transform = r#"from-json <<< '{"profile":{"inline_key":1}}' | get $JSH_PAD$JSH_PAD'profile' | select inline_k"#;
+        assert!(!candidates(transform, &mut state).contains(&"inline_key".into()));
         state.set_var("JSH_PAD", " ");
+        assert!(candidates(transform, &mut state).contains(&"inline_key".into()));
         assert!(candidates(line, &mut state).contains(&"inline_key".into()));
     }
 

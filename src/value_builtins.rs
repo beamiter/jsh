@@ -1480,7 +1480,7 @@ fn input_as_string(input: PipelineData) -> Result<String, i32> {
 // `wrap`, `flatten`)
 // ---------------------------------------------------------------------------
 
-fn parse_cell_path(s: &str) -> Vec<PathSeg> {
+pub(crate) fn parse_cell_path(s: &str) -> Vec<PathSeg> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_bracket = false;
@@ -1519,7 +1519,7 @@ fn parse_cell_path(s: &str) -> Vec<PathSeg> {
     out
 }
 
-fn get_arguments(args: &[String]) -> Option<(&str, bool)> {
+pub(crate) fn get_arguments(args: &[String]) -> Option<(&str, bool)> {
     let mut ignore = false;
     let mut path_arg = None;
     let mut options = true;
