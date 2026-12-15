@@ -279,3 +279,64 @@ fn first_and_last_keep_missing_endpoints_and_validate_the_output_schema() {
         assert!(matches!(summarize(PipelineData::Empty, args), Err(2)));
     }
 }
+
+#[test]
+fn median_and_product_follow_group_and_adjacent_run_boundaries() {
+    let data = br#"[
+        {"k":"a","n":5}, {"k":"a","n":"4"}, {"k":"a","n":2},
+        {"k":"b","n":true}, {"k":"b","n":6}, {"k":"b","n":null},
+        {"k":"a","n":1}, {"k":"c","n":"?"}, {"k":"c"}
+    ]"#;
+    for runs in [false, true] {
+        let mut args = vec!["--by", "k", "median", "n", "product", "n"];
+        if runs {
+            args.push("--runs");
+        }
+        let out = summarize(PipelineData::Bytes(data.to_vec()), &args)
+            .unwrap()
+            .into_values()
+            .unwrap();
+        let values: Vec<_> = out.iter().map(Value::to_json).collect();
+        assert_eq!(
+            values[0],
+            json!({"k":"a", "median_n": if runs {json!(4)} else {json!(3)}, "product_n":40})
+        );
+        assert_eq!(values[1], json!({"k":"b","median_n":3.5,"product_n":6}));
+        if runs {
+            assert_eq!(values[2], json!({"k":"a","median_n":1,"product_n":1}));
+        }
+        assert_eq!(
+            values.last().unwrap(),
+            &json!({"k":"c","median_n":null,"product_n":null})
+        );
+    }
+    let empty = summarize(PipelineData::Empty, &["median", "n", "product", "n"])
+        .unwrap()
+        .into_values()
+        .unwrap();
+    assert_eq!(
+        empty[0].to_json(),
+        json!({"median_n":null,"product_n":null})
+    );
+}
+
+#[test]
+fn grouped_products_recover_from_intermediate_overflow_and_report_final_errors() {
+    let input = r#"[{"n":9223372036854775807},{"n":9223372036854775807},{"n":9223372036854775807},{"n":0}]"#;
+    let output = pipeline(
+        "from-json | summarize product n median n | to-ndjson",
+        input,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+        json!({"product_n":0,"median_n":9223372036854775807_i64})
+    );
+    let output = pipeline(
+        "from-json | summarize --by k product n | to-json",
+        r#"[{"k":1,"n":9223372036854775807},{"k":1,"n":2}]"#,
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("summarize: product_n: math product"));
+}

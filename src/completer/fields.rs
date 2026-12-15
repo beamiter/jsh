@@ -86,6 +86,8 @@ fn summary_operations(prefix: &str) -> Option<Vec<Completion>> {
         ("last", "Last value in each group"),
         ("sum", "Sum a numeric column"),
         ("avg", "Average a numeric column"),
+        ("median", "Median of a numeric column"),
+        ("product", "Multiply values in a numeric column"),
         ("min", "Minimum"),
         ("max", "Maximum"),
         ("variance", "Population variance"),
@@ -856,5 +858,17 @@ mod tests {
         let targets =
             complete_pipe_targets("cat file | from-ndjson | where {|x| $x.ok} | su", "su");
         assert_eq!(targets.first().unwrap().text, "summarize");
+    }
+
+    #[test]
+    fn summary_median_and_product_complete_operations_and_fields() {
+        let mut state = ShellState::new(false);
+        let start = "range 1..3 | wrap score | summarize";
+        for op in ["median", "product"] {
+            let line = format!("{start} {}", &op[..3]);
+            assert_eq!(candidates(&line, &mut state), [op]);
+            let line = format!("{start} {op} sco");
+            assert_eq!(candidates(&line, &mut state), ["score"]);
+        }
     }
 }

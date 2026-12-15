@@ -542,7 +542,7 @@ const SIGS: &[Signature] = &[
         input: Type::Table,
         output: Type::Table,
         params: &[p_rest("aggregates", Type::String)],
-        desc: "Summarize in one pass. Repeat --by FIELD to group, then count or first/last/sum/avg/min/max/variance/stddev FIELD. First and last preserve input order and use null for missing fields. Defaults to count. With --runs, summarize consecutive equal keys separately. Example: summarize --by service count avg ms max ms.",
+        desc: "Summarize in one pass. Repeat --by FIELD to group, then count or first/last/sum/avg/min/max/median/product/variance/stddev FIELD. Exact median stores numeric samples per group. First and last preserve input order and use null for missing fields. Defaults to count. With --runs, summarize consecutive equal keys separately. Example: summarize --by service count avg ms max ms.",
     },
     Signature {
         name: "math",

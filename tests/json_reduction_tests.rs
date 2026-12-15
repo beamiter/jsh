@@ -189,3 +189,27 @@ fn document_groups_keep_the_same_order_as_a_drained_stream() {
         "summarize: sum_n:",
     );
 }
+
+#[test]
+fn projected_reductions_validate_unselected_fields_and_keep_the_last_duplicate() {
+    for stage in ["count", "math median n", "math sum n", "math product n"] {
+        for (data, why) in [
+            (
+                br#"[{"n":2,"other":{"v":1e999}}]"#.as_slice(),
+                "number out of range",
+            ),
+            (
+                br#"[{"n":2,"other":["\uD800"]}]"#,
+                "unexpected end of hex escape",
+            ),
+        ] {
+            check(data, stage, "status 1 1 1\n", why);
+        }
+    }
+    let rows = r#"[{"n":-1,"\u006e":4},{"n":2},{"n":1,"n":[]},{"n":5,"n":null}]"#;
+    success(rows, "math median n", "3");
+    success(rows, "math product n", "8");
+    success("[1,2]\n3\n5\n", "math product", "15");
+    success("[1,2]\n3\n5\n", "math median", "4");
+    check(b"[]", "math median", "status 1 0 1\n", "no numeric values");
+}

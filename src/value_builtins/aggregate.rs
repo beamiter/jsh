@@ -182,11 +182,13 @@ impl Moments {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Fold {
     Count,
     Sum(Total),
     Average(Total),
+    Median(Vec<NumericValue>),
+    Product(Product),
     Extreme { minimum: bool, best: NumericValue },
     Spread { stddev: bool, moments: Moments },
 }
@@ -196,6 +198,8 @@ impl Fold {
         Some(match op {
             "count" => Self::Count,
             "sum" => Self::Sum(Total::Integer(0)),
+            "median" => Self::Median(Vec::new()),
+            "product" => Self::Product(Product::new()),
             "avg" | "mean" => Self::Average(Total::Integer(0)),
             "min" | "max" => Self::Extreme {
                 minimum: op == "min",
@@ -219,7 +223,7 @@ impl Fold {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Accumulator {
     fold: Fold,
     n: u64,
@@ -234,6 +238,8 @@ impl Accumulator {
         self.n += 1;
         match &mut self.fold {
             Fold::Count => {}
+            Fold::Median(samples) => samples.push(value),
+            Fold::Product(product) => product.add(value),
             Fold::Sum(total) | Fold::Average(total) => total.add(value),
             Fold::Extreme { minimum, best } => {
                 // NaNs are absent for extrema, preserving math's infinity seed
@@ -267,6 +273,8 @@ impl Accumulator {
             ),
             Fold::Sum(Total::Float(sum)) => NumericValue::Float(sum.result(1)),
             Fold::Average(total) => total.mean(self.n),
+            Fold::Median(samples) => median(samples),
+            Fold::Product(product) => product.finish()?,
             Fold::Extreme { best, .. } => best,
             Fold::Spread { moments, stddev } => {
                 let variance = moments.m2 / self.n as f64;
@@ -320,9 +328,8 @@ fn elementwise(op: &str) -> Option<fn(f64) -> f64> {
 }
 
 pub(crate) fn math_reduces(args: &[String]) -> bool {
-    args.first().is_some_and(|op| {
-        (op != "count" && Fold::new(op).is_some()) || matches!(op.as_str(), "product" | "median")
-    })
+    args.first()
+        .is_some_and(|op| op != "count" && Fold::new(op).is_some())
 }
 
 /// Only publish a reduction after the entire document has parsed and
@@ -452,37 +459,22 @@ pub(super) fn vb_math(
             numeric_math_result(NumericValue::Float(apply(number.as_f64())))
         });
     }
-    let fold = Fold::new(op);
-    if !matches!(op, "product" | "median") && matches!(fold, None | Some(Fold::Count)) {
+    let Some(fold) = Fold::new(op).filter(|f| !matches!(f, Fold::Count)) else {
         eprintln!("math: unknown op '{op}'");
         return Err(1);
-    }
+    };
     let field = args.get(1).map(String::as_str);
-    let mut nums = input
-        .into_value_iter()?
-        .filter_map(|row| numeric_sample(&row, field))
-        .peekable();
-    if nums.peek().is_none() {
-        check_stream_completion()?;
+    let mut accumulator = Accumulator::new(fold);
+    for row in input.into_value_iter()? {
+        if let Some(value) = numeric_sample(&row, field) {
+            accumulator.add(value);
+        }
+    }
+    check_stream_completion()?;
+    if accumulator.n == 0 {
         return no_numbers();
     }
-    let answer = match op {
-        "product" => numeric_product(nums).map(numeric_math_result),
-        "median" => {
-            let samples = nums.collect();
-            check_stream_completion()?;
-            Ok(numeric_math_result(median(samples)))
-        }
-        _ => {
-            let mut accumulator = Accumulator::new(fold.expect("validated op"));
-            for value in nums {
-                accumulator.add(value);
-            }
-            accumulator.finish()
-        }
-    };
-    check_stream_completion()?;
-    math_result(answer, state)
+    math_result(accumulator.finish(), state)
 }
 
 fn math_result(
@@ -725,6 +717,7 @@ pub(crate) fn summary_fields(
             Measure::Numeric(acc) => match acc.fold {
                 Fold::Count => "int",
                 Fold::Average(_) | Fold::Spread { .. } => "float",
+                Fold::Median(_) | Fold::Product(_) => "number",
                 _ => field_type.unwrap_or("number"),
             },
         };
@@ -809,55 +802,51 @@ impl GroupedSummary {
     }
 }
 
-/// Multiply exactly while every input is an integer, like `math sum`.
-///
-/// The f64 fold this replaces rounded every intermediate product, so
-/// `[9007199254740993, 1]` came back as 9007199254740992 and an out-of-range
-/// product printed as an inexact number. An integer result must fit i64;
-/// a zero anywhere makes it exactly 0, even after an intermediate product
-/// has left the i128 accumulator. A float switches to f64 for the rest.
-fn numeric_product(
-    values: impl Iterator<Item = NumericValue>,
-) -> Result<NumericValue, &'static str> {
-    // None once the exact integer product no longer fits in i128.
-    let mut integer_product = Some(1_i128);
-    let mut saw_zero = false;
-    // Rounded shadow of the integer prefix, used only if a float appears
-    // after the exact accumulator overflowed.
-    let mut rounded_prefix = 1.0_f64;
-    let mut float_product = None;
-    for value in values {
-        if let Some(product) = &mut float_product {
-            *product *= value.as_f64();
-            continue;
-        }
-        match value {
-            NumericValue::Int(number) => {
-                saw_zero |= number == 0;
-                rounded_prefix *= number as f64;
-                integer_product =
-                    integer_product.and_then(|product| product.checked_mul(i128::from(number)));
-            }
-            NumericValue::Float(number) => {
-                let prefix = if saw_zero {
-                    0.0
-                } else {
-                    integer_product.map_or(rounded_prefix, |product| product as f64)
-                };
-                float_product = Some(prefix * number);
-            }
+/// An integer product stays exact unless a float occurs. Keep a rounded
+/// prefix in parallel in case a later float follows an i128 overflow. A
+/// subsequent integer zero always recovers the exact product.
+#[derive(Clone)]
+enum Product {
+    Integer { exact: Option<i128>, rounded: f64 },
+    Float(f64),
+}
+
+impl Product {
+    fn new() -> Self {
+        Self::Integer {
+            exact: Some(1),
+            rounded: 1.0,
         }
     }
-    if let Some(product) = float_product {
-        return Ok(NumericValue::Float(product));
+
+    fn add(&mut self, value: NumericValue) {
+        match self {
+            Self::Float(product) => *product *= value.as_f64(),
+            Self::Integer { exact, rounded } => match value {
+                NumericValue::Int(n) => {
+                    *rounded *= n as f64;
+                    *exact = if n == 0 {
+                        Some(0)
+                    } else {
+                        exact.and_then(|prefix| prefix.checked_mul(i128::from(n)))
+                    };
+                }
+                NumericValue::Float(n) => {
+                    *self = Self::Float(exact.map_or(*rounded, |prefix| prefix as f64) * n);
+                }
+            },
+        }
     }
-    if saw_zero {
-        return Ok(NumericValue::Int(0));
+
+    fn finish(self) -> Result<NumericValue, &'static str> {
+        match self {
+            Self::Float(value) => Ok(NumericValue::Float(value)),
+            Self::Integer { exact, .. } => exact
+                .and_then(|n| i64::try_from(n).ok())
+                .map(NumericValue::Int)
+                .ok_or("math product: integer result is outside the i64 range"),
+        }
     }
-    integer_product
-        .and_then(|product| i64::try_from(product).ok())
-        .map(NumericValue::Int)
-        .ok_or("math product: integer result is outside the i64 range")
 }
 
 fn numeric_math_result(value: NumericValue) -> Value {
