@@ -2,6 +2,7 @@
 //! retain one selected field per group. Exact median keeps all the samples.
 use super::{NumericValue, PipelineData, ShellState, Value, ValueKey};
 use crate::pipeline_data::{check_stream_completion, record_stream_failure};
+use crate::value::NumberProjection;
 use indexmap::IndexMap;
 use std::collections::{HashSet, VecDeque};
 
@@ -366,24 +367,34 @@ impl JsonReduction {
     }
 
     pub(crate) fn decode(mut self, bytes: &[u8]) -> Option<Self> {
-        crate::value::visit_json_array(bytes, |row| match &mut self.0 {
+        let valid = match &mut self.0 {
+            Reduction::Numeric(acc, _) if matches!(acc.fold, Fold::Count) => {
+                NumberProjection::Skip.visit(bytes, |_| acc.n += 1)
+            }
             Reduction::Numeric(acc, field) => {
-                if matches!(acc.fold, Fold::Count) {
-                    acc.n += 1;
-                } else if let Some(value) = numeric_sample(&row, field.as_deref()) {
-                    acc.add(value);
-                }
+                let projection = field
+                    .as_deref()
+                    .map_or(NumberProjection::Scalar, NumberProjection::Field);
+                projection.visit(bytes, |sample| {
+                    if let Some(value) = sample {
+                        acc.add(value);
+                    }
+                })
             }
-            Reduction::Groups(groups) => groups.add(&row),
+            Reduction::Groups(groups) => {
+                crate::value::visit_json_array(bytes, |row| groups.add(&row))
+            }
             Reduction::Slice { rows, limit, tail } => {
-                if *tail {
-                    super::push_last(rows, *limit, row);
-                } else if rows.len() < *limit {
-                    rows.push_back(row);
-                }
+                crate::value::visit_json_array(bytes, |row| {
+                    if *tail {
+                        super::push_last(rows, *limit, row);
+                    } else if rows.len() < *limit {
+                        rows.push_back(row);
+                    }
+                })
             }
-        })
-        .then_some(self)
+        };
+        valid.then_some(self)
     }
 
     pub(crate) fn finish(self, state: &mut ShellState) -> Result<PipelineData, i32> {
