@@ -82,3 +82,32 @@ fn ordered_window_rotates_at_end_of_stream_and_preserves_tail_ties() {
         json!([17, 16, 15, 14, 13]),
     );
 }
+
+#[test]
+fn scalar_sort_keeps_equal_mixed_values_stable_and_large_integers_exact() {
+    let input = r#"[9007199254740993,"1",1,true,9007199254740992,-3,0]"#;
+    assert_eq!(
+        query(input, "sort"),
+        json!([
+            -3,
+            0,
+            "1",
+            1,
+            true,
+            9007199254740992_i64,
+            9007199254740993_i64
+        ]),
+    );
+    assert_eq!(
+        query(input, "sort -r"),
+        json!([
+            9007199254740993_i64,
+            9007199254740992_i64,
+            "1",
+            1,
+            true,
+            0,
+            -3
+        ]),
+    );
+}

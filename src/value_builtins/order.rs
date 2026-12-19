@@ -82,9 +82,15 @@ impl<'a> SortOrder<'a> {
         true
     }
 
+    #[inline]
     fn compare(&self, a: &Value, b: &Value) -> Ordering {
         let order = if self.fields.is_empty() {
-            a.compare_for_sort(b)
+            // Keep integer streams on the same direct path as integer fields.
+            // Mixed numeric types still need the exact cross-type comparison.
+            match (a, b) {
+                (Value::Int(x), Value::Int(y)) => x.cmp(y),
+                _ => a.compare_for_sort(b),
+            }
         } else {
             self.fields
                 .iter()
