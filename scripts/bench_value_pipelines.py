@@ -86,8 +86,13 @@ def fixtures(directory: Path, n: int) -> dict[str, Case]:
     regex_rows = min(n, 20000)
     total = n * (n - 1) // 2
     threshold = n // 3
+    filtered = number(total - threshold * (threshold + 1) // 2)
     return {
         "startup": Case("true", digest(b"")),
+        "arithmetic_loop": Case(
+            'total=0; for ((i=1;i<=50000;i++)); do ((total+=i)); done; echo "$total"',
+            number(50000 * 50001 // 2),
+        ),
         "function_loop": Case(
             'f(){ local x=$1; }; for ((i=0;i<50000;i++)); do f "$i"; done; echo "$i"',
             number(50000),
@@ -142,11 +147,17 @@ op show""",
             ' | str replace -r "[0-9]+" "hi" | unique -c | to-json',
             pretty([{"value": "abchi", "count": regex_rows}]),
         ),
-        "ndjson_filtered_sum": Case(
-            f"from-ndjson | where n -gt {threshold} | get n | math sum",
-            number(total - threshold * (threshold + 1) // 2),
-            "events.ndjson",
-        ),
+        **{
+            name: Case(
+                f"{reader} | where n -gt {threshold} | get n | math sum", filtered, source
+            )
+            for name, reader, source in [
+                ("ndjson_filtered_sum", "from-ndjson", "events.ndjson"),
+                ("json_filtered_sum", "from-json", "events.json"),
+                ("json_stream_filtered_sum", "from-json --stream", "events.json"),
+                ("csv_filtered_sum", "from-csv", "events.csv"),
+            ]
+        },
         "ndjson_top_five": Case(
             "from-ndjson | sort-by -r n | take 5 | to-json", pretty(last), "events.ndjson"
         ),
@@ -297,12 +308,15 @@ def references(cases: dict[str, Case], n: int) -> dict[str, list[str]]:
     return {
         **{
             name: ["bash", "--noprofile", "--norc", "-c", cases[name].command]
-            for name in ("startup", "function_loop", "function_dispatch")
+            for name in ("startup", "arithmetic_loop", "function_loop", "function_dispatch")
         },
         "ndjson_filtered_sum": [
             "jq",
             "-n",
             f"reduce (inputs | select(.n > {n // 3})) as $r (0; . + $r.n)",
+        ],
+        "json_filtered_sum": [
+            "jq", f"reduce (.[] | select(.n > {n // 3})) as $r (0; . + $r.n)"
         ],
         "ndjson_top_five": ["jq", "-s", "sort_by(.n) | reverse | .[:5]"],
         "json_document_sum": ["jq", "reduce .[] as $r (0; . + $r.n)"],
@@ -338,6 +352,8 @@ def nushell_cases(cases: dict[str, Case], n: int) -> tuple[dict[str, Case], dict
             ' | str replace -r "[0-9]+" "hi" | uniq -c | ' + pretty_json
         ),
         "ndjson_filtered_sum": f"{ndjson} | where n > {n // 3} | get n | math sum",
+        "json_filtered_sum": f"from json --strict | where n > {n // 3} | get n | math sum",
+        "csv_filtered_sum": f"from csv | where n > {n // 3} | get n | math sum",
         "ndjson_top_five": f"{ndjson} | sort-by -r n | first 5 | {pretty_json}",
         "ndjson_to_csv": f"{ndjson} | to csv",
         "json_document_sum": "from json --strict | get n | math sum",
@@ -486,9 +502,15 @@ def main() -> None:
         default=0,
         help="extra startup measurements without GNU time (try 120)",
     )
+    parser.add_argument(
+        "--startup-args", type=int, default=0,
+        help="also time and check this many 24-byte positional arguments with --startup-samples",
+    )
     parser.add_argument("--references", action="store_true", help="also measure local Bash and jq")
     parser.add_argument("--output", type=Path, help="write JSON here instead of stdout")
     args = parser.parse_args()
+    if args.startup_args < 0 or (args.startup_args and not args.startup_samples):
+        parser.error("--startup-args requires a nonnegative count and --startup-samples")
     if args.nushell and (args.references or args.startup_samples or args.baseline_ref != "local"):
         parser.error("--references, --startup-samples and --baseline-ref require --baseline")
     if (
@@ -520,6 +542,17 @@ def main() -> None:
         work = Path(root)
         workloads = fixtures(work, args.rows)
         if args.baseline:
+            if args.case and "json_late_fallback" in args.case:
+                # An escape in the last key forces a retry after the compact prefix.
+                path = work / "late.json"
+                with path.open("wb") as out:
+                    out.write(b"[")
+                    for i in range(args.rows - 1):
+                        out.write(b'{"n":%d,"v":true,"tag":"text"},' % i)
+                    out.write(b'{"\\u006e":%d,"v":true,"tag":"text"}]' % (args.rows - 1))
+                workloads["json_late_fallback"] = Case(
+                    "from-json | math sum n", number(args.rows * (args.rows - 1) // 2), path.name
+                )
             if args.case and "sort_shuffled_records" in args.case:
                 workloads["sort_shuffled_records"] = shuffled_records(work, args.rows)
             if args.case and "ndjson_to_wide_csv" in args.case:
@@ -610,6 +643,21 @@ def main() -> None:
                 commands[program] = ([paths[program], *argv], case.stdin)
             if name == "startup" and args.startup_samples:
                 report["direct_startup"] = direct_startup(work, commands, args.startup_samples)
+                if args.startup_args:
+                    # All startup invocations end in -c true. Keep each binary's
+                    # option prefix and give it the same command and arguments.
+                    script = f'test "$#" -eq {args.startup_args}'
+                    operands = ["x" * 24] * args.startup_args
+                    expanded = {
+                        label: ([*argv[:-1], script, "bench", *operands], None)
+                        for label, (argv, _) in commands.items()
+                    }
+                    report["argument_startup"] = {
+                        "command": script,
+                        "argument_count": args.startup_args,
+                        "argument_bytes": 24,
+                        **direct_startup(work, expanded, args.startup_samples),
+                    }
             samples = {key: [] for key in commands}
             for run in range(-args.warmups, args.samples):
                 for key in rotated_order(list(commands), run):

@@ -129,6 +129,29 @@ def randomized(exe: Path, work: Path, trials: int, seed: int) -> None:
             assert decode(f"{reader} | math sum score", source) == [sum(scores)]
             assert decode(f"{reader} | math median score", source) == [statistics.median(scores)]
             assert decode(f"{reader} | math max shifted", source) == [max(shifted)]
+
+        # Use the same signed, often repeated numbers for every reader.
+        # Keep at least one match because math sum rejects an empty input.
+        threshold = min(scores[trial % len(scores)], max(scores) - 1)
+        filtered = [number for number in scores if number > threshold]
+        events = [{"id": i, "n": number} for i, number in enumerate(scores)]
+        events_json = encode(events)
+        buf = io.StringIO(newline="")
+        writer = csv.DictWriter(buf, fieldnames=["id", "n"])
+        writer.writeheader()
+        writer.writerows(events)
+        for reader, source in (
+            ("from-ndjson", b"\n".join(map(encode, events))),
+            ("from-json", events_json),
+            ("from-json --stream", events_json),
+            ("from-csv", buf.getvalue().encode()),
+        ):
+            pipeline = f"{reader} | where n -gt {threshold} | get n"
+            for op, expected in (("math sum", sum(filtered)), ("count", len(filtered))):
+                command = f"{pipeline} | {op}"
+                actual = int(run(command, source))
+                assert actual == expected, (trial, command, expected, actual)
+
         output = run("from-json --stream | to-ndjson", data)
         assert list(map(json.loads, output.splitlines())) == rows
 
@@ -374,6 +397,9 @@ def large(exe: Path, work: Path) -> None:
         )
         assert json.loads(result) == expected
         assert int(check(f"{reader} {path} | math sum n")) == n * (n - 1) // 2
+        threshold = n // 3
+        filtered = f"{reader} {path} | where n -gt {threshold} | get n | math sum"
+        assert int(check(filtered)) == (n * (n - 1) - threshold * (threshold + 1)) // 2
         assert int(check(f"{reader} {path} | count")) == n
         assert int(check(f"{reader} {path} | last {n - 1} | count")) == n - 1
         check(f"{reader} | math sum n", oversized_stdin=path)
@@ -381,6 +407,9 @@ def large(exe: Path, work: Path) -> None:
     # records would exceed the address space limit before the reducer runs.
     assert int(check("from-json compact.json | math sum n")) == n * (n - 1) // 2
     assert int(check("from-json compact.json | count")) == n
+    projected = "from-json compact.json | where n -ge 0 | get n"
+    assert int(check(projected + " | math sum")) == n * (n - 1) // 2
+    assert int(check(projected + " | count")) == n
     assert int(check(f"from-json compact.json | last {n - 1} | length")) == n - 1
     assert int(check("from-json compact.json | last | get n")) == n - 1
     assert int(check("from-json compact.json | take 1 | get n")) == 0
