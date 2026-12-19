@@ -302,10 +302,15 @@ pub struct Parser<'a> {
     newlines: Option<Vec<usize>>,
     /// Span of the token `advance` consumed most recently.
     prev_span: (usize, usize),
-    /// Tokens consumed while a command's `BASH_COMMAND` text is being
-    /// collected: each span, and whether the next token follows it without a
-    /// space (`2>&1`, `<<EOF`, `{fd}>`).
-    recording: Option<Vec<((usize, usize), bool)>>,
+    recording: Option<CommandText>,
+}
+
+/// Render `BASH_COMMAND` as the parser consumes each token. Redirects such
+/// as `2>&1`, `<<EOF` and `{fd}>` can suppress the next separator.
+#[derive(Default)]
+struct CommandText {
+    text: String,
+    glue_next: bool,
 }
 
 /// Unlike parentheses, braces are reserved words only in certain grammar
@@ -340,13 +345,9 @@ impl<'a> Parser<'a> {
     /// 1-based line of byte `offset`.
     fn line_at(&mut self, offset: usize) -> usize {
         let input = self.input;
-        let newlines = self.newlines.get_or_insert_with(|| {
-            input
-                .bytes()
-                .enumerate()
-                .filter_map(|(i, b)| (b == b'\n').then_some(i))
-                .collect()
-        });
+        let newlines = self
+            .newlines
+            .get_or_insert_with(|| memchr::memchr_iter(b'\n', input.as_bytes()).collect());
         newlines.partition_point(|&nl| nl < offset) + 1
     }
 
@@ -366,47 +367,42 @@ impl<'a> Parser<'a> {
 
     /// Start collecting the tokens of a command's text, returning any outer
     /// collection so it can be resumed afterwards.
-    fn begin_recording(&mut self) -> Option<Vec<((usize, usize), bool)>> {
-        self.recording.replace(Vec::new())
+    fn begin_recording(&mut self) -> Option<CommandText> {
+        self.recording.replace(CommandText::default())
     }
 
-    /// Finish the current collection and render it the way bash prints a
-    /// command: tokens as written, separated by one space.
-    fn finish_recording(&mut self, outer: Option<Vec<((usize, usize), bool)>>) -> String {
-        let tokens = std::mem::replace(&mut self.recording, outer).unwrap_or_default();
-        let mut text = String::new();
-        let mut glue = true;
-        for ((start, end), glue_next) in tokens {
-            if !glue {
-                text.push(' ');
-            }
-            text.push_str(self.input.get(start..end).unwrap_or_default());
-            glue = glue_next;
-        }
-        text
+    fn finish_recording(&mut self, outer: Option<CommandText>) -> String {
+        std::mem::replace(&mut self.recording, outer)
+            .unwrap_or_default()
+            .text
     }
 
-    /// Mark the most recently collected token as joined to the next one.
     fn glue_recorded_token(&mut self) {
-        if let Some(last) = self.recording.as_mut().and_then(|tokens| tokens.last_mut()) {
-            last.1 = true;
+        if let Some(record) = self.recording.as_mut() {
+            record.glue_next = true;
         }
     }
 
     fn advance(&mut self) {
         self.prev_span = self.current.span;
-        if let Some(tokens) = self.recording.as_mut() {
+        if let Some(record) = self.recording.as_mut() {
             // Line breaks inside a header (`for x\nin ...`) are not part of
             // the command's printed form.
             if self.current.token != Token::Newline {
-                let glue = matches!(
+                if !record.text.is_empty() && !record.glue_next {
+                    record.text.push(' ');
+                }
+                let (start, end) = self.current.span;
+                record
+                    .text
+                    .push_str(self.input.get(start..end).unwrap_or_default());
+                record.glue_next = matches!(
                     self.current.token,
                     Token::DupFd
                         | Token::HereDoc
                         | Token::HereDocStrip
                         | Token::RedirectFd(_, RedirectOp::DupOutput | RedirectOp::DupInput)
                 );
-                tokens.push((self.current.span, glue));
             }
         }
         if let Some(t) = self.peeked.take() {
@@ -443,9 +439,9 @@ impl<'a> Parser<'a> {
     }
 
     fn expect_word(&mut self) -> Result<String, ParseError> {
-        match &self.current.token {
+        match &mut self.current.token {
             Token::Word(w) => {
-                let w = w.clone();
+                let w = std::mem::take(w);
                 self.advance();
                 Ok(w)
             }
@@ -697,8 +693,8 @@ impl<'a> Parser<'a> {
                 false
             };
             if is_assign {
-                let w = if let Token::Word(w) = &self.current.token {
-                    w.clone()
+                let w = if let Token::Word(w) = &mut self.current.token {
+                    std::mem::take(w)
                 } else {
                     unreachable!()
                 };
@@ -768,16 +764,16 @@ impl<'a> Parser<'a> {
                 if *line == 0 {
                     *line = self.end_line(self.prev_span);
                 }
-            } else if let Token::Word(w) = &self.current.token {
-                let w = w.clone();
-                if is_declaration_command(words) && split_compound_assignment(&w).is_some() {
+            } else if let Token::Word(w) = &mut self.current.token {
+                let conditional = words.is_empty() && w == "[[";
+                if is_declaration_command(words) && split_compound_assignment(w).is_some() {
                     compound_args.push((words.len(), w.clone()));
                 }
-                words.push(parse_word_parts(&w));
+                words.push(take_word_parts(w));
                 self.advance();
                 // `[[` opens a conditional expression: everything up to the
                 // matching `]]` belongs to it, including operator characters.
-                if words.len() == 1 && w == "[[" {
+                if conditional {
                     self.parse_conditional_words(words)?;
                 }
             } else {
@@ -1019,9 +1015,8 @@ impl<'a> Parser<'a> {
         let words = if self.is_keyword("in") {
             self.advance();
             let mut ws = Vec::new();
-            while let Token::Word(w) = &self.current.token {
-                let w = w.clone();
-                ws.push(parse_word_parts(&w));
+            while let Token::Word(w) = &mut self.current.token {
+                ws.push(take_word_parts(w));
                 self.advance();
             }
             Some(ws)
@@ -1294,31 +1289,24 @@ impl<'a> Parser<'a> {
 
     fn parse_command(&mut self) -> Result<Command, ParseError> {
         // Check for function definition: name() { ... }
-        if let Token::Word(name) = &self.current.token {
-            let name = name.clone();
-            if !is_reserved_word(&name) {
-                if let Token::LParen = self.peek() {
-                    // Could be function def
-                    let saved = self.current.clone();
-                    self.advance(); // consume name
-                    if self.current.token == Token::LParen {
-                        self.advance(); // consume (
-                        if self.current.token == Token::RParen {
-                            self.advance(); // consume )
-                            self.skip_newlines();
-                            let body = self.parse_compound_command()?;
-                            if let Command::Compound(c) = body {
-                                return Ok(Command::FunctionDef {
-                                    name,
-                                    body: Box::new(c),
-                                });
-                            }
-                        }
-                    }
-                    // Restore - not a function def
-                    self.current = saved;
+        if matches!(&self.current.token, Token::Word(name) if !is_reserved_word(name))
+            && matches!(self.peek(), Token::LParen)
+        {
+            let saved = self.current.clone();
+            let name = self.expect_word()?;
+            self.advance(); // consume (
+            if self.current.token == Token::RParen {
+                self.advance(); // consume )
+                self.skip_newlines();
+                let body = self.parse_compound_command()?;
+                if let Command::Compound(c) = body {
+                    return Ok(Command::FunctionDef {
+                        name,
+                        body: Box::new(c),
+                    });
                 }
             }
+            self.current = saved;
         }
 
         // Check for compound commands
@@ -1539,6 +1527,9 @@ pub fn is_incomplete(input: &str) -> bool {
 }
 
 pub fn parse(input: &str) -> Result<Vec<CompleteCommand>, ParseError> {
+    if input.len() > super::cache::MAX_CACHED_INPUT_BYTES {
+        return Parser::new(input).parse_program();
+    }
     // Try to get from cache
     if let Some(cached) = super::cache::cache_get(input) {
         return Ok(cached);
@@ -2449,6 +2440,18 @@ fn read_interpolated(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Ve
         parts.push(InterpPart::Lit(lit));
     }
     parts
+}
+
+/// Most command names, paths and flags are already a single literal.
+fn take_word_parts(raw: &mut String) -> Word {
+    if raw.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || matches!(byte, b'_' | b'-' | b'.' | b'/' | b':' | b'=' | b'+')
+    }) {
+        vec![WordPart::Literal(std::mem::take(raw))]
+    } else {
+        parse_word_parts(raw)
+    }
 }
 
 pub fn parse_word_parts(raw: &str) -> Word {

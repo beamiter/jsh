@@ -68,9 +68,9 @@ pub struct Lexer<'a> {
     pos: usize,
     lenient: bool,
     issue: Option<LexicalIssue>,
-    /// The token emitted before the one being read. Only `!(` needs it: at the
-    /// start of a command `!` negates, anywhere else it opens an extended glob.
-    prev_token: Option<Token>,
+    /// Only `!(` needs this context. Keep one bit instead of a copy of
+    /// the previous token, which could contain a large argument.
+    at_command_start: bool,
 }
 
 pub(super) fn starts_word_after(c: char) -> bool {
@@ -145,7 +145,7 @@ impl<'a> Lexer<'a> {
             pos: 0,
             lenient: false,
             issue: None,
-            prev_token: None,
+            at_command_start: true,
         }
     }
 
@@ -155,7 +155,7 @@ impl<'a> Lexer<'a> {
             pos: 0,
             lenient: true,
             issue: None,
-            prev_token: None,
+            at_command_start: true,
         }
     }
 
@@ -530,19 +530,18 @@ impl<'a> Lexer<'a> {
         if before.chars().rev().take_while(|&c| c == '\\').count() % 2 == 1 {
             return false;
         }
-        prefix != '!' || !before.is_empty() || !self.at_command_start()
+        prefix != '!' || !before.is_empty() || !self.at_command_start
     }
 
     /// True when the next word would start a command, the one place `!` is a
     /// reserved word rather than the head of a pattern.
-    fn at_command_start(&self) -> bool {
-        match &self.prev_token {
-            None => true,
-            Some(Token::Word(w)) => matches!(
+    fn starts_command_after(token: &Token) -> bool {
+        match token {
+            Token::Word(w) => matches!(
                 w.as_str(),
                 "!" | "if" | "then" | "elif" | "else" | "while" | "until" | "do"
             ),
-            Some(token) => matches!(
+            token => matches!(
                 token,
                 Token::Newline
                     | Token::Semi
@@ -1121,7 +1120,7 @@ impl<'a> Lexer<'a> {
             }
         };
 
-        self.prev_token = Some(token.clone());
+        self.at_command_start = Self::starts_command_after(&token);
         SpannedToken {
             token,
             span: (start, self.pos),

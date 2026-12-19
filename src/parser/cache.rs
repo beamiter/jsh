@@ -95,10 +95,13 @@ pub struct CacheStats {
     pub total_hits: u32,
 }
 
+/// Reject oversized programs before copying their source and syntax tree.
+pub(super) const MAX_CACHED_INPUT_BYTES: usize = 4096;
+
 // Thread-local parser cache
 thread_local! {
     static PARSER_CACHE: Mutex<ParserCache> =
-        Mutex::new(ParserCache::new(4096, 256)); // 256 entries, max 4KB per entry
+        Mutex::new(ParserCache::new(MAX_CACHED_INPUT_BYTES, 256)); // 256 entries, max 4KB per entry
 }
 
 /// Get cached parse result or None

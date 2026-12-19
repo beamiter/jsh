@@ -235,3 +235,69 @@ fn test_word_parts_arithmetic() {
     let parts = parse_word_parts("$((1+2))");
     assert!(matches!(&parts[0], WordPart::Arithmetic(e) if e == "1+2"));
 }
+
+#[test]
+fn literal_words_reuse_input_without_changing_recorded_tokens() {
+    let source =
+        "  echo    /bin/test   --flag=1     'a b'  \"$HOME\"   2>&1\n\n  cat <<EOF\nhi\nEOF\n";
+    let commands = parse(source).unwrap();
+    let Command::Simple(echo) = &commands[0].list.first.commands[0] else {
+        panic!()
+    };
+    assert_eq!(echo.text, r#"echo /bin/test --flag=1 'a b' "$HOME" 2>&1"#);
+    for (word, raw) in
+        echo.words
+            .iter()
+            .zip(["echo", "/bin/test", "--flag=1", "'a b'", "\"$HOME\""])
+    {
+        assert_eq!(*word, jsh::parser::parse_word_parts(raw));
+    }
+    let Command::Simple(cat) = &commands[1].list.first.commands[0] else {
+        panic!()
+    };
+    assert_eq!(cat.text, "cat <<EOF");
+    assert_eq!(cat.line, 3);
+}
+
+#[test]
+fn parser_cache_accepts_the_limit_and_skips_larger_programs() {
+    use jsh::parser::{cache_clear, cache_stats};
+    cache_clear();
+    let source = format!("echo {}", "a".repeat(4091));
+    assert_eq!(source.len(), 4096);
+    let first = parse(&source).unwrap();
+    assert_eq!(parse(&source).unwrap(), first);
+    let large = format!("{source}\n");
+    assert_eq!(parse(&large).unwrap(), first);
+    let stats = cache_stats().unwrap();
+    assert_eq!(
+        (stats.entries, stats.total_hits, stats.total_size),
+        (1, 1, 4096)
+    );
+    cache_clear();
+}
+
+#[test]
+fn negation_and_extended_patterns_keep_their_lexer_context() {
+    use jsh::parser::lexer::{tokenize, tokenize_lenient, Token};
+    for lex in [tokenize, tokenize_lenient] {
+        for start in [
+            "",
+            "if ",
+            "then ",
+            "do ",
+            "echo x && ",
+            "echo x | ",
+            "echo x\n",
+        ] {
+            let tokens = lex(&format!("{start}!(true)"));
+            let at = tokens.iter().position(|t| t.span.0 == start.len()).unwrap();
+            assert_eq!(tokens[at].token, Token::Word("!".into()));
+            assert_eq!(tokens[at + 1].token, Token::LParen);
+        }
+        assert_eq!(
+            lex("echo !(foo|bar)")[1].token,
+            Token::Word("!(foo|bar)".into())
+        );
+    }
+}
