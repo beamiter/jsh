@@ -65,6 +65,111 @@ pub(crate) fn visit_json_array(bytes: &[u8], visit: impl FnMut(Value)) -> bool {
     visit_rows(bytes, JsonVisitor, visit)
 }
 
+/// Visit only the columns requested by a summary. The map fixes their slot
+/// order and marks columns that are only used as numbers. Reuse the same
+/// slots across rows and wait for the end of each object before publishing
+/// it, since a duplicate key replaces even a previously valid number.
+pub(crate) fn visit_json_fields(
+    bytes: &[u8],
+    numeric_only: &IndexMap<String, bool>,
+    visit: impl FnMut(&[Value]),
+) -> bool {
+    struct Rows<'a, F>(&'a IndexMap<String, bool>, F);
+    struct Row<'a>(&'a IndexMap<String, bool>, &'a mut [Value]);
+    struct Column<'a>(&'a IndexMap<String, bool>);
+
+    impl<'de> Visitor<'de> for Column<'_> {
+        type Value = Option<usize>;
+
+        fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+            out.write_str("a JSON field name")
+        }
+
+        fn visit_str<E>(self, name: &str) -> Result<Self::Value, E> {
+            // Small projections often have just one key and one measure.
+            Ok(if self.0.len() <= 4 {
+                self.0.keys().position(|key| key == name)
+            } else {
+                self.0.get_index_of(name)
+            })
+        }
+    }
+
+    impl<'de> Visitor<'de> for Row<'_> {
+        type Value = ();
+
+        fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+            out.write_str("a JSON value")
+        }
+
+        // A nonrecord has no fields, but still contributes a row to count.
+        fn visit_unit<E>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_str<E>(self, _: &str) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_seq<S: SeqAccess<'de>>(self, seq: S) -> Result<(), S::Error> {
+            NumberProjection::Skip.visit_seq(seq).map(|_| ())
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            while let Some(slot) = map.next_key_seed(Decode(Column(self.0)))? {
+                let Some(i) = slot else {
+                    map.next_value_seed(Decode(NumberProjection::Skip))?;
+                    continue;
+                };
+                self.1[i] = if self.0[i] {
+                    match map.next_value_seed(Decode(NumberProjection::Scalar))? {
+                        Some(NumericValue::Int(n)) => Value::Int(n),
+                        Some(NumericValue::Float(n)) => Value::Float(n),
+                        None => Value::Null,
+                    }
+                } else {
+                    map.next_value::<JsonValueInput>()?.0
+                };
+            }
+            Ok(())
+        }
+    }
+
+    impl<'de, F: FnMut(&[Value])> Visitor<'de> for Rows<'_, F> {
+        type Value = ();
+
+        fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+            out.write_str("a JSON array")
+        }
+
+        fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
+            let Self(fields, mut visit) = self;
+            let mut row = vec![Value::Null; fields.len()];
+            while seq
+                .next_element_seed(Decode(Row(fields, &mut row)))?
+                .is_some()
+            {
+                visit(&row);
+                row.fill(Value::Null);
+            }
+            Ok(())
+        }
+    }
+
+    visit_array(bytes, Rows(numeric_only, visit))
+}
+
 /// In document mode a prefix must still validate the rest of the array.
 /// A small tail gets a validation/count pass to locate its first row,
 /// avoiding the construction and destruction of all preceding records.

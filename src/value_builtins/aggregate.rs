@@ -452,9 +452,7 @@ impl JsonReduction {
                     }
                 })
             }
-            Reduction::Groups(groups) => {
-                crate::value::visit_json_array(bytes, |row| groups.add(&row))
-            }
+            Reduction::Groups(groups) => groups.decode(bytes),
             Reduction::Slice { rows, limit, tail } => {
                 // Counting before decoding helps small tails. For large
                 // requests or short documents the extra scan can cost
@@ -598,17 +596,16 @@ impl Measure {
         })
     }
 
-    fn add(&mut self, row: &Value, field: Option<&str>) {
-        let selected = || field.and_then(|name| row.get(name)).unwrap_or(&Value::Null);
+    fn add(&mut self, selected: &Value) {
         match self {
             Self::First(slot) => {
-                slot.get_or_insert_with(|| selected().clone());
+                slot.get_or_insert_with(|| selected.clone());
             }
-            Self::Last(slot) => slot.clone_from(selected()),
+            Self::Last(slot) => slot.clone_from(selected),
             Self::Numeric(accumulator) => {
-                if field.is_none() {
+                if matches!(accumulator.fold, Fold::Count) {
                     accumulator.n += 1;
-                } else if let Some(number) = selected().as_number() {
+                } else if let Some(number) = selected.as_number() {
                     accumulator.add(number);
                 }
             }
@@ -693,27 +690,49 @@ impl Summary {
         Ok(Self { by, metrics, runs })
     }
 
-    fn key<'a>(&'a self, row: &'a Value) -> impl Iterator<Item = ValueKey> + 'a {
+    fn keys<'a>(&'a self, row: &'a Value) -> impl Iterator<Item = &'a Value> + Clone {
         self.by
             .iter()
-            .map(|field| ValueKey::from(row.get(field).unwrap_or(&Value::Null)))
+            .map(|field| row.get(field).unwrap_or(&Value::Null))
     }
 
-    fn group(&self, row: &Value) -> Group {
+    fn group<'a>(&self, keys: impl Iterator<Item = &'a Value>) -> Group {
         Group {
-            keys: self
-                .by
-                .iter()
-                .map(|field| row.get(field).cloned().unwrap_or(Value::Null))
-                .collect(),
+            keys: keys.cloned().collect(),
             values: self.metrics.iter().map(|m| m.initial.clone()).collect(),
         }
     }
 
     fn add(&self, group: &mut Group, row: &Value) {
         for (metric, accumulator) in self.metrics.iter().zip(&mut group.values) {
-            accumulator.add(row, metric.field.as_deref());
+            let value = metric.field.as_deref().and_then(|field| row.get(field));
+            accumulator.add(value.unwrap_or(&Value::Null));
         }
+    }
+
+    fn lookup<'a, 'k>(
+        &self,
+        groups: &'a mut IndexMap<Vec<ValueKey>, Group>,
+        scratch: &mut Vec<ValueKey>,
+        keys: impl Iterator<Item = &'k Value> + Clone,
+    ) -> &'a mut Group {
+        if self.by.is_empty() {
+            return &mut groups[0];
+        }
+        // Reuse string storage as well as the vector for repeated keys.
+        for (i, value) in keys.clone().enumerate() {
+            match (scratch.get_mut(i), value) {
+                (Some(ValueKey::String(slot)), Value::String(text)) => slot.clone_from(text),
+                (Some(slot), _) => *slot = ValueKey::from(value),
+                (None, _) => scratch.push(ValueKey::from(value)),
+            }
+        }
+        if let Some(index) = groups.get_index_of(scratch.as_slice()) {
+            return &mut groups[index];
+        }
+        groups
+            .entry(std::mem::take(scratch))
+            .or_insert_with(|| self.group(keys))
     }
 
     fn finish(&self, group: Group) -> Result<Value, String> {
@@ -742,7 +761,7 @@ impl Summary {
                 let Some(row) = rows.next() else {
                     break current.take()?;
                 };
-                next.extend(self.key(&row));
+                next.extend(self.keys(&row).map(ValueKey::from));
                 let previous = if next != keys {
                     std::mem::swap(&mut next, &mut keys);
                     current.take()
@@ -750,7 +769,10 @@ impl Summary {
                     None
                 };
                 next.clear();
-                self.add(current.get_or_insert_with(|| self.group(&row)), &row);
+                self.add(
+                    current.get_or_insert_with(|| self.group(self.keys(&row))),
+                    &row,
+                );
                 if let Some(group) = previous {
                     break group;
                 }
@@ -857,27 +879,44 @@ impl GroupedSummary {
         let mut groups = IndexMap::new();
         if plan.by.is_empty() {
             // A global summary has a row even if its input is empty.
-            groups.insert(Vec::new(), plan.group(&Value::Null));
+            groups.insert(Vec::new(), plan.group(std::iter::empty()));
         }
         let keys = Vec::with_capacity(plan.by.len());
         Self { plan, groups, keys }
     }
 
     fn add(&mut self, row: &Value) {
-        let group = if self.plan.by.is_empty() {
-            &mut self.groups[0]
-        } else {
-            self.keys.extend(self.plan.key(row));
-            if let Some(group) = self.groups.get_mut(&self.keys) {
-                self.keys.clear();
-                group
-            } else {
-                self.groups
-                    .entry(std::mem::take(&mut self.keys))
-                    .or_insert_with(|| self.plan.group(row))
-            }
-        };
+        let group = self
+            .plan
+            .lookup(&mut self.groups, &mut self.keys, self.plan.keys(row));
         self.plan.add(group, row);
+    }
+
+    fn decode(&mut self, bytes: &[u8]) -> bool {
+        // The grouping columns come first. All measures sharing a field
+        // use one slot, keeping its original type for keys, first and last.
+        let mut fields = IndexMap::new();
+        for key in &self.plan.by {
+            fields.insert(key.clone(), false);
+        }
+        let mut slots = Vec::with_capacity(self.plan.metrics.len());
+        for metric in &self.plan.metrics {
+            let slot = metric.field.as_ref().map(|field| {
+                let entry = fields.entry(field.clone());
+                let index = entry.index();
+                *entry.or_insert(true) &= matches!(metric.initial, Measure::Numeric(_));
+                index
+            });
+            slots.push(slot);
+        }
+        let plan = &self.plan;
+        crate::value::visit_json_fields(bytes, &fields, |row| {
+            let keys = row[..plan.by.len()].iter();
+            let group = plan.lookup(&mut self.groups, &mut self.keys, keys);
+            for (acc, slot) in group.values.iter_mut().zip(&slots) {
+                acc.add(slot.map_or(&Value::Null, |i| &row[i]));
+            }
+        })
     }
 
     fn finish(self, state: &mut ShellState) -> Result<PipelineData, i32> {
