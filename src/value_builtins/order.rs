@@ -1,5 +1,6 @@
 //! Stable ordering for both full sorts and bounded head/tail queries.
 use super::{PipelineData, ShellState, Value};
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
@@ -9,8 +10,31 @@ pub(crate) enum SortLimit {
     Last(usize),
 }
 
+// A position is only a hint. Sparse records, reordering and unrelated
+// schemas can all occur in one stream, even on opposite sides of a comparison.
+struct Field<'a> {
+    name: &'a str,
+    position: Cell<usize>,
+}
+
+impl Field<'_> {
+    fn get<'r>(&self, row: &'r Value) -> Option<&'r Value> {
+        let Value::Record(record) = row else {
+            return None;
+        };
+        if let Some((name, value)) = record.get_index(self.position.get()) {
+            if name == self.name {
+                return Some(value);
+            }
+        }
+        let (position, _, value) = record.get_full(self.name)?;
+        self.position.set(position);
+        Some(value)
+    }
+}
+
 struct SortOrder<'a> {
-    fields: Vec<&'a str>,
+    fields: Vec<Field<'a>>,
     reverse: bool,
 }
 
@@ -23,7 +47,10 @@ impl<'a> SortOrder<'a> {
             match arg.as_str() {
                 "-r" | "--reverse" if options => reverse = true,
                 "--" if name == "sort-by" && options => options = false,
-                field if name == "sort-by" => fields.push(field),
+                field if name == "sort-by" => fields.push(Field {
+                    name: field,
+                    position: Cell::new(0),
+                }),
                 _ => {}
             }
         }
@@ -34,16 +61,65 @@ impl<'a> SortOrder<'a> {
         Ok(Self { fields, reverse })
     }
 
+    fn sort_all(&self, rows: &mut [Value]) {
+        // Sorting compact numeric keys avoids repeatedly looking up the same
+        // fields, parsing numeric strings and moving whole records. Keep the
+        // normal stable sort for small inputs, mixed keys and multi-key sorts.
+        if let [field] = self.fields.as_slice() {
+            if rows.len() >= 64 && self.sort_numbers(rows, field) {
+                return;
+            }
+        }
+        rows.sort_by(|a, b| self.compare(a, b));
+    }
+
+    fn sort_numbers(&self, rows: &mut [Value], field: &Field<'_>) -> bool {
+        let mut keys = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            let Some(number) = field.get(row).and_then(Value::as_number) else {
+                return false;
+            };
+            if index == 0 {
+                keys.reserve_exact(rows.len());
+            }
+            keys.push((number, index));
+        }
+        keys.sort_unstable_by(|(a, i), (b, j)| {
+            let order = if self.reverse {
+                b.sort_order(*a)
+            } else {
+                a.sort_order(*b)
+            };
+            order.then_with(|| i.cmp(j))
+        });
+
+        // Each index points from a destination to its original source.
+        // Follow each cycle once, marking completed slots as fixed points.
+        for start in 0..keys.len() {
+            let mut dest = start;
+            loop {
+                let src = std::mem::replace(&mut keys[dest].1, dest);
+                if src == start {
+                    break;
+                }
+                rows.swap(dest, src);
+                dest = src;
+            }
+        }
+        true
+    }
+
     fn compare(&self, a: &Value, b: &Value) -> Ordering {
         let order = if self.fields.is_empty() {
             a.compare_for_sort(b)
         } else {
             self.fields
                 .iter()
-                .map(|field| match (a.get(field), b.get(field)) {
+                .map(|field| match (field.get(a), field.get(b)) {
                     (None, None) => Ordering::Equal,
                     (None, Some(_)) => Ordering::Less,
                     (Some(_), None) => Ordering::Greater,
+                    (Some(Value::Int(x)), Some(Value::Int(y))) => x.cmp(y),
                     (Some(x), Some(y)) => x.compare_for_sort(y),
                 })
                 .find(|ord| !ord.is_eq())
@@ -113,7 +189,7 @@ pub(crate) fn sort(
         Some(SortLimit::Last(n)) => (n, true),
         None => {
             let mut rows = input.into_values()?;
-            rows.sort_by(|a, b| order.compare(a, b));
+            order.sort_all(&mut rows);
             return Ok(PipelineData::Values(rows));
         }
     };
