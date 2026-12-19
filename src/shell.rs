@@ -60,12 +60,11 @@ fn finish_noninteractive(mut state: ShellState, status: i32) -> i32 {
     run_exit_trap(&mut state)
 }
 
-fn noninteractive_state(arg0: &str, args: &[String]) -> ShellState {
+fn noninteractive_state(arg0: String, args: Vec<String>) -> ShellState {
     builtins::reset_exit_request();
     signal::reset_pending_signals();
     signal::install_noninteractive_signals();
-    let mut state = ShellState::new(false);
-    state.set_invocation(arg0, args);
+    let mut state = ShellState::with_invocation(false, arg0, args);
     // Like bash, every shell process — `-c`, a script, stdin — is one level
     // deeper than the one that started it.
     state.increment_shlvl();
@@ -150,6 +149,10 @@ fn read_script_interruptibly(path: &Path) -> Result<String, ProgramReadError> {
 
 /// Execute a `-c` command without loading startup files, history, or sessions.
 pub fn run_command(command: &str, arg0: &str, args: &[String]) -> i32 {
+    run_command_owned(command, arg0.to_owned(), args.to_vec())
+}
+
+pub(crate) fn run_command_owned(command: &str, arg0: String, args: Vec<String>) -> i32 {
     let mut state = noninteractive_state(arg0, args);
     state.command_string = true;
     let status = execute_text(command, &mut state);
@@ -161,8 +164,8 @@ pub fn run_command(command: &str, arg0: &str, args: &[String]) -> i32 {
 /// evidence against the process exit. A missing Finish remains unresolved.
 pub(crate) fn run_workspace_command(
     command: &str,
-    arg0: &str,
-    args: &[String],
+    arg0: String,
+    args: Vec<String>,
     binding: &execution::WorkspaceExecution,
 ) -> i32 {
     use sha2::{Digest, Sha256};
@@ -192,7 +195,7 @@ pub(crate) fn run_workspace_command(
         }
     };
     let started = std::time::Instant::now();
-    let status = run_command(command, arg0, args);
+    let status = run_command_owned(command, arg0, args);
     let finish = || -> io::Result<()> {
         let cwd = std::env::current_dir()?
             .into_os_string()
@@ -243,9 +246,13 @@ fn resolve_script_in(path: &Path, search_path: Option<&str>) -> PathBuf {
 
 /// Execute a script file without loading startup files, history, or sessions.
 pub fn run_script(path: &Path, args: &[String]) -> i32 {
+    run_script_owned(path, args.to_vec())
+}
+
+pub(crate) fn run_script_owned(path: &Path, args: Vec<String>) -> i32 {
     let arg0 = path.to_string_lossy().into_owned();
     let script_path = resolve_script_path(path);
-    let mut state = noninteractive_state(&arg0, args);
+    let mut state = noninteractive_state(arg0, args);
     // Bash exposes the running script as `${BASH_SOURCE[0]}` whether it was
     // sourced or executed; jsh only set it while sourcing. With it unset,
     // `SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"` — the idiom
@@ -279,6 +286,10 @@ pub fn run_script(path: &Path, args: &[String]) -> i32 {
 
 /// Read and execute standard input without loading or writing user state.
 pub fn run_stdin(arg0: &str, args: &[String]) -> i32 {
+    run_stdin_owned(arg0.to_owned(), args.to_vec())
+}
+
+pub(crate) fn run_stdin_owned(arg0: String, args: Vec<String>) -> i32 {
     let mut state = noninteractive_state(arg0, args);
     let status = match read_noninteractive_stdin() {
         Ok(source) => execute_text(&source, &mut state),

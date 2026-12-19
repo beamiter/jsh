@@ -151,6 +151,8 @@ fn invalid_workspace_binding_and_nonexecuting_modes_cannot_execute() {
         vec!["-n", "-c", "printf x > marker"],
         vec!["--help"],
         vec!["research", "--help"],
+        vec!["--jsh-internal-agent-child", "printf x > marker"],
+        vec!["--jsh-internal-model-request"],
     ] {
         let output = workspace_command(directory.path())
             .args(mode)

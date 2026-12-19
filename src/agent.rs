@@ -1908,12 +1908,11 @@ impl Drop for AgentChildTransport {
 /// The marker alone is insufficient: the two private path values, both pipe
 /// writers, and the one-shot nonce reader must be present; the snapshot loader
 /// independently enforces ownership/link/size rules.
-pub(crate) fn internal_child_entrypoint() -> Option<i32> {
-    let args = std::env::args_os().collect::<Vec<_>>();
+pub(crate) fn internal_child_entrypoint(args: &[std::ffi::OsString]) -> Option<i32> {
     // The transport child is dispatched from the same place, and before the
     // Agent child, so that neither mode can reach startup-file, history, or
     // session work. Both exist to do one bounded thing and exit.
-    if let Some(status) = run_internal_model_request(&args) {
+    if let Some(status) = run_internal_model_request(args) {
         return Some(status);
     }
     if args.get(1).and_then(|arg| arg.to_str()) != Some(INTERNAL_AGENT_CHILD_FLAG) {

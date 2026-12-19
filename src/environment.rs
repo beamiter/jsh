@@ -534,9 +534,24 @@ pub struct ShellState {
 
 impl ShellState {
     pub fn new(interactive: bool) -> Self {
+        let arg0 = env::args_os()
+            .next()
+            .and_then(|name| name.into_string().ok())
+            .unwrap_or_else(|| "jsh".to_string());
+        Self::with_invocation(interactive, arg0, Vec::new())
+    }
+
+    /// Use an already parsed invocation without collecting the process argv again.
+    pub(crate) fn with_invocation(
+        interactive: bool,
+        arg0: String,
+        positional_params: Vec<String>,
+    ) -> Self {
         use crate::variables::{VarValue, Variable};
-        let mut globals = HashMap::new();
-        for (key, value) in env::vars_os() {
+        let inherited = env::vars_os();
+        // Allow space for IFS, the shell variables installed below, and SHLVL.
+        let mut globals = HashMap::with_capacity(inherited.size_hint().0 + 11);
+        for (key, value) in inherited {
             // Unix environments can contain arbitrary bytes. Keep entries
             // that cannot be represented by the shell's UTF-8 variables in
             // the process environment so exec still inherits them verbatim.
@@ -570,11 +585,6 @@ impl ShellState {
                 .and_then(Variable::scalar_value)
                 .unwrap_or(""),
         );
-        let arg0 = env::args_os()
-            .next()
-            .and_then(|name| name.into_string().ok())
-            .unwrap_or_else(|| "jsh".to_string());
-
         let mut state = ShellState {
             globals,
             local_vars_stack: Vec::new(),
@@ -594,7 +604,7 @@ impl ShellState {
             path_hash,
             path_scan_rx: None,
             arg0,
-            positional_params: Vec::new(),
+            positional_params,
             positional_stack: Vec::new(),
             dir_stack: Vec::new(),
             shell_opts: ShellOpts::default(),

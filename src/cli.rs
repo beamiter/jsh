@@ -102,7 +102,11 @@ pub fn version() -> String {
 }
 
 pub fn parse_env() -> Result<ParseResult, CliError> {
-    let mut parsed = parse_from(std::env::args_os())?;
+    parse_env_args(std::env::args_os().collect())
+}
+
+fn parse_env_args(args: Vec<OsString>) -> Result<ParseResult, CliError> {
+    let mut parsed = parse_args(args)?;
     if let ParseResult::Run(invocation) = &mut parsed {
         if invocation.session_id.is_none() {
             invocation.session_id = std::env::var("JSH_SESSION_ID")
@@ -119,12 +123,19 @@ pub fn entrypoint() -> i32 {
         Ok(workspace) => workspace,
         Err(status) => return status,
     };
-    if workspace.is_none()
-        && std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("research"))
-    {
-        return crate::research::entrypoint();
+    // Collect argv once. On Unix even args_os().nth(1) copies every argument,
+    // which can include a large command string or thousands of positionals.
+    let args: Vec<_> = std::env::args_os().collect();
+    if workspace.is_none() {
+        if args.get(1).and_then(|arg| arg.to_str()) == Some("research") {
+            return crate::research::entrypoint();
+        }
+        #[cfg(feature = "ai")]
+        if let Some(status) = crate::agent::internal_child_entrypoint(&args) {
+            return status;
+        }
     }
-    let parsed = parse_env();
+    let parsed = parse_env_args(args);
     if workspace.is_some()
         && !matches!(
             &parsed,
@@ -137,10 +148,6 @@ pub fn entrypoint() -> i32 {
     {
         eprintln!("jsh: Workspace execution requires an executing -c command");
         return 74;
-    }
-    #[cfg(feature = "ai")]
-    if let Some(status) = crate::agent::internal_child_entrypoint() {
-        return status;
     }
 
     match parsed {
@@ -205,11 +212,11 @@ fn run_with_workspace(
             arg0,
             args,
         } => match workspace {
-            Some(binding) => crate::shell::run_workspace_command(&command, &arg0, &args, binding),
-            None => crate::shell::run_command(&command, &arg0, &args),
+            Some(binding) => crate::shell::run_workspace_command(&command, arg0, args, binding),
+            None => crate::shell::run_command_owned(&command, arg0, args),
         },
-        Input::Script { path, args } => crate::shell::run_script(&path, &args),
-        Input::Stdin { args } => crate::shell::run_stdin("jsh", &args),
+        Input::Script { path, args } => crate::shell::run_script_owned(&path, args),
+        Input::Stdin { args } => crate::shell::run_stdin_owned("jsh".to_owned(), args),
         Input::Auto => {
             if std::io::stdin().is_terminal() {
                 let mut shell = crate::shell::Shell::new();
@@ -294,22 +301,18 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString>,
 {
-    let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
-    let program_name = args
-        .first()
-        .and_then(|p| PathBuf::from(p).file_name().map(|s| s.to_owned()))
-        .and_then(|s| s.into_string().ok())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "jsh".to_string());
+    parse_args(args.into_iter().map(Into::into).collect())
+}
 
+fn parse_args(args: Vec<OsString>) -> Result<ParseResult, CliError> {
     // `context` is a process-level query action, not a script path. Keep the
     // recognition deliberately before ordinary option/script parsing so the
     // shell never attempts to open a file literally named `context`.
     if args.get(1).and_then(|arg| arg.to_str()) == Some("context") {
-        return Ok(ParseResult::Context(utf8_args(&args[2..])?));
+        return Ok(ParseResult::Context(utf8_args(args, 2)?));
     }
     if args.get(1).and_then(|arg| arg.to_str()) == Some("doctor") {
-        return Ok(ParseResult::Doctor(utf8_args(&args[2..])?));
+        return Ok(ParseResult::Doctor(utf8_args(args, 2)?));
     }
 
     let mut noexec = false;
@@ -411,42 +414,34 @@ where
                     index += 1;
                     continue;
                 }
-                Some(option) if option.starts_with("--command=") => {
-                    let command = option.trim_start_matches("--command=").to_string();
-                    let trailing = utf8_args(&args[index + 1..])?;
-                    let (arg0, positional) = match trailing.split_first() {
-                        Some((arg0, rest)) => (arg0.clone(), rest.to_vec()),
-                        None => (program_name.clone(), Vec::new()),
+                Some(option)
+                    if matches!(option, "-c" | "--command") || option.starts_with("--command=") =>
+                {
+                    let inline_command = option
+                        .starts_with("--command=")
+                        .then(|| option.trim_start_matches("--command=").to_owned());
+                    let mut argv = args.into_iter();
+                    let program = argv.next().unwrap_or_default();
+                    let mut trailing = argv.skip(index).map(utf8_arg);
+                    let command = match inline_command {
+                        Some(command) => command,
+                        None => trailing.next().transpose()?.ok_or_else(|| {
+                            CliError::new("option '-c/--command' requires a command string")
+                        })?,
                     };
+                    let arg0 = trailing.next().transpose()?.unwrap_or_else(|| {
+                        std::path::Path::new(&program)
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .filter(|name| !name.is_empty())
+                            .unwrap_or("jsh")
+                            .to_owned()
+                    });
                     return finish(
                         Input::Command {
                             command,
                             arg0,
-                            args: positional,
-                        },
-                        noexec,
-                        interactive,
-                        no_config,
-                        rcfile,
-                        session_id,
-                    );
-                }
-                Some("-c" | "--command") => {
-                    let command = required_utf8(
-                        &args,
-                        index + 1,
-                        "option '-c/--command' requires a command string",
-                    )?;
-                    let trailing = utf8_args(&args[index + 2..])?;
-                    let (arg0, positional) = match trailing.split_first() {
-                        Some((arg0, rest)) => (arg0.clone(), rest.to_vec()),
-                        None => (program_name.clone(), Vec::new()),
-                    };
-                    return finish(
-                        Input::Command {
-                            command,
-                            arg0,
-                            args: positional,
+                            args: trailing.collect::<Result<_, _>>()?,
                         },
                         noexec,
                         interactive,
@@ -456,13 +451,13 @@ where
                     );
                 }
                 Some("-s" | "--stdin") => {
-                    let mut trailing = &args[index + 1..];
-                    if trailing.first().and_then(|s| s.to_str()) == Some("--") {
-                        trailing = &trailing[1..];
+                    index += 1;
+                    if args.get(index).and_then(|s| s.to_str()) == Some("--") {
+                        index += 1;
                     }
                     return finish(
                         Input::Stdin {
-                            args: utf8_args(trailing)?,
+                            args: utf8_args(args, index)?,
                         },
                         noexec,
                         interactive,
@@ -474,7 +469,7 @@ where
                 Some("-") => {
                     return finish(
                         Input::Stdin {
-                            args: utf8_args(&args[index + 1..])?,
+                            args: utf8_args(args, index + 1)?,
                         },
                         noexec,
                         interactive,
@@ -493,7 +488,7 @@ where
         if text == Some("-") {
             return finish(
                 Input::Stdin {
-                    args: utf8_args(&args[index + 1..])?,
+                    args: utf8_args(args, index + 1)?,
                 },
                 noexec,
                 interactive,
@@ -506,7 +501,7 @@ where
         return finish(
             Input::Script {
                 path: PathBuf::from(raw),
-                args: utf8_args(&args[index + 1..])?,
+                args: utf8_args(args, index + 1)?,
             },
             noexec,
             interactive,
@@ -563,20 +558,17 @@ fn finish(
 
 fn required_utf8(args: &[OsString], index: usize, missing: &str) -> Result<String, CliError> {
     let value = args.get(index).ok_or_else(|| CliError::new(missing))?;
+    utf8_arg(value.clone())
+}
+
+fn utf8_arg(value: OsString) -> Result<String, CliError> {
     value
-        .clone()
         .into_string()
         .map_err(|_| CliError::new("command-line argument is not valid UTF-8"))
 }
 
-fn utf8_args(args: &[OsString]) -> Result<Vec<String>, CliError> {
-    args.iter()
-        .cloned()
-        .map(|arg| {
-            arg.into_string()
-                .map_err(|_| CliError::new("command-line argument is not valid UTF-8"))
-        })
-        .collect()
+fn utf8_args(args: Vec<OsString>, start: usize) -> Result<Vec<String>, CliError> {
+    args.into_iter().skip(start).map(utf8_arg).collect()
 }
 
 fn valid_session_id(id: &str) -> bool {
@@ -621,6 +613,31 @@ mod tests {
                 arg0: "jsh".into(),
                 args: Vec::new(),
             }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_rejects_non_utf8_text_and_arguments_but_falls_back_for_program_name() {
+        use std::os::unix::ffi::OsStringExt;
+        let invalid = OsString::from_vec(vec![0xff]);
+        for prefix in [
+            &["jsh", "-c"][..],
+            &["jsh", "-c", "true"],
+            &["jsh", "--command=true", "worker"],
+            &["jsh", "-s", "--"],
+            &["jsh", "script"],
+        ] {
+            let args = prefix
+                .iter()
+                .copied()
+                .map(OsString::from)
+                .chain([invalid.clone()]);
+            assert!(parse_from(args).is_err());
+        }
+        assert_eq!(
+            parse_from([invalid, "-c".into(), "true".into()]),
+            parse_from(["jsh", "-c", "true"])
         );
     }
 

@@ -324,6 +324,16 @@ pub fn pending_status() -> Option<i32> {
 }
 
 pub fn install_shell_signals() {
+    install_handlers(SaFlags::SA_RESTART);
+}
+
+/// Install shell handlers without `SA_RESTART` for signals that must wake a
+/// noninteractive shell blocked while reading its program from stdin.
+pub fn install_noninteractive_signals() {
+    install_handlers(SaFlags::empty());
+}
+
+fn install_handlers(interrupt_flags: SaFlags) {
     unsafe {
         let sa_ignore = SigAction::new(SigHandler::SigIgn, SaFlags::SA_RESTART, SigSet::empty());
 
@@ -335,7 +345,7 @@ pub fn install_shell_signals() {
         // Handle SIGHUP to trigger graceful shutdown (save session, then exit).
         let sa_hup = SigAction::new(
             SigHandler::Handler(sighup_handler),
-            SaFlags::SA_RESTART,
+            interrupt_flags,
             SigSet::empty(),
         );
         signal::sigaction(Signal::SIGHUP, &sa_hup).ok();
@@ -343,7 +353,7 @@ pub fn install_shell_signals() {
         // Handle SIGTERM (abnormal PTY termination) same as SIGHUP
         let sa_term = SigAction::new(
             SigHandler::Handler(sigterm_handler),
-            SaFlags::SA_RESTART,
+            interrupt_flags,
             SigSet::empty(),
         );
         signal::sigaction(Signal::SIGTERM, &sa_term).ok();
@@ -365,29 +375,10 @@ pub fn install_shell_signals() {
 
         let sa_int = SigAction::new(
             SigHandler::Handler(sigint_handler),
-            SaFlags::SA_RESTART,
+            interrupt_flags,
             SigSet::empty(),
         );
         signal::sigaction(Signal::SIGINT, &sa_int).ok();
-    }
-}
-
-/// Install shell handlers without `SA_RESTART` for signals that must wake a
-/// noninteractive shell blocked while reading its program from stdin.
-pub fn install_noninteractive_signals() {
-    install_shell_signals();
-    unsafe {
-        let empty = SigSet::empty();
-        let sigint = SigAction::new(SigHandler::Handler(sigint_handler), SaFlags::empty(), empty);
-        let sighup = SigAction::new(SigHandler::Handler(sighup_handler), SaFlags::empty(), empty);
-        let sigterm = SigAction::new(
-            SigHandler::Handler(sigterm_handler),
-            SaFlags::empty(),
-            empty,
-        );
-        signal::sigaction(Signal::SIGINT, &sigint).ok();
-        signal::sigaction(Signal::SIGHUP, &sighup).ok();
-        signal::sigaction(Signal::SIGTERM, &sigterm).ok();
     }
 }
 
