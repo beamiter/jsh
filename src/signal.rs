@@ -12,8 +12,26 @@ pub static SIGHUP_RECEIVED: AtomicBool = AtomicBool::new(false);
 pub static TERMINATION_SIGNAL: AtomicI32 = AtomicI32::new(0);
 static FOREGROUND_PGID: AtomicI32 = AtomicI32::new(0);
 
-fn forward_to_foreground(signal: libc::c_int) {
+// The child may already be running while its parent is still returning
+// from fork. Either the handler or foreground registration relays a pending
+// cancellation. An interrupt consumed by the editor must not hit a later job.
+static FORWARD_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn relay_pending_cancellation() {
     let pgid = FOREGROUND_PGID.load(Ordering::SeqCst);
+    if pgid > 0 && FORWARD_PENDING.swap(false, Ordering::SeqCst) {
+        if let Some(status) = pending_status() {
+            forward_to_foreground(pgid, status - 128);
+        }
+    }
+}
+
+fn request_cancellation() {
+    FORWARD_PENDING.store(true, Ordering::SeqCst);
+    relay_pending_cancellation();
+}
+
+fn forward_to_foreground(pgid: i32, signal: libc::c_int) {
     if pgid > 0 {
         // `kill` is async-signal-safe. The shell itself is not a member of the
         // foreground child's process group, so this cannot recurse back into
@@ -34,19 +52,19 @@ extern "C" fn sigwinch_handler(_: libc::c_int) {
 
 extern "C" fn sigint_handler(_: libc::c_int) {
     SIGINT_RECEIVED.store(true, Ordering::SeqCst);
-    forward_to_foreground(libc::SIGINT);
+    request_cancellation();
 }
 
 extern "C" fn sighup_handler(_: libc::c_int) {
     SIGHUP_RECEIVED.store(true, Ordering::SeqCst);
     TERMINATION_SIGNAL.store(libc::SIGHUP, Ordering::SeqCst);
-    forward_to_foreground(libc::SIGHUP);
+    request_cancellation();
 }
 
 extern "C" fn sigterm_handler(_: libc::c_int) {
     SIGHUP_RECEIVED.store(true, Ordering::SeqCst);
     TERMINATION_SIGNAL.store(libc::SIGTERM, Ordering::SeqCst);
-    forward_to_foreground(libc::SIGTERM);
+    request_cancellation();
 }
 
 /// Highest signal number a trap can name: Linux numbers its real-time
@@ -93,7 +111,7 @@ extern "C" fn trap_handler(signal: libc::c_int, info: *mut libc::siginfo_t, _: *
             // SAFETY: an SA_SIGINFO handler receives a valid `siginfo_t`.
             let from_kernel = !info.is_null() && unsafe { (*info).si_code } > 0;
             if from_kernel {
-                forward_to_foreground(signal);
+                forward_to_foreground(FOREGROUND_PGID.load(Ordering::SeqCst), signal);
             }
         }
         _ => {}
@@ -284,9 +302,13 @@ pub(crate) fn wait_interruptibly_with_events(pid: Pid, events: WaitPidFlag) -> W
 
 pub fn set_foreground_pgid(pgid: Option<i32>) {
     FOREGROUND_PGID.store(pgid.unwrap_or(0), Ordering::SeqCst);
+    if pgid.is_some() && FORWARD_PENDING.load(Ordering::SeqCst) {
+        relay_pending_cancellation();
+    }
 }
 
 pub fn reset_pending_signals() {
+    FORWARD_PENDING.store(false, Ordering::SeqCst);
     SIGINT_RECEIVED.store(false, Ordering::SeqCst);
     SIGHUP_RECEIVED.store(false, Ordering::SeqCst);
     TERMINATION_SIGNAL.store(0, Ordering::SeqCst);

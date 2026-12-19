@@ -1602,10 +1602,12 @@ fn execute_untimed_pipeline(
             }
             Ok(ForkResult::Parent { child }) => {
                 if !use_lastpipe {
-                    if own_group && pgid.is_none() && launch.is_none() {
+                    let first = own_group && pgid.is_none() && launch.is_none();
+                    pgid = Some(join_job(child, pgid));
+                    // Register only once the group can receive pending signals.
+                    if first {
                         signal::set_foreground_pgid(Some(child.as_raw()));
                     }
-                    pgid = Some(join_job(child, pgid));
                 }
                 child_pids.push(child);
                 drop(write_fd);
