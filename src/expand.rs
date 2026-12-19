@@ -1333,15 +1333,15 @@ fn parameter_text<'a>(name: &str, state: &'a ShellState) -> Option<Cow<'a, str>>
         "#" => Some(Cow::Owned(state.positional_params.len().to_string())),
         "@" => Some(Cow::Owned(state.positional_params.join(" "))),
         "*" => Some(Cow::Owned(state.positional_params.join(&ifs_first(state)))),
-        "0" => Some(Cow::Borrowed(&state.arg0)),
         "-" => Some(Cow::Owned(state.option_flags())),
-        _ if name.len() <= 3 && name.chars().all(|c| c.is_ascii_digit()) => {
-            let idx: usize = name.parse().unwrap_or(0);
-            if idx > 0 && idx <= state.positional_params.len() {
-                Some(Cow::Borrowed(&state.positional_params[idx - 1]))
-            } else {
-                None
-            }
+        // The word parser decides where an unbraced parameter ends (`$10`
+        // is `$1` followed by `0`). A braced index may use every digit.
+        _ if name.as_bytes().first().is_some_and(u8::is_ascii_digit) => {
+            let value = match name.parse::<usize>().ok()? {
+                0 => &state.arg0,
+                idx => state.positional_params.get(idx - 1)?,
+            };
+            Some(Cow::Borrowed(value))
         }
         // Variables, including the computed ones (`RANDOM`, `SECONDS`, ...).
         _ => state.var_value(name),
@@ -1672,6 +1672,27 @@ fn push_pattern_part(part: &WordPart, state: &mut ShellState, quoted: bool, out:
         }
         _ => out.push_str(&escape_pattern(&expand_part(part, state))),
     }
+}
+
+/// A literal case label needs neither an expanded string nor character
+/// buffers for the glob matcher. A bare literal can still carry an extglob
+/// group, while a quoted label always matches literally.
+pub(crate) fn case_pattern_matches(word: &Word, value: &str, state: &mut ShellState) -> bool {
+    let literal = match word.as_slice() {
+        [WordPart::Literal(text)] if !state.shell_opts.extglob || !text.contains('(') => Some(text),
+        [WordPart::SingleQuoted(text)] => Some(text),
+        _ => None,
+    };
+    if let Some(text) = literal {
+        if !nocasematch(state) {
+            return state.expansion_error.is_none() && text == value;
+        }
+        if text.is_ascii() && value.is_ascii() {
+            return state.expansion_error.is_none() && text.eq_ignore_ascii_case(value);
+        }
+    }
+    let pattern = expand_pattern_word(word, state);
+    state.expansion_error.is_none() && pattern_matches(&pattern, value, state)
 }
 
 /// Match `value` against a pattern from [`expand_pattern_word`], honouring
@@ -2661,6 +2682,15 @@ enum ArithValue {
     Expression(String),
 }
 
+impl ArithValue {
+    fn from_text(text: Cow<'_, str>) -> ArithResult<Self> {
+        match plain_integer_value(&text) {
+            Some(result) => result.map(Self::Number),
+            None => Ok(Self::Expression(text.into_owned())),
+        }
+    }
+}
+
 /// Recursive-descent evaluator over arithmetic tokens. Evaluation happens
 /// during parsing; `evaluate` is false inside a branch that `&&`, `||` or `?:`
 /// skip, so the branch is still parsed (and syntax errors still surface) but
@@ -2908,32 +2938,49 @@ impl<'t> ArithParser<'t, '_> {
 
     fn lookup(&self, target: &ArithTarget<'_>) -> ArithResult<ArithValue> {
         let state = &*self.state;
-        let text = match &target.key {
-            Some(key) => state.get_array_element(target.name, key).or_else(|| {
-                // A scalar is a one-element array: `x=5; $((x[0]))` is 5.
-                (key == "0" && !state.is_array(target.name))
-                    .then(|| state.get_var(target.name).map(str::to_string))
-                    .flatten()
-            }),
-            // An array named without a subscript means its element 0.
-            None if state.is_array(target.name) => state.get_array_element(target.name, "0"),
-            // var_value includes the computed specials (RANDOM, SECONDS, ...).
-            None => match state.var_value(target.name) {
-                Some(value) => match plain_integer_value(&value) {
-                    Some(result) => return result.map(ArithValue::Number),
-                    None => Some(value.into_owned()),
-                },
-                None if state.shell_opts.nounset => return Err(ArithError::unbound(target.name)),
-                None => None,
-            },
+        let name = target.name;
+        let text = if let Some(key) = &target.key {
+            state
+                .get_array_element(name, key)
+                .map(Cow::Owned)
+                .or_else(|| {
+                    // A scalar is a one-element array: `x=5; $((x[0]))` is 5.
+                    (key == "0" && !state.is_array(name))
+                        .then(|| state.get_var(name).map(Cow::Borrowed))
+                        .flatten()
+                })
+        } else {
+            // Look up an ordinary binding once. Bare arrays use element zero
+            // even for a nameref. A missing element remains zero under
+            // nounset, unlike an unset scalar.
+            let binding = state.find_variable(name);
+            let reference = binding.is_some_and(|v| v.attrs.contains(VarAttrs::NAMEREF));
+            let resolved = if reference {
+                state.resolved_variable(name)
+            } else {
+                binding
+            };
+            if let Some(array) = resolved.filter(|v| v.is_array()) {
+                array.scalar_value().map(Cow::Borrowed)
+            } else {
+                // Keep subscripted references and computed shell parameters
+                // on the ordinary expansion path.
+                let value = if reference || state.is_dynamic_var(name) {
+                    state.var_value(name)
+                } else {
+                    state
+                        .call_stack
+                        .dynamic_var(name)
+                        .or_else(|| binding.and_then(|v| v.scalar_value()))
+                        .map(Cow::Borrowed)
+                };
+                if value.is_none() && state.shell_opts.nounset {
+                    return Err(ArithError::unbound(name));
+                }
+                value
+            }
         };
-        let Some(text) = text else {
-            return Ok(ArithValue::Number(0));
-        };
-        match plain_integer_value(&text) {
-            Some(result) => result.map(ArithValue::Number),
-            None => Ok(ArithValue::Expression(text)),
-        }
+        text.map_or(Ok(ArithValue::Number(0)), ArithValue::from_text)
     }
 
     fn write(&mut self, target: &ArithTarget<'_>, value: i64) {

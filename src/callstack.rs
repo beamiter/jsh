@@ -225,9 +225,17 @@ impl CallStack {
     }
 
     pub fn set_bash_command(&mut self, text: &str) {
+        self.set_command_parts(&[text]);
+    }
+
+    /// Reuse the command buffer even when the AST stores a command in
+    /// pieces, such as arithmetic text without its surrounding delimiters.
+    pub(crate) fn set_command_parts(&mut self, parts: &[&str]) {
         let slot = self.bash_command.get_or_insert_with(String::new);
         slot.clear();
-        slot.push_str(text);
+        for text in parts {
+            slot.push_str(text);
+        }
     }
 
     pub fn set_last_argument(&mut self, argument: &str) {
@@ -297,11 +305,11 @@ impl ShellState {
     /// numbering at the line of the call.
     pub fn leave_function_frame(&mut self, caller_offset: usize) {
         let frame = self.call_stack.frames.pop();
-        if let Some(options) = frame.as_ref().and_then(|f| f.saved_options.clone()) {
-            options.restore(self);
-        }
         self.call_stack.line_offset = caller_offset;
         if let Some(frame) = frame {
+            if let Some(options) = frame.saved_options {
+                options.restore(self);
+            }
             self.call_stack.set_lineno(frame.call_line);
         }
         self.sync_call_stack_vars(false);

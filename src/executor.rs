@@ -388,12 +388,12 @@ fn take_loop_control(state: &mut ShellState) -> LoopAction {
 /// A command parsed on `line` is about to run: update `$LINENO` and
 /// `BASH_COMMAND`, then run the DEBUG trap as bash does before simple
 /// commands and `for`/`case`/`select`/`((` headers.
-fn begin_command(state: &mut ShellState, line: usize, text: &str) {
+fn begin_command(state: &mut ShellState, line: usize, parts: &[&str]) {
     state.call_stack.enter_line(line);
     // Inside a trap action, BASH_COMMAND keeps naming the command that was
     // executing when the trap fired.
     if state.trap_runtime.running == 0 {
-        state.call_stack.set_bash_command(text);
+        state.call_stack.set_command_parts(parts);
     }
     if std::mem::take(&mut state.trap_runtime.skip_next_debug) {
         return;
@@ -511,7 +511,10 @@ fn report_nounset(state: &mut ShellState, param: &str) -> i32 {
 /// `${name}` or `$N`. `${x:-default}`, `${x+set}`, `${#x}`, `$@`/`$*` and `$?`
 /// never trip it — the first two because bash exempts them, the rest because
 /// the exhaustive check belongs where the parameter is actually expanded.
-fn nounset_violation(words: &[Word], state: &ShellState) -> Option<String> {
+fn nounset_violation<'a>(
+    words: impl IntoIterator<Item = &'a Word>,
+    state: &ShellState,
+) -> Option<String> {
     fn scan(parts: &[WordPart], state: &ShellState) -> Option<String> {
         for part in parts {
             let found = match part {
@@ -529,18 +532,20 @@ fn nounset_violation(words: &[Word], state: &ShellState) -> Option<String> {
         }
         None
     }
-    words.iter().find_map(|w| scan(w, state))
+    words.into_iter().find_map(|w| scan(w, state))
 }
 
 pub(crate) fn unset_parameter(name: &str, state: &ShellState) -> Option<String> {
     let first = name.chars().next()?;
     if first.is_ascii_digit() {
-        // `$0` is always set; `$12` is unset when there are fewer than 12 args.
-        if !name.chars().all(|c| c.is_ascii_digit()) {
+        // `$0` is always set. An overflowing braced index is out of range.
+        if !name.bytes().all(|c| c.is_ascii_digit()) {
             return None;
         }
-        let idx: usize = name.parse().unwrap_or(0);
-        if idx > 0 && idx > state.positional_params.len() {
+        if !name
+            .parse::<usize>()
+            .is_ok_and(|idx| idx <= state.positional_params.len())
+        {
             return Some(format!("${}", name));
         }
         return None;
@@ -1535,7 +1540,7 @@ fn execute_untimed_pipeline(
         // Bash runs the DEBUG trap for each stage in the shell itself, before
         // the stage's process starts.
         if let Command::Simple(simple) = cmd {
-            begin_command(state, simple.line, &simple.text);
+            begin_command(state, simple.line, &[&simple.text]);
         }
         let demand = if value_stage.has_output() {
             crate::shadowing::stage_prefix_demand(cmd, &cmds[i + 1..], state)
@@ -1808,53 +1813,59 @@ fn execute_command_with_pipe(
     }
 }
 
-/// Perform one assignment and return how xtrace should render it. The rendering
-/// is built from the value that was actually assigned, because expanding the
-/// word a second time just to trace it would run its command substitutions
-/// twice.
-fn execute_assignment(assign: &Assignment, state: &mut ShellState) -> String {
+/// Only render a trace when xtrace is enabled. Use the assigned value so
+/// command substitutions run once regardless of the tracing option.
+fn execute_assignment(assign: &Assignment, state: &mut ShellState) -> Option<String> {
     let op = if assign.append { "+=" } else { "=" };
     if let Some(ref array_words) = assign.array_value {
         let elements = match state.assign_array_words(&assign.name, array_words, assign.append) {
             Ok(elements) => elements,
             Err((message, kind)) => {
                 state.raise_expansion_error(message, kind);
-                return String::new();
+                return None;
             }
         };
-        return format!(
-            "{}{}({})",
-            assign.name,
-            op,
-            elements
-                .iter()
-                .map(|e| match &e.key {
-                    Some(key) => format!("[{}]={}", key, xtrace_quote(&e.value)),
-                    None => xtrace_quote(&e.value),
-                })
-                .collect::<Vec<_>>()
-                .join(" ")
-        );
+        return state.shell_opts.xtrace.then(|| {
+            format!(
+                "{}{}({})",
+                assign.name,
+                op,
+                elements
+                    .iter()
+                    .map(|e| match &e.key {
+                        Some(key) => format!("[{}]={}", key, xtrace_quote(&e.value)),
+                        None => xtrace_quote(&e.value),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        });
     }
 
     let value = expand_assignment_value(&assign.value, state);
     if state.expansion_error.is_some() {
-        return String::new();
+        return None;
     }
     let (trace, result) = if let Some(ref index) = assign.index {
         // Bash expands the value before the subscript. An indexed array then
         // evaluates the expanded subscript as arithmetic.
         let key = crate::expand::expand_subscript_text(index, state);
         if state.expansion_error.is_some() {
-            return String::new();
+            return None;
         }
         (
-            format!("{}[{}]{}{}", assign.name, key, op, xtrace_quote(&value)),
+            state
+                .shell_opts
+                .xtrace
+                .then(|| format!("{}[{}]{}{}", assign.name, key, op, xtrace_quote(&value))),
             state.try_assign_element(&assign.name, index, &key, &value, assign.append),
         )
     } else {
         (
-            format!("{}{}{}", assign.name, op, xtrace_quote(&value)),
+            state
+                .shell_opts
+                .xtrace
+                .then(|| format!("{}{}{}", assign.name, op, xtrace_quote(&value))),
             state.try_assign_scalar(&assign.name, &value, assign.append),
         )
     };
@@ -2381,7 +2392,7 @@ fn execute_simple_with_mode(
     if let Some(code) = try_alias(cmd, state, value_stage) {
         return code;
     }
-    begin_command(state, cmd.line, &cmd.text);
+    begin_command(state, cmd.line, &[&cmd.text]);
 
     // `$_` becomes the command's last argument once it has finished, so the
     // command itself (a function body, an `eval` string) still sees the
@@ -2404,20 +2415,17 @@ fn execute_simple_body(
     // `set -u` has to look at the words BEFORE expansion: expansion turns an
     // unset parameter into the empty string and the distinction is gone.
     if state.shell_opts.nounset {
-        let assignment_values: Vec<Word> = cmd
-            .assignments
+        let words = cmd
+            .words
             .iter()
-            .map(|a| a.value.clone())
+            .chain(cmd.assignments.iter().map(|a| &a.value))
             .chain(
                 cmd.assignments
                     .iter()
-                    .filter_map(|a| a.array_value.clone())
+                    .filter_map(|a| a.array_value.as_ref())
                     .flatten(),
-            )
-            .collect();
-        if let Some(param) = nounset_violation(&cmd.words, state)
-            .or_else(|| nounset_violation(&assignment_values, state))
-        {
+            );
+        if let Some(param) = nounset_violation(words, state) {
             return report_nounset(state, &param);
         }
     }
@@ -2437,7 +2445,9 @@ fn execute_simple_body(
         let mut traced = Vec::new();
         state.assignment_failed = false;
         for assign in &cmd.assignments {
-            traced.push(execute_assignment(assign, state));
+            if let Some(trace) = execute_assignment(assign, state) {
+                traced.push(trace);
+            }
             if let Some(code) = report_expansion_error(state) {
                 return code;
             }
@@ -3107,7 +3117,7 @@ pub fn execute_compound(cmd: &CompoundCommand, state: &mut ShellState) -> i32 {
                 state.assignment_failed = false;
                 for w in &word_list {
                     // Bash reports the header before every iteration.
-                    begin_command(state, *line, text);
+                    begin_command(state, *line, &[text]);
                     state.assign_loop_variable(var, w);
                     // Bash abandons the loop when its variable is readonly.
                     if state.take_assignment_failure() {
@@ -3254,7 +3264,7 @@ pub fn execute_compound(cmd: &CompoundCommand, state: &mut ShellState) -> i32 {
             text,
         } => {
             with_redirects(redirects, state, |state| {
-                begin_command(state, *line, text);
+                begin_command(state, *line, &[text]);
                 let value = expand_word_to_string(word, state);
                 if let Some(code) = report_expansion_error(state) {
                     return code;
@@ -3269,11 +3279,10 @@ pub fn execute_compound(cmd: &CompoundCommand, state: &mut ShellState) -> i32 {
                     // Quoted parts of a pattern match literally, and
                     // `shopt -s nocasematch` ignores case, as in bash.
                     let hit = fall
-                        || arm.patterns.iter().any(|p| {
-                            let pat = crate::expand::expand_pattern_word(p, state);
-                            state.expansion_error.is_none()
-                                && crate::expand::pattern_matches(&pat, &value, state)
-                        });
+                        || arm
+                            .patterns
+                            .iter()
+                            .any(|p| crate::expand::case_pattern_matches(p, &value, state));
                     if let Some(code) = report_expansion_error(state) {
                         return code;
                     }
@@ -3308,7 +3317,7 @@ pub fn execute_compound(cmd: &CompoundCommand, state: &mut ShellState) -> i32 {
             line,
             text,
         } => with_redirects(redirects, state, |state| {
-            begin_command(state, *line, text);
+            begin_command(state, *line, &[text]);
             let items = match words {
                 Some(ws) => expand_words(ws, state),
                 None => state.positional_params.clone(),
@@ -3345,7 +3354,7 @@ pub fn execute_compound(cmd: &CompoundCommand, state: &mut ShellState) -> i32 {
         }),
         CompoundCommand::Arithmetic { expr, redirects } => {
             with_redirects(redirects, state, |state| {
-                begin_command(state, 0, &format!("(({expr}))"));
+                begin_command(state, 0, &["((", expr, "))"]);
                 // In bash, (( expr )) returns 0 if expr != 0, and 1 if expr == 0
                 // This is the opposite of C - expressions are checked for truthiness
                 match run_arith_clause(expr, state) {
@@ -4478,10 +4487,11 @@ fn setup_redirects_for_stage(
     value_stage: ValuePipeStage<'_>,
 ) -> Result<RedirectGuard, i32> {
     let mut guard = RedirectGuard::default();
-    if !redirects.is_empty() {
-        let _ = io::stdout().flush();
-        let _ = io::stderr().flush();
+    if redirects.is_empty() {
+        return Ok(guard);
     }
+    let _ = io::stdout().flush();
+    let _ = io::stderr().flush();
     apply_redirects(redirects, state, value_stage, Some(&mut guard))?;
     Ok(guard)
 }
