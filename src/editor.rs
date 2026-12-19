@@ -82,6 +82,18 @@ struct Edits {
     typing: bool,
 }
 
+// Only a fully visible prompt without transient overlays can be reused.
+// Keep the hint too, since its highlighted parameter follows the cursor.
+#[derive(Default)]
+struct PaintedInput {
+    buffer: String,
+    cursor: usize,
+    hint: Option<String>,
+    prompt_width: usize,
+    continuation_width: usize,
+    rows_above: u16,
+}
+
 pub struct Editor {
     buffer: String,
     cursor: usize,                // byte position in buffer
@@ -113,12 +125,7 @@ pub struct Editor {
     pub last_error_execution_id: Option<String>,
     pub key_bindings: crate::keybindings::KeyBindingManager,
     cached_prompt: String,
-    last_buffer_snapshot: Option<String>,
-    last_cursor_snapshot: usize,
-    last_suggestion_snapshot: Option<String>,
-    last_menu_snapshot: Option<usize>,
-    last_ai_explanation_snapshot: Option<String>,
-    last_ai_error_snapshot: Option<String>,
+    painted_input: Option<PaintedInput>,
     input: TerminalInput,
 }
 
@@ -225,12 +232,7 @@ impl Editor {
                 crate::keybindings::EditorMode::Emacs,
             ),
             cached_prompt: String::new(),
-            last_buffer_snapshot: None,
-            last_cursor_snapshot: 0,
-            last_suggestion_snapshot: None,
-            last_menu_snapshot: None,
-            last_ai_explanation_snapshot: None,
-            last_ai_error_snapshot: None,
+            painted_input: None,
             input: TerminalInput::default(),
         }
     }
@@ -243,6 +245,7 @@ impl Editor {
         // A new shell prompt is a hard generation boundary. Replies from the
         // previous prompt may still arrive, but can no longer mutate this one.
         self.invalidate_ai_request(false);
+        self.painted_input = None;
         self.buffer.clear();
         self.cursor = 0;
         self.vertical_goal = None;
@@ -577,15 +580,39 @@ impl Editor {
             self.edits.typing = true;
             return self.dispatch_key(key, state, history);
         }
-        if self.completion_menu.is_none()
-            && self.vi_pending.is_none()
-            && (matches!(
-                key.code,
-                KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Home | KeyCode::End
-            ) || (vi_normal && matches!(key.code, KeyCode::Char('k' | 'j')))
-                || (key.code == KeyCode::Right && self.suggestion.is_none()))
+        // Typing a search or a workflow parameter edits the panel, not
+        // the draft. Enter can accept a command, and Ctrl-D can delete.
+        if panel
+            && key.code != KeyCode::Enter
+            && !(key.code == KeyCode::Char('d') && key.modifiers.contains(KeyModifiers::CONTROL))
         {
             return self.dispatch_key(key, state, history);
+        }
+
+        // Never checkpoint mere navigation. In particular, a single Vi
+        // motion must not clone the draft or clear undo for an oversized
+        // paste. A pending replacement and accepting a ghost can edit it.
+        if self.completion_menu.is_none() && self.vi_pending.is_none() {
+            let navigation = match (key.code, key.modifiers) {
+                (KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Home | KeyCode::End, _) => {
+                    true
+                }
+                (KeyCode::Right, _) | (KeyCode::Char('f'), KeyModifiers::ALT) => {
+                    vi_normal || self.cursor < self.buffer.len() || self.suggestion.is_none()
+                }
+                (KeyCode::Char('b'), KeyModifiers::ALT)
+                | (KeyCode::Char('a' | 'b' | 'e' | 'r' | 'g'), KeyModifiers::CONTROL)
+                | (KeyCode::Esc, _) => true,
+                (
+                    KeyCode::Char('h' | 'j' | 'k' | 'l' | '0' | 'w' | 'b' | 'e'),
+                    KeyModifiers::NONE,
+                )
+                | (KeyCode::Char('$' | '^'), KeyModifiers::SHIFT) => vi_normal,
+                _ => false,
+            };
+            if navigation {
+                return self.dispatch_key(key, state, history);
+            }
         }
         let before = self.draft();
         let mut action = self.dispatch_key(key, state, history)?;
@@ -924,7 +951,7 @@ impl Editor {
                 self.last_was_kill = false;
                 self.vi_mode = ViMode::Normal;
                 // Move cursor back one if possible (vi behavior)
-                if self.cursor > self.last_line_start() {
+                if !self.at_line_start() {
                     self.move_left();
                 }
                 // Set block cursor
@@ -955,7 +982,7 @@ impl Editor {
             }
             (KeyCode::Char('a'), KeyModifiers::NONE) => {
                 self.vi_mode = ViMode::Insert;
-                if self.cursor < self.current_line_end() {
+                if !self.at_line_end() {
                     self.move_right();
                 }
                 print!("\x1b[5 q");
@@ -987,12 +1014,12 @@ impl Editor {
 
             // Movement
             (KeyCode::Char('h'), KeyModifiers::NONE) | (KeyCode::Left, _) => {
-                if self.cursor > self.last_line_start() {
+                if !self.at_line_start() {
                     self.move_left();
                 }
             }
             (KeyCode::Char('l'), KeyModifiers::NONE) | (KeyCode::Right, _) => {
-                if self.cursor < self.current_line_end() {
+                if !self.at_line_end() {
                     self.move_right();
                 }
             }
@@ -1045,12 +1072,12 @@ impl Editor {
 
             // Editing
             (KeyCode::Char('x'), KeyModifiers::NONE) => {
-                if self.cursor < self.current_line_end() {
+                if !self.at_line_end() {
                     self.delete_char();
                 }
             }
             (KeyCode::Char('X'), KeyModifiers::SHIFT) => {
-                if self.cursor > self.last_line_start() {
+                if !self.at_line_start() {
                     self.delete_previous_grapheme();
                 }
             }
@@ -1074,7 +1101,7 @@ impl Editor {
             }
             (KeyCode::Char('s'), KeyModifiers::NONE) => {
                 // Substitute char
-                if self.cursor < self.current_line_end() {
+                if !self.at_line_end() {
                     self.delete_char();
                 }
                 self.vi_mode = ViMode::Insert;
@@ -1190,9 +1217,7 @@ impl Editor {
             'r' => {
                 // Replace single character
                 if let KeyCode::Char(c) = key.code {
-                    if self.cursor < self.current_line_end()
-                        && !crate::terminal_text::is_terminal_ambiguous(c)
-                    {
+                    if !self.at_line_end() && !crate::terminal_text::is_terminal_ambiguous(c) {
                         // Replace the display character atomically, including
                         // a cluster joined around the caret by an earlier edit.
                         let start = self.grapheme_start_at_cursor();
@@ -2034,30 +2059,19 @@ impl Editor {
         width_changed: bool,
         mut out: impl Write,
     ) -> io::Result<()> {
-        let menu_sel = self.completion_menu.as_ref().map(|m| m.selected);
-        let cursor_only = self.search_mode.is_none()
-            && self.last_buffer_snapshot.as_ref() == Some(&self.buffer)
-            && self.suggestion == self.last_suggestion_snapshot
-            && menu_sel == self.last_menu_snapshot
-            && self.ai_explanation == self.last_ai_explanation_snapshot
-            && self.ai_error == self.last_ai_error_snapshot
-            && self.cursor != self.last_cursor_snapshot;
-
-        if self.search_mode.is_some() {
-            // The panel occupies the input row. Always repaint it on exit,
-            // even if the accepted command equals the draft at a new caret.
-            self.last_buffer_snapshot = None;
-        } else if !cursor_only {
-            self.last_buffer_snapshot
-                .get_or_insert_with(String::new)
-                .clone_from(&self.buffer);
-            self.last_suggestion_snapshot.clone_from(&self.suggestion);
-            self.last_menu_snapshot = menu_sel;
-            self.last_ai_explanation_snapshot
-                .clone_from(&self.ai_explanation);
-            self.last_ai_error_snapshot.clone_from(&self.ai_error);
-        }
-        self.last_cursor_snapshot = self.cursor;
+        let show_hint = !submitting
+            && self.search_mode.is_none()
+            && self.workflow_mode.is_none()
+            && self.completion_menu.is_none()
+            && self.ai_explanation.is_none()
+            && self.ai_error.is_none();
+        let hint = if show_hint {
+            crate::signature::hint_for(&self.buffer, self.cursor, &state.user_signatures)
+        } else {
+            None
+        };
+        let plain_input =
+            show_hint && (self.suggestion.is_none() || self.cursor != self.buffer.len());
 
         if state.editing_mode == crate::environment::EditingMode::Vi {
             match self.vi_mode {
@@ -2070,24 +2084,43 @@ impl Editor {
             }
         }
 
-        // Fast path: only cursor moved, skip full redraw. A wrapped input
-        // line changes the caret's row, so this only fires while the whole
-        // line still fits on the prompt's own row.
-        if !submitting && !width_changed && cursor_only && !self.buffer.contains('\n') {
-            let prompt_last = self
-                .cached_prompt
-                .rsplit('\n')
-                .next()
-                .unwrap_or(&self.cached_prompt);
-            let prompt_width = display_width(prompt_last);
-            if prompt_width + display_width(&self.buffer) < self.terminal_width as usize {
-                let buf_before = &self.buffer[..self.cursor];
-                let col = (prompt_width + display_width(buf_before)) as u16;
-                out.queue(MoveToColumn(col))?;
-                out.flush()?;
-                return Ok(());
+        // Reuse the painted rows across wraps and hard newlines. Moving
+        // onto a not-yet-materialized exact wrap needs a full repaint so
+        // that the terminal can scroll and save the new prompt origin.
+        if plain_input && !width_changed {
+            if let Some(previous) = &mut self.painted_input {
+                if previous.cursor != self.cursor
+                    && previous.hint == hint
+                    && previous.buffer == self.buffer
+                {
+                    let geometry = input_geometry(
+                        previous.prompt_width,
+                        previous.continuation_width,
+                        &self.buffer,
+                        self.cursor,
+                        "",
+                        self.terminal_width,
+                    );
+                    let row = previous.rows_above.saturating_add(geometry.cursor_row);
+                    if row <= self.last_rendered_lines
+                        && self.last_rendered_lines < self.terminal_height
+                    {
+                        if row < self.last_cursor_row {
+                            out.queue(MoveUp(self.last_cursor_row - row))?;
+                        } else if row > self.last_cursor_row {
+                            out.queue(MoveDown(row - self.last_cursor_row))?;
+                        }
+                        out.queue(MoveToColumn(geometry.cursor_col))?;
+                        out.flush()?;
+                        previous.cursor = self.cursor;
+                        self.last_cursor_row = row;
+                        return Ok(());
+                    }
+                }
             }
         }
+        let previous = self.painted_input.take();
+        let mut painted_layout = None;
 
         let rows_to_prompt = if width_changed && self.prompt_origin_saved {
             // The terminal has already reflowed the rows the editor painted.
@@ -2338,9 +2371,13 @@ impl Editor {
                 out.queue(Print(ghost))?;
                 out.queue(ResetColor)?;
             }
+            let continuation_width = painted_extent(0, &cont_prompt, columns);
+            if plain_input {
+                painted_layout = Some((prompt_width, continuation_width, rows_above_input));
+            }
             let geometry = input_geometry(
                 prompt_width,
-                painted_extent(0, &cont_prompt, columns),
+                continuation_width,
                 &self.buffer,
                 self.cursor,
                 ghost,
@@ -2371,21 +2408,10 @@ impl Editor {
                 out.queue(Print(error))?;
                 out.queue(ResetColor)?;
                 rendered_lines += 1 + wrap_extra_rows(display_width(error), self.terminal_width);
-            // Phase 16d — signature hint line below the input. Only when nothing
-            // else owns this slot: no completion menu, widget mode, AI explanation,
-            // or AI error.
-            } else if self.completion_menu.is_none()
-                && self.workflow_mode.is_none()
-                && self.search_mode.is_none()
-            {
-                if let Some(hint) =
-                    crate::signature::hint_for(&self.buffer, self.cursor, &state.user_signatures)
-                {
-                    out.queue(Print("\r\n"))?;
-                    out.queue(Print(&hint))?;
-                    rendered_lines +=
-                        1 + wrap_extra_rows(display_width(&hint), self.terminal_width);
-                }
+            } else if let Some(hint) = &hint {
+                out.queue(Print("\r\n"))?;
+                out.queue(Print(hint))?;
+                rendered_lines += 1 + wrap_extra_rows(display_width(hint), self.terminal_width);
             }
         }
 
@@ -2896,6 +2922,18 @@ impl Editor {
             self.terminal_height,
         )?;
         out.flush()?;
+        if let Some((prompt_width, continuation_width, rows_above)) = painted_layout {
+            if self.prompt_origin_saved {
+                let mut snapshot = previous.unwrap_or_default();
+                snapshot.buffer.clone_from(&self.buffer);
+                snapshot.cursor = self.cursor;
+                snapshot.hint = hint;
+                snapshot.prompt_width = prompt_width;
+                snapshot.continuation_width = continuation_width;
+                snapshot.rows_above = rows_above;
+                self.painted_input = Some(snapshot);
+            }
+        }
         Ok(())
     }
 
@@ -2937,9 +2975,8 @@ impl Editor {
     /// than subtracting one byte after a deletion or a history replacement.
     fn clamp_vi_normal_cursor(&mut self) {
         self.cursor = self.grapheme_start_at_cursor();
-        let end = self.current_line_end();
-        if self.cursor == end && end > self.last_line_start() {
-            self.cursor = self.prev_grapheme_boundary_from(end);
+        if self.at_line_end() && !self.at_line_start() {
+            self.move_left();
         }
     }
 
@@ -2972,6 +3009,14 @@ impl Editor {
             .next_boundary(&self.buffer, 0)
             .expect("complete editor buffer at a UTF-8 boundary")
             .unwrap_or(self.buffer.len())
+    }
+
+    fn at_line_start(&self) -> bool {
+        self.cursor == 0 || self.buffer.as_bytes()[self.cursor - 1] == b'\n'
+    }
+
+    fn at_line_end(&self) -> bool {
+        self.cursor == self.buffer.len() || self.buffer.as_bytes()[self.cursor] == b'\n'
     }
 
     fn last_line_start(&self) -> usize {
@@ -4341,6 +4386,36 @@ mod tests {
                 .unwrap();
             editor.handle_key(redo, &mut state, &mut history).unwrap();
             assert_eq!(editor.buffer, "a👍🏽!e\u{301}雪");
+        }
+    }
+
+    #[test]
+    fn moving_in_an_oversized_paste_keeps_the_small_pre_paste_undo_step() {
+        use crate::environment::EditingMode;
+        for mode in [EditingMode::Vi, EditingMode::Emacs] {
+            let (_dir, mut editor, mut state, mut history) = vi_test_editor("a", 1);
+            state.editing_mode = mode;
+            if state.editing_mode == EditingMode::Emacs {
+                editor.vi_mode = ViMode::Insert;
+            }
+            editor.paste_command("x".repeat(MAX_EDIT_BYTES));
+            let left = if state.editing_mode == EditingMode::Vi {
+                KeyCode::Char('h').into()
+            } else {
+                KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)
+            };
+            let after_paste = editor.cursor;
+            editor.handle_key(left, &mut state, &mut history).unwrap();
+            assert_eq!(editor.cursor + 1, after_paste);
+            editor
+                .handle_key(
+                    KeyEvent::new(KeyCode::Char('_'), KeyModifiers::CONTROL),
+                    &mut state,
+                    &mut history,
+                )
+                .unwrap();
+            assert_eq!(editor.buffer, "a");
+            assert!(editor.edits.redo.states.is_empty());
         }
     }
 
@@ -5897,6 +5972,81 @@ mod tests {
         // Colour codes are painted zero-wide.
         let coloured = format!("\x1b[38;5;11m{}\x1b[0m", "x".repeat(20));
         assert_eq!(rows_consumed(&coloured, 28), 0);
+    }
+
+    #[test]
+    fn moving_on_visible_wrapped_lines_reuses_the_paint_and_tracks_unicode_columns() {
+        let mut editor = Editor::new();
+        editor.cached_prompt = "title\n> ".into();
+        editor.terminal_width = 8;
+        editor.terminal_height = 24;
+        editor.buffer = "abcd界ef\nhi".into();
+        editor.cursor = "abcd界e".len();
+        let mut state = ShellState::new(false);
+        editor
+            .repaint_with_options(&mut state, false, false, io::sink())
+            .unwrap();
+        assert_eq!(editor.last_cursor_row, 2);
+        for (caret, row, movement) in [
+            (4, 1, "\x1b[1A\x1b[7G"),
+            (editor.buffer.len(), 3, "\x1b[2B\x1b[6G"),
+            ("abcd界".len(), 2, "\x1b[1A\x1b[1G"),
+        ] {
+            editor.cursor = caret;
+            let mut bytes = Vec::new();
+            editor
+                .repaint_with_options(&mut state, false, false, &mut bytes)
+                .unwrap();
+            assert_eq!(bytes, movement.as_bytes());
+            assert_eq!(editor.last_cursor_row, row);
+        }
+    }
+
+    #[test]
+    fn cursor_motion_repaints_changed_hints_ghosts_and_pending_wraps() {
+        let mut editor = Editor::new();
+        let mut state = ShellState::new(false);
+        editor.terminal_height = 24;
+        editor.terminal_width = 80;
+        editor.buffer = "each ".into();
+        editor.cursor = 0;
+        editor
+            .repaint_with_options(&mut state, false, false, io::sink())
+            .unwrap();
+        editor.cursor = editor.buffer.len();
+        let mut bytes = Vec::new();
+        editor
+            .repaint_with_options(&mut state, false, false, &mut bytes)
+            .unwrap();
+        assert!(String::from_utf8(bytes).unwrap().contains("closure"));
+
+        editor.buffer = "abcdefgh".into();
+        editor.terminal_width = 8;
+        editor.cursor = 4;
+        editor
+            .repaint_with_options(&mut state, false, true, io::sink())
+            .unwrap();
+        assert_eq!(editor.last_rendered_lines, 0);
+        editor.cursor = 8;
+        let mut bytes = Vec::new();
+        editor
+            .repaint_with_options(&mut state, false, false, &mut bytes)
+            .unwrap();
+        assert!(bytes.windows(2).any(|b| b == b"\r\n"));
+        assert_eq!(editor.last_rendered_lines, 1);
+
+        editor.suggestion = Some("GHOST".into());
+        editor
+            .repaint_with_options(&mut state, false, false, io::sink())
+            .unwrap();
+        editor.cursor = 7;
+        let mut bytes = Vec::new();
+        editor
+            .repaint_with_options(&mut state, false, false, &mut bytes)
+            .unwrap();
+        let painted = String::from_utf8(bytes).unwrap();
+        assert!(painted.contains("\x1b[J") || painted.contains("\x1b[0J"));
+        assert!(!painted.contains("GHOST"));
     }
 
     #[test]
