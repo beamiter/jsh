@@ -538,6 +538,28 @@ pub(crate) fn stage_prefix_demand(
     None
 }
 
+/// Check for a bare count in an already resolved value pipeline. Even an
+/// apparently empty argument may need to run a command substitution.
+pub(crate) fn counts_rows(cmd: &Command) -> bool {
+    matches!(cmd, Command::Simple(simple) if simple.words.len() == 1
+        && matches!(literal_head(simple), Some("count" | "length")))
+}
+
+pub(crate) fn counted_slice(
+    downstream: &[Command],
+    state: &ShellState,
+) -> Option<crate::value_builtins::CountedSlice> {
+    let [Command::Simple(slice), count, ..] = downstream else {
+        return None;
+    };
+    if !counts_rows(count) {
+        return None;
+    }
+    let name = literal_head(slice)?;
+    let args = preview_args(Vec::new(), &slice.words[1..], state)?;
+    crate::value_builtins::CountedSlice::new(name, &args)
+}
+
 /// Only inspect a direct, already resolved builtin consumer. Substitutions
 /// and other words that could have side effects must wait for the full parse.
 pub(crate) fn json_reduction(

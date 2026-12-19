@@ -82,7 +82,7 @@ pub(crate) fn stream_from_stdin(
     );
     match name {
         "from-json" => Ok(super::json_array::rows(reader)),
-        "from-csv" => Ok(csv_rows(reader)),
+        "from-csv" => Ok(csv_rows(reader, None)),
         _ => unreachable!("checked by streams_stdin"),
     }
 }
@@ -90,7 +90,7 @@ pub(crate) fn stream_from_stdin(
 /// Called only for a file operand or a direct consumer that drains stdin.
 /// Keep the same readers, caps, interrupt points and source diagnostics as
 /// the ordinary row pipeline.
-pub(crate) fn projected_json_stream(
+pub(crate) fn projected_stream(
     name: &str,
     options: &ReaderArgs<'_>,
     projection: StreamProjection,
@@ -105,16 +105,18 @@ pub(crate) fn projected_json_stream(
             None => Ok(lines_from_stdin(format, true)),
         };
     }
-    Ok(match options.path {
-        Some(path) => super::json_array::projected_rows(file_reader(name, path)?, projection),
-        None => super::json_array::projected_rows(
-            crate::stream::BoundedFdReader::new(
-                0,
-                true,
-                crate::pipeline_data::MAX_VALUE_PIPE_INPUT_BYTES,
-            ),
-            projection,
-        ),
+    let stdin = || {
+        crate::stream::BoundedFdReader::new(
+            0,
+            true,
+            crate::pipeline_data::MAX_VALUE_PIPE_INPUT_BYTES,
+        )
+    };
+    Ok(match (name, options.path) {
+        ("from-csv", Some(path)) => csv_rows(file_reader(name, path)?, Some(projection)),
+        ("from-csv", None) => csv_rows(stdin(), Some(projection)),
+        (_, Some(path)) => super::json_array::projected_rows(file_reader(name, path)?, projection),
+        (_, None) => super::json_array::projected_rows(stdin(), projection),
     })
 }
 
@@ -459,7 +461,7 @@ pub(super) fn vb_from_csv(
     _state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
     if let Some(path) = reader_args("from-csv", args).map_err(usage)?.path {
-        return Ok(csv_rows(file_reader("from-csv", path)?));
+        return Ok(csv_rows(file_reader("from-csv", path)?, None));
     }
     let bytes = document_bytes("from-csv", input, &[])?;
     let s = std::str::from_utf8(&bytes).map_err(|error| {
@@ -487,16 +489,19 @@ pub(super) fn vb_from_csv(
     Ok(PipelineData::Values(out))
 }
 
+fn csv_number(cell: &str) -> Option<Value> {
+    Some(match NumericValue::parse(cell)? {
+        NumericValue::Int(number) => Value::Int(number),
+        NumericValue::Float(number) => Value::Float(number),
+    })
+}
+
 fn csv_value(headers: &[impl AsRef<str>], row: crate::structured::CsvRecord<'_>) -> Value {
     let mut cells = row.fields.into_iter();
     let mut rec = IndexMap::with_capacity(headers.len());
     for header in headers {
         let cell = cells.next().unwrap_or_default();
-        let val = match NumericValue::parse(&cell) {
-            Some(NumericValue::Int(number)) => Value::Int(number),
-            Some(NumericValue::Float(number)) => Value::Float(number),
-            None => Value::String(cell.into_owned()),
-        };
+        let val = csv_number(&cell).unwrap_or_else(|| Value::String(cell.into_owned()));
         rec.insert(header.as_ref().to_owned(), val);
     }
     Value::Record(rec)
@@ -580,11 +585,21 @@ impl CsvFraming {
     }
 }
 
-fn csv_rows(mut reader: impl BufRead + Send + 'static) -> PipelineData {
+enum CsvColumns {
+    Records(Vec<String>),
+    // A count, a missing field or a scalar fold over records needs no
+    // numeric cell. Emit null once per nonblank row in all three cases.
+    Projected(Option<usize>),
+}
+
+fn csv_rows(
+    mut reader: impl BufRead + Send + 'static,
+    projection: Option<StreamProjection>,
+) -> PipelineData {
     let mut schema = crate::structured::CsvSchema::default();
     let mut buf = Vec::new();
     let mut framing = CsvFraming::default();
-    let mut headers: Option<Vec<String>> = None;
+    let mut columns = None;
     let mut next_record = move || -> io::Result<Option<Value>> {
         while framing.read(&mut reader, &mut buf)? {
             let text = std::str::from_utf8(&buf).map_err(|error| {
@@ -593,7 +608,7 @@ fn csv_rows(mut reader: impl BufRead + Send + 'static) -> PipelineData {
                     error.valid_up_to() + 1
                 ))
             })?;
-            let text = if headers.is_none() {
+            let text = if columns.is_none() {
                 text.strip_prefix('\u{feff}').unwrap_or(text)
             } else {
                 text
@@ -601,19 +616,43 @@ fn csv_rows(mut reader: impl BufRead + Send + 'static) -> PipelineData {
             if text.is_empty() {
                 break;
             }
-            let (row, rest) = schema.parse(text)?;
-            debug_assert!(rest.is_empty());
-            if let Some(headers) = &headers {
-                if !row.blank {
-                    return Ok(Some(csv_value(headers, row)));
+            match &columns {
+                None => {
+                    let (header, rest) = schema.parse(text)?;
+                    debug_assert!(rest.is_empty());
+                    columns = Some(match &projection {
+                        None => CsvColumns::Records(
+                            header
+                                .fields
+                                .into_iter()
+                                .map(|name| name.into_owned())
+                                .collect(),
+                        ),
+                        Some(StreamProjection::Field(name)) => CsvColumns::Projected(
+                            header.fields.iter().position(|field| field == name),
+                        ),
+                        Some(_) => CsvColumns::Projected(None),
+                    });
                 }
-            } else {
-                headers = Some(
-                    row.fields
-                        .into_iter()
-                        .map(|name| name.into_owned())
-                        .collect(),
-                );
+                Some(CsvColumns::Records(headers)) => {
+                    let (row, rest) = schema.parse(text)?;
+                    debug_assert!(rest.is_empty());
+                    if !row.blank {
+                        return Ok(Some(csv_value(headers, row)));
+                    }
+                }
+                Some(CsvColumns::Projected(column)) => {
+                    let mut value = Value::Null;
+                    let (blank, rest) = schema.visit_record(text, |index, field| {
+                        if *column == Some(index) {
+                            value = csv_number(&field).unwrap_or(Value::Null);
+                        }
+                    })?;
+                    debug_assert!(rest.is_empty());
+                    if !blank {
+                        return Ok(Some(value));
+                    }
+                }
             }
         }
         Ok(None)

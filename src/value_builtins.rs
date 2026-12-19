@@ -15,6 +15,7 @@ use std::sync::Arc;
 mod aggregate;
 pub(crate) use aggregate::{
     math_reduces, summary_expects_field, summary_fields, summary_streams, JsonReduction,
+    StreamProjection,
 };
 mod csv_output;
 mod join;
@@ -31,7 +32,7 @@ mod writers;
 pub(crate) use order::{sort, SortLimit};
 use order::{vb_sort, vb_sort_by};
 pub(crate) use readers::{
-    document_bytes, ignores_input_with_args, projected_json_stream, reader_args, stream_from_stdin,
+    document_bytes, ignores_input_with_args, projected_stream, reader_args, stream_from_stdin,
     streams_stdin,
 };
 use readers::{read_document, vb_from_csv, vb_from_json, vb_from_ndjson, vb_lines};
@@ -805,6 +806,50 @@ pub(crate) fn row_count(args: &[String]) -> Option<usize> {
         [] => Some(1),
         [count] => count.parse::<usize>().ok(),
         _ => None,
+    }
+}
+
+/// A slice consumed only by a count never needs to retain its rows. A
+/// prefix still stops reading at its limit, even on a fallible input.
+#[derive(Clone, Copy)]
+pub(crate) enum CountedSlice {
+    Prefix(usize),
+    Tail(usize),
+    Remove(usize),
+}
+
+impl CountedSlice {
+    pub(crate) fn new(name: &str, args: &[String]) -> Option<Self> {
+        Some(match name {
+            "take" | "first" => Self::Prefix(row_count(args)?),
+            "last" => Self::Tail(row_count(args)?),
+            "skip" | "drop" => Self::Remove(row_count(args)?),
+            _ => return None,
+        })
+    }
+
+    fn len(self, total: usize) -> usize {
+        match self {
+            Self::Prefix(n) | Self::Tail(n) => total.min(n),
+            Self::Remove(n) => total.saturating_sub(n),
+        }
+    }
+
+    pub(crate) fn document(self, bytes: &[u8]) -> Option<usize> {
+        let mut total = 0;
+        crate::value::NumberProjection::Skip
+            .visit(bytes, |_| total += 1)
+            .then(|| self.len(total))
+    }
+
+    pub(crate) fn stream(self, input: PipelineData) -> Result<usize, i32> {
+        let rows = input.into_prefix_iter()?;
+        let count = match self {
+            Self::Prefix(n) => rows.take(n).count(),
+            _ => self.len(rows.count()),
+        };
+        crate::pipeline_data::check_stream_completion()?;
+        Ok(count)
     }
 }
 

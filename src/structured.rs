@@ -310,34 +310,46 @@ pub(crate) struct CsvSchema {
 
 impl CsvSchema {
     pub(crate) fn parse<'a>(&mut self, input: &'a str) -> io::Result<(CsvRecord<'a>, &'a str)> {
-        self.record_number += 1;
-        let invalid = |message: String| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("record {}: {message}", self.record_number),
-            )
-        };
-        let (record, rest) =
-            parse_csv_record(input).map_err(|detail| invalid(detail.to_string()))?;
-        let width = record.fields.len();
-        match self.header_width {
-            None => {
-                let mut names = HashSet::new();
-                for name in &record.fields {
-                    if !names.insert(name.as_ref()) {
-                        return Err(invalid(format!("duplicate column {name:?}")));
-                    }
+        let mut fields = Vec::new();
+        let (blank, rest) = self.visit_record(input, |_, field| fields.push(field))?;
+        if self.header_width.is_none() {
+            let mut names = HashSet::new();
+            for name in &fields {
+                if !names.insert(name.as_ref()) {
+                    return Err(self.invalid(format!("duplicate column {name:?}")));
                 }
-                self.header_width = Some(width);
             }
-            Some(expected) if width > expected => {
-                return Err(invalid(format!(
-                    "expected at most {expected} fields, found {width}"
-                )));
-            }
-            Some(_) => {}
+            self.header_width = Some(fields.len());
         }
-        Ok((record, rest))
+        Ok((CsvRecord { fields, blank }, rest))
+    }
+
+    fn invalid(&self, message: impl std::fmt::Display) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("record {}: {message}", self.record_number),
+        )
+    }
+
+    /// A streaming consumer can select one column without allocating a
+    /// vector for each row. Still parse all fields and check the width
+    /// before publishing any value to the consumer.
+    pub(crate) fn visit_record<'a>(
+        &mut self,
+        input: &'a str,
+        visit: impl FnMut(usize, Cow<'a, str>),
+    ) -> io::Result<(bool, &'a str)> {
+        self.record_number += 1;
+        let (width, blank, rest) =
+            parse_csv_record(input, visit).map_err(|detail| self.invalid(detail))?;
+        if let Some(expected) = self.header_width {
+            if width > expected {
+                return Err(
+                    self.invalid(format!("expected at most {expected} fields, found {width}"))
+                );
+            }
+        }
+        Ok((blank, rest))
     }
 }
 
@@ -375,14 +387,17 @@ fn after_blank_csv_record(input: &str) -> Option<&str> {
     }
 }
 
-fn parse_csv_record(mut rest: &str) -> Result<(CsvRecord<'_>, &str), &'static str> {
-    let mut fields = Vec::new();
+fn parse_csv_record<'a>(
+    mut rest: &'a str,
+    mut visit: impl FnMut(usize, Cow<'a, str>),
+) -> Result<(usize, bool, &'a str), &'static str> {
+    let mut index = 0;
     let mut blank = true;
     let remaining = loop {
         rest = rest.trim_start_matches(csv_padding);
         if let Some(quoted) = rest.strip_prefix('"') {
             let (field, remaining) = parse_quoted_csv_field(quoted)?;
-            fields.push(field);
+            visit(index, field);
             rest = remaining.trim_start_matches(csv_padding);
             blank = false;
         } else {
@@ -398,10 +413,11 @@ fn parse_csv_record(mut rest: &str) -> Result<(CsvRecord<'_>, &str), &'static st
                 return Err("quote inside an unquoted field");
             }
             let field = field.trim_end();
-            fields.push(Cow::Borrowed(field));
+            visit(index, Cow::Borrowed(field));
             rest = remaining;
             blank &= field.is_empty();
         }
+        index += 1;
 
         match rest.as_bytes().first() {
             Some(b',') => {
@@ -414,7 +430,7 @@ fn parse_csv_record(mut rest: &str) -> Result<(CsvRecord<'_>, &str), &'static st
             _ => return Err("expected a delimiter after the closing quote"),
         }
     };
-    Ok((CsvRecord { fields, blank }, remaining))
+    Ok((index, blank, remaining))
 }
 
 // Preserve the historical tolerance for padding around unquoted cells, plus

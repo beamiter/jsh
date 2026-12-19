@@ -897,11 +897,19 @@ fn run_value_stage(
 /// On error report both the originating stage and its status.
 fn execute_value_pipeline(cmds: &[Command], state: &mut ShellState) -> Result<(), (usize, i32)> {
     use crate::pipeline_data::{PipelineData, MAX_VALUE_PIPE_INPUT_BYTES};
+    use crate::value_builtins::{CountedSlice, JsonReduction, StreamProjection};
+    // Keep the original commands in the loop for signature checks, expansion
+    // order and PIPESTATUS. Only the intermediate row storage is elided.
+    enum Prepared {
+        Reduce(JsonReduction),
+        Slice(usize),
+        Count(usize),
+    }
     crate::pipeline_data::clear_stream_failure();
 
     let mut stdin_demand = None;
     let mut data = PipelineData::Empty;
-    let mut prepared = None::<crate::value_builtins::JsonReduction>;
+    let mut prepared = None;
     for (i, cmd) in cmds.iter().enumerate() {
         let simple = match cmd {
             Command::Simple(s) => s,
@@ -963,11 +971,11 @@ fn execute_value_pipeline(cmds: &[Command], state: &mut ShellState) -> Result<()
         // A predictable direct numeric consumer needs only one scalar per
         // row. Keep file and stdin sources lazy so an upstream failure is
         // still attributed to its original stage, even at end of input.
-        let reader = matches!(name.as_str(), "from-json" | "from-ndjson")
+        let reader = matches!(name.as_str(), "from-json" | "from-ndjson" | "from-csv")
             .then(|| crate::value_builtins::reader_args(name, args).ok())
             .flatten();
         let stream_reader = reader.as_ref().filter(|options| {
-            (name == "from-ndjson" || options.stream)
+            (matches!(name.as_str(), "from-ndjson" | "from-csv") || options.stream)
                 && (options.path.is_some()
                     || (i == 0 && stdin_demand == Some(crate::shadowing::StreamDemand::Drain)))
         });
@@ -976,23 +984,60 @@ fn execute_value_pipeline(cmds: &[Command], state: &mut ShellState) -> Result<()
                 !options.stream
                     && (options.path.is_some() || matches!(data, PipelineData::Bytes(_)))
             });
-        let reduction = if document_reader || stream_reader.is_some() {
+        let counted_slice = if document_reader || stream_reader.is_some() {
+            crate::shadowing::counted_slice(&cmds[i + 1..], state)
+        } else {
+            None
+        };
+        let reduction = if counted_slice.is_none() && (document_reader || stream_reader.is_some()) {
             cmds.get(i + 1)
                 .and_then(|next| crate::shadowing::json_reduction(next, state))
         } else {
             None
         };
-        let projected = stream_reader
-            .and_then(|options| Some((options, reduction.as_ref()?.stream_projection()?)));
-        let result = if let Some(reducer) = prepared.take() {
-            reducer.finish(data, state)
+        let projected = stream_reader.and_then(|options| {
+            let projection = if counted_slice.is_some() {
+                StreamProjection::Count
+            } else {
+                reduction.as_ref()?.stream_projection()?
+            };
+            Some((options, projection))
+        });
+        let stream_slice =
+            if data.is_stream() && cmds.get(i + 1).is_some_and(crate::shadowing::counts_rows) {
+                CountedSlice::new(name, args)
+            } else {
+                None
+            };
+        let result = if let Some(stage) = prepared.take() {
+            match stage {
+                Prepared::Reduce(reducer) => reducer.finish(data, state),
+                Prepared::Slice(len) => {
+                    prepared = Some(Prepared::Count(len));
+                    Ok(PipelineData::Empty)
+                }
+                Prepared::Count(len) => Ok(PipelineData::Values(vec![crate::value::Value::Int(
+                    len as i64,
+                )])),
+            }
+        } else if let Some(slice) = stream_slice {
+            slice.stream(data).map(|len| {
+                prepared = Some(Prepared::Count(len));
+                PipelineData::Empty
+            })
         } else if let Some((options, projection)) = projected {
-            prepared = reduction;
-            crate::value_builtins::projected_json_stream(name, options, projection)
-        } else if let Some(reducer) = reduction.filter(|_| document_reader) {
+            prepared = reduction.map(Prepared::Reduce);
+            crate::value_builtins::projected_stream(name, options, projection)
+        } else if document_reader && (counted_slice.is_some() || reduction.is_some()) {
             let bytes = crate::value_builtins::document_bytes(name, data, args)
                 .map_err(|code| (i, code))?;
-            prepared = reducer.decode(&bytes);
+            prepared = if let Some(slice) = counted_slice {
+                slice.document(&bytes).map(Prepared::Slice)
+            } else {
+                reduction
+                    .and_then(|r| r.decode(&bytes))
+                    .map(Prepared::Reduce)
+            };
             if prepared.is_some() {
                 Ok(PipelineData::Empty)
             } else {

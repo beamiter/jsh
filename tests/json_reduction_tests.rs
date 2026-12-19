@@ -299,3 +299,81 @@ fn small_and_large_json_tails_keep_source_order_and_validate_skipped_rows() {
         );
     }
 }
+
+#[test]
+fn counted_slices_preserve_lengths_across_readers_and_later_stages() {
+    let dir = tempfile::tempdir().unwrap();
+    for (source, input) in [
+        ("from-json", "[1,2,3]"),
+        ("from-json --stream", "[1,2,3]"),
+        ("from-ndjson --strict", "1\n2\n3"),
+        ("from-csv", "n\n1\n2\n3"),
+        ("range 1..3", ""),
+    ] {
+        for (op, expected) in [
+            ("take 2 | length", 2),
+            ("first | count", 1),
+            ("last 0 | length", 0),
+            ("last 2 | count", 2),
+            ("drop 2 | count", 1),
+            ("skip 7 | count", 0),
+        ] {
+            let script = format!("{source} | {op} | math sum");
+            let (out, err) = run(dir.path(), &script, input.as_bytes());
+            assert_eq!(out, format!("{expected}\nstatus 0 0 0 0 0\n"), "{script}");
+            assert!(err.is_empty(), "{script}: {err}");
+        }
+    }
+    success("[1,2,3]", "count", "3");
+    // The first line is one array record in the NDJSON fallback.
+    check(b"[1,2,3]\n4\n", "last 9 | count", "2\nstatus 0 0 0 0\n", "");
+    check(
+        b"[1,2,3]",
+        "last -1 | count",
+        "status 1 0 1 1\n",
+        "non-negative",
+    );
+}
+
+#[test]
+fn counted_slices_validate_documents_and_preserve_stream_demand() {
+    let dir = tempfile::tempdir().unwrap();
+    for slice in ["last 0", "drop 99", "skip 99", "take 1"] {
+        check(
+            b"[1,{\"hidden\":1e999}]",
+            &format!("{slice} | count"),
+            "status 1 1 1 1\n",
+            "number out of range",
+        );
+        let script = format!("from-ndjson --strict | {slice} | count");
+        let (out, err) = run(dir.path(), &script, b"1\nbad\n");
+        if slice == "take 1" {
+            assert_eq!(out, "1\nstatus 0 0 0 0\n");
+            assert!(err.is_empty());
+        } else {
+            assert_eq!(out, "status 1 1 1 1\n", "{script}: {err}");
+            assert!(err.contains("from-ndjson: line 2"), "{script}: {err}");
+        }
+    }
+    let (out, err) = run(
+        dir.path(),
+        "from-ndjson --strict | first 1 | length; read -r tail; echo \"$tail\"",
+        b"1\nnext\n",
+    );
+    assert_eq!(out, "1\nnext\nstatus 0 0\n");
+    assert!(err.is_empty());
+}
+
+#[test]
+fn counted_slices_expand_substitutions_only_at_the_original_stage() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = "from-json | last $(echo marker >> seen; echo 2) | count";
+    let (out, _) = run(dir.path(), script, b"[1,2,3,]");
+    assert_eq!(out, "status 1 1 1 1\n");
+    let seen = dir.path().join("seen");
+    assert!(!seen.exists());
+    let (out, err) = run(dir.path(), script, b"[1,2,3]");
+    assert_eq!(out, "2\nstatus 0 0 0 0\n");
+    assert!(err.is_empty());
+    assert_eq!(fs::read_to_string(seen).unwrap(), "marker\n");
+}
