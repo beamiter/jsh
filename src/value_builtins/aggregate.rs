@@ -415,29 +415,25 @@ impl super::FieldComparison {
     /// cells feed a reducer, retain its state instead of a second table.
     pub(crate) fn document(
         &self,
-        bytes: &[u8],
+        bytes: &mut [u8],
         consumer: Option<JsonReduction>,
     ) -> Option<(PipelineData, Option<JsonReduction>)> {
         let column = crate::value::JsonColumn(&self.field);
         if let Some(JsonReduction(Reduction::Numeric(initial, field))) = consumer {
-            let result = column.fold(
-                bytes,
-                || initial.clone(),
-                |acc, cell| {
-                    if !self.matches_cell(&cell) {
-                        return;
-                    }
-                    if matches!(acc.fold, Fold::Count) {
-                        acc.n += 1;
-                    } else if let Some(number) = numeric_sample(&cell, field.as_deref()) {
-                        acc.add(number);
-                    }
-                },
-            )?;
+            let result = column.fold(bytes, initial, |acc, cell| {
+                if !self.matches_cell(&cell) {
+                    return;
+                }
+                if matches!(acc.fold, Fold::Count) {
+                    acc.n += 1;
+                } else if let Some(number) = numeric_sample(&cell, field.as_deref()) {
+                    acc.add(number);
+                }
+            })?;
             let reduced = JsonReduction(Reduction::Numeric(result, field));
             return Some((PipelineData::Empty, Some(reduced)));
         }
-        let rows = column.fold(bytes, Vec::new, |rows, cell| {
+        let rows = column.fold(bytes, Vec::new(), |rows, cell| {
             if self.matches_cell(&cell) {
                 rows.push(cell);
             }
@@ -483,7 +479,7 @@ impl JsonReduction {
         Some(Self(reduction))
     }
 
-    pub(crate) fn decode(mut self, bytes: &[u8]) -> Option<Self> {
+    pub(crate) fn decode(mut self, bytes: &mut [u8]) -> Option<Self> {
         let valid = match &mut self.0 {
             Reduction::Numeric(acc, _) if matches!(acc.fold, Fold::Count) => {
                 acc.n += crate::value::json_count(bytes)? as u64;
@@ -493,19 +489,11 @@ impl JsonReduction {
                 let projection = field
                     .as_deref()
                     .map_or(NumberProjection::Scalar, NumberProjection::Field);
-                // A late miss restarts from byte zero, including for median.
-                let initial = acc.clone();
-                let add = |acc: &mut Accumulator, sample| {
+                projection.project_array(bytes, |sample| {
                     if let Some(value) = sample {
                         acc.add(value);
                     }
-                };
-                if projection.plain_array(bytes, |sample| add(acc, sample)) {
-                    true
-                } else {
-                    *acc = initial;
-                    projection.visit(bytes, |sample| add(acc, sample))
-                }
+                })
             }
             Reduction::Groups(groups) => groups.decode(bytes),
             Reduction::Slice { rows, limit, tail } => {
@@ -1065,7 +1053,11 @@ mod projection_tests {
                 } else {
                     JsonReduction::new("math", &[op.to_owned(), "n".to_owned()])
                 };
-                let Reduction::Numeric(acc, _) = plan.unwrap().decode(input.as_bytes()).unwrap().0
+                let Reduction::Numeric(acc, _) = plan
+                    .unwrap()
+                    .decode(&mut input.as_bytes().to_vec())
+                    .unwrap()
+                    .0
                 else {
                     unreachable!()
                 };

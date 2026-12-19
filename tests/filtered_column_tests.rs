@@ -197,7 +197,7 @@ fn different_or_computed_columns_keep_singleton_errors_and_expand_once() {
 }
 
 #[test]
-fn filtered_document_restarts_aggregates_when_a_late_row_requires_full_json() {
+fn filtered_document_keeps_aggregates_when_a_late_row_requires_full_json() {
     let input = r#"[{"n":1},{"n":null},{"x":4},{"n":true},{"n":"003"},{"n":7},{"n":{"k":2}},{"\u006e":11}]"#;
     for (consumer, answer) in [
         ("math sum", 23),

@@ -80,24 +80,29 @@ pub(super) fn object<'a>(
     }
 }
 
-/// All results are tentative until the array and its final delimiter pass.
+/// Commit a row only after checking its delimiter. On fallback report
+/// the comma preceding the first uncommitted row, or zero for a full parse.
 pub(super) fn array<'a>(
     bytes: &'a [u8],
     wanted: Option<&str>,
     mut visit: impl FnMut(&'a [u8], Option<Cell<'a>>),
-) -> bool {
-    let Some(mut rest) = bytes.trim_ascii().strip_prefix(b"[") else {
-        return false;
-    };
+) -> Result<(), usize> {
+    let input = bytes.trim_ascii_end();
+    let mut rest = input.trim_ascii_start().strip_prefix(b"[").ok_or(0usize)?;
+    let mut resume = 0;
     loop {
-        let Some((sample, used)) = object(rest, wanted) else {
-            return false;
-        };
-        visit(&rest[..used], sample);
+        let (sample, used) = object(rest, wanted).ok_or(resume)?;
         match &rest[used..] {
-            [b',', tail @ ..] => rest = tail,
-            [b']'] => return true,
-            _ => return false,
+            [b',', tail @ ..] => {
+                visit(&rest[..used], sample);
+                resume = input.len() - tail.len() - 1;
+                rest = tail;
+            }
+            [b']'] => {
+                visit(&rest[..used], sample);
+                return Ok(());
+            }
+            _ => return Err(resume),
         }
     }
 }

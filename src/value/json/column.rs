@@ -1,6 +1,6 @@
 //! Select a single field without converting it. A missing field and a
 //! present null must stay distinct until the predicate has been applied.
-use super::{plain, visit_rows, Decode, FieldName, JsonValueInput, NumberProjection, Value};
+use super::{plain, project_rows, Decode, FieldName, JsonValueInput, NumberProjection, Value};
 use serde::de::{MapAccess, SeqAccess, Visitor};
 use std::fmt;
 
@@ -13,28 +13,23 @@ impl JsonColumn<'_> {
         Some((sample.map(plain::Cell::value), used))
     }
 
-    /// Keep tentative results private until the entire document is valid.
-    /// A noncompact row can appear after any number of compact records.
     pub(crate) fn fold<T>(
         self,
-        bytes: &[u8],
-        init: impl Fn() -> T,
+        bytes: &mut [u8],
+        mut result: T,
         mut add: impl FnMut(&mut T, Value),
     ) -> Option<T> {
-        let mut result = init();
-        if plain::array(bytes, Some(self.0), |_, cell| {
-            if let Some(cell) = cell {
-                add(&mut result, cell.value());
-            }
-        }) {
-            return Some(result);
-        }
-        result = init();
-        visit_rows(bytes, self, |cell| {
-            if let Some(value) = cell {
-                add(&mut result, value);
-            }
-        })
+        project_rows(
+            bytes,
+            self,
+            Some(self.0),
+            |cell| cell.map(plain::Cell::value),
+            |cell| {
+                if let Some(value) = cell {
+                    add(&mut result, value);
+                }
+            },
+        )
         .then_some(result)
     }
 }

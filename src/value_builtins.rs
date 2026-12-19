@@ -855,7 +855,7 @@ impl CountedSlice {
         }
     }
 
-    pub(crate) fn document(self, bytes: &[u8]) -> Option<usize> {
+    pub(crate) fn document(self, bytes: &mut [u8]) -> Option<usize> {
         crate::value::json_count(bytes).map(|total| self.len(total))
     }
 

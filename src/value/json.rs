@@ -188,7 +188,9 @@ pub(crate) fn json_slice(bytes: &[u8], limit: usize, tail: bool, rows: &mut Vec<
             if selected.len() < limit {
                 selected.push_back(row);
             }
-        }) {
+        })
+        .is_ok()
+        {
             for row in selected {
                 let Ok(JsonValueInput(value)) = serde_json::from_slice(row) else {
                     return false;
@@ -271,27 +273,54 @@ impl NumberProjection<'_> {
         Some((sample.and_then(plain::Cell::number), used))
     }
 
-    pub(crate) fn plain_array(
+    pub(crate) fn project_array(
         self,
-        bytes: &[u8],
-        mut visit: impl FnMut(Option<NumericValue>),
+        bytes: &mut [u8],
+        visit: impl FnMut(Option<NumericValue>),
     ) -> bool {
-        plain::array(bytes, self.field(), |_, sample| {
-            visit(sample.and_then(plain::Cell::number))
-        })
+        project_rows(
+            bytes,
+            self,
+            self.field(),
+            |cell| cell.and_then(plain::Cell::number),
+            visit,
+        )
     }
 }
 
-/// Count only after validating the entire input. A late fallback restarts
-/// both the parser and the counter.
-pub(crate) fn json_count(bytes: &[u8]) -> Option<usize> {
-    let mut count = 0;
-    if plain::array(bytes, None, |_, _| count += 1) {
-        return Some(count);
+/// Resume normal decoding at a row boundary. The reader owns the document,
+/// so its preceding comma can temporarily frame the suffix as a JSON array.
+/// This preserves the original nesting limit without copying or rereading
+/// the prefix. Restore the comma before any fallback or diagnostic.
+fn project_rows<T>(
+    bytes: &mut [u8],
+    visitor: impl for<'de> Visitor<'de, Value = Option<T>> + Copy,
+    wanted: Option<&str>,
+    convert: impl Fn(Option<plain::Cell<'_>>) -> Option<T>,
+    mut visit: impl FnMut(Option<T>),
+) -> bool {
+    match plain::array(bytes, wanted, |_, cell| visit(convert(cell))) {
+        Ok(()) => true,
+        Err(0) => visit_rows(bytes, visitor, visit),
+        Err(offset) => {
+            debug_assert_eq!(bytes[offset], b',');
+            bytes[offset] = b'[';
+            let mut seen = false;
+            let valid = visit_rows(&bytes[offset..], visitor, |cell| {
+                seen = true;
+                visit(cell);
+            });
+            bytes[offset] = b',';
+            // An empty suffix would accept an illegal trailing comma.
+            valid && seen
+        }
     }
-    count = 0;
+}
+
+pub(crate) fn json_count(bytes: &mut [u8]) -> Option<usize> {
+    let mut count = 0;
     NumberProjection::Skip
-        .visit(bytes, |_| count += 1)
+        .project_array(bytes, |_| count += 1)
         .then_some(count)
 }
 
@@ -471,11 +500,18 @@ mod tests {
         let projection = NumberProjection::Field("n");
         let check = |bytes: &[u8]| {
             let mut fast = Vec::new();
-            if !projection.plain_array(bytes, |n| fast.push(n)) {
+            let mut input = bytes.to_vec();
+            let valid = projection.project_array(&mut input, |n| fast.push(n));
+            assert_eq!(input, bytes);
+            let mut expected = Vec::new();
+            assert_eq!(
+                valid,
+                projection.visit(bytes, |n| expected.push(n)),
+                "{bytes:?}"
+            );
+            if !valid {
                 return false;
             }
-            let mut expected = Vec::new();
-            assert!(projection.visit(bytes, |n| expected.push(n)), "{bytes:?}");
             assert_eq!(format!("{fast:?}"), format!("{expected:?}"), "{bytes:?}");
             true
         };
@@ -509,7 +545,7 @@ mod tests {
         ] {
             let bytes = format!("[{row}]");
             assert!(
-                !NumberProjection::Skip.plain_array(bytes.as_bytes(), |_| {}),
+                plain::array(bytes.as_bytes(), None, |_, _| {}).is_err(),
                 "{row}"
             );
         }

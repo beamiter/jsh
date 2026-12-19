@@ -1079,12 +1079,12 @@ fn execute_value_pipeline(cmds: &[Command], state: &mut ShellState) -> Result<()
                     RowProjection::Filter(Box::new(test)),
                 )
             } else {
-                let bytes = crate::value_builtins::document_bytes(name, data, args)
+                let mut bytes = crate::value_builtins::document_bytes(name, data, args)
                     .map_err(|code| (i, code))?;
                 let consumer = cmds
                     .get(i + 3)
                     .and_then(|next| crate::shadowing::json_reduction(next, state));
-                if let Some((column, reduced)) = test.document(&bytes, consumer) {
+                if let Some((column, reduced)) = test.document(&mut bytes, consumer) {
                     prepared = Some(Prepared::Where(reduced));
                     Ok(column)
                 } else {
@@ -1101,13 +1101,13 @@ fn execute_value_pipeline(cmds: &[Command], state: &mut ShellState) -> Result<()
                 RowProjection::Reduce(projection),
             )
         } else if document_reader && (counted_slice.is_some() || reduction.is_some()) {
-            let bytes = crate::value_builtins::document_bytes(name, data, args)
+            let mut bytes = crate::value_builtins::document_bytes(name, data, args)
                 .map_err(|code| (i, code))?;
             prepared = if let Some(slice) = counted_slice {
-                slice.document(&bytes).map(Prepared::Slice)
+                slice.document(&mut bytes).map(Prepared::Slice)
             } else {
                 reduction
-                    .and_then(|r| r.decode(&bytes))
+                    .and_then(|r| r.decode(&mut bytes))
                     .map(Prepared::Reduce)
             };
             if prepared.is_some() {
