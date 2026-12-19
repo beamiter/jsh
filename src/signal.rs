@@ -26,9 +26,17 @@ fn relay_pending_cancellation() {
     }
 }
 
-fn request_cancellation() {
-    FORWARD_PENDING.store(true, Ordering::SeqCst);
-    relay_pending_cancellation();
+fn request_cancellation(signal: libc::c_int) {
+    let pgid = FOREGROUND_PGID.load(Ordering::SeqCst);
+    if pgid > 0 {
+        // Relay the actual signal even if an earlier termination request
+        // has priority when the shell chooses its own exit status.
+        forward_to_foreground(pgid, signal);
+    } else {
+        FORWARD_PENDING.store(true, Ordering::SeqCst);
+        // Registration may have raced the first load.
+        relay_pending_cancellation();
+    }
 }
 
 fn forward_to_foreground(pgid: i32, signal: libc::c_int) {
@@ -52,19 +60,19 @@ extern "C" fn sigwinch_handler(_: libc::c_int) {
 
 extern "C" fn sigint_handler(_: libc::c_int) {
     SIGINT_RECEIVED.store(true, Ordering::SeqCst);
-    request_cancellation();
+    request_cancellation(libc::SIGINT);
 }
 
 extern "C" fn sighup_handler(_: libc::c_int) {
     SIGHUP_RECEIVED.store(true, Ordering::SeqCst);
     TERMINATION_SIGNAL.store(libc::SIGHUP, Ordering::SeqCst);
-    request_cancellation();
+    request_cancellation(libc::SIGHUP);
 }
 
 extern "C" fn sigterm_handler(_: libc::c_int) {
     SIGHUP_RECEIVED.store(true, Ordering::SeqCst);
     TERMINATION_SIGNAL.store(libc::SIGTERM, Ordering::SeqCst);
-    request_cancellation();
+    request_cancellation(libc::SIGTERM);
 }
 
 /// Highest signal number a trap can name: Linux numbers its real-time
