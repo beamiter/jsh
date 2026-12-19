@@ -104,3 +104,37 @@ fn csv_reductions_after_a_prefix_do_not_drain_the_tail() {
         "",
     );
 }
+
+#[test]
+fn csv_wide_records_validate_skipped_cells_and_trailing_separators() {
+    let padding = "界".repeat(4096);
+    let good = format!("n,pad,tail\r\n7,{padding},11\r\n-1,short\n4,\"a\r\nb\",13\n3,{padding},17");
+    for (query, value) in [("count", 4), ("math sum n", 13), ("math sum tail", 41)] {
+        check(
+            good.as_bytes(),
+            query,
+            &format!("{value}\nstatus 0 0 0\n"),
+            "",
+        );
+    }
+    let extra = format!("{good},,\n");
+    let bad_utf8 = [good.as_bytes(), b",\xff\n"].concat();
+    for query in ["count", "math sum n"] {
+        check(
+            extra.as_bytes(),
+            query,
+            "status 1 1 1\n",
+            "jsh: from-csv: record 5: expected at most 3 fields, found 5\n",
+        );
+        // UTF-8 validation precedes width errors, even in the final cell.
+        check(
+            &bad_utf8,
+            query,
+            "status 1 1 1\n",
+            &format!(
+                "jsh: from-csv: invalid UTF-8 at byte {} of record\n",
+                padding.len() + 7
+            ),
+        );
+    }
+}

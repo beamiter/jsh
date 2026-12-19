@@ -357,39 +357,42 @@ impl CsvSchema {
         Ok(())
     }
 
-    /// Select a single field from one complete, UTF-8 checked logical
-    /// record. Only the selected field needs trimming on an unquoted row.
-    /// A quote anywhere requires the ordinary parser, even after that field.
+    /// Select one field of a complete record. The framing scanner has
+    /// already seen every quote, including those after the selected cell.
     pub(crate) fn project_record<'a>(
         &mut self,
         input: &'a str,
         column: Option<usize>,
+        quoted: bool,
     ) -> io::Result<(bool, Option<Cow<'a, str>>)> {
         let mut cell = None;
-        let mut start = 0;
-        let mut index = 0;
-        for (end, byte) in input.bytes().enumerate() {
-            match byte {
-                b',' => {
-                    if column == Some(index) {
-                        cell = Some(Cow::Borrowed(input[start..end].trim()));
-                    }
-                    index += 1;
-                    start = end + 1;
+        if quoted {
+            let (blank, rest) = self.visit_record(input, |i, value| {
+                if column == Some(i) {
+                    cell = Some(value);
                 }
-                b'"' => {
-                    let (blank, rest) = self.visit_record(input, |i, value| {
-                        if column == Some(i) {
-                            cell = Some(value);
-                        }
-                    })?;
-                    debug_assert!(rest.is_empty());
-                    return Ok((blank, cell));
-                }
-                _ => {}
-            }
+            })?;
+            debug_assert!(rest.is_empty());
+            return Ok((blank, cell));
         }
         self.record_number += 1;
+        let mut start = 0;
+        let mut index = 0;
+        // Large text columns may dwarf the requested cell. Once it is
+        // found, only count separators in the rest of the record.
+        let mut commas = memchr::memchr_iter(b',', input.as_bytes());
+        if let Some(column) = column {
+            for end in commas.by_ref() {
+                if column == index {
+                    cell = Some(Cow::Borrowed(input[start..end].trim()));
+                    index += 1;
+                    break;
+                }
+                index += 1;
+                start = end + 1;
+            }
+        }
+        index += commas.count();
         self.check_width(index + 1)?;
         // A comma always marks a nonblank record. Trimming also consumes
         // the final CR or LF retained by the streaming record reader.
@@ -617,7 +620,7 @@ mod csv_projection_tests {
                     })
                     .map_err(|err| err.to_string());
                 let actual = projected
-                    .project_record(input, column)
+                    .project_record(input, column, input.contains('"'))
                     .map_err(|err| err.to_string());
                 assert_eq!(actual, expected, "{input:?} {column:?}");
             }

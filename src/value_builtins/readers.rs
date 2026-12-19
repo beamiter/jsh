@@ -568,43 +568,6 @@ fn csv_value(headers: &[impl AsRef<str>], row: crate::structured::CsvRecord<'_>)
     Value::Record(rec)
 }
 
-/// Frame one logical record without re-parsing a long quoted field after
-/// every newline. Doubled quotes toggle twice, including across buffer
-/// boundaries. CsvSchema still validates all quoting and field counts.
-fn read_csv_record(reader: &mut impl BufRead, record: &mut Vec<u8>) -> io::Result<bool> {
-    record.clear();
-    let mut quoted = false;
-    loop {
-        if crate::signal::pending_status().is_some() {
-            return Ok(false);
-        }
-        let bytes = reader.fill_buf()?;
-        if bytes.is_empty() {
-            return Ok(!record.is_empty());
-        }
-        let end = memchr::memchr3_iter(b'"', b'\n', b'\r', bytes).find(|&index| {
-            if bytes[index] == b'"' {
-                quoted = !quoted;
-                false
-            } else {
-                !quoted
-            }
-        });
-        let length = end.map_or(bytes.len(), |index| index + 1);
-        if length > MAX_OPEN_FILE_BYTES - record.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("record exceeds the {MAX_OPEN_FILE_BYTES} byte limit"),
-            ));
-        }
-        record.extend_from_slice(&bytes[..length]);
-        reader.consume(length);
-        if end.is_some() {
-            return Ok(true);
-        }
-    }
-}
-
 fn consume_csv_lf(reader: &mut impl BufRead) -> io::Result<bool> {
     let found = reader.fill_buf()?.starts_with(b"\n");
     if found {
@@ -624,16 +587,63 @@ pub(super) struct CsvFraming {
 }
 
 impl CsvFraming {
-    pub(super) fn read(
+    /// Borrow a complete LF or CRLF record directly from the reader.
+    /// Copy split records and bare CRs. Quote parity carries across chunks
+    /// even if a doubled quote or a quoted line ending straddles a refill.
+    pub(super) fn read<T>(
         &mut self,
         reader: &mut impl BufRead,
         record: &mut Vec<u8>,
-    ) -> io::Result<bool> {
+        parse: impl FnOnce(&[u8], bool) -> io::Result<T>,
+    ) -> io::Result<Option<T>> {
         if std::mem::take(&mut self.pending_lf) {
             consume_csv_lf(reader)?;
         }
-        if !read_csv_record(reader, record)? {
-            return Ok(false);
+        record.clear();
+        let mut quoted = false;
+        let mut has_quotes = false;
+        loop {
+            if crate::signal::pending_status().is_some() {
+                return Ok(None);
+            }
+            let bytes = reader.fill_buf()?;
+            if bytes.is_empty() {
+                if record.is_empty() {
+                    return Ok(None);
+                }
+                break;
+            }
+            let end = memchr::memchr3_iter(b'"', b'\n', b'\r', bytes).find(|&index| {
+                if bytes[index] == b'"' {
+                    quoted = !quoted;
+                    has_quotes = true;
+                    false
+                } else {
+                    !quoted
+                }
+            });
+            let length = end.map_or(bytes.len(), |index| index + 1);
+            if length > MAX_OPEN_FILE_BYTES - record.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("record exceeds the {MAX_OPEN_FILE_BYTES} byte limit"),
+                ));
+            }
+            // A CR at the buffer edge may require a fallible read before
+            // parsing. Keep that ordering, even for a malformed record.
+            if record.is_empty() && end.is_some() {
+                let cr = bytes[length - 1] == b'\r';
+                if !cr || (!self.bare_cr && bytes.get(length) == Some(&b'\n')) {
+                    let result = parse(&bytes[..length], has_quotes);
+                    reader.consume(length + usize::from(cr));
+                    return result.map(Some);
+                }
+            }
+            record.extend_from_slice(&bytes[..length]);
+            reader.consume(length);
+            if end.is_some() {
+                break;
+            }
         }
         if record.last() == Some(&b'\r') {
             if self.bare_cr {
@@ -642,7 +652,7 @@ impl CsvFraming {
                 self.bare_cr = !consume_csv_lf(reader)?;
             }
         }
-        Ok(true)
+        parse(record, has_quotes).map(Some)
     }
 }
 
@@ -663,81 +673,145 @@ fn csv_rows(
     let mut framing = CsvFraming::default();
     let mut columns = None;
     let mut projection = projection;
-    let mut next_record = move || -> io::Result<Option<Value>> {
-        while framing.read(&mut reader, &mut buf)? {
-            let text = std::str::from_utf8(&buf).map_err(|error| {
-                io::Error::other(format!(
-                    "invalid UTF-8 at byte {} of record",
-                    error.valid_up_to() + 1
-                ))
-            })?;
-            let text = if columns.is_none() {
-                text.strip_prefix('\u{feff}').unwrap_or(text)
-            } else {
-                text
-            };
-            if text.is_empty() {
-                break;
+    let mut parse = move |bytes: &[u8], has_quotes| -> io::Result<Option<Value>> {
+        let text = std::str::from_utf8(bytes).map_err(|error| {
+            io::Error::other(format!(
+                "invalid UTF-8 at byte {} of record",
+                error.valid_up_to() + 1
+            ))
+        })?;
+        let text = if columns.is_none() {
+            text.strip_prefix('\u{feff}').unwrap_or(text)
+        } else {
+            text
+        };
+        if text.is_empty() {
+            return Ok(None);
+        }
+        match &columns {
+            None => {
+                let (header, rest) = schema.parse(text)?;
+                debug_assert!(rest.is_empty());
+                columns = Some(match projection.take() {
+                    None => CsvColumns::Records(
+                        header
+                            .fields
+                            .into_iter()
+                            .map(|name| name.into_owned())
+                            .collect(),
+                    ),
+                    Some(RowProjection::Filter(test)) => CsvColumns::Filtered(
+                        header.fields.iter().position(|field| field == &test.field),
+                        test,
+                    ),
+                    Some(RowProjection::Reduce(StreamProjection::Field(name))) => {
+                        CsvColumns::Projected(header.fields.iter().position(|field| field == &name))
+                    }
+                    Some(_) => CsvColumns::Projected(None),
+                });
             }
-            match &columns {
-                None => {
-                    let (header, rest) = schema.parse(text)?;
-                    debug_assert!(rest.is_empty());
-                    columns = Some(match projection.take() {
-                        None => CsvColumns::Records(
-                            header
-                                .fields
-                                .into_iter()
-                                .map(|name| name.into_owned())
-                                .collect(),
-                        ),
-                        Some(RowProjection::Filter(test)) => CsvColumns::Filtered(
-                            header.fields.iter().position(|field| field == &test.field),
-                            test,
-                        ),
-                        Some(RowProjection::Reduce(StreamProjection::Field(name))) => {
-                            CsvColumns::Projected(
-                                header.fields.iter().position(|field| field == &name),
-                            )
-                        }
-                        Some(_) => CsvColumns::Projected(None),
-                    });
+            Some(CsvColumns::Records(headers)) => {
+                let (row, rest) = schema.parse(text)?;
+                debug_assert!(rest.is_empty());
+                if !row.blank {
+                    return Ok(Some(csv_value(headers, row)));
                 }
-                Some(CsvColumns::Records(headers)) => {
-                    let (row, rest) = schema.parse(text)?;
-                    debug_assert!(rest.is_empty());
-                    if !row.blank {
-                        return Ok(Some(csv_value(headers, row)));
+            }
+            Some(CsvColumns::Filtered(column, test)) => {
+                let (blank, cell) = schema.project_record(text, *column, has_quotes)?;
+                // A short record supplies an empty string, whereas an
+                // absent header supplies no field at all.
+                if !blank && column.is_some() {
+                    let cell = csv_cell(cell.unwrap_or_default());
+                    if test.matches_cell(&cell) {
+                        return Ok(Some(cell));
                     }
                 }
-                Some(CsvColumns::Filtered(column, test)) => {
-                    let (blank, cell) = schema.project_record(text, *column)?;
-                    // A short record supplies an empty string, whereas an
-                    // absent header supplies no field at all.
-                    if !blank && column.is_some() {
-                        let cell = csv_cell(cell.unwrap_or_default());
-                        if test.matches_cell(&cell) {
-                            return Ok(Some(cell));
-                        }
-                    }
-                }
-                Some(CsvColumns::Projected(column)) => {
-                    let (blank, cell) = schema.project_record(text, *column)?;
-                    if !blank {
-                        let number = cell.as_deref().and_then(csv_number);
-                        return Ok(Some(number.unwrap_or(Value::Null)));
-                    }
+            }
+            Some(CsvColumns::Projected(column)) => {
+                let (blank, cell) = schema.project_record(text, *column, has_quotes)?;
+                if !blank {
+                    let number = cell.as_deref().and_then(csv_number);
+                    return Ok(Some(number.unwrap_or(Value::Null)));
                 }
             }
         }
         Ok(None)
     };
-    let rows = std::iter::from_fn(move || match next_record() {
-        Ok(value) => value,
-        Err(error) => {
-            record_stream_failure(format!("from-csv: {error}"));
-            None
+    let rows = std::iter::from_fn(move || loop {
+        match framing.read(&mut reader, &mut buf, &mut parse) {
+            Ok(Some(Some(value))) => return Some(value),
+            Ok(Some(None)) => continue,
+            Ok(None) => return None,
+            Err(error) => {
+                record_stream_failure(format!("from-csv: {error}"));
+                return None;
+            }
         }
     });
     PipelineData::Stream(Box::new(rows.fuse()))
+}
+
+#[cfg(test)]
+mod csv_framing_tests {
+    use super::CsvFraming;
+    use std::io::{self, BufReader, Read};
+
+    #[test]
+    fn csv_frames_match_at_every_split_and_leave_the_next_record_unread() {
+        let records = [
+            ("x,n\r", false),
+            ("\"one\r\ntwo\",1\n", true),
+            ("二,\"2\"\"2\"\r", true),
+            (",3\r", false),
+            ("wide,4\r", false),
+            ("last,5", false),
+        ];
+        let input = "x,n\r\n\"one\r\ntwo\",1\n二,\"2\"\"2\"\r,3\r\nwide,4\rlast,5";
+        for capacity in 1..=input.len() {
+            let mut reader = BufReader::with_capacity(capacity, input.as_bytes());
+            let mut framing = CsvFraming::default();
+            let mut buf = Vec::new();
+            for (want, quotes) in records {
+                let result = framing.read(&mut reader, &mut buf, |bytes, found| {
+                    assert_eq!(bytes, want.as_bytes(), "capacity {capacity}");
+                    assert_eq!(found, quotes);
+                    Ok(())
+                });
+                assert_eq!(result.unwrap(), Some(()));
+            }
+            assert!(framing
+                .read(&mut reader, &mut buf, |_, _| Ok(()))
+                .unwrap()
+                .is_none());
+        }
+        let mut input = &b"a\nb\r\n\"c\nd\"\nremaining"[..];
+        let mut framing = CsvFraming::default();
+        let mut buf = Vec::new();
+        for _ in 0..3 {
+            framing
+                .read(&mut input, &mut buf, |_, _| Ok(()))
+                .unwrap()
+                .unwrap();
+            assert_eq!(buf.capacity(), 0);
+        }
+        assert_eq!(input, b"remaining");
+    }
+
+    #[test]
+    fn csv_cr_read_failure_precedes_any_record_error() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("cannot read LF"))
+            }
+        }
+        let mut reader = BufReader::new(b"\xff\r".as_slice().chain(Broken));
+        let err = CsvFraming::default()
+            .read(&mut reader, &mut Vec::new(), |_, _| -> io::Result<()> {
+                panic!("record parsed before reading the possible LF")
+            })
+            .unwrap_err();
+        assert_eq!(err.to_string(), "cannot read LF");
+    }
 }

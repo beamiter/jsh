@@ -491,18 +491,18 @@ fn append_records(
 }
 
 fn csv_header(reader: &mut impl io::BufRead) -> io::Result<Vec<String>> {
-    let mut bytes = Vec::new();
-    if !super::readers::CsvFraming::default().read(reader, &mut bytes)? {
-        return Err(io::Error::other("missing CSV header"));
-    }
-    let input = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
-    let (header, _) = crate::structured::CsvSchema::default()
-        .parse(input.strip_prefix('\u{feff}').unwrap_or(input))?;
-    Ok(header
-        .fields
-        .into_iter()
-        .map(|name| name.into_owned())
-        .collect())
+    super::readers::CsvFraming::default()
+        .read(reader, &mut Vec::new(), |bytes, _| {
+            let input = std::str::from_utf8(bytes).map_err(io::Error::other)?;
+            let (header, _) = crate::structured::CsvSchema::default()
+                .parse(input.strip_prefix('\u{feff}').unwrap_or(input))?;
+            Ok(header
+                .fields
+                .into_iter()
+                .map(|name| name.into_owned())
+                .collect())
+        })?
+        .ok_or_else(|| io::Error::other("missing CSV header"))
 }
 
 fn open_save_file(path: &Path, len: u64, append: bool, limit: libc::rlim_t) -> io::Result<File> {
