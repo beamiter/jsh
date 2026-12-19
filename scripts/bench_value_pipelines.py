@@ -396,7 +396,11 @@ def rotated_order(labels: list[str], run: int) -> list[str]:
 
 
 def direct_startup(
-    directory: Path, commands: dict[str, tuple[list[str], str | None]], samples: int
+    directory: Path,
+    commands: dict[str, tuple[list[str], str | None]],
+    samples: int,
+    *,
+    timeout: float | None = 10,
 ) -> dict[str, object]:
     """Time fresh processes without the fixed overhead of GNU time."""
     env = environment(directory)
@@ -412,7 +416,7 @@ def direct_startup(
                 env=env,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
-                timeout=10,
+                timeout=timeout,
             )
             elapsed = (time.perf_counter_ns() - start) / 1e6
             if proc.returncode or proc.stdout or proc.stderr:
@@ -421,12 +425,14 @@ def direct_startup(
                 timings[label].append(round(elapsed, 4))
     return {
         "method": "Alternate fresh startup commands directly. Include Python process launch and wait. Nearest-rank p95.",
+        "subprocess_timeout_seconds": timeout,
         "warmups_per_binary": warmups,
         "samples_per_binary": samples,
         "results": {
             label: {
                 "median_ms": round(statistics.median(values), 4),
                 "p95_ms": sorted(values)[(95 * samples - 1) // 100],
+                "p99_ms": sorted(values)[(99 * samples - 1) // 100],
                 "ms": values,
             }
             for label, values in timings.items()
@@ -542,6 +548,29 @@ def main() -> None:
         work = Path(root)
         workloads = fixtures(work, args.rows)
         if args.baseline:
+            if args.case and "assignment_loop" in args.case:
+                workloads["assignment_loop"] = Case(
+                    'set -u; for ((i=1; i<=50000; i++)); do output="item:$i"; done; echo "$output"',
+                    digest(b"item:50000\n"),
+                )
+            if args.case and {"csv_wide_sum", "csv_wide_count"}.intersection(args.case):
+                count = min(args.rows, 30_000)
+                with (work / "wide.csv").open("wb") as stream:
+                    stream.write(b"n,v,tag\n")
+                    for i in range(count):
+                        stream.write(b"%d,true," % i + b"x" * 1024 + b"\n")
+                workloads["csv_wide_sum"] = Case(
+                    "from-csv wide.csv | math sum n", number(count * (count - 1) // 2)
+                )
+                workloads["csv_wide_count"] = Case("from-csv wide.csv | count", number(count))
+            if args.case and "csv_quoted_sum" in args.case:
+                with (work / "quoted.csv").open("wb") as stream:
+                    stream.write(b"n,v,tag\r\n")
+                    for i in range(args.rows):
+                        stream.write(b'"%d",true,"x,y"\r\n' % i)
+                workloads["csv_quoted_sum"] = Case(
+                    "from-csv quoted.csv | math sum n", number(args.rows * (args.rows - 1) // 2)
+                )
             if args.case and "json_late_fallback" in args.case:
                 # An escape in the last key forces a retry after the compact prefix.
                 path = work / "late.json"

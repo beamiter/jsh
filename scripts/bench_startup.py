@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Measure Jsh launches with both the original timer and a blocking child wait.
+
+Use Linux and Python 3.10+. For a pinned comparison run
+taskset -c 3 python3 scripts/bench_startup.py --binary old ./old/jsh \
+    --binary new ./target/release/jsh --output startup.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import signal
+import subprocess
+import tempfile
+from pathlib import Path
+
+from bench_value_pipelines import direct_startup, environment, file_digest
+
+CASES = ("simple", "short_script", "arguments", "check_file", "run_file")
+
+
+def invocation(case: str, directory: Path) -> list[str]:
+    if case == "simple":
+        return ["-c", "true"]
+    if case == "short_script":
+        return ["-c", 'n=21; ((n *= 2)); test "$n" -eq 42']
+    if case == "arguments":
+        return ["-c", 'test "$#" -eq 8192', "bench", *(["x" * 24] * 8192)]
+    # Each statement consumes its operands. Verify the result on execution,
+    # and use the exact same bytes for the syntax check.
+    source = directory / "commands.jsh"
+    source.write_text(
+        "n=0\n" + "((n += 1))\n" * 10000 + 'test "$n" -eq 10000\n', encoding="utf-8"
+    )
+    return ["-n", source.name] if case == "check_file" else [source.name]
+
+
+def deadline(_signal, _frame):
+    raise TimeoutError("startup benchmark exceeded its deadline")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--binary", nargs=2, metavar=("LABEL", "PATH"), action="append", required=True
+    )
+    parser.add_argument("--samples", type=int, default=1000)
+    parser.add_argument("--case", choices=CASES, action="append")
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    binaries = {label: Path(path).resolve() for label, path in args.binary}
+    if len(binaries) != len(args.binary) or args.samples < 1:
+        parser.error("use unique binary labels and a positive number of samples")
+    cases = {}
+    report = {
+        "system": f"{platform.system()} {platform.machine()}",
+        "python": platform.python_version(),
+        "cpu_affinity": sorted(os.sched_getaffinity(0)),
+        "binary_sha256": {name: file_digest(path) for name, path in binaries.items()},
+        "cases": cases,
+    }
+    # A timed waitpid can poll with exponential backoff after the pipes close.
+    # For the blocking control, put one wall-clock limit around the batch so
+    # subprocess never has to poll for the individual child to exit.
+    signal.signal(signal.SIGALRM, deadline)
+    with tempfile.TemporaryDirectory(prefix="jsh-startup-") as tmp:
+        # A no-op executable must not qualify as a successful shell.
+        for binary in binaries.values():
+            check = subprocess.run(
+                [binary, "--norc", "-c", 'printf "%s" "$1"; exit 23', "bench", "ready"],
+                cwd=tmp, env=environment(Path(tmp)), stdin=subprocess.DEVNULL,
+                capture_output=True, timeout=10,
+            )
+            if (check.returncode, check.stdout, check.stderr) != (23, b"ready", b""):
+                parser.error(f"{binary} did not pass the startup sanity check")
+        for case in args.case or ["simple"]:
+            argv = invocation(case, Path(tmp))
+            commands = {k: ([str(v), "--norc", *argv], None) for k, v in binaries.items()}
+            cases[case] = {}
+            for method, timeout in [("timed", 10), ("blocking", None)]:
+                signal.alarm(30 + args.samples * len(commands))
+                try:
+                    result = direct_startup(Path(tmp), commands, args.samples, timeout=timeout)
+                finally:
+                    signal.alarm(0)
+                cases[case][method] = result
+                for label, times in result["results"].items():
+                    print(case, method, label, times["median_ms"], times["p95_ms"], flush=True)
+    args.output.write_text(json.dumps(report, separators=(",", ":")) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()
