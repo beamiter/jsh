@@ -9,6 +9,8 @@
 //! and is expanded here before binding the elements. A quoted operand
 //! (`declare -a 'xs=(1 2)'`) is only treated as compound for an array.
 
+use std::borrow::Cow;
+
 use crate::environment::{is_valid_identifier, AbortKind, ShellState};
 use crate::variables::{
     declare_line, split_subscripted, CompoundElement, Slot, VarAttrs, VarValue, Variable,
@@ -546,7 +548,7 @@ fn declare_one(
     if !is_valid_identifier(operand.name) {
         return fail(kind, format!("`{text}': not a valid identifier"));
     }
-    let mut name = operand.name.to_string();
+    let mut name = Cow::Borrowed(operand.name);
     let mut element_target = None;
 
     // A declaration of an existing nameref acts on the variable it names,
@@ -561,10 +563,28 @@ fn declare_one(
         } else {
             state.find_variable(&name)
         };
+        // A fresh, unadorned local scalar needs just one insertion.
+        // Keep shadowing, inheritance and attribute handling below.
+        if current.is_none()
+            && !is_compound
+            && !opts.global
+            && !opts.inherit
+            && opts.on == VarAttrs::NONE
+            && opts.off == VarAttrs::NONE
+            && operand.subscript.is_none()
+            && !operand.append
+        {
+            if let (Some(value), Some(scope)) =
+                (operand.value, declaration_function_scope(kind, state))
+            {
+                state.bind_new_local(scope, &name, value);
+                return Ok(());
+            }
+        }
         let in_reach = current.is_some_and(|v| v.attrs.contains(VarAttrs::NAMEREF));
         if in_reach {
             match state.resolve_nameref(&name) {
-                Ok(target) if target.subscript.is_none() => name = target.name,
+                Ok(target) if target.subscript.is_none() => name = Cow::Owned(target.name),
                 Ok(target) if is_compound => element_target = Some(target),
                 Ok(_) => {}
                 Err(message) => return fail(kind, message),

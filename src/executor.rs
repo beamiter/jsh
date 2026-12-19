@@ -592,21 +592,51 @@ fn xtrace_line(state: &ShellState, words: &[String]) {
 /// and the script carries on, as in bash. A failure while *expanding* the text
 /// (`(( $((1/0)) ))`, `${x:?}`) is an ordinary expansion error, which aborts.
 fn run_arith_clause(expr: &str, state: &mut ShellState) -> Result<i64, i32> {
-    let Some(text) = crate::expand::expand_arithmetic_text(expr, state) else {
-        return Err(report_expansion_error(state).unwrap_or(1));
-    };
-    if state.shell_opts.xtrace {
-        eprintln!("{}(( {text} ))", xtrace_prefix(state));
+    ArithmeticClause::new(expr).run(state)
+}
+
+/// A loop owns its header tokens for the lifetime of that invocation. Only
+/// unexpanded source is stable: a clause containing substitutions must still
+/// expand and tokenize anew on every visit.
+struct ArithmeticClause<'a> {
+    expr: &'a str,
+    tokens: Option<crate::expand::ArithmeticTokens<'a>>,
+}
+
+impl<'a> ArithmeticClause<'a> {
+    fn new(expr: &'a str) -> Self {
+        Self { expr, tokens: None }
     }
-    crate::expand::evaluate_arithmetic_text(&text, state).map_err(|message| {
-        // An unbound variable under `set -u` comes back as an expansion
-        // error, which is fatal here too.
-        if let Some(code) = report_expansion_error(state) {
-            return code;
+
+    fn run(&mut self, state: &mut ShellState) -> Result<i64, i32> {
+        use std::borrow::Cow;
+
+        let text = if self.tokens.is_some() {
+            Cow::Borrowed(self.expr)
+        } else {
+            crate::expand::expand_arithmetic_text(self.expr, state)
+                .ok_or_else(|| report_expansion_error(state).unwrap_or(1))?
+        };
+        if state.shell_opts.xtrace {
+            eprintln!("{}(( {text} ))", xtrace_prefix(state));
         }
-        eprintln!("jsh: ((: {message}");
-        1
-    })
+        let result = match text {
+            Cow::Borrowed(source) => self
+                .tokens
+                .get_or_insert_with(|| crate::expand::ArithmeticTokens::parse(source))
+                .evaluate(state),
+            Cow::Owned(text) => crate::expand::evaluate_arithmetic_text(&text, state),
+        };
+        result.map_err(|message| {
+            // An unbound variable under `set -u` comes back as an expansion
+            // error, which is fatal here too.
+            if let Some(code) = report_expansion_error(state) {
+                return code;
+            }
+            eprintln!("jsh: ((: {message}");
+            1
+        })
+    }
 }
 
 pub(crate) fn report_expansion_error(state: &mut ShellState) -> Option<i32> {
@@ -2405,7 +2435,7 @@ fn execute_simple_body(
     // parser only ever produces a bare `[[` head word for that construct.
     let conditional = is_conditional_command(&cmd.words);
     let mut compound_args = Vec::new();
-    let expanded = if conditional {
+    let mut expanded = if conditional {
         crate::expand::expand_conditional_words(&cmd.words, state)
     } else if is_declaration_command(&cmd.words) {
         let (words, compound) =
@@ -2453,8 +2483,11 @@ fn execute_simple_body(
         } else {
             push_prefix_assignments(&cmd.assignments, state);
         }
+        // The callee owns its arguments (shift and set -- may change
+        // them). Move the expanded words instead of cloning each string.
+        let name = expanded.remove(0);
         let return_code = with_call_redirect(&cmd.redirects, state, |state| {
-            call_function(cmd_name, &func_body, args, state)
+            call_function(name, &func_body, expanded, state)
         });
         if !cmd.assignments.is_empty() {
             state.pop_local_scope();
@@ -2804,17 +2837,17 @@ fn with_call_redirect(
 /// Call shell function `name` in the current shell: positional parameters,
 /// local scope, a call-stack frame, bash's trap inheritance rules, and
 /// `return`. The caller owns the call's redirections and prefix assignments.
-pub(crate) fn call_function(
-    name: &str,
+fn call_function(
+    name: String,
     body: &CompoundCommand,
-    args: &[String],
+    args: Vec<String>,
     state: &mut ShellState,
 ) -> i32 {
     // A function is shell code, even when an expanded word resolved to its
     // name. Commands in its body must make their own stdin decisions.
     let origin = crate::shadowing::set_stdin_origin(crate::shadowing::InputOrigin::Inherited);
     state.push_local_scope();
-    state.push_positional_params(args.to_vec());
+    state.push_positional_params(args);
     let caller_loop_depth = std::mem::replace(&mut state.loop_depth, 0);
     let caller_offset = state.enter_function_frame(name);
     let saved_traps = traps::enter_function(state);
@@ -2872,7 +2905,12 @@ fn command_not_found_handler(argv: &[String], state: &mut ShellState) -> Option<
     let body = state.functions.resolve(COMMAND_NOT_FOUND_HANDLE)?;
     // This child is the handler's subshell: no parent traps run in it.
     traps::enter_subshell(state);
-    Some(call_function(COMMAND_NOT_FOUND_HANDLE, &body, argv, state))
+    Some(call_function(
+        COMMAND_NOT_FOUND_HANDLE.to_string(),
+        &body,
+        argv.to_vec(),
+        state,
+    ))
 }
 
 /// `command` preserves exec's special redirection behavior, whereas the
@@ -3063,6 +3101,8 @@ pub fn execute_compound(cmd: &CompoundCommand, state: &mut ShellState) -> i32 {
                     }
                 }
 
+                let mut condition_clause = ArithmeticClause::new(condition);
+                let mut update_clause = ArithmeticClause::new(update);
                 let mut code = 0;
                 let mut failure_exempt = false;
                 state.loop_depth += 1;
@@ -3072,7 +3112,7 @@ pub fn execute_compound(cmd: &CompoundCommand, state: &mut ShellState) -> i32 {
                         // Empty condition means infinite loop (like for ((;;)))
                         true
                     } else {
-                        match run_arith_clause(condition, state) {
+                        match condition_clause.run(state) {
                             Ok(value) => value != 0,
                             Err(status) => {
                                 code = status;
@@ -3101,7 +3141,7 @@ pub fn execute_compound(cmd: &CompoundCommand, state: &mut ShellState) -> i32 {
 
                     // Execute update expression
                     if !update.is_empty() {
-                        if let Err(status) = run_arith_clause(update, state) {
+                        if let Err(status) = update_clause.run(state) {
                             code = status;
                             failure_exempt = true;
                             break;

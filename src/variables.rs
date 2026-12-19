@@ -452,6 +452,77 @@ impl Variable {
     }
 }
 
+/// Storage for a call-stack array while it is out of scope. A top-level
+/// call normally adds and removes three single-element arrays. Keep their
+/// small allocations, but never retain attributes or large user values.
+#[derive(Debug, Default)]
+pub(crate) struct CallArray {
+    spare: Option<(String, IndexedArray)>,
+}
+
+impl CallArray {
+    pub(crate) fn sync<T>(
+        &mut self,
+        globals: &mut HashMap<String, Variable>,
+        name: &str,
+        frames: &[T],
+        write: impl Fn(&mut String, &T),
+    ) {
+        if frames.is_empty() {
+            if let Some((
+                key,
+                Variable {
+                    value: VarValue::Indexed(array),
+                    ..
+                },
+            )) = globals.remove_entry(name)
+            {
+                if array.len() == 1 && array.values().all(|s| s.capacity() <= 4096) {
+                    self.spare = Some((key, array));
+                }
+            }
+            return;
+        }
+
+        // A script may have recreated the name, exported it, or made the
+        // array sparse. Always rebuild the exact public contents.
+        let var = if let Some((key, array)) = self.spare.take() {
+            debug_assert_eq!(key, name);
+            globals.entry(key).or_insert(Variable {
+                value: VarValue::Indexed(array),
+                attrs: VarAttrs::NONE,
+            })
+        } else if let Some(var) = globals.get_mut(name) {
+            var
+        } else {
+            globals.entry(name.to_owned()).or_default()
+        };
+        if var.attrs.contains(VarAttrs::EXPORT) {
+            var.attrs.remove(VarAttrs::EXPORT);
+            remove_env_checked(name);
+        }
+        if !matches!(var.value, VarValue::Indexed(_)) {
+            var.value = VarValue::Indexed(IndexedArray::new());
+        }
+        let VarValue::Indexed(array) = &mut var.value else {
+            unreachable!()
+        };
+        if array.0.first_key_value().is_some_and(|(&k, _)| k < 0) || !array.is_dense() {
+            array.0.clear();
+        }
+        while array.len() > frames.len() {
+            array.0.pop_last();
+        }
+        for i in array.len()..frames.len() {
+            array.set(i as i64, String::new());
+        }
+        for (text, frame) in array.0.values_mut().zip(frames.iter().rev()) {
+            text.clear();
+            write(text, frame);
+        }
+    }
+}
+
 /// One function's (or one command's temporary) variables.
 #[derive(Debug, Clone, Default)]
 pub struct VarScope {
@@ -737,7 +808,11 @@ impl ShellState {
 
     /// The variable `name` refers to from here, without following namerefs.
     pub fn find_variable(&self, name: &str) -> Option<&Variable> {
-        self.slot_of(name).and_then(|slot| self.var_at(slot, name))
+        self.local_vars_stack
+            .iter()
+            .rev()
+            .find_map(|scope| scope.vars.get(name))
+            .or_else(|| self.globals.get(name))
     }
 
     /// Follow `name` through namerefs to the variable (or element) it names.
@@ -1171,6 +1246,35 @@ impl ShellState {
             return Err((format!("{name}: readonly variable"), AbortKind::Line));
         }
         Ok(())
+    }
+
+    /// Store a numeric result in an existing plain scalar, reusing its
+    /// allocation. Resolve the current scope on every write: even the right
+    /// operand can change the destination. Leave attributes, arrays and the
+    /// special hooks in `after_assign` to normal assignment.
+    pub(crate) fn try_store_arithmetic_scalar(&mut self, name: &str, value: i64) -> bool {
+        use std::fmt::Write;
+
+        if self.allexport() || matches!(name, "OPTIND" | "PATH") || self.dynamic.is_active(name) {
+            return false;
+        }
+        let variable = self
+            .local_vars_stack
+            .iter_mut()
+            .rev()
+            .find_map(|scope| scope.vars.get_mut(name))
+            .or_else(|| self.globals.get_mut(name));
+        let Some(Variable {
+            attrs: VarAttrs::NONE,
+            value: VarValue::Scalar(stored),
+        }) = variable
+        else {
+            return false;
+        };
+        stored.clear();
+        write!(stored, "{value}").expect("writing to a String cannot fail");
+        self.sync_env(name);
+        true
     }
 
     /// Assign `$name` (an ordinary `name=value`): the innermost scope that
@@ -1649,29 +1753,16 @@ impl ShellState {
         self.set_shell_array("PIPESTATUS", codes.iter().map(i32::to_string).collect());
     }
 
-    /// Replace one of the arrays the shell maintains for itself on every
-    /// function call and return or after every pipeline (`FUNCNAME`,
-    /// `BASH_SOURCE`, `BASH_LINENO`, `PIPESTATUS`) in the global scope.
-    ///
-    /// This skips the general assignment path. These names are rewritten
-    /// twice per call, and going through [`Self::set_array`] (nameref
-    /// resolution, compound assignment, then a process-environment check per
-    /// array) made function calls about three times slower. An array is never
-    /// exported, so the environment only needs attention when the name was
-    /// inherited from it as a scalar.
-    pub(crate) fn set_shell_array(&mut self, name: &str, values: Vec<String>) {
-        let value = VarValue::Indexed(IndexedArray::from_values(values));
+    /// Restore a shell-maintained global array when it cannot be updated
+    /// in place. These arrays are never exported, even if the shell first
+    /// inherited the name as a scalar from its parent.
+    fn set_shell_array(&mut self, name: &str, values: Vec<String>) {
         let var = self.globals.entry(name.to_string()).or_default();
         if var.attrs.contains(VarAttrs::EXPORT) {
             var.attrs.remove(VarAttrs::EXPORT);
             remove_env_checked(name);
         }
-        var.value = value;
-    }
-
-    /// Drop a shell-maintained array set by [`Self::set_shell_array`].
-    pub(crate) fn unset_shell_array(&mut self, name: &str) {
-        self.globals.remove(name);
+        var.value = VarValue::Indexed(IndexedArray::from_values(values));
     }
 
     /// Append `values` to indexed array `name` (`arr+=(...)` with plain words).
@@ -2305,6 +2396,25 @@ impl ShellState {
                 self.sync_env(name);
             }
         }
+    }
+
+    /// Bind a plain scalar declaration after the caller established that
+    /// no scope contains the name. No attributes or prior value can be
+    /// inherited, but assignment still has the usual shell side effects.
+    pub(crate) fn bind_new_local(&mut self, scope: usize, name: &str, value: &str) {
+        let attrs = if self.allexport() {
+            VarAttrs::EXPORT
+        } else {
+            VarAttrs::NONE
+        };
+        self.local_vars_stack[scope].vars.insert(
+            name.to_string(),
+            Variable {
+                value: VarValue::Scalar(value.to_string()),
+                attrs,
+            },
+        );
+        self.after_assign(name, Slot::Local(scope), value);
     }
 
     /// Create (or find) `name` in the running function's scope, as `local`

@@ -10,10 +10,67 @@ mod param;
 pub(crate) use param::nocasematch;
 
 use param::ParamResult;
+use std::borrow::Cow;
 
 /// Expand a Word (`Vec<WordPart>`) into a list of strings.
 /// Word splitting and globbing may produce multiple strings from one Word.
 pub fn expand_word(word: &Word, state: &mut ShellState) -> Vec<String> {
+    let mut out = Vec::new();
+    expand_word_into(word, state, &mut out);
+    out
+}
+
+fn expand_word_into(word: &Word, state: &mut ShellState, out: &mut Vec<String>) {
+    // A protected scalar is already one argument, including when empty.
+    // Lists and parameter operators still need FieldBuilder's field boundaries.
+    match word.as_slice() {
+        [WordPart::Literal(text)] if !state.shell_opts.extglob || !text.contains('(') => {
+            if !text.is_empty() {
+                out.push(text.clone());
+            }
+            return;
+        }
+        [WordPart::SingleQuoted(text)] => {
+            out.push(text.clone());
+            return;
+        }
+        [WordPart::Escaped(ch)] => {
+            out.push(ch.to_string());
+            return;
+        }
+        [WordPart::DoubleQuoted(parts)]
+            if parts.iter().all(|part| match part {
+                WordPart::Literal(_)
+                | WordPart::SingleQuoted(_)
+                | WordPart::Escaped(_)
+                | WordPart::Glob(_) => true,
+                WordPart::Variable(name) => param::is_simple_parameter(name),
+                _ => false,
+            }) =>
+        {
+            out.push(expand_word_to_string(parts, state));
+            return;
+        }
+        [WordPart::Variable(name)] if param::is_simple_parameter(name) => {
+            let value = simple_value(name, state);
+            if value.is_empty() {
+                return;
+            }
+            let ifs = state.get_var("IFS").unwrap_or(" \t\n");
+            let split = !ifs.is_empty() && value.contains(|c| ifs.contains(c));
+            if !split && !may_glob(&value, state) {
+                out.push(value.into_owned());
+            } else {
+                // Reuse the evaluated value even for dynamic variables.
+                let mut builder = FieldBuilder::default();
+                builder.push(&value, true, true, false);
+                glob_fields(split_fields(builder, state), state, out);
+            }
+            return;
+        }
+        _ => {}
+    }
+
     // Check for brace expansion/range that produces multiple words.
     //
     // Brace expansion runs before pathname expansion, and each alternative keeps
@@ -33,7 +90,6 @@ pub fn expand_word(word: &Word, state: &mut ShellState) -> Vec<String> {
             _ => None,
         };
         if let Some(alternatives) = alternatives {
-            let mut results = Vec::new();
             for alternative in &alternatives {
                 let mut new_word: Word = Vec::new();
                 for (j, p) in word.iter().enumerate() {
@@ -43,9 +99,9 @@ pub fn expand_word(word: &Word, state: &mut ShellState) -> Vec<String> {
                         new_word.push(p.clone());
                     }
                 }
-                results.extend(expand_word(&new_word, state));
+                expand_word_into(&new_word, state, out);
             }
-            return results;
+            return;
         }
     }
 
@@ -56,20 +112,15 @@ pub fn expand_word(word: &Word, state: &mut ShellState) -> Vec<String> {
     builder.push_parts(word, state, FieldContext::Unquoted);
 
     // Globbing applies per resulting field, after word splitting.
-    glob_fields(split_fields(builder, state), state)
+    glob_fields(split_fields(builder, state), state, out);
 }
 
 fn split_fields(builder: FieldBuilder, state: &ShellState) -> Vec<Field> {
     let mut fields = Vec::new();
     let contains_at = builder.contains_at;
+    let ifs = state.get_var("IFS").unwrap_or(" \t\n");
     for pending in builder.finish() {
-        fields.extend(ifs_split(
-            &pending.field,
-            &pending.splittable,
-            &pending.quoted_empty,
-            contains_at,
-            state,
-        ));
+        ifs_split(pending, contains_at, ifs, &mut fields);
     }
 
     fields
@@ -175,33 +226,25 @@ impl Field {
     }
 }
 
-/// Split a string into fields at splittable IFS characters. `mask[byte]` is true
-/// where the byte came from an unquoted expansion. Honors bash IFS rules:
-/// leading/trailing IFS whitespace is trimmed, runs of IFS whitespace delimit a
-/// single field boundary, and each IFS non-whitespace character (with any
-/// adjacent IFS whitespace) is one delimiter that can produce empty fields.
-fn ifs_split(
-    input: &Field,
-    mask: &[bool],
-    quoted_empty: &[usize],
-    contains_at: bool,
-    state: &ShellState,
-) -> Vec<Field> {
+/// Split only at IFS characters from unquoted expansions. IFS whitespace
+/// runs delimit one field. Each other IFS delimiter, together with adjacent
+/// IFS whitespace, can also produce an empty field.
+fn ifs_split(pending: PendingField, contains_at: bool, ifs: &str, fields: &mut Vec<Field>) {
+    let PendingField {
+        field: input,
+        splittable: mask,
+        quoted_empty,
+    } = pending;
     let s = input.text.as_str();
     if s.is_empty() {
-        return if quoted_empty.is_empty() {
-            Vec::new()
-        } else {
-            vec![Field::new()]
-        };
+        if !quoted_empty.is_empty() {
+            fields.push(input);
+        }
+        return;
     }
-    let ifs = state
-        .get_var("IFS")
-        .map(|v| v.to_string())
-        .unwrap_or_else(|| " \t\n".to_string());
-    if ifs.is_empty() {
-        // IFS empty → no word splitting at all.
-        return vec![input.clone()];
+    if ifs.is_empty() || !mask.contains(&true) {
+        fields.push(input);
+        return;
     }
     let is_ws =
         |c: Option<char>| c.is_some_and(|c| matches!(c, ' ' | '\t' | '\n') && ifs.contains(c));
@@ -224,7 +267,6 @@ fn ifs_split(
         mask.get(bp).copied().unwrap_or(false) && chars[i].1.is_some_and(is_ifs)
     };
 
-    let mut fields: Vec<Field> = Vec::new();
     let mut field = Field::new();
     let mut field_pending = false;
     let mut i = 0;
@@ -289,16 +331,22 @@ fn ifs_split(
     if field_pending || !field.is_empty() {
         fields.push(field);
     }
-    fields
+}
+
+fn may_glob(text: &str, state: &ShellState) -> bool {
+    !state.shell_opts.noglob
+        && (text.contains(['*', '?', '[']) || (state.shell_opts.extglob && text.contains('(')))
 }
 
 /// Apply glob expansion to every field of a split word, in order.
-fn glob_fields(fields: Vec<Field>, state: &mut ShellState) -> Vec<String> {
-    let mut out = Vec::new();
+fn glob_fields(fields: Vec<Field>, state: &mut ShellState, out: &mut Vec<String>) {
     for field in fields {
-        out.extend(glob_field(&field, state));
+        if may_glob(&field.text, state) {
+            out.extend(glob_field(&field, state));
+        } else {
+            out.push(field.text);
+        }
     }
-    out
 }
 
 /// Turn a field into a glob pattern, neutralising every metacharacter that
@@ -761,9 +809,6 @@ fn terminal_globstar_paths(
 /// Apply glob/extglob expansion to a single already-split field.
 fn glob_field(field: &Field, state: &mut ShellState) -> Vec<String> {
     let expanded = field.text.as_str();
-    if state.shell_opts.noglob {
-        return vec![expanded.to_string()];
-    }
     let options = glob::MatchOptions {
         case_sensitive: !state.shell_opts.nocaseglob,
         ..glob::MatchOptions::new()
@@ -1063,7 +1108,7 @@ impl FieldBuilder {
                 return quoted || !state.positional_params.is_empty();
             }
             WordPart::Variable(body) if param::is_simple_parameter(body) => {
-                let value = expand_variable(body, state);
+                let value = simple_value(body, state);
                 self.push(&value, !quoted, !quoted, quoted);
             }
             WordPart::Variable(body) => {
@@ -1138,11 +1183,26 @@ impl FieldBuilder {
 
 /// Expand a Word into a single string (no word splitting/globbing).
 pub fn expand_word_to_string(word: &[WordPart], state: &mut ShellState) -> String {
-    let mut result = String::new();
-    for part in word {
-        result.push_str(&expand_part(part, state));
+    if let [part] = word {
+        return expand_part(part, state);
     }
+    let mut result = String::new();
+    append_parts(&mut result, word, state);
     result
+}
+
+fn append_parts(out: &mut String, word: &[WordPart], state: &mut ShellState) {
+    for part in word {
+        match part {
+            WordPart::Literal(s) | WordPart::SingleQuoted(s) | WordPart::Glob(s) => out.push_str(s),
+            WordPart::Escaped(ch) => out.push(*ch),
+            WordPart::DoubleQuoted(parts) => append_parts(out, parts, state),
+            WordPart::Variable(name) if param::is_simple_parameter(name) => {
+                out.push_str(&simple_value(name, state));
+            }
+            _ => out.push_str(&expand_part(part, state)),
+        }
+    }
 }
 
 fn expand_part(part: &WordPart, state: &mut ShellState) -> String {
@@ -1150,13 +1210,7 @@ fn expand_part(part: &WordPart, state: &mut ShellState) -> String {
         WordPart::Literal(s) => s.clone(),
         WordPart::Escaped(c) => c.to_string(),
         WordPart::SingleQuoted(s) => s.clone(),
-        WordPart::DoubleQuoted(parts) => {
-            let mut s = String::new();
-            for p in parts {
-                s.push_str(&expand_part(p, state));
-            }
-            s
-        }
+        WordPart::DoubleQuoted(parts) => expand_word_to_string(parts, state),
         WordPart::BracedStar => expand_variable("*", state),
         WordPart::Variable(name) => expand_variable(name, state),
         WordPart::Tilde(user) => expand_tilde(user, state),
@@ -1265,30 +1319,51 @@ fn expand_interpolated(parts: &[InterpPart], state: &mut ShellState) -> String {
 }
 
 fn parameter_value(name: &str, state: &ShellState) -> Option<String> {
+    parameter_text(name, state).map(Cow::into_owned)
+}
+
+fn parameter_text<'a>(name: &str, state: &'a ShellState) -> Option<Cow<'a, str>> {
     match name {
-        "?" => Some(state.last_exit_code.to_string()),
+        "?" => Some(Cow::Owned(state.last_exit_code.to_string())),
         // The shell's pid, also inside subshells (`$BASHPID` is the current one).
-        "$" => Some(state.shell_pid.to_string()),
-        "!" => Some(state.last_bg_pid.map_or(String::new(), |p| p.to_string())),
-        "#" => Some(state.positional_params.len().to_string()),
-        "@" => Some(state.positional_params.join(" ")),
-        "*" => Some(state.positional_params.join(&ifs_first(state))),
-        "0" => Some(state.arg0.clone()),
-        "-" => Some(state.option_flags()),
+        "$" => Some(Cow::Owned(state.shell_pid.to_string())),
+        "!" => Some(Cow::Owned(
+            state.last_bg_pid.map_or(String::new(), |p| p.to_string()),
+        )),
+        "#" => Some(Cow::Owned(state.positional_params.len().to_string())),
+        "@" => Some(Cow::Owned(state.positional_params.join(" "))),
+        "*" => Some(Cow::Owned(state.positional_params.join(&ifs_first(state)))),
+        "0" => Some(Cow::Borrowed(&state.arg0)),
+        "-" => Some(Cow::Owned(state.option_flags())),
         _ if name.len() <= 3 && name.chars().all(|c| c.is_ascii_digit()) => {
             let idx: usize = name.parse().unwrap_or(0);
             if idx > 0 && idx <= state.positional_params.len() {
-                Some(state.positional_params[idx - 1].clone())
+                Some(Cow::Borrowed(&state.positional_params[idx - 1]))
             } else {
                 None
             }
         }
         // Variables, including the computed ones (`RANDOM`, `SECONDS`, ...).
-        _ => state.var_value(name).map(|v| v.into_owned()),
+        _ => state.var_value(name),
     }
 }
 
+// Plain parameters are checked for nounset before command execution. As in
+// expand_parameter, an unset shell variable falls back to a typed binding.
+fn simple_value<'a>(name: &str, state: &'a ShellState) -> Cow<'a, str> {
+    parameter_text(name, state).unwrap_or_else(|| {
+        state
+            .let_vars
+            .get(name)
+            .map(|value| Cow::Owned(value.to_display_string()))
+            .unwrap_or_default()
+    })
+}
+
 fn expand_variable(name: &str, state: &mut ShellState) -> String {
+    if param::is_simple_parameter(name) {
+        return simple_value(name, state).into_owned();
+    }
     // `${}` and a malformed array subscript are hard errors in bash ("bad
     // substitution", status 1), not silently empty expansions. Rejecting them
     // here also means nothing downstream ever slices a body like `a[`.
@@ -1297,22 +1372,8 @@ fn expand_variable(name: &str, state: &mut ShellState) -> String {
         return String::new();
     }
     match name {
-        "?" => state.last_exit_code.to_string(),
-        "$" => state.shell_pid.to_string(),
-        "!" => state.last_bg_pid.map_or(String::new(), |p| p.to_string()),
-        "#" => state.positional_params.len().to_string(),
         "@" => state.positional_params.join(" "),
         "*" => state.positional_params.join(&ifs_first(state)),
-        "0" => state.arg0.clone(),
-        "-" => state.option_flags(),
-        _ if name.len() <= 3 && name.chars().all(|c| c.is_ascii_digit()) => {
-            let idx: usize = name.parse().unwrap_or(0);
-            if idx > 0 && idx <= state.positional_params.len() {
-                state.positional_params[idx - 1].clone()
-            } else {
-                String::new()
-            }
-        }
         _ => expand_parameter(name, state),
     }
 }
@@ -1463,7 +1524,7 @@ pub(crate) fn expand_declaration_words(
     state: &mut ShellState,
 ) -> (Vec<String>, Vec<usize>) {
     state.expansion_error = None;
-    let mut result = Vec::new();
+    let mut result = Vec::with_capacity(words.len());
     let mut compound_indices = Vec::new();
     for (i, word) in words.iter().enumerate() {
         if let Some((_, raw)) = compound.iter().find(|(index, _)| *index == i) {
@@ -1471,11 +1532,11 @@ pub(crate) fn expand_declaration_words(
                 compound_indices.push(result.len() - 1);
             }
             result.push(raw.clone());
-        } else if i > 0 && assignment_prefix(word).is_some() {
-            let word = with_assignment_tilde(word);
+        } else if let Some(prefix_len) = assignment_prefix(word).filter(|_| i > 0) {
+            let word = with_assignment_tilde(word, prefix_len);
             result.push(expand_word_to_string(&word, state));
         } else {
-            result.extend(expand_word(word, state));
+            expand_word_into(word, state, &mut result);
         }
         if state.expansion_error.is_some() {
             break;
@@ -1498,9 +1559,8 @@ fn assignment_prefix(word: &Word) -> Option<usize> {
 /// assignment argument, and after every unquoted `:` in its value. The
 /// parser only recognises a tilde at the start of a word, so split the
 /// literal `name=` prefix off and look for tildes in what follows it.
-fn with_assignment_tilde(word: &Word) -> std::borrow::Cow<'_, Word> {
-    let (Some(prefix_len), Some(WordPart::Literal(text))) = (assignment_prefix(word), word.first())
-    else {
+fn with_assignment_tilde(word: &Word, prefix_len: usize) -> Cow<'_, Word> {
+    let Some(WordPart::Literal(text)) = word.first() else {
         return std::borrow::Cow::Borrowed(word);
     };
     let value = &text[prefix_len..];
@@ -1965,13 +2025,33 @@ fn eval_arithmetic(expr: &str, state: &mut ShellState) -> Result<i64, ArithFailu
 /// `state.expansion_error`, so callers can stop the way they do for any
 /// expansion error.
 pub fn evaluate_arithmetic_text(text: &str, state: &mut ShellState) -> Result<i64, String> {
-    eval_arith_text(text, state).map_err(|error| {
-        let message = error.to_string();
-        if error.0.fatal {
-            state.raise_expansion_error(message.clone(), AbortKind::Unbound);
+    ArithmeticTokens::parse(text).evaluate(state)
+}
+
+/// Only the syntax is reusable. Variables, indexed subscripts, assignments
+/// and short-circuit decisions must be evaluated against the current shell.
+pub(crate) struct ArithmeticTokens<'a> {
+    text: &'a str,
+    tokens: Vec<ArithToken<'a>>,
+}
+
+impl<'a> ArithmeticTokens<'a> {
+    pub(crate) fn parse(text: &'a str) -> Self {
+        Self {
+            text,
+            tokens: tokenize_arith(text),
         }
-        message
-    })
+    }
+
+    pub(crate) fn evaluate(&self, state: &mut ShellState) -> Result<i64, String> {
+        eval_arith_tokens(self.text, &self.tokens, state).map_err(|error| {
+            let message = error.to_string();
+            if error.0.fatal {
+                state.raise_expansion_error(message.clone(), AbortKind::Unbound);
+            }
+            message
+        })
+    }
 }
 
 /// How deeply arithmetic evaluation may nest. Parenthesised groups, chains of
@@ -2133,13 +2213,16 @@ impl std::fmt::Display for ArithError {
 
 /// Parse and evaluate expanded arithmetic text.
 fn eval_arith_text(text: &str, state: &mut ShellState) -> ArithResult {
-    let tokens = tokenize_arith(text);
+    eval_arith_tokens(text, &tokenize_arith(text), state)
+}
+
+fn eval_arith_tokens(text: &str, tokens: &[ArithToken<'_>], state: &mut ShellState) -> ArithResult {
     // `$(( ))`, `(( ))` and an empty or blank variable all count as 0.
     if tokens.is_empty() {
         return Ok(0);
     }
     let mut parser = ArithParser {
-        tokens: &tokens,
+        tokens,
         pos: 0,
         state,
     };
@@ -2228,6 +2311,20 @@ pub(crate) fn constant_index(text: &str) -> Option<i64> {
 /// building an expression. `None` means the text has to be evaluated as an
 /// expression of its own.
 fn plain_integer_value(text: &str) -> Option<ArithResult> {
+    // Arithmetic writes back canonical decimal strings. Read them in one
+    // pass, keeping leading-zero literals and base#digits on the general path.
+    match text.as_bytes() {
+        b"0" => return Some(Ok(0)),
+        [b'1'..=b'9', ..] => {
+            if let Some(value) = text.bytes().try_fold(0i64, |value, byte| {
+                byte.is_ascii_digit()
+                    .then(|| value.wrapping_mul(10).wrapping_add(i64::from(byte - b'0')))
+            }) {
+                return Some(Ok(value));
+            }
+        }
+        _ => {}
+    }
     let trimmed = text.trim_matches([' ', '\t', '\n']);
     let (negative, digits) = match trimmed.as_bytes().first() {
         None => return Some(Ok(0)),
@@ -2297,19 +2394,19 @@ impl BinaryOp {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ArithToken {
+enum ArithToken<'a> {
     Num(i64),
     /// A malformed integer constant or subscript: its text and the problem.
     /// Like bash, the error is raised when the parser reaches it, even inside
     /// a skipped branch.
     BadLiteral {
-        text: String,
+        text: &'a str,
         message: String,
     },
     /// A character that is no part of arithmetic syntax (`@`, `'`, `$`).
     BadChar,
     /// A variable or array element: the name and the unevaluated subscript.
-    Var(String, Option<String>),
+    Var(&'a str, Option<&'a str>),
     /// A binary operator; `+` and `-` double as the unary operators.
     Binary(BinaryOp),
     /// `=` (`None`) or a compound assignment such as `+=` or `<<=`.
@@ -2327,7 +2424,7 @@ enum ArithToken {
     RParen,
 }
 
-fn tokenize_arith(text: &str) -> Vec<ArithToken> {
+fn tokenize_arith(text: &str) -> Vec<ArithToken<'_>> {
     let bytes = text.as_bytes();
     let mut tokens = Vec::new();
     let mut i = 0;
@@ -2353,7 +2450,7 @@ fn tokenize_arith(text: &str) -> Vec<ArithToken> {
                 let token = match parse_arith_literal(&text[i..i + len]) {
                     Ok(value) => ArithToken::Num(value),
                     Err(message) => ArithToken::BadLiteral {
-                        text: text[i..i + len].to_string(),
+                        text: &text[i..i + len],
                         message,
                     },
                 };
@@ -2364,19 +2461,19 @@ fn tokenize_arith(text: &str) -> Vec<ArithToken> {
                     .iter()
                     .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
                     .count();
-                let name = text[i..i + name_len].to_string();
+                let name = &text[i..i + name_len];
                 if bytes.get(i + name_len) != Some(&b'[') {
                     (ArithToken::Var(name, None), name_len)
                 } else {
                     let open = i + name_len;
                     match closing_bracket(&bytes[open..]) {
                         Some(close) => (
-                            ArithToken::Var(name, Some(text[open + 1..open + close].to_string())),
+                            ArithToken::Var(name, Some(&text[open + 1..open + close])),
                             name_len + close + 1,
                         ),
                         None => (
                             ArithToken::BadLiteral {
-                                text: text[i..].trim_end().to_string(),
+                                text: text[i..].trim_end(),
                                 message: "bad array subscript".into(),
                             },
                             bytes.len() - i,
@@ -2573,13 +2670,13 @@ enum ArithValue {
 /// that does not recurse lives in helpers off the recursive path, keeping the
 /// stack each nesting level costs small.
 struct ArithParser<'t, 's> {
-    tokens: &'t [ArithToken],
+    tokens: &'t [ArithToken<'t>],
     pos: usize,
     state: &'s mut ShellState,
 }
 
 impl<'t> ArithParser<'t, '_> {
-    fn eat(&mut self, token: &ArithToken) -> bool {
+    fn eat(&mut self, token: &ArithToken<'_>) -> bool {
         if self.tokens.get(self.pos) == Some(token) {
             self.pos += 1;
             true
@@ -2610,7 +2707,7 @@ impl<'t> ArithParser<'t, '_> {
         let _depth = ArithDepth::enter()?;
         // Bash resolves the target and reads its old value before the right
         // side runs: `x=1; ((x += x++))` leaves 2.
-        let target = self.target(name, subscript.as_deref(), evaluate)?;
+        let target = self.target(name, *subscript, evaluate)?;
         let current = match op {
             Some(_) if evaluate => self.read(&target)?,
             _ => 0,
@@ -2717,7 +2814,7 @@ impl<'t> ArithParser<'t, '_> {
             return Err(self.operand_error());
         };
         self.pos += 1;
-        let target = self.target(name, subscript.as_deref(), evaluate)?;
+        let target = self.target(name, *subscript, evaluate)?;
         if !evaluate {
             return Ok(0);
         }
@@ -2734,7 +2831,7 @@ impl<'t> ArithParser<'t, '_> {
             return Err(self.operand_error());
         };
         self.pos += 1;
-        let target = self.target(name, subscript.as_deref(), evaluate)?;
+        let target = self.target(name, *subscript, evaluate)?;
         let step = match tokens.get(self.pos) {
             Some(&ArithToken::Postfix(delta)) => {
                 self.pos += 1;
@@ -2840,6 +2937,9 @@ impl<'t> ArithParser<'t, '_> {
     }
 
     fn write(&mut self, target: &ArithTarget<'_>, value: i64) {
+        if target.key.is_none() && self.state.try_store_arithmetic_scalar(target.name, value) {
+            return;
+        }
         let value = value.to_string();
         match &target.key {
             Some(key) => self.state.set_array_element(target.name, key, &value),
@@ -2982,9 +3082,9 @@ fn extglob_component_end(field: &Field, start: usize) -> (usize, bool) {
 /// Expand all words in a command, performing word splitting on the results.
 pub fn expand_words(words: &[Word], state: &mut ShellState) -> Vec<String> {
     state.expansion_error = None;
-    let mut result = Vec::new();
+    let mut result = Vec::with_capacity(words.len());
     for word in words {
-        result.extend(expand_word(word, state));
+        expand_word_into(word, state, &mut result);
         if state.expansion_error.is_some() {
             break;
         }
@@ -3242,7 +3342,7 @@ mod tests {
     #[test]
     fn doubled_signs_tokenize_like_bash() {
         use ArithToken::{Assign, Binary, Num, Postfix, Prefix, Var};
-        let var = |name: &str| Var(name.into(), None);
+        let var = |name: &'static str| Var(name, None);
         assert_eq!(tokenize_arith("x++"), [var("x"), Postfix(1)]);
         assert_eq!(tokenize_arith("x ++"), [var("x"), Postfix(1)]);
         assert_eq!(tokenize_arith("-- x"), [Prefix(-1), var("x")]);
@@ -3260,7 +3360,7 @@ mod tests {
         );
         assert_eq!(
             tokenize_arith("a[i+1]--"),
-            [Var("a".into(), Some("i+1".into())), Postfix(-1)]
+            [Var("a", Some("i+1")), Postfix(-1)]
         );
         assert_eq!(
             tokenize_arith("x<<=2**3"),
@@ -3279,7 +3379,7 @@ mod tests {
         assert_eq!(
             tokenize_arith("a[1 + 2"),
             [ArithToken::BadLiteral {
-                text: "a[1 + 2".into(),
+                text: "a[1 + 2",
                 message: "bad array subscript".into(),
             }]
         );

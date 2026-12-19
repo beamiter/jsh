@@ -13,6 +13,7 @@
 //! of the command that started it, as bash's do, through `line_offset`.
 
 use crate::environment::ShellState;
+use crate::variables::CallArray;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
@@ -31,9 +32,9 @@ pub struct CallFrame {
 }
 
 impl CallFrame {
-    pub fn function(name: &str, source: String, call_line: usize) -> Self {
+    pub fn function(name: impl Into<String>, source: String, call_line: usize) -> Self {
         CallFrame {
-            funcname: name.to_string(),
+            funcname: name.into(),
             source,
             call_line,
             is_function: true,
@@ -128,6 +129,9 @@ pub struct CallStack {
     /// run. Before that the inherited environment value shows through.
     last_argument: Option<String>,
     origins: HashMap<String, FunctionOrigin>,
+    names: CallArray,
+    sources: CallArray,
+    lines: CallArray,
 }
 
 /// With errexit Bash unwinds local variables in the main shell, but EXIT
@@ -281,8 +285,9 @@ impl ShellState {
     /// Push the frame of a call to function `name` from the current line and
     /// switch line numbering to the function's own text. Returns the
     /// caller's line offset for [`ShellState::leave_function_frame`].
-    pub fn enter_function_frame(&mut self, name: &str) -> usize {
-        let (source, offset) = self.call_stack.origin_of(name, self.interactive);
+    pub fn enter_function_frame(&mut self, name: impl Into<String>) -> usize {
+        let name = name.into();
+        let (source, offset) = self.call_stack.origin_of(&name, self.interactive);
         let call_line = self.call_stack.lineno;
         self.push_call_frame(CallFrame::function(name, source, call_line));
         std::mem::replace(&mut self.call_stack.line_offset, offset)
@@ -335,27 +340,25 @@ impl ShellState {
 
     /// Mirror the frames into `FUNCNAME`, `BASH_SOURCE` and `BASH_LINENO`.
     fn sync_call_stack_vars(&mut self, show_names: bool) {
-        let frames = &self.call_stack.frames;
-        let has_function = frames.iter().any(|frame| frame.is_function);
-        let funcnames: Vec<String> = frames.iter().rev().map(|f| f.funcname.clone()).collect();
-        let sources: Vec<String> = frames.iter().rev().map(|f| f.source.clone()).collect();
-        let lines: Vec<String> = frames
-            .iter()
-            .rev()
-            .map(|f| f.call_line.to_string())
-            .collect();
-        if has_function || (show_names && !frames.is_empty()) {
-            self.set_shell_array("FUNCNAME", funcnames);
-        } else {
-            self.unset_shell_array("FUNCNAME");
-        }
-        if sources.is_empty() {
-            self.unset_shell_array("BASH_SOURCE");
-            self.unset_shell_array("BASH_LINENO");
-        } else {
-            self.set_shell_array("BASH_SOURCE", sources);
-            self.set_shell_array("BASH_LINENO", lines);
-        }
+        let stack = &mut self.call_stack;
+        let frames = &stack.frames;
+        let show_names = show_names || frames.iter().any(|frame| frame.is_function);
+        stack.names.sync(
+            &mut self.globals,
+            "FUNCNAME",
+            if show_names { frames.as_slice() } else { &[] },
+            |text, f| text.push_str(&f.funcname),
+        );
+        stack
+            .sources
+            .sync(&mut self.globals, "BASH_SOURCE", frames, |text, f| {
+                text.push_str(&f.source)
+            });
+        stack
+            .lines
+            .sync(&mut self.globals, "BASH_LINENO", frames, |text, f| {
+                let _ = write!(text, "{}", f.call_line);
+            });
     }
 }
 
