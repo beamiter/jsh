@@ -198,6 +198,9 @@ fn long_string(text: &[u8]) -> Option<(&[u8], &[u8])> {
 
 /// Eighteen digits fit in i64. Delegate longer integers, floats and -0 to
 /// serde_json. A leading zero is complete and must be followed by a delimiter.
+/// Inline this loop so projections that discard numbers can drop the
+/// accumulation and streamed records avoid a call per integer.
+#[inline(always)]
 fn plain_integer(bytes: &[u8]) -> Option<(i64, &[u8])> {
     if let Some(tail) = bytes.strip_prefix(b"0") {
         return Some((0, tail));
