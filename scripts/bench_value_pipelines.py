@@ -13,6 +13,7 @@ import heapq
 import json
 import os
 import platform
+import random
 import shutil
 import statistics
 import subprocess
@@ -177,6 +178,7 @@ op show""",
             "events.ndjson",
         ),
         "csv_count": Case("from-csv events.csv | count", number(n)),
+        "csv_named_sum": Case("from-csv events.csv | math sum n", number(total)),
         "csv_tail_count": Case(f"from-csv events.csv | last {n - 1} | length", number(n - 1)),
         "ndjson_tail_count": Case(
             f"from-ndjson --strict | last {n - 1} | count", number(n - 1), "events.ndjson"
@@ -228,6 +230,21 @@ def wide_csv_export(directory: Path, n: int) -> Case:
             stream.write(json.dumps(record, separators=(",", ":")).encode() + b"\n")
             expected.update((",".join(map(str, values)) + "\n").encode())
     return Case("from-ndjson --strict metrics.jsonl | to-csv", expected.hexdigest())
+
+
+def shuffled_records(directory: Path, n: int) -> Case:
+    """Sort a shuffled permutation so natural runs cannot dominate the comparison."""
+    scores = list(range(n))
+    random.Random(83022).shuffle(scores)
+    expected = hashlib.sha256()
+    with (directory / "scores.jsonl").open("wb") as stream:
+        for i, score in enumerate(scores):
+            stream.write(b'{"score":%d}\n' % score)
+            expected.update(f"{i}\n".encode())
+    return Case(
+        "from-ndjson --strict scores.jsonl | sort-by score | get score | to-ndjson",
+        expected.hexdigest(),
+    )
 
 
 def wide_json_array(directory: Path, n: int) -> Case:
@@ -503,6 +520,8 @@ def main() -> None:
         work = Path(root)
         workloads = fixtures(work, args.rows)
         if args.baseline:
+            if args.case and "sort_shuffled_records" in args.case:
+                workloads["sort_shuffled_records"] = shuffled_records(work, args.rows)
             if args.case and "ndjson_to_wide_csv" in args.case:
                 workloads["ndjson_to_wide_csv"] = wide_csv_export(work, args.rows)
             # Check the cost of last N when almost all rows survive.
