@@ -548,25 +548,12 @@ impl ShellState {
         positional_params: Vec<String>,
     ) -> Self {
         use crate::variables::{VarValue, Variable};
-        let inherited = env::vars_os();
-        // Allow space for IFS, the shell variables installed below, and SHLVL.
-        let mut globals = HashMap::with_capacity(inherited.size_hint().0 + 11);
-        for (key, value) in inherited {
-            // Unix environments can contain arbitrary bytes. Keep entries
-            // that cannot be represented by the shell's UTF-8 variables in
-            // the process environment so exec still inherits them verbatim.
-            if let (Ok(key), Ok(value)) = (key.into_string(), value.into_string()) {
-                globals.insert(key, Variable::exported(value));
-            }
-        }
+        let mut globals = crate::variables::inherited_variables(env::vars_os());
         // Bash always starts with IFS at its default. Scripts routinely save and
         // restore it (`old=$IFS; ...; IFS=$old`), so leaving it unset would let
         // that idiom clobber IFS to the empty string and kill word splitting for
         // the rest of the session.
-        globals
-            .entry("IFS".to_string())
-            .or_insert_with(Variable::default)
-            .value = VarValue::Scalar(" \t\n".to_string());
+        globals.entry("IFS".to_string()).or_default().value = VarValue::Scalar(" \t\n".to_string());
         let mut aliases = HashMap::new();
         if interactive {
             aliases.insert("ls".to_string(), "ls --color=auto".to_string());
@@ -575,9 +562,19 @@ impl ShellState {
         }
 
         let home_dir = resolve_home_dir();
-        let hostname = std::fs::read_to_string("/etc/hostname")
-            .map(|s| s.trim().to_string())
-            .unwrap_or_else(|_| String::from("localhost"));
+        let configured_hostname = || {
+            std::fs::read_to_string("/etc/hostname")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|_| String::from("localhost"))
+        };
+        // Preserve the interactive prompt's configured name. In a script
+        // the prompt escapes \h and \H should see the live kernel name,
+        // even if the file is missing or names a different host.
+        let hostname = if interactive {
+            configured_hostname()
+        } else {
+            crate::variables::system_hostname().unwrap_or_else(configured_hostname)
+        };
 
         let path_hash = Self::hash_path(
             globals
@@ -585,12 +582,13 @@ impl ShellState {
                 .and_then(Variable::scalar_value)
                 .unwrap_or(""),
         );
+        let shell_pid = std::process::id();
         let mut state = ShellState {
             globals,
             local_vars_stack: Vec::new(),
-            dynamic: crate::variables::DynamicVars::new(),
+            dynamic: crate::variables::DynamicVars::for_pid(shell_pid),
             assignment_failed: false,
-            shell_pid: std::process::id(),
+            shell_pid,
             aliases,
             functions: FunctionTable::default(),
             function_attrs: HashMap::new(),
@@ -633,7 +631,7 @@ impl ShellState {
             last_command_duration: None,
             editing_mode: EditingMode::Emacs,
             prompt_style: PromptStyle::Auto,
-            terminal_width: Self::detect_terminal_width(),
+            terminal_width: Self::detect_terminal_width(interactive),
             loop_break: false,
             loop_continue: false,
             loop_depth: 0,
@@ -812,7 +810,7 @@ impl ShellState {
         names
     }
 
-    fn detect_terminal_width() -> usize {
+    fn detect_terminal_width(interactive: bool) -> usize {
         // Try COLUMNS environment variable first
         if let Ok(cols_str) = env::var("COLUMNS") {
             if let Ok(cols) = cols_str.parse::<usize>() {
@@ -822,11 +820,12 @@ impl ShellState {
             }
         }
 
-        // Query the terminal directly; resolving an external `stty` through a
-        // user-controlled PATH made shell construction an unnecessary process
-        // and unbounded-output boundary.
-        if let Some((columns, _)) = query_terminal_size() {
-            return columns as usize;
+        // This field controls prompt layout. A script has no prompt, so it
+        // should not have to open /dev/tty and issue an ioctl at startup.
+        if interactive {
+            if let Some((columns, _)) = query_terminal_size() {
+                return columns as usize;
+            }
         }
 
         // Default fallback

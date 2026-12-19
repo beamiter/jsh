@@ -102,19 +102,21 @@ pub fn version() -> String {
 }
 
 pub fn parse_env() -> Result<ParseResult, CliError> {
-    parse_env_args(std::env::args_os().collect())
+    let mut parsed = parse_args(std::env::args_os().collect())?;
+    if let ParseResult::Run(invocation) = &mut parsed {
+        invocation.inherit_session();
+    }
+    Ok(parsed)
 }
 
-fn parse_env_args(args: Vec<OsString>) -> Result<ParseResult, CliError> {
-    let mut parsed = parse_args(args)?;
-    if let ParseResult::Run(invocation) = &mut parsed {
-        if invocation.session_id.is_none() {
-            invocation.session_id = std::env::var("JSH_SESSION_ID")
+impl Invocation {
+    fn inherit_session(&mut self) {
+        if self.session_id.is_none() {
+            self.session_id = std::env::var("JSH_SESSION_ID")
                 .ok()
                 .filter(|id| valid_session_id(id));
         }
     }
-    Ok(parsed)
 }
 
 /// Parse the process command line, dispatch it, and return the process status.
@@ -135,7 +137,7 @@ pub fn entrypoint() -> i32 {
             return status;
         }
     }
-    let parsed = parse_env_args(args);
+    let parsed = parse_args(args);
     if workspace.is_some()
         && !matches!(
             &parsed,
@@ -155,7 +157,13 @@ pub fn entrypoint() -> i32 {
         Ok(ParseResult::Version) => write_immediate(format!("{}\n", version()).as_bytes()),
         Ok(ParseResult::Context(args)) => crate::execution_context::run_args(&args),
         Ok(ParseResult::Doctor(args)) => crate::doctor::run_args(&args),
-        Ok(ParseResult::Run(invocation)) => run_with_workspace(invocation, workspace.as_ref()),
+        Ok(ParseResult::Run(mut invocation)) => {
+            // Explicit inputs cannot restore a terminal session.
+            if matches!(invocation.input, Input::Auto) {
+                invocation.inherit_session();
+            }
+            run_with_workspace(invocation, workspace.as_ref())
+        }
         Err(error) => {
             eprintln!("jsh: {error}");
             eprintln!("Try 'jsh --help' for more information.");
@@ -194,8 +202,6 @@ fn run_with_workspace(
     invocation: Invocation,
     workspace: Option<&crate::execution::WorkspaceExecution>,
 ) -> i32 {
-    install_terminal_panic_hook();
-
     if workspace.is_some()
         && (invocation.noexec || !matches!(&invocation.input, Input::Command { .. }))
     {
@@ -203,7 +209,7 @@ fn run_with_workspace(
         return 74;
     }
     if invocation.noexec {
-        return check_input(&invocation.input);
+        return check_input(invocation.input);
     }
 
     match invocation.input {
@@ -217,29 +223,32 @@ fn run_with_workspace(
         },
         Input::Script { path, args } => crate::shell::run_script_owned(&path, args),
         Input::Stdin { args } => crate::shell::run_stdin_owned("jsh".to_owned(), args),
-        Input::Auto => {
-            if std::io::stdin().is_terminal() {
-                let mut shell = crate::shell::Shell::new();
-                shell.configure_startup(!invocation.no_config, invocation.rcfile);
-                if let Some(session_id) = invocation.session_id {
-                    shell.restore_session(&session_id);
-                }
-                shell.run()
-            } else if invocation.interactive {
-                eprintln!("jsh: option '-i/--interactive' requires a terminal");
-                2
-            } else {
-                crate::shell::run_stdin("jsh", &[])
-            }
+        Input::Auto if std::io::stdin().is_terminal() => run_interactive(invocation),
+        Input::Auto if invocation.interactive => {
+            eprintln!("jsh: option '-i/--interactive' requires a terminal");
+            2
         }
+        Input::Auto => crate::shell::run_stdin("jsh", &[]),
     }
 }
 
-fn check_input(input: &Input) -> i32 {
+// Keep the editor's stack frame and raw-mode recovery hook off the script path.
+#[inline(never)]
+fn run_interactive(invocation: Invocation) -> i32 {
+    install_terminal_panic_hook();
+    let mut shell = crate::shell::Shell::new();
+    shell.configure_startup(!invocation.no_config, invocation.rcfile);
+    if let Some(session_id) = invocation.session_id {
+        shell.restore_session(&session_id);
+    }
+    shell.run()
+}
+
+fn check_input(input: Input) -> i32 {
     let (source, label) = match input {
-        Input::Command { command, .. } => (command.clone(), None),
+        Input::Command { command, .. } => (command, None),
         Input::Script { path, .. } => match crate::io_guard::read_regular_text_following(
-            path,
+            &path,
             crate::shell::MAX_PROGRAM_BYTES,
         ) {
             Ok(content) => (content, Some(path.display().to_string())),
@@ -271,12 +280,9 @@ fn check_input(input: &Input) -> i32 {
         }
     };
 
-    let result = if crate::parser::is_incomplete(&source) {
-        Err(crate::parser::parse::ParseError::Incomplete)
-    } else {
-        crate::parser::parse(&source)
-    };
-    match result {
+    // parse_program also diagnoses incomplete input. This one-shot check
+    // never executes or reuses the AST, so avoid cloning it into the cache.
+    match crate::parser::parse::Parser::new(&source).parse_program() {
         Ok(_) => 0,
         Err(error) => {
             match label {

@@ -38,7 +38,9 @@ pub struct Shell {
 pub(crate) const MAX_PROGRAM_BYTES: usize = 64 * 1024 * 1024;
 
 fn execute_text(source: &str, state: &mut ShellState) -> i32 {
-    match parser::parse(source) {
+    // This is the complete, single-use input of a noninteractive shell.
+    // Avoid copying its source and AST into the interactive parser cache.
+    match parser::parse::Parser::new(source).parse_program() {
         Ok(commands) => executor::execute_program(&commands, state),
         Err(e) => {
             eprintln!("jsh: {}", e);
@@ -888,15 +890,7 @@ impl Shell {
         hooks::run_hooks(&preexec, &mut self.state);
 
         let cmd_start = std::time::Instant::now();
-        match parser::parse(&script) {
-            Ok(commands) => {
-                executor::execute_program(&commands, &mut self.state);
-            }
-            Err(e) => {
-                eprintln!("jsh: {}", e);
-                self.state.last_exit_code = 2;
-            }
-        }
+        execute_text(&script, &mut self.state);
         self.state.last_command_duration = Some(cmd_start.elapsed());
 
         run_exit_trap(&mut self.state)
@@ -917,6 +911,14 @@ fn init_interactive_job_control() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_single_use_program_does_not_populate_the_interactive_parse_cache() {
+        let mut state = ShellState::new(false);
+        parser::cache_clear();
+        assert_eq!(execute_text("true", &mut state), 0);
+        assert_eq!(parser::cache_stats().unwrap().entries, 0);
+    }
 
     /// Bash searches `$PATH` for a bare script name and reports the file it
     /// actually opened as `${BASH_SOURCE[0]}`; a name with a slash, or one that

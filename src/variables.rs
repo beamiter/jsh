@@ -18,6 +18,8 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
+use std::sync::{Mutex, MutexGuard};
 
 use crate::environment::{remove_env_checked, set_env_checked, AbortKind, ShellState};
 use crate::expand::constant_index;
@@ -28,13 +30,46 @@ use crate::parser::ast::Word;
 /// environment through [`ShellState::sync_env`], so a name outside this set
 /// is certainly absent and needs no `getenv` to prove it. Removals leave the
 /// set a superset, which only costs a lookup.
-static ENV_NAMES: std::sync::Mutex<Option<HashSet<String>>> = std::sync::Mutex::new(None);
+static ENV_NAMES: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+fn env_names() -> MutexGuard<'static, Option<HashSet<String>>> {
+    ENV_NAMES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Import the environment and seed the name cache from the same snapshot.
+/// Getting a second `vars_os` iterator would copy every value again, even
+/// though only the keys are needed for negative lookups.
+pub(crate) fn inherited_variables(
+    inherited: impl Iterator<Item = (OsString, OsString)>,
+) -> HashMap<String, Variable> {
+    // Allow space for IFS, the other shell defaults, and SHLVL.
+    let capacity = inherited.size_hint().0 + 11;
+    let mut globals = HashMap::with_capacity(capacity);
+    // An embedding process may add entries between shell invocations.
+    let mut cache = env_names();
+    let fresh = cache.is_none();
+    let names = cache.get_or_insert_with(|| HashSet::with_capacity(capacity));
+    for (key, value) in inherited {
+        let Ok(name) = key.into_string() else {
+            continue;
+        };
+        // A non-UTF-8 value stays in the process environment for exec. Its
+        // name still matters if the script assigns a shell variable later.
+        if fresh || !names.contains(&name) {
+            names.insert(name.clone());
+        }
+        if let Ok(value) = value.into_string() {
+            globals.insert(name, Variable::exported(value));
+        }
+    }
+    globals
+}
 
 fn with_env_names<T>(f: impl FnOnce(&mut HashSet<String>) -> T) -> T {
-    let mut guard = ENV_NAMES
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let names = guard.get_or_insert_with(|| {
+    let mut cache = env_names();
+    let names = cache.get_or_insert_with(|| {
         std::env::vars_os()
             .filter_map(|(name, _)| name.into_string().ok())
             .collect()
@@ -626,10 +661,13 @@ fn now_epoch() -> std::time::Duration {
 
 impl DynamicVars {
     pub fn new() -> Self {
-        let pid = std::process::id();
+        Self::for_pid(std::process::id())
+    }
+
+    pub(crate) fn for_pid(pid: u32) -> Self {
         let now = now_epoch();
         Self {
-            random_seed: std::cell::Cell::new(Self::time_seed(pid)),
+            random_seed: std::cell::Cell::new(Self::time_seed(pid, now)),
             random_last: std::cell::Cell::new(0),
             random_pid: std::cell::Cell::new(pid),
             seconds_base: now.as_secs() as i64,
@@ -639,8 +677,7 @@ impl DynamicVars {
     }
 
     /// Bash seeds from the time of day and the pid.
-    fn time_seed(pid: u32) -> u32 {
-        let now = now_epoch();
+    fn time_seed(pid: u32, now: std::time::Duration) -> u32 {
         (now.as_secs() as u32) ^ now.subsec_micros() ^ pid
     }
 
@@ -658,7 +695,7 @@ impl DynamicVars {
     fn random(&self) -> u32 {
         let pid = std::process::id();
         if pid != self.random_pid.get() {
-            self.random_seed.set(Self::time_seed(pid));
+            self.random_seed.set(Self::time_seed(pid, now_epoch()));
             self.random_last.set(0);
             self.random_pid.set(pid);
         }
@@ -718,7 +755,7 @@ fn os_random_u32() -> u32 {
 }
 
 /// The kernel's host name (`gethostname`), which bash's `HOSTNAME` reports.
-fn system_hostname() -> Option<String> {
+pub(crate) fn system_hostname() -> Option<String> {
     let mut buf = [0u8; 256];
     // SAFETY: gethostname writes at most `buf.len()` bytes into `buf`.
     let rc = unsafe { nix::libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
@@ -1248,13 +1285,10 @@ impl ShellState {
         Ok(())
     }
 
-    /// Store a numeric result in an existing plain scalar, reusing its
-    /// allocation. Resolve the current scope on every write: even the right
-    /// operand can change the destination. Leave attributes, arrays and the
-    /// special hooks in `after_assign` to normal assignment.
-    pub(crate) fn try_store_arithmetic_scalar(&mut self, name: &str, value: i64) -> bool {
-        use std::fmt::Write;
-
+    /// Reuse the storage of an existing plain scalar. Resolve the scope on
+    /// every write since even the right operand can change the destination.
+    /// Leave attributes, arrays and special hooks to normal assignment.
+    fn update_plain_scalar(&mut self, name: &str, write: impl FnOnce(&mut String)) -> bool {
         if self.allexport() || matches!(name, "OPTIND" | "PATH") || self.dynamic.is_active(name) {
             return false;
         }
@@ -1271,10 +1305,21 @@ impl ShellState {
         else {
             return false;
         };
-        stored.clear();
-        write!(stored, "{value}").expect("writing to a String cannot fail");
-        self.sync_env(name);
+        write(stored);
+        // The variable is still unexported. Only revisit the scope chain
+        // if the process may have a value for this name.
+        if may_be_in_env(name) {
+            self.sync_env(name);
+        }
         true
+    }
+
+    pub(crate) fn try_store_arithmetic_scalar(&mut self, name: &str, value: i64) -> bool {
+        use std::fmt::Write;
+        self.update_plain_scalar(name, |stored| {
+            stored.clear();
+            write!(stored, "{value}").expect("writing to a String cannot fail");
+        })
     }
 
     /// Assign `$name` (an ordinary `name=value`): the innermost scope that
@@ -1303,6 +1348,19 @@ impl ShellState {
         value: &str,
         append: bool,
     ) -> AssignmentResult<()> {
+        if self.update_plain_scalar(name, |stored| {
+            if !append {
+                // Don't pin a large former value when a script clears it.
+                if stored.capacity() > 4096 && value.len() < stored.capacity() / 4 {
+                    *stored = value.to_owned();
+                    return;
+                }
+                stored.clear();
+            }
+            stored.push_str(value);
+        }) {
+            return Ok(());
+        }
         let target = self
             .resolve_nameref(name)
             .map_err(|message| (message, AbortKind::Line))?;
@@ -1346,15 +1404,13 @@ impl ShellState {
         append: bool,
     ) -> AssignmentResult<()> {
         self.ensure_writable(Some(slot), name)?;
-        let (attrs, old) = match self.var_at(slot, name) {
-            Some(var) => (var.attrs, var.scalar_value().map(str::to_string)),
-            None => (VarAttrs::NONE, None),
-        };
-        let old = if append {
-            Some(old.unwrap_or_default())
-        } else {
-            None
-        };
+        let var = self.var_at(slot, name);
+        let attrs = var.map_or(VarAttrs::NONE, |v| v.attrs);
+        let old = append.then(|| {
+            var.and_then(Variable::scalar_value)
+                .unwrap_or_default()
+                .to_owned()
+        });
         let stored = self.transform_assignment_value(attrs, value, old.as_deref())?;
         self.store_scalar_at(slot, name, stored);
         Ok(())
@@ -1363,34 +1419,35 @@ impl ShellState {
     /// Store an already transformed value into `name` at `slot` (no attribute
     /// processing), creating the variable there if needed.
     fn store_scalar_at(&mut self, slot: Slot, name: &str, value: String) {
+        self.apply_scalar_hooks(name, slot, &value);
         let allexport = self.allexport();
         let var = self.table_mut(slot).entry(name.to_string()).or_default();
         match &mut var.value {
-            VarValue::Indexed(a) => a.set(0, value.clone()),
-            VarValue::Assoc(m) => m.insert("0".to_string(), value.clone()),
+            VarValue::Indexed(a) => a.set(0, value),
+            VarValue::Assoc(m) => m.insert("0".to_string(), value),
             other => {
                 if var.attrs.contains(VarAttrs::ARRAY) {
                     let mut a = IndexedArray::new();
-                    a.set(0, value.clone());
+                    a.set(0, value);
                     *other = VarValue::Indexed(a);
                 } else if var.attrs.contains(VarAttrs::ASSOC) {
                     let mut m = AssocArray::new();
-                    m.insert("0".to_string(), value.clone());
+                    m.insert("0".to_string(), value);
                     *other = VarValue::Assoc(m);
                 } else {
-                    *other = VarValue::Scalar(value.clone());
+                    *other = VarValue::Scalar(value);
                 }
             }
         }
         if allexport {
             var.attrs.insert(VarAttrs::EXPORT);
         }
-        self.after_assign(name, slot, &value);
+        self.after_assign(name);
     }
 
-    /// Side effects of assigning `name`: special variables and the
-    /// environment.
-    fn after_assign(&mut self, name: &str, slot: Slot, value: &str) {
+    /// These special variables only need the incoming text. Handle them
+    /// before moving the owned string into its slot.
+    fn apply_scalar_hooks(&mut self, name: &str, slot: Slot, value: &str) {
         if name == "OPTIND" {
             self.builtin_state.optind_assigned(value);
         }
@@ -1408,6 +1465,10 @@ impl ShellState {
                 _ => {}
             }
         }
+    }
+
+    /// Side effects that must see the updated variable.
+    fn after_assign(&mut self, name: &str) {
         if name == "PATH" {
             self.invalidate_path_cache();
         }
@@ -2414,7 +2475,8 @@ impl ShellState {
                 attrs,
             },
         );
-        self.after_assign(name, Slot::Local(scope), value);
+        self.apply_scalar_hooks(name, Slot::Local(scope), value);
+        self.after_assign(name);
     }
 
     /// Create (or find) `name` in the running function's scope, as `local`
@@ -2540,15 +2602,6 @@ impl ShellState {
         } else {
             "unknown"
         };
-        let defaults = [
-            (
-                "HOSTNAME",
-                system_hostname().unwrap_or_else(|| self.hostname.clone()),
-            ),
-            ("HOSTTYPE", arch.to_string()),
-            ("OSTYPE", ostype.to_string()),
-            ("MACHTYPE", format!("{arch}-{vendor}-{ostype}")),
-        ];
         // PWD is exported and must name the working directory; an inherited
         // value that names some other directory is replaced. OLDPWD starts
         // out exported but unset.
@@ -2557,7 +2610,11 @@ impl ShellState {
                 .globals
                 .get("PWD")
                 .and_then(Variable::scalar_value)
-                .is_some_and(|pwd| pwd.starts_with('/') && same_directory(pwd, &cwd));
+                .is_some_and(|pwd| {
+                    // Identical paths require no metadata lookups. Keep
+                    // a valid logical path through a symlink as before.
+                    pwd.starts_with('/') && (cwd.as_os_str() == pwd || same_directory(pwd, &cwd))
+                });
             if !inherited_ok {
                 self.globals.insert(
                     "PWD".to_string(),
@@ -2572,11 +2629,25 @@ impl ShellState {
                 value: VarValue::Unset,
                 attrs: VarAttrs::EXPORT,
             });
-        for (name, value) in defaults {
+        self.globals
+            .entry("HOSTNAME".to_owned())
+            .or_insert_with(|| {
+                // Noninteractive construction already queried gethostname.
+                let name = if self.interactive {
+                    system_hostname().unwrap_or_else(|| self.hostname.clone())
+                } else {
+                    self.hostname.clone()
+                };
+                Variable::scalar(name)
+            });
+        for (name, value) in [("HOSTTYPE", arch), ("OSTYPE", ostype)] {
             self.globals
                 .entry(name.to_string())
                 .or_insert_with(|| Variable::scalar(value));
         }
+        self.globals
+            .entry("MACHTYPE".to_owned())
+            .or_insert_with(|| Variable::scalar(format!("{arch}-{vendor}-{ostype}")));
     }
 }
 
@@ -2714,6 +2785,20 @@ pub fn declare_line(name: &str, var: &Variable) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_invocations_extend_the_name_cache_even_for_non_utf8_values() {
+        use std::os::unix::ffi::OsStringExt;
+        let first = "JSH_FIRST_SNAPSHOT";
+        let second = "JSH_LATER_SNAPSHOT";
+        let globals = inherited_variables([(first.into(), "one".into())].into_iter());
+        assert_eq!(globals[first], Variable::exported("one"));
+        let raw = OsString::from_vec(vec![0xff]);
+        let globals = inherited_variables([(second.into(), raw)].into_iter());
+        assert!(globals.is_empty());
+        assert!(may_be_in_env(first));
+        assert!(may_be_in_env(second));
+    }
 
     #[test]
     fn indexed_array_resolves_negative_subscripts_from_the_end() {
