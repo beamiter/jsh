@@ -5,9 +5,13 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 fn check(source: &str, input: &str, stages: &str, stdout: &str, stderr: &str) {
+    check_bytes(source, input.as_bytes(), stages, stdout, stderr);
+}
+
+fn check_bytes(source: &str, input: &[u8], stages: &str, stdout: &str, stderr: &str) {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("rows"), input).unwrap();
-    for (file, stdin) in [("", input), (" rows", "")] {
+    for (file, stdin) in [("", input), (" rows", &[][..])] {
         let script = format!(r#"{source}{file} | {stages}; echo status "$?" "${{PIPESTATUS[*]}}""#);
         let mut child = Command::new(env!("CARGO_BIN_EXE_jsh"))
             .args(["--norc", "-c", &script])
@@ -19,12 +23,7 @@ fn check(source: &str, input: &str, stages: &str, stdout: &str, stderr: &str) {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(stdin.as_bytes())
-            .unwrap();
+        child.stdin.take().unwrap().write_all(stdin).unwrap();
         let result = child.wait_with_output().unwrap();
         assert!(result.status.success(), "{script}: {result:?}");
         assert_eq!(String::from_utf8_lossy(&result.stderr), stderr, "{script}");
@@ -138,6 +137,57 @@ fn streaming_errors_follow_emitted_rows_but_document_errors_precede_output() {
             "2\nstatus 0 0 0 0 0 0\n",
             "",
         );
+    }
+}
+
+#[test]
+fn ndjson_projections_validate_the_whole_line_before_using_a_compact_prefix() {
+    let prefix = concat!(
+        "{\"n\":1,\"x\":null}\r\n",
+        " \u{2003}\r\n",
+        "{\"n\":2,\"x\":\"水\"}\r\n",
+        "{\"n\":3,\"x\":[{\"n\":99}]}\t\r\n",
+        "{\"n\":4,\"\\u006e\":5}\r\n",
+    )
+    .as_bytes();
+    let last = br#"{"n":7}"#.as_slice();
+    let bad_lines: [(&[u8], usize, &str); 3] = [
+        // The filter would discard this row, but its ignored field is invalid.
+        (b"{\"n\":0,\"x\":\"\xff\"}\r\n", 13, "invalid UTF-8"),
+        (
+            b"{\"n\":100}garbage\r\n",
+            10,
+            "invalid JSON: trailing characters",
+        ),
+        // UTF-8 validation takes precedence even over an earlier syntax error.
+        (b"{\"n\":100}x\xff\r\n", 11, "invalid UTF-8"),
+    ];
+    let clean = [prefix, last].concat();
+    let mut mixed = prefix.to_vec();
+    for (line, _, _) in bad_lines {
+        mixed.extend_from_slice(line);
+    }
+    mixed.extend_from_slice(last);
+    for (stages, success, failure) in [
+        ("count", "5\nstatus 0 0 0\n", "status 1 1 1\n"),
+        ("math sum n", "18\nstatus 0 0 0\n", "status 1 1 1\n"),
+        (
+            "where n -gt 2 | get n | math sum",
+            "15\nstatus 0 0 0 0 0\n",
+            "status 1 1 1 1 1\n",
+        ),
+    ] {
+        check_bytes("from-ndjson --strict", &clean, stages, success, "");
+        check_bytes("from-ndjson", &mixed, stages, success, "");
+        for (line, column, detail) in bad_lines {
+            check_bytes(
+                "from-ndjson --strict",
+                &[prefix, line, last].concat(),
+                stages,
+                failure,
+                &format!("jsh: from-ndjson: line 6, column {column}: {detail}\n"),
+            );
+        }
     }
 }
 

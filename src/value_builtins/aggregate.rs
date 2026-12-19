@@ -387,14 +387,14 @@ impl StreamProjection {
         Some((Self::value(number), offset))
     }
 
+    pub(super) fn compact_line(&self, bytes: &[u8]) -> Option<Value> {
+        let (number, used) = self.visitor().plain_object(bytes)?;
+        (used == bytes.len()).then(|| Self::value(number))
+    }
+
     pub(super) fn decode_line(&self, line: &str) -> serde_json::Result<Value> {
         use serde::Deserializer;
         let projection = self.visitor();
-        if let Some((number, used)) = projection.plain_object(line.as_bytes()) {
-            if used == line.len() {
-                return Ok(Self::value(number));
-            }
-        }
         let mut parser = serde_json::Deserializer::from_str(line);
         let number = parser.deserialize_any(projection)?;
         parser.end()?;
@@ -1079,6 +1079,7 @@ mod projection_tests {
         let plan = StreamProjection::Field("n".to_owned());
         for input in [r#"{"n":4}{}"#, r#"{"n":4},"#, r#"{"n":4,"x":1e999}"#] {
             let expected = serde_json::from_str::<serde_json::Value>(input).unwrap_err();
+            assert!(plan.compact_line(input.as_bytes()).is_none());
             let actual = plan.decode_line(input).unwrap_err();
             assert_eq!(actual.to_string(), expected.to_string(), "{input}");
         }

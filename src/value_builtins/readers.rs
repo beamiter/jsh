@@ -114,17 +114,26 @@ impl RowProjection {
         }
     }
 
+    /// A complete compact object is already validated ASCII, including
+    /// ignored fields. None requests normal decoding, while Some(None)
+    /// means a valid record did not pass its filter.
+    fn compact_line(&self, bytes: &[u8]) -> Option<Option<Value>> {
+        match self {
+            Self::Reduce(plan) => plan.compact_line(bytes).map(Some),
+            Self::Filter(test) => {
+                let column = crate::value::JsonColumn(&test.field);
+                let (cell, used) = column.plain_object(bytes)?;
+                (used == bytes.len()).then(|| cell.filter(|v| test.matches_cell(v)))
+            }
+        }
+    }
+
     fn decode_line(&self, line: &str) -> serde_json::Result<Option<Value>> {
         use serde::Deserializer;
         match self {
             Self::Reduce(plan) => plan.decode_line(line).map(Some),
             Self::Filter(test) => {
                 let column = crate::value::JsonColumn(&test.field);
-                if let Some((cell, used)) = column.plain_object(line.as_bytes()) {
-                    if used == line.len() {
-                        return Ok(cell.filter(|v| test.matches_cell(v)));
-                    }
-                }
                 let mut parser = serde_json::Deserializer::from_str(line);
                 let cell = parser.deserialize_any(column)?;
                 parser.end()?;
@@ -431,7 +440,7 @@ impl LineParser {
 
     fn parse_line(&mut self, bytes: &[u8]) -> Option<Value> {
         self.line_number += 1;
-        if matches!(self.format, LineFormat::Text) {
+        let LineFormat::Json { projection, .. } = &self.format else {
             // Match the existing byte-to-text bridge, including empty lines,
             // literal CRs, and replacement characters for invalid UTF-8.
             let text = match std::str::from_utf8(bytes) {
@@ -439,6 +448,12 @@ impl LineParser {
                 Err(_) => String::from_utf8_lossy(bytes).into_owned(),
             };
             return Some(Value::String(text));
+        };
+        let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+        if let Some(plan) = projection {
+            if let Some(value) = plan.compact_line(bytes) {
+                return value;
+            }
         }
         let line = match std::str::from_utf8(bytes) {
             Ok(line) => line,
@@ -447,16 +462,12 @@ impl LineParser {
                 return None;
             }
         };
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        if line.trim().is_empty() {
+        if line.trim_start().is_empty() {
             return None;
         }
-        let value = match &self.format {
-            LineFormat::Json {
-                projection: Some(projection),
-                ..
-            } => projection.decode_line(line),
-            _ => serde_json::from_str(line).map(|JsonValueInput(value)| Some(value)),
+        let value = match projection {
+            Some(plan) => plan.decode_line(line),
+            None => serde_json::from_str(line).map(|JsonValueInput(value)| Some(value)),
         };
         match value {
             Ok(value) => value,
