@@ -233,13 +233,7 @@ pub fn suggest(buffer: &str, history: &History, ctx: &SuggestionContext) -> Opti
 fn probe_filesystem_suggestion(buffer: &str) -> Option<String> {
     // Parse buffer to extract command and current partial argument
     let trimmed = buffer.trim_start();
-    let parts: Vec<&str> = trimmed.splitn(2, char::is_whitespace).collect();
-    if parts.len() < 2 {
-        return None; // No argument started yet
-    }
-
-    let cmd = parts[0];
-    let args_part = parts[1];
+    let (cmd, args_part) = trimmed.split_once(char::is_whitespace)?;
 
     // Get the last argument being typed (handle pipes, semicolons, etc.)
     let last_arg = args_part
@@ -367,13 +361,7 @@ fn ghost_suffix(full: &str, partial: &str) -> Option<String> {
 /// Checks if the buffer matches "<command> <abbreviation>" pattern and suggests the full subcommand.
 fn suggest_subcommand(buffer: &str) -> Option<String> {
     // Parse buffer to extract command and partial subcommand
-    let parts: Vec<&str> = buffer.splitn(2, char::is_whitespace).collect();
-    if parts.len() != 2 {
-        return None; // Need exactly "command subcommand_prefix"
-    }
-
-    let cmd = parts[0];
-    let partial = parts[1];
+    let (cmd, partial) = buffer.split_once(char::is_whitespace)?;
 
     // Don't suggest if there's already a space after the subcommand (user is typing arguments)
     if partial.contains(' ') {
@@ -483,9 +471,12 @@ fn command_prefix_matches(command: &str, prefix: &str) -> bool {
 /// enough to be worth ghosting (at least three occurrences). Ties go to the
 /// most recent. Navigation commands never suggest more navigation.
 fn frequent_command_in_cwd(history: &History, cwd: &str) -> Option<String> {
-    let commands = history.commands_in_cwd(cwd);
     let mut counts: HashMap<&str, (u32, usize)> = HashMap::new();
-    for (index, command) in commands.iter().enumerate() {
+    for (index, entry) in history.iter().enumerate() {
+        if entry.cwd.as_deref() != Some(cwd) {
+            continue;
+        }
+        let command = entry.command.as_str();
         if matches!(command_base(command), "cd" | "z" | "exit") {
             continue;
         }
@@ -513,17 +504,15 @@ fn suggest_accepted_argument(segment: &str, ctx: &SuggestionContext) -> Option<S
     if segment.ends_with(char::is_whitespace) {
         return None;
     }
-    let words: Vec<&str> = segment.split_whitespace().collect();
-    // At least a command and a partial argument.
-    let [command, .., partial] = words.as_slice() else {
-        return None;
-    };
-    if words.len() < 2 || partial.is_empty() || partial.starts_with('-') {
+    let mut words = segment.split_whitespace();
+    let command = words.next()?;
+    let partial = words.next_back()?;
+    if partial.starts_with('-') {
         return None;
     }
     let command = match ctx.aliases {
         Some(aliases) => crate::completer::resolve_alias(command, aliases),
-        None => (*command).to_string(),
+        None => command.to_string(),
     };
     let db = crate::accepted::get_accepted_db().lock().ok()?;
     let scores = db.scores_for(&command);
@@ -573,8 +562,7 @@ fn git_push_command(ctx: &SuggestionContext) -> Option<String> {
 
 /// Learn command chains from history: find the most common successor command.
 fn suggest_from_history_chains(last_cmd: &str, history: &History) -> Option<String> {
-    let entries = history.entries();
-    if entries.len() < 2 {
+    if history.len() < 2 {
         return None;
     }
 
@@ -582,9 +570,11 @@ fn suggest_from_history_chains(last_cmd: &str, history: &History) -> Option<Stri
 
     // Count successor commands
     let mut successors: HashMap<&str, u32> = HashMap::new();
-    for window in entries.windows(2) {
-        if command_base(window[0]) == last_base {
-            *successors.entry(window[1]).or_insert(0) += 1;
+    for (index, entry) in history.prefix_candidates(last_base) {
+        if command_base(&entry.command) == last_base {
+            if let Some(next) = history.get(index + 1) {
+                *successors.entry(next).or_insert(0) += 1;
+            }
         }
     }
 
@@ -772,6 +762,41 @@ mod tests {
         assert_eq!(
             probe_filesystem_suggestion(&prefix).as_deref(),
             Some(r"ort\ \$\(id\)\;draft.txt")
+        );
+    }
+
+    #[test]
+    fn chain_learning_checks_full_bases_and_tracks_the_retained_suffix() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history");
+        let lines = [
+            "  git checkout branch-a",
+            "next-a",
+            "git check-ignore file",
+            "next-b",
+            "git checkout branch-b",
+            "next-a",
+            "git checkout branch-c",
+            "next-a",
+        ];
+        std::fs::write(&path, lines.join("\n")).unwrap();
+        let mut history = History::new_for_test(8, path);
+        assert_eq!(
+            suggest_from_history_chains("git checkout branch-d", &history).as_deref(),
+            Some("next-a")
+        );
+        assert_eq!(
+            suggest_from_history_chains("git check-ignore file", &history),
+            None
+        );
+        // Appending discards the oldest matching pair. The newest command
+        // has no successor of its own until the following command is entered.
+        history.add("git checkout branch-e");
+        assert_eq!(suggest_from_history_chains("git checkout", &history), None);
+        history.add("next-a");
+        assert_eq!(
+            suggest_from_history_chains("git checkout", &history).as_deref(),
+            Some("next-a")
         );
     }
 

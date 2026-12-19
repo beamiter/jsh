@@ -8,6 +8,7 @@ use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const HISTORY_RECORD_VERSION: u32 = 1;
@@ -101,8 +102,22 @@ impl StoredHistoryEntry {
     }
 }
 
+// A compact rejection filter for prefix and successor searches. Reading one
+// word per command avoids chasing command and cwd strings on every keystroke.
+// Trim only for this filter so the same keys can serve command-chain learning.
+// The caller still compares the original command, including leading whitespace.
+fn prefix_key(command: &str) -> u64 {
+    let bytes = command.trim_start().as_bytes();
+    let mut key = [0; 8];
+    let len = bytes.len().min(key.len());
+    key[..len].copy_from_slice(&bytes[..len]);
+    u64::from_le_bytes(key)
+}
+
 pub struct History {
     entries: VecDeque<StoredHistoryEntry>,
+    // Lazy so that history file readers and short-lived shells pay no cost.
+    prefix_keys: OnceLock<VecDeque<u64>>,
     // Failed writes always form a suffix. Only the file-lock holder can
     // retire it from save(&self), so concurrent saves cannot replay it.
     pending: AtomicUsize,
@@ -195,6 +210,7 @@ impl History {
     fn new_with_path(max_size: usize, file_path: PathBuf) -> Self {
         let mut h = History {
             entries: VecDeque::new(),
+            prefix_keys: OnceLock::new(),
             pending: AtomicUsize::new(0),
             encoded_bytes: 0,
             max_size: max_size.min(MAX_HISTORY_ENTRIES),
@@ -213,6 +229,7 @@ impl History {
     }
 
     fn load(&mut self) {
+        self.prefix_keys.take();
         // Updated jsh processes coordinate through a stable sidecar lock.
         // Atomic rewrites already protect readers from torn files; the lock
         // additionally keeps us from racing an append at startup.
@@ -382,16 +399,22 @@ impl History {
     }
 
     fn push(&mut self, stored: StoredHistoryEntry) {
+        if let Some(keys) = self.prefix_keys.get_mut() {
+            keys.push_back(prefix_key(&stored.entry.command));
+        }
         self.encoded_bytes += stored.encoded_size;
         self.entries.push_back(stored);
         while self.entries.len() > self.max_size || self.encoded_bytes > MAX_HISTORY_FILE_BYTES {
             let oldest = self.entries.pop_front().expect("history exceeds limit");
             self.encoded_bytes -= oldest.encoded_size;
+            if let Some(keys) = self.prefix_keys.get_mut() {
+                keys.pop_front();
+            }
         }
         self.position = self.entries.len();
     }
 
-    fn iter(&self) -> impl DoubleEndedIterator<Item = &HistoryEntry> {
+    pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = &HistoryEntry> {
         self.entries.iter().map(|stored| &stored.entry)
     }
 
@@ -451,34 +474,67 @@ impl History {
         self.position = self.entries.len();
     }
 
-    pub fn search_prefix(&self, prefix: &str) -> Option<&str> {
+    /// Candidate positions only. Commands sharing the first eight bytes
+    /// still need an exact prefix or command-base comparison by the caller.
+    pub(crate) fn prefix_candidates(
+        &self,
+        prefix: &str,
+    ) -> impl DoubleEndedIterator<Item = (usize, &HistoryEntry)> {
+        let keys = self.prefix_keys.get_or_init(|| {
+            self.iter()
+                .map(|entry| prefix_key(&entry.command))
+                .collect()
+        });
+        let key = prefix_key(prefix);
+        let mut mask = [0u8; 8];
+        mask[..prefix.trim_start().len().min(8)].fill(u8::MAX);
+        let mask = u64::from_le_bytes(mask);
+        keys.iter()
+            .enumerate()
+            .filter(move |(_, stored)| **stored & mask == key)
+            .map(|(i, _)| (i, &self.entries[i].entry))
+    }
+
+    fn find_prefix(&self, prefix: &str, cwd: Option<&str>) -> Option<&str> {
         if prefix.is_empty() {
             return None;
         }
-        for entry in self.iter().rev() {
-            if entry.command.starts_with(prefix) && entry.command.len() > prefix.len() {
+        // Keep common repeats cheap, including the first keystroke after
+        // loading a history file. A global fallback here would hide an older
+        // match in the current directory, so only return a preferred match.
+        for entry in self.iter().rev().take(8) {
+            if (cwd.is_none() || entry.cwd.as_deref() == cwd)
+                && entry.command.len() > prefix.len()
+                && entry.command.starts_with(prefix)
+            {
                 return Some(&entry.command);
             }
         }
-        None
+        let mut fallback = None;
+        for (_, entry) in self.prefix_candidates(prefix).rev() {
+            let local = cwd.is_none() || entry.cwd.as_deref() == cwd;
+            if !local && fallback.is_some() {
+                continue;
+            }
+            if entry.command.len() > prefix.len() && entry.command.starts_with(prefix) {
+                if local {
+                    return Some(&entry.command);
+                }
+                fallback = Some(entry.command.as_str());
+            }
+        }
+        fallback
+    }
+
+    pub fn search_prefix(&self, prefix: &str) -> Option<&str> {
+        self.find_prefix(prefix, None)
     }
 
     /// Prefer a matching command previously used in the current directory,
     /// then fall back to the global history. This keeps project-specific build
     /// and deploy commands from leaking into unrelated repositories.
     pub fn search_prefix_in_cwd(&self, prefix: &str, cwd: &str) -> Option<&str> {
-        if prefix.is_empty() {
-            return None;
-        }
-        self.iter()
-            .rev()
-            .find(|entry| {
-                entry.cwd.as_deref() == Some(cwd)
-                    && entry.command.starts_with(prefix)
-                    && entry.command.len() > prefix.len()
-            })
-            .map(|entry| entry.command.as_str())
-            .or_else(|| self.search_prefix(prefix))
+        self.find_prefix(prefix, Some(cwd))
     }
 
     pub fn search_substring(&self, query: &str) -> Vec<&str> {
@@ -1162,6 +1218,81 @@ mod tests {
             history.search_prefix_in_cwd("cargo t", "/project/unknown"),
             Some("cargo test --release")
         );
+    }
+
+    #[test]
+    fn prefix_filter_tracks_wraparound_and_preserves_exact_text_and_directory_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut history = load_test_history(&dir.path().join("history"), 11);
+        history.add_with_cwd("run this", Some("/one"));
+        assert_eq!(
+            history.search_prefix_in_cwd("run", "/one"),
+            Some("run this")
+        );
+        assert!(history.prefix_keys.get().is_none());
+        let commands = [
+            "  echo a",
+            "echo b",
+            "你好世界",
+            "你好世間",
+            "cargo test --all",
+            "cargo test --doc",
+            "cargo test --release",
+            "c",
+            "git push",
+            "git push origin",
+            "echo c",
+            "git pull",
+        ];
+        for (i, command) in commands.iter().cycle().take(45).enumerate() {
+            history.push(StoredHistoryEntry::new(
+                HistoryEntry {
+                    command: command.to_string(),
+                    timestamp: i as u64,
+                    cwd: [None, Some("/one"), Some("/two")][i % 3].map(str::to_owned),
+                },
+                100,
+            ));
+            for prefix in [
+                "",
+                " ",
+                "  e",
+                "echo",
+                "你",
+                "你好世",
+                "你好世界",
+                "c",
+                "cargo test",
+                "cargo test --a",
+                "git push",
+                "git pull",
+                "missing",
+            ] {
+                let matches = |e: &&HistoryEntry| {
+                    !prefix.is_empty()
+                        && e.command.len() > prefix.len()
+                        && e.command.starts_with(prefix)
+                };
+                let global = history
+                    .iter()
+                    .rev()
+                    .find(matches)
+                    .map(|e| e.command.as_str());
+                assert_eq!(history.search_prefix(prefix), global);
+                for cwd in ["/one", "/two", "/other", ""] {
+                    let expected = history
+                        .iter()
+                        .rev()
+                        .filter(matches)
+                        .find(|e| e.cwd.as_deref() == Some(cwd))
+                        .map(|e| e.command.as_str())
+                        .or(global);
+                    assert_eq!(history.search_prefix_in_cwd(prefix, cwd), expected);
+                }
+            }
+        }
+        history.load();
+        assert_eq!(history.search_prefix("echo"), None);
     }
 
     #[test]
