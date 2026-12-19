@@ -1,8 +1,9 @@
 //! Structured exports. stdout can publish completed JSON lines immediately.
 //! File destinations are only opened after the entire input has succeeded.
+mod json;
 use super::csv_output::write_csv;
 use super::{detect_format, PipelineData, SerializableValue, ShellState, Value, ValueStream};
-use crate::pipeline_data::{check_stream_completion, record_stream_failure, write_pretty_json};
+use crate::pipeline_data::{check_stream_completion, record_stream_failure, stdout_destination};
 use nix::libc;
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
@@ -20,7 +21,7 @@ pub(crate) fn document_output(name: &str, input: PipelineData) -> Result<Pipelin
         1
     };
     let rows = input.into_value_iter()?;
-    let mut output = crate::pipeline_data::stdout_destination().map_err(report)?;
+    let mut output = stdout_destination().map_err(report)?;
     let limit = file_size_limit().map_err(report)?;
     // Redirected NDJSON is also staged. In particular, appending to the
     // input file must not cause the producer to consume its own output.
@@ -80,8 +81,8 @@ fn ndjson_values(input: PipelineData, args: &[String]) -> Result<ValueStream, i3
     input.into_value_iter()
 }
 
-/// Only used at the stdout boundary. The regular Stream renderer binds a
-/// line buffer to fd 1, prints these strings verbatim and reports late errors.
+/// Only used at the stdout boundary. Keep one row in memory while encoding
+/// a live line and preserve failures attributed to earlier pipeline stages.
 pub(crate) fn ndjson_output(input: PipelineData, args: &[String]) -> Result<PipelineData, i32> {
     let rows = ndjson_values(input, args)?;
     // The parent process (or an earlier exec) can redirect stdout too.
@@ -93,16 +94,18 @@ pub(crate) fn ndjson_output(input: PipelineData, args: &[String]) -> Result<Pipe
     {
         return document_output("to-ndjson", PipelineData::Stream(rows));
     }
-    let rows = rows.map_while(
-        |value| match serde_json::to_string(&SerializableValue(value)) {
-            Ok(line) => Some(Value::String(line)),
-            Err(error) => {
-                record_stream_failure(format!("to-ndjson: {error}"));
-                None
+    check_stream_completion()?;
+    stdout_destination()
+        .and_then(|out| json::write_lines(out, rows, true))
+        .map_err(|error| {
+            if let Some(status) = crate::signal::pending_status() {
+                return status;
             }
-        },
-    );
-    Ok(PipelineData::Stream(Box::new(rows.fuse())))
+            record_stream_failure(error.to_string());
+            1
+        })?;
+    check_stream_completion()?;
+    Ok(PipelineData::Empty)
 }
 
 pub(super) fn vb_to_ndjson(
@@ -111,23 +114,12 @@ pub(super) fn vb_to_ndjson(
     _state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
     let mut bytes = Vec::new();
-    write_ndjson(&mut bytes, ndjson_values(input, args)?).map_err(|error| {
+    json::write_lines(&mut bytes, ndjson_values(input, args)?, false).map_err(|error| {
         eprintln!("to-ndjson: {error}");
         1
     })?;
     check_stream_completion()?;
     Ok(PipelineData::Bytes(bytes))
-}
-
-fn write_ndjson(mut output: impl Write, values: ValueStream) -> io::Result<()> {
-    for value in values {
-        if crate::signal::pending_status().is_some() {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        serde_json::to_writer(&mut output, &SerializableValue(value))?;
-        output.write_all(b"\n")?;
-    }
-    Ok(())
 }
 
 pub(super) fn vb_save(
@@ -401,8 +393,8 @@ fn stage_rows(
     let mut staged = spool(limit);
     let mut output = io::BufWriter::with_capacity(64 * 1024, &mut staged);
     match format {
-        "json" => write_pretty_json(&mut output, values, true)?,
-        "ndjson" => write_ndjson(&mut output, values)?,
+        "json" => json::write_array(&mut output, values)?,
+        "ndjson" => json::write_lines(&mut output, values, false)?,
         "csv" => write_csv(&mut output, values, limit, saving)?,
         _ => {
             for (index, value) in values.enumerate() {
