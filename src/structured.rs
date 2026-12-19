@@ -334,7 +334,7 @@ impl CsvSchema {
     /// A streaming consumer can select one column without allocating a
     /// vector for each row. Still parse all fields and check the width
     /// before publishing any value to the consumer.
-    pub(crate) fn visit_record<'a>(
+    fn visit_record<'a>(
         &mut self,
         input: &'a str,
         visit: impl FnMut(usize, Cow<'a, str>),
@@ -342,6 +342,11 @@ impl CsvSchema {
         self.record_number += 1;
         let (width, blank, rest) =
             parse_csv_record(input, visit).map_err(|detail| self.invalid(detail))?;
+        self.check_width(width)?;
+        Ok((blank, rest))
+    }
+
+    fn check_width(&self, width: usize) -> io::Result<()> {
         if let Some(expected) = self.header_width {
             if width > expected {
                 return Err(
@@ -349,7 +354,50 @@ impl CsvSchema {
                 );
             }
         }
-        Ok((blank, rest))
+        Ok(())
+    }
+
+    /// Select a single field from one complete, UTF-8 checked logical
+    /// record. Only the selected field needs trimming on an unquoted row.
+    /// A quote anywhere requires the ordinary parser, even after that field.
+    pub(crate) fn project_record<'a>(
+        &mut self,
+        input: &'a str,
+        column: Option<usize>,
+    ) -> io::Result<(bool, Option<Cow<'a, str>>)> {
+        let mut cell = None;
+        let mut start = 0;
+        let mut index = 0;
+        for (end, byte) in input.bytes().enumerate() {
+            match byte {
+                b',' => {
+                    if column == Some(index) {
+                        cell = Some(Cow::Borrowed(input[start..end].trim()));
+                    }
+                    index += 1;
+                    start = end + 1;
+                }
+                b'"' => {
+                    let (blank, rest) = self.visit_record(input, |i, value| {
+                        if column == Some(i) {
+                            cell = Some(value);
+                        }
+                    })?;
+                    debug_assert!(rest.is_empty());
+                    return Ok((blank, cell));
+                }
+                _ => {}
+            }
+        }
+        self.record_number += 1;
+        self.check_width(index + 1)?;
+        // A comma always marks a nonblank record. Trimming also consumes
+        // the final CR or LF retained by the streaming record reader.
+        let blank = index == 0 && input.trim().is_empty();
+        if column == Some(index) {
+            cell = Some(Cow::Borrowed(input[start..].trim()));
+        }
+        Ok((blank, cell))
     }
 }
 
@@ -530,4 +578,49 @@ pub fn write_json_stdout(records: &[Value]) {
     let mut handle = stdout.lock();
     handle.write_all(out.as_bytes()).ok();
     handle.write_all(b"\n").ok();
+}
+
+#[cfg(test)]
+mod csv_projection_tests {
+    use super::CsvSchema;
+
+    #[test]
+    fn selecting_a_column_agrees_with_full_records_and_error_locations() {
+        for column in [None, Some(0), Some(1), Some(2)] {
+            let mut records = CsvSchema::default();
+            let mut projected = CsvSchema::default();
+            records.parse("a,b,c\n").unwrap();
+            projected.parse("a,b,c\n").unwrap();
+            for input in [
+                "\n",
+                "\r",
+                " \t\u{2003}\n",
+                " , \r",
+                ",,\n",
+                "one",
+                "one,",
+                "one,two,\r",
+                "\u{2002}one\t, 二 ,\u{a0}3\u{a0}\n",
+                "a,\"b,b\",\"c\"\n",
+                "\"a\\b\",\"x\"\"y\nq\",c\n",
+                "a,b,mis\"placed\n",
+                "a,\"b\"x,c\n",
+                "a,b,c,d\n",
+                "a,b,c,\"d\"",
+                "a,b,unterminated\"",
+            ] {
+                let expected = records
+                    .parse(input)
+                    .map(|(row, rest)| {
+                        assert!(rest.is_empty());
+                        (row.blank, column.and_then(|i| row.fields.get(i).cloned()))
+                    })
+                    .map_err(|err| err.to_string());
+                let actual = projected
+                    .project_record(input, column)
+                    .map_err(|err| err.to_string());
+                assert_eq!(actual, expected, "{input:?} {column:?}");
+            }
+        }
+    }
 }

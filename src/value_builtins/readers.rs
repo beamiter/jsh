@@ -711,13 +711,7 @@ fn csv_rows(
                     }
                 }
                 Some(CsvColumns::Filtered(column, test)) => {
-                    let mut cell = None;
-                    let (blank, rest) = schema.visit_record(text, |index, field| {
-                        if *column == Some(index) {
-                            cell = Some(field);
-                        }
-                    })?;
-                    debug_assert!(rest.is_empty());
+                    let (blank, cell) = schema.project_record(text, *column)?;
                     // A short record supplies an empty string, whereas an
                     // absent header supplies no field at all.
                     if !blank && column.is_some() {
@@ -728,15 +722,10 @@ fn csv_rows(
                     }
                 }
                 Some(CsvColumns::Projected(column)) => {
-                    let mut value = Value::Null;
-                    let (blank, rest) = schema.visit_record(text, |index, field| {
-                        if *column == Some(index) {
-                            value = csv_number(&field).unwrap_or(Value::Null);
-                        }
-                    })?;
-                    debug_assert!(rest.is_empty());
+                    let (blank, cell) = schema.project_record(text, *column)?;
                     if !blank {
-                        return Ok(Some(value));
+                        let number = cell.as_deref().and_then(csv_number);
+                        return Ok(Some(number.unwrap_or(Value::Null)));
                     }
                 }
             }
