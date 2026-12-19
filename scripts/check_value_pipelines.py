@@ -108,6 +108,9 @@ def randomized(exe: Path, work: Path, trials: int, seed: int) -> None:
         assert decode("from-json rows.json | count") == [len(rows)]
         assert decode("from-json | take 4", data) == rows[:4]
         assert decode("from-json rows.json | last 4") == rows[-4:]
+        limit = trial * 7 % (len(rows) + 3)
+        assert int(run(f"from-json | last {limit} | count", data)) == min(limit, len(rows))
+        assert int(run(f"from-json rows.json | drop {limit} | length")) == max(len(rows) - limit, 0)
         scores = [row["score"] for row in rows]
         assert decode("from-json | math median score", data) == [statistics.median(scores)]
         assert decode("from-json | math product score", encode(rows[:10])) == [math.prod(scores[:10])]
@@ -131,6 +134,8 @@ def randomized(exe: Path, work: Path, trials: int, seed: int) -> None:
 
         ascending = sorted(rows, key=lambda x: x["score"])
         descending = sorted(rows, key=lambda x: x["score"], reverse=True)
+        assert decode("from-json --stream | sort-by score", data) == ascending
+        assert decode("from-json | sort-by -r score", data) == descending
         for k in (0, 1, rng.randint(1, len(rows)), len(rows) + 5):
             pipeline = "from-json --stream | sort-by"
             assert decode(f"{pipeline} score | take {k}", data) == ascending[:k]
@@ -225,6 +230,9 @@ def randomized(exe: Path, work: Path, trials: int, seed: int) -> None:
         (work / "input.csv").write_bytes(data)
         assert decode("from-csv input.csv") == records
         assert decode("from-csv", data) == records
+        assert int(run("from-csv | count", data)) == len(records)
+        assert int(run("from-csv input.csv | math sum cost")) == sum(r["cost"] for r in records)
+        assert int(run(f"from-csv | last {limit} | length", data)) == min(limit, len(records))
         output = run("from-json --stream | to-csv", encode(records))
         assert decode("from-csv", output) == records
 
@@ -367,11 +375,13 @@ def large(exe: Path, work: Path) -> None:
         assert json.loads(result) == expected
         assert int(check(f"{reader} {path} | math sum n")) == n * (n - 1) // 2
         assert int(check(f"{reader} {path} | count")) == n
+        assert int(check(f"{reader} {path} | last {n - 1} | count")) == n - 1
         check(f"{reader} | math sum n", oversized_stdin=path)
     # This whole document fits the byte limit. Retaining all of its decoded
     # records would exceed the address space limit before the reducer runs.
     assert int(check("from-json compact.json | math sum n")) == n * (n - 1) // 2
     assert int(check("from-json compact.json | count")) == n
+    assert int(check(f"from-json compact.json | last {n - 1} | length")) == n - 1
     assert int(check("from-json compact.json | last | get n")) == n - 1
     assert int(check("from-json compact.json | take 1 | get n")) == 0
     summary = check("from-json compact.json | summarize --by k first n last n count | to-json")

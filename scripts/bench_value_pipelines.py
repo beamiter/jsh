@@ -171,6 +171,16 @@ op show""",
         "ndjson_to_csv": Case(
             "from-ndjson | to-csv", file_digest(directory / "events.csv"), "events.ndjson"
         ),
+        "ndjson_roundtrip": Case(
+            "from-ndjson --strict | to-ndjson",
+            file_digest(directory / "events.ndjson"),
+            "events.ndjson",
+        ),
+        "csv_count": Case("from-csv events.csv | count", number(n)),
+        "csv_tail_count": Case(f"from-csv events.csv | last {n - 1} | length", number(n - 1)),
+        "ndjson_tail_count": Case(
+            f"from-ndjson --strict | last {n - 1} | count", number(n - 1), "events.ndjson"
+        ),
         "json_document_sum": Case("from-json | math sum n", number(total), "events.json"),
         "json_document_median": Case(
             "from-json | math median n | to-json",
@@ -500,6 +510,25 @@ def main() -> None:
                 workloads["json_document_large_tail"] = Case(
                     f"from-json | last {args.rows - 1} | count", number(args.rows - 1), "events.json"
                 )
+            if args.case and "json_tail_sum" in args.case:
+                # Same tail, but its contents must actually be retained and read.
+                workloads["json_tail_sum"] = Case(
+                    f"from-json | last {args.rows - 1} | math sum n",
+                    number(args.rows * (args.rows - 1) // 2),
+                    "events.json",
+                )
+            if args.case and "sort_numeric_records" in args.case:
+                # Hash every sorted key so a count alone cannot mask wrong ordering.
+                ordered = sorted(i * 48271 % 2147483647 for i in range(1, args.rows + 1))
+                expected = hashlib.sha256()
+                for score in ordered:
+                    expected.update(f"{score}\n".encode())
+                del ordered
+                workloads["sort_numeric_records"] = Case(
+                    f"range 1..{args.rows} | each {{|n| $n * 48271 % 2147483647}}"
+                    " | wrap score | sort-by score | get score | to-ndjson",
+                    expected.hexdigest(),
+                )
             if not args.case or {"lines_wide_file", "lines_wide_stdin"}.intersection(args.case):
                 count = min(args.rows, 30_000)
                 with (work / "wide.txt").open("wb") as stream:
@@ -513,8 +542,10 @@ def main() -> None:
             if args.case and "json_grouped_summary" in args.case:
                 workloads["json_grouped_summary"] = grouped_summary(work, args.rows, as_array=True)
         existing = set(workloads) if args.baseline else set()
-        if args.references or args.nushell:
+        if args.references or args.nushell or (args.case and "grouped_summary" in args.case):
             workloads["grouped_summary"] = grouped_summary(work, args.rows)
+            if args.baseline and args.case and "grouped_summary" in args.case:
+                existing.add("grouped_summary")
         if args.nushell:
             workloads, comparisons = nushell_cases(workloads, args.rows)
         else:
