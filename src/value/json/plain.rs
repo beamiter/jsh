@@ -107,19 +107,44 @@ pub(super) fn array<'a>(
     }
 }
 
-/// Accept printable ASCII only. Stop at quotes, escapes and control bytes.
+const SHORT_STRING_BYTES: usize = 12;
+
+/// Accept unescaped ASCII only. Stop at quotes, escapes and control bytes.
 fn plain_string(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     let text = bytes.strip_prefix(b"\"")?;
-    // serde_json scans long spans faster. Bound speculation to one
-    // short string even if the row contains a multi-megabyte payload.
-    for (i, &byte) in text.iter().take(64).enumerate() {
+    // Short keys and values usually end in the first few bytes.
+    for (i, &byte) in text.iter().take(SHORT_STRING_BYTES).enumerate() {
         match byte {
             b'"' => return Some((&text[..i], &text[i + 1..])),
-            b'\\' | 0..=31 | 127.. => return None,
+            b'\\' | 0..=31 | 128.. => return None,
             _ => {}
         }
     }
-    None
+    long_string(text)
+}
+
+#[inline(never)]
+fn long_string(text: &[u8]) -> Option<(&[u8], &[u8])> {
+    let tail = text.get(SHORT_STRING_BYTES..)?;
+    let end = memchr::memchr2(b'"', b'\\', tail)?;
+    if tail[end] == b'\\' {
+        return None;
+    }
+    // Check whole spans without per-byte branches. A high bit in the
+    // original byte means non-ASCII. A byte below space sets the high
+    // bit on subtraction. A borrow into another byte is possible only
+    // after an invalid byte has already set a flag. JSON permits DEL.
+    let mut chunks = tail[..end].chunks_exact(8);
+    let mut flags = 0_u64;
+    for chunk in &mut chunks {
+        let word = u64::from_ne_bytes(chunk.try_into().unwrap());
+        flags |= word | word.wrapping_sub(u64::from_ne_bytes([b' '; 8]));
+    }
+    if !flags.to_ne_bytes().is_ascii() || chunks.remainder().iter().any(|b| !(32..128).contains(b))
+    {
+        return None;
+    }
+    Some((&text[..SHORT_STRING_BYTES + end], &tail[end + 1..]))
 }
 
 /// Eighteen digits fit in i64. Delegate longer integers, floats and -0 to
