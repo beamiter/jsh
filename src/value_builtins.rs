@@ -51,6 +51,37 @@ const MAX_HTTP_HEADERS: usize = 128;
 #[cfg(feature = "ai")]
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 
+/// Reusing a field's last position avoids hashing the name on uniform
+/// records. Always verify it, since adjacent rows can have different schemas.
+struct RecordField<S> {
+    name: S,
+    position: std::cell::Cell<usize>,
+}
+
+impl<S: AsRef<str>> RecordField<S> {
+    fn new(name: S) -> Self {
+        Self {
+            name,
+            position: std::cell::Cell::new(0),
+        }
+    }
+
+    fn get<'r>(&self, row: &'r Value) -> Option<&'r Value> {
+        let Value::Record(record) = row else {
+            return None;
+        };
+        let name = self.name.as_ref();
+        if let Some((key, value)) = record.get_index(self.position.get()) {
+            if key == name {
+                return Some(value);
+            }
+        }
+        let (position, _, value) = record.get_full(name)?;
+        self.position.set(position);
+        Some(value)
+    }
+}
+
 pub type ValueBuiltin = fn(PipelineData, &[String], &mut ShellState) -> Result<PipelineData, i32>;
 
 pub static VALUE_BUILTINS: Lazy<HashMap<&'static str, ValueBuiltin>> = Lazy::new(|| {

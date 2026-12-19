@@ -1,0 +1,84 @@
+//! Exercise changing record layouts and a late change in sort direction.
+use serde_json::{json, Value};
+use std::process::Command;
+
+fn query(input: &str, stages: &str) -> Value {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("rows.json"), input).unwrap();
+    let command = format!("from-json --stream rows.json | {stages} | to-json");
+    let out = Command::new(env!("CARGO_BIN_EXE_jsh"))
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .env_remove("JSH_SESSION_ID")
+        .args(["--norc", "-c", &command])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{command}: {out:?}");
+    assert!(out.stderr.is_empty(), "{command}: {out:?}");
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn summary_checks_key_and_metric_names_on_every_row() {
+    let input = r#"[
+        {"key":"x","n":"9007199254740993","other":-7},
+        {"n":-9007199254740992,"key":"x"},
+        {"other":"y","n":10,"key":"x"},
+        {"n":2,"alias":"x","other":"x"},
+        null,
+        {"key":null,"n":4},
+        {"other":9,"key":"y"},
+        {"n":"12","key":"y"}
+    ]"#;
+    for op in ["summarize", "summarize --runs"] {
+        let stages = format!("{op} --by key count sum n first n last n");
+        assert_eq!(
+            query(input, &stages),
+            json!([
+                {"key":"x", "count":3, "sum_n":11, "first_n":"9007199254740993", "last_n":10},
+                {"key":null, "count":3, "sum_n":6, "first_n":2, "last_n":4},
+                {"key":"y", "count":2, "sum_n":12, "first_n":null, "last_n":"12"}
+            ])
+        );
+    }
+}
+
+#[test]
+fn ordered_window_keeps_a_late_candidate_and_breaks_ties_by_input_order() {
+    for next in [0, 9, 11, 12, 13, 14] {
+        let scores = (0..14).chain([next, 12, 15, 11]).collect::<Vec<_>>();
+        let rows = scores
+            .iter()
+            .enumerate()
+            .map(|(i, score)| json!({"id": i, "score": score}))
+            .collect::<Vec<_>>();
+        let input = serde_json::to_string(&rows).unwrap();
+        let mut ids = (0..scores.len()).collect::<Vec<_>>();
+        ids.sort_by_key(|&i| std::cmp::Reverse(scores[i]));
+        assert_eq!(
+            query(&input, "sort-by -r score | take 5 | get id"),
+            json!(ids[..5]),
+        );
+        ids.sort_unstable_by_key(|&i| (scores[i], i));
+        assert_eq!(
+            query(&input, "sort-by score | last 5 | get id"),
+            json!(ids[ids.len() - 5..]),
+        );
+    }
+}
+
+#[test]
+fn ordered_window_rotates_at_end_of_stream_and_preserves_tail_ties() {
+    let rows = (0..18)
+        .map(|i| json!({"id":i, "score":i / 3}))
+        .collect::<Vec<_>>();
+    let input = serde_json::to_string(&rows).unwrap();
+    assert_eq!(
+        query(&input, "sort-by score | last 5 | get id"),
+        json!([13, 14, 15, 16, 17]),
+    );
+    assert_eq!(
+        query(&input, "sort-by -r id | take 5 | get id"),
+        json!([17, 16, 15, 14, 13]),
+    );
+}

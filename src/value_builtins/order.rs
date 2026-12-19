@@ -1,6 +1,5 @@
 //! Stable ordering for both full sorts and bounded head/tail queries.
-use super::{PipelineData, ShellState, Value};
-use std::cell::Cell;
+use super::{PipelineData, RecordField, ShellState, Value};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
@@ -10,31 +9,8 @@ pub(crate) enum SortLimit {
     Last(usize),
 }
 
-// A position is only a hint. Sparse records, reordering and unrelated
-// schemas can all occur in one stream, even on opposite sides of a comparison.
-struct Field<'a> {
-    name: &'a str,
-    position: Cell<usize>,
-}
-
-impl Field<'_> {
-    fn get<'r>(&self, row: &'r Value) -> Option<&'r Value> {
-        let Value::Record(record) = row else {
-            return None;
-        };
-        if let Some((name, value)) = record.get_index(self.position.get()) {
-            if name == self.name {
-                return Some(value);
-            }
-        }
-        let (position, _, value) = record.get_full(self.name)?;
-        self.position.set(position);
-        Some(value)
-    }
-}
-
 struct SortOrder<'a> {
-    fields: Vec<Field<'a>>,
+    fields: Vec<RecordField<&'a str>>,
     reverse: bool,
 }
 
@@ -47,10 +23,7 @@ impl<'a> SortOrder<'a> {
             match arg.as_str() {
                 "-r" | "--reverse" if options => reverse = true,
                 "--" if name == "sort-by" && options => options = false,
-                field if name == "sort-by" => fields.push(Field {
-                    name: field,
-                    position: Cell::new(0),
-                }),
+                field if name == "sort-by" => fields.push(RecordField::new(field)),
                 _ => {}
             }
         }
@@ -73,7 +46,7 @@ impl<'a> SortOrder<'a> {
         rows.sort_by(|a, b| self.compare(a, b));
     }
 
-    fn sort_numbers(&self, rows: &mut [Value], field: &Field<'_>) -> bool {
+    fn sort_numbers(&self, rows: &mut [Value], field: &RecordField<&str>) -> bool {
         let mut keys = Vec::new();
         for (index, row) in rows.iter().enumerate() {
             let Some(number) = field.get(row).and_then(Value::as_number) else {
@@ -211,6 +184,33 @@ pub(crate) fn sort(
     for entry in entries.by_ref().take(size) {
         initial.push(entry);
     }
+    // When the source is ordered from worst to best, the oldest row in
+    // the window is always the next to evict. Use the initial allocation
+    // as a ring until that ordering breaks, then continue with the heap.
+    if size > 1 && initial.len() == size && initial.windows(2).all(|pair| pair[0] > pair[1]) {
+        let mut worst = 0;
+        loop {
+            let Some(entry) = entries.next() else {
+                crate::pipeline_data::check_stream_completion()?;
+                // The ring still runs from worst to best, the opposite of
+                // the heap's ascending output.
+                initial.rotate_left(worst);
+                return Ok(ordered_rows(initial, !tail));
+            };
+            let best = if worst == 0 { size - 1 } else { worst - 1 };
+            if entry > initial[best] {
+                if entry < initial[worst] {
+                    initial[worst] = entry;
+                }
+                break;
+            }
+            initial[worst] = entry;
+            worst += 1;
+            if worst == size {
+                worst = 0;
+            }
+        }
+    }
     let mut heap = BinaryHeap::from(initial);
     for entry in entries {
         if heap.peek().is_some_and(|worst| entry < *worst) {
@@ -218,13 +218,14 @@ pub(crate) fn sort(
         }
     }
     crate::pipeline_data::check_stream_completion()?;
-    let mut rows = heap.into_sorted_vec();
-    if tail {
+    Ok(ordered_rows(heap.into_sorted_vec(), tail))
+}
+
+fn ordered_rows(mut rows: Vec<Entry<'_>>, reverse: bool) -> PipelineData {
+    if reverse {
         rows.reverse();
     }
-    Ok(PipelineData::Values(
-        rows.into_iter().map(|e| e.row).collect(),
-    ))
+    PipelineData::Values(rows.into_iter().map(|e| e.row).collect())
 }
 
 pub(super) fn vb_sort(

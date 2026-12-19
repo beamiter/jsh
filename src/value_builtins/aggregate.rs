@@ -1,6 +1,6 @@
 //! Numeric reducers shared by math and grouped summaries. First and last
 //! retain one selected field per group. Exact median keeps all the samples.
-use super::{NumericValue, PipelineData, ShellState, Value, ValueKey};
+use super::{NumericValue, PipelineData, RecordField, ShellState, Value, ValueKey};
 use crate::pipeline_data::{check_stream_completion, record_stream_failure};
 use crate::value::NumberProjection;
 use indexmap::IndexMap;
@@ -665,13 +665,13 @@ impl Measure {
 }
 
 struct Metric {
-    field: Option<String>,
+    field: Option<RecordField<String>>,
     output: String,
     initial: Measure,
 }
 
 struct Summary {
-    by: Vec<String>,
+    by: Vec<RecordField<String>>,
     metrics: Vec<Metric>,
     runs: bool,
 }
@@ -695,7 +695,7 @@ impl Summary {
                     .next()
                     .filter(|name| *name != "--by" && !name.is_empty())
                     .ok_or("--by requires a field")?;
-                by.push(key.to_owned());
+                by.push(RecordField::new(key.to_owned()));
                 continue;
             }
             let initial = Measure::new(op).ok_or_else(|| format!("unknown aggregate '{op}'"))?;
@@ -706,7 +706,10 @@ impl Summary {
                     .next()
                     .filter(|name| *name != "--by" && !name.is_empty())
                     .ok_or_else(|| format!("{op} requires a field"))?;
-                (Some(field.to_owned()), format!("{op}_{field}"))
+                (
+                    Some(RecordField::new(field.to_owned())),
+                    format!("{op}_{field}"),
+                )
             };
             metrics.push(Metric {
                 field,
@@ -725,7 +728,11 @@ impl Summary {
             });
         }
         let mut names = HashSet::new();
-        for name in by.iter().chain(metrics.iter().map(|m| &m.output)) {
+        for name in by
+            .iter()
+            .map(|key| &key.name)
+            .chain(metrics.iter().map(|m| &m.output))
+        {
             if !names.insert(name) {
                 return Err(format!("duplicate output column '{name}'"));
             }
@@ -736,7 +743,7 @@ impl Summary {
     fn keys<'a>(&'a self, row: &'a Value) -> impl Iterator<Item = &'a Value> + Clone {
         self.by
             .iter()
-            .map(|field| row.get(field).unwrap_or(&Value::Null))
+            .map(|field| field.get(row).unwrap_or(&Value::Null))
     }
 
     fn group<'a>(&self, keys: impl Iterator<Item = &'a Value>) -> Group {
@@ -748,7 +755,7 @@ impl Summary {
 
     fn add(&self, group: &mut Group, row: &Value) {
         for (metric, accumulator) in self.metrics.iter().zip(&mut group.values) {
-            let value = metric.field.as_deref().and_then(|field| row.get(field));
+            let value = metric.field.as_ref().and_then(|field| field.get(row));
             accumulator.add(value.unwrap_or(&Value::Null));
         }
     }
@@ -781,7 +788,7 @@ impl Summary {
     fn finish(&self, group: Group) -> Result<Value, String> {
         let mut record = IndexMap::with_capacity(self.by.len() + self.metrics.len());
         for (field, key) in self.by.iter().zip(group.keys) {
-            record.insert(field.clone(), key);
+            record.insert(field.name.clone(), key);
         }
         for (metric, accumulator) in self.metrics.iter().zip(group.values) {
             let value = accumulator
@@ -859,14 +866,14 @@ pub(crate) fn summary_fields(
     let plan = Summary::parse(args).ok()?;
     let mut fields = IndexMap::new();
     for key in plan.by {
-        let kind = input.get(&key).map_or("column", String::as_str);
-        fields.insert(key, kind.into());
+        let kind = input.get(&key.name).map_or("column", String::as_str);
+        fields.insert(key.name, kind.into());
     }
     for metric in plan.metrics {
         let field_type = metric
             .field
             .as_ref()
-            .and_then(|name| input.get(name))
+            .and_then(|field| input.get(&field.name))
             .map(String::as_str);
         let kind = match metric.initial {
             Measure::First(_) | Measure::Last(_) => field_type.unwrap_or("column"),
@@ -935,17 +942,17 @@ impl GroupedSummary {
         self.plan.add(group, row);
     }
 
-    fn decode(&mut self, bytes: &[u8]) -> bool {
+    fn decode(&mut self, bytes: &mut [u8]) -> bool {
         // The grouping columns come first. All measures sharing a field
         // use one slot, keeping its original type for keys, first and last.
         let mut fields = IndexMap::new();
         for key in &self.plan.by {
-            fields.insert(key.clone(), false);
+            fields.insert(key.name.clone(), false);
         }
         let mut slots = Vec::with_capacity(self.plan.metrics.len());
         for metric in &self.plan.metrics {
             let slot = metric.field.as_ref().map(|field| {
-                let entry = fields.entry(field.clone());
+                let entry = fields.entry(field.name.clone());
                 let index = entry.index();
                 *entry.or_insert(true) &= matches!(metric.initial, Measure::Numeric(_));
                 index

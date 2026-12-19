@@ -73,10 +73,11 @@ pub(crate) fn visit_json_array(bytes: &[u8], visit: impl FnMut(Value)) -> bool {
 /// slots across rows and wait for the end of each object before publishing
 /// it, since a duplicate key replaces even a previously valid number.
 pub(crate) fn visit_json_fields(
-    bytes: &[u8],
+    bytes: &mut [u8],
     numeric_only: &IndexMap<String, bool>,
-    visit: impl FnMut(&[Value]),
+    mut visit: impl FnMut(&[Value]),
 ) -> bool {
+    const SMALL_COLUMNS: usize = 4;
     struct Rows<'a, F>(&'a IndexMap<String, bool>, F);
     struct Row<'a>(&'a IndexMap<String, bool>, &'a mut [Value]);
     struct Column<'a>(&'a IndexMap<String, bool>);
@@ -90,7 +91,7 @@ pub(crate) fn visit_json_fields(
 
         fn visit_str<E>(self, name: &str) -> Result<Self::Value, E> {
             // Small projections often have just one key and one measure.
-            Ok(if self.0.len() <= 4 {
+            Ok(if self.0.len() <= SMALL_COLUMNS {
                 self.0.keys().position(|key| key == name)
             } else {
                 self.0.get_index_of(name)
@@ -136,11 +137,7 @@ pub(crate) fn visit_json_fields(
                     continue;
                 };
                 self.1[i] = if self.0[i] {
-                    match map.next_value_seed(Decode(NumberProjection::Scalar))? {
-                        Some(NumericValue::Int(n)) => Value::Int(n),
-                        Some(NumericValue::Float(n)) => Value::Float(n),
-                        None => Value::Null,
-                    }
+                    numeric_cell(map.next_value_seed(Decode(NumberProjection::Scalar))?)
                 } else {
                     map.next_value::<JsonValueInput>()?.0
                 };
@@ -170,7 +167,42 @@ pub(crate) fn visit_json_fields(
         }
     }
 
-    visit_array(bytes, Rows(numeric_only, visit))
+    fn numeric_cell(sample: Option<NumericValue>) -> Value {
+        match sample {
+            Some(NumericValue::Int(n)) => Value::Int(n),
+            Some(NumericValue::Float(n)) => Value::Float(n),
+            None => Value::Null,
+        }
+    }
+
+    // For small summaries, stage borrowed cells by slot. Only convert the
+    // last occurrence of a key, and reuse string storage between rows.
+    if numeric_only.len() > SMALL_COLUMNS {
+        return visit_array(bytes, Rows(numeric_only, visit));
+    }
+    let mut row = vec![Value::Null; numeric_only.len()];
+    let parsed = plain::array_fields(
+        bytes,
+        [const { None }; SMALL_COLUMNS],
+        |pending, key, cell| {
+            if let Some(i) = numeric_only.keys().position(|name| name.as_bytes() == key) {
+                pending[i] = Some(cell);
+            }
+        },
+        |pending, _| {
+            for (i, slot) in row.iter_mut().enumerate() {
+                match pending[i].take() {
+                    None => *slot = Value::Null,
+                    Some(cell) if numeric_only[i] => *slot = numeric_cell(cell.number()),
+                    Some(cell) => cell.write_value(slot),
+                }
+            }
+            visit(&row);
+        },
+    );
+    complete_array(bytes, parsed, |suffix| {
+        visit_array(suffix, Rows(numeric_only, visit))
+    })
 }
 
 /// In document mode a prefix must still validate the rest of the array.
@@ -288,10 +320,6 @@ impl NumberProjection<'_> {
     }
 }
 
-/// Resume normal decoding at a row boundary. The reader owns the document,
-/// so its preceding comma can temporarily frame the suffix as a JSON array.
-/// This preserves the original nesting limit without copying or rereading
-/// the prefix. Restore the comma before any fallback or diagnostic.
 fn project_rows<T>(
     bytes: &mut [u8],
     visitor: impl for<'de> Visitor<'de, Value = Option<T>> + Copy,
@@ -299,20 +327,32 @@ fn project_rows<T>(
     convert: impl Fn(Option<plain::Cell<'_>>) -> Option<T>,
     mut visit: impl FnMut(Option<T>),
 ) -> bool {
-    match plain::array(bytes, wanted, |_, cell| visit(convert(cell))) {
+    let parsed = plain::array(bytes, wanted, |_, cell| visit(convert(cell)));
+    complete_array(bytes, parsed, |suffix| visit_rows(suffix, visitor, visit))
+}
+
+/// Resume normal decoding at a row boundary. The reader owns the document,
+/// so its preceding comma can temporarily frame the suffix as a JSON array.
+/// This preserves the original nesting limit without copying or rereading
+/// the prefix. Restore the comma before any fallback or diagnostic.
+fn complete_array(
+    bytes: &mut [u8],
+    parsed: Result<(), usize>,
+    fallback: impl FnOnce(&[u8]) -> bool,
+) -> bool {
+    match parsed {
         Ok(()) => true,
-        Err(0) => visit_rows(bytes, visitor, visit),
+        Err(0) => fallback(bytes),
         Err(offset) => {
             debug_assert_eq!(bytes[offset], b',');
-            bytes[offset] = b'[';
-            let mut seen = false;
-            let valid = visit_rows(&bytes[offset..], visitor, |cell| {
-                seen = true;
-                visit(cell);
-            });
-            bytes[offset] = b',';
             // An empty suffix would accept an illegal trailing comma.
-            valid && seen
+            if plain::skip_spaces(&bytes[offset + 1..]).starts_with(b"]") {
+                return false;
+            }
+            bytes[offset] = b'[';
+            let valid = fallback(&bytes[offset..]);
+            bytes[offset] = b',';
+            valid
         }
     }
 }
@@ -549,6 +589,86 @@ mod tests {
                 "{row}"
             );
         }
+    }
+
+    #[test]
+    fn projected_summaries_match_full_rows_across_compact_and_general_input() {
+        let columns = [
+            ("service", false),
+            ("n", true),
+            ("v", false),
+            ("amount", true),
+            ("extra", false),
+        ];
+        let check = |input: &[u8]| {
+            for width in 0..=columns.len() {
+                let fields = columns[..width]
+                    .iter()
+                    .map(|&(name, numeric)| (name.to_owned(), numeric))
+                    .collect();
+                let mut bytes = input.to_vec();
+                let mut actual = Vec::new();
+                let accepted = visit_json_fields(&mut bytes, &fields, |row| {
+                    actual.push(row.to_vec());
+                });
+                assert_eq!(bytes, input);
+                let mut expected = Vec::new();
+                let valid = visit_json_array(input, |row| {
+                    let mut projected = Vec::new();
+                    for (name, &numeric) in &fields {
+                        let cell = row.get(name).unwrap_or(&Value::Null);
+                        projected.push(if numeric {
+                            match cell.as_number() {
+                                Some(NumericValue::Int(n)) => Value::Int(n),
+                                Some(NumericValue::Float(n)) => Value::Float(n),
+                                None => Value::Null,
+                            }
+                        } else {
+                            cell.clone()
+                        });
+                    }
+                    expected.push(projected);
+                });
+                assert_eq!(accepted, valid, "width {width}, {input:?}");
+                if valid {
+                    assert_eq!(
+                        format!("{actual:?}"),
+                        format!("{expected:?}"),
+                        "width {width}"
+                    );
+                }
+            }
+        };
+        let rows = [
+            r#"{"service":"a","n":1,"amount":"3","v":"01"}"#,
+            r#"{"service":"longer","n":-10,"n":null,"amount":true}"#,
+            r#"{"v":"s","n":"4.5","service":"b","service":"c"}"#,
+            r#"{"amount":-4,"extra":false}"#,
+            r#"{"service":"d","service":true,"n":true}"#,
+            r#"{"n":"1","service":"z","amount":"9007199254740993"}"#,
+        ];
+        let prefix = rows.join(" \t\r\n,");
+        check(format!("[{prefix}\n]").as_bytes());
+        for suffix in [
+            r#"{"n":1,"\u006e":2,"service":"λ"}"#,
+            r#"{"n":5,"ignored":[[],{"x":0}],"service":"a","v":[]},1,null"#,
+            r#"{"service":null,"n":-0,"amount":1.5,"v":1e8}"#,
+            r#"{"n":1,"ignored":1e999}"#,
+            r#"{"n":2,"ignored":"\uD800"}"#,
+            r#"{"n":3,}"#,
+            r#"{"n":4}{}"#,
+            r#"{"n":5}]"#,
+            r#"{"n":6},"#,
+            "\u{000c}",
+            " \t\r\n",
+            "",
+        ] {
+            check(format!(" [{prefix}, {suffix}] ").as_bytes());
+            check(format!("[{prefix},{suffix}]").as_bytes());
+        }
+        let mut bad = format!(r#"[{prefix},{{"service":"a","ignored":"#).into_bytes();
+        bad.extend_from_slice(b"\"\xff\"}]");
+        check(&bad);
     }
 
     #[test]
