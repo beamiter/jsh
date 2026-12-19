@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### 2026-12-19 — filtered columns, CSV export and shell loops
+
+- Read only the requested column for eligible `where FIELD OP VALUE | get FIELD`
+  pipelines. A following numeric reduction can consume matching cells directly.
+  Keep missing fields distinct from nulls and validate unselected input.
+- Recognize compact JSON records for numeric reductions, counts and small
+  slices. Use the full decoder when a record needs it, including on late escapes.
+- Stage fixed-column CSV output once. Backfill earlier records only when
+  the union of column names grows.
+- Move command arguments into shell functions, reuse call stack arrays and
+  cache tokens for static arithmetic loop headers. Process startup arguments
+  in one pass and install noninteractive signal handlers once.
+- Add randomized cross-format checks, memory-limited filtered sums and
+  repeatable [performance comparisons](docs/PERFORMANCE_FOLLOWUP_2026-12-19.md).
+
 ### 2026-12-19 — column selection, slice counts and interactive latency
 
 - Count slices without retaining their rows. Keep full validation for

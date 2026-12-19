@@ -84,7 +84,15 @@ from-ndjson --strict examples/pipelines/requests.jsonl | count
 from-ndjson --strict examples/pipelines/requests.jsonl | last 1000000 | count
 ```
 
-若换成 `take 3 | count`，流式读取会在第三条记录后停止，后面的内容没有校验。性能数据和复测命令见[性能报告](PERFORMANCE_2026-12-19.md)。
+若换成 `take 3 | count`，流式读取会在第三条记录后停止，后面的内容没有校验。切片计数和交互编辑的实测见[性能报告](PERFORMANCE_2026-12-19.md)。
+
+如果只关心一个字段，可以在筛选后直接取出该列。下面的命令统计耗时超过 20 毫秒的请求，它们共耗时 75 毫秒。
+
+```sh
+from-ndjson --strict examples/pipelines/requests.jsonl | where ms -gt 20 | get ms | math sum
+```
+
+在这种写法中，Jsh 可以边读取边累加，同时检查其他字段是否合法。缺少 `ms` 的记录不会通过筛选。JSON、NDJSON、CSV 和 Shell 函数的测量结果见[后续性能报告](PERFORMANCE_FOLLOWUP_2026-12-19.md)。
 
 ## 补全嵌套字段
 

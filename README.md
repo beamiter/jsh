@@ -1413,9 +1413,11 @@ cargo bench --bench bench_streaming
 ```
 
 The streaming benchmark compares individual operations on identical generated
-inputs. The [performance report](docs/PERFORMANCE_2026-12-19.md) covers
-whole-process measurements against the previous build, Nushell, Bash and
-jq, plus interactive edits. See also the [earlier measurements](docs/UPGRADE_2026-12-15.md).
+inputs. The [latest performance report](docs/PERFORMANCE_FOLLOWUP_2026-12-19.md)
+covers filtered columns, CSV export, shell functions and startup, with
+comparisons against the previous build, Nushell, Bash and jq. See also the
+[interactive measurements](docs/PERFORMANCE_2026-12-19.md) and
+[earlier results](docs/UPGRADE_2026-12-15.md).
 On Linux with GNU time, compare two local release binaries with
 
 ```sh
@@ -1427,7 +1429,9 @@ python3 scripts/bench_editor.py --baseline /path/to/old/jsh \
 
 Add `--references` to include local Bash and jq commands. Add
 `--startup-samples 120` to time short invocations without GNU time.
-With `nu` on PATH, run the separate 15-query Nushell comparison using
+Pair it with `--startup-args 8192` to measure a second startup workload
+that checks the number of positional arguments.
+With `nu` on PATH, run the separate 17-query Nushell comparison using
 
 ```sh
 python3 scripts/bench_value_pipelines.py --nushell --candidate target/release/jsh \
@@ -1441,7 +1445,7 @@ To check a single build against Python's JSON, CSV and statistics libraries, run
 python3 scripts/check_value_pipelines.py --jsh target/release/jsh
 ```
 
-The release build job runs the default 3,100 checks with a fixed seed
+The release build job runs the default 3,500 checks with a fixed seed
 and adds `--precision` to compare integer means with exact fractions
 and test mixed integer and floating-point values that nearly cancel.
 On Linux, `--large` also checks 1.1 million rows in each of three formats

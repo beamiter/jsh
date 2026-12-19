@@ -1,0 +1,946 @@
+{
+  "baseline_ref": null,
+  "system": "Linux x86_64",
+  "cpu_affinity_count": 4,
+  "method": "Alternate fresh processes. Wall time includes GNU time. Peak RSS uses %M. Verify SHA-256 after every run.",
+  "binary_sha256": {
+    "candidate": "e3b2eec9014c7eefffee84ff38fd155bf18378efe9ab6926e0f6adb274769f0c"
+  },
+  "rows": 100000,
+  "warmups_per_binary": 1,
+  "samples_per_binary": 6,
+  "cases": {
+    "each_sum": {
+      "command": null,
+      "stdin": null,
+      "saved": null,
+      "candidate_command": "range 1..500000 | each {|n| $n * 2} | math sum",
+      "candidate_stdin": null,
+      "reference_argv": [
+        "nu",
+        "--no-config-file",
+        "-c",
+        "1..500000 | each {|n| $n * 2} | math sum"
+      ],
+      "output_sha256": "19c6a581008f461ce5e3b8db4adadd3bde8525c4634c31601071d4e94d9cfd02",
+      "candidate": {
+        "median_ms": 21.825,
+        "median_peak_rss_kib": 7696.0,
+        "ms": [
+          20.751,
+          34.535,
+          20.687,
+          24.895,
+          22.855,
+          20.795
+        ],
+        "peak_rss_kib": [
+          7776,
+          7724,
+          7676,
+          7716,
+          7528,
+          7616
+        ]
+      },
+      "nu": {
+        "median_ms": 520.643,
+        "median_peak_rss_kib": 75568.0,
+        "ms": [
+          581.977,
+          459.309,
+          700.147,
+          606.22,
+          403.452,
+          405.737
+        ],
+        "peak_rss_kib": [
+          75632,
+          75888,
+          75284,
+          75888,
+          75504,
+          75504
+        ]
+      }
+    },
+    "parallel_sum": {
+      "command": null,
+      "stdin": null,
+      "saved": null,
+      "candidate_command": "range 1..500000 | par-each -t 4 {|n| $n * 2} | math sum",
+      "candidate_stdin": null,
+      "reference_argv": [
+        "nu",
+        "--no-config-file",
+        "-c",
+        "1..500000 | par-each -t 4 {|n| $n * 2} | math sum"
+      ],
+      "output_sha256": "19c6a581008f461ce5e3b8db4adadd3bde8525c4634c31601071d4e94d9cfd02",
+      "candidate": {
+        "median_ms": 22.485,
+        "median_peak_rss_kib": 7714.0,
+        "ms": [
+          19.701,
+          21.255,
+          25.753,
+          23.715,
+          25.066,
+          20.217
+        ],
+        "peak_rss_kib": [
+          7684,
+          7656,
+          7772,
+          7772,
+          7744,
+          6952
+        ]
+      },
+      "nu": {
+        "median_ms": 948.178,
+        "median_peak_rss_kib": 76428.0,
+        "ms": [
+          918.983,
+          1327.658,
+          977.373,
+          1227.775,
+          909.282,
+          917.893
+        ],
+        "peak_rss_kib": [
+          76460,
+          76444,
+          76412,
+          76364,
+          76532,
+          76344
+        ]
+      }
+    },
+    "parallel_prefix": {
+      "command": null,
+      "stdin": null,
+      "saved": null,
+      "candidate_command": "range 1..100000 | par-each -t 4 {|n| $n * 2} | take 5 | to-json",
+      "candidate_stdin": null,
+      "reference_argv": [
+        "nu",
+        "--no-config-file",
+        "-c",
+        "1..100000 | par-each -t 4 --keep-order {|n| $n * 2} | first 5 | to json --indent 2"
+      ],
+      "output_sha256": "2f809e0ec44e9a9d26ab2f00f53faf1a8be7eef02b32cce058257df7bed0a94a",
+      "candidate": {
+        "median_ms": 3.268,
+        "median_peak_rss_kib": 7706.0,
+        "ms": [
+          2.595,
+          9.363,
+          5.457,
+          3.25,
+          1.952,
+          3.285
+        ],
+        "peak_rss_kib": [
+          7676,
+          7720,
+          7676,
+          7776,
+          7692,
+          7724
+        ]
+      },
+      "nu": {
+        "median_ms": 80.129,
+        "median_peak_rss_kib": 35958.0,
+        "ms": [
+          64.706,
+          169.709,
+          265.608,
+          95.551,
+          62.637,
+          55.224
+        ],
+        "peak_rss_kib": [
+          35704,
+          35828,
+          36088,
+          36496,
+          35728,
+          36212
+        ]
+      }
+    },
+    "unique_prefix": {
+      "command": null,
+      "stdin": null,
+      "saved": null,
+      "candidate_command": "range 1..100000 | each {|n| $n % 127} | unique | take 5 | to-json",
+      "candidate_stdin": null,
+      "reference_argv": [
+        "nu",
+        "--no-config-file",
+        "-c",
+        "1..100000 | each {|n| $n mod 127} | uniq | first 5 | to json --indent 2"
+      ],
+      "output_sha256": "af37dbd037d3627c97b7f516563acb50a6ad25bed4b8c40e93dcddd80eeeea25",
+      "candidate": {
+        "median_ms": 2.54,
+        "median_peak_rss_kib": 7648.0,
+        "ms": [
+          2.679,
+          2.605,
+          1.981,
+          2.977,
+          2.419,
+          2.475
+        ],
+        "peak_rss_kib": [
+          7080,
+          7720,
+          7640,
+          7656,
+          7400,
+          7708
+        ]
+      },
+      "nu": {
+        "median_ms": 108.627,
+        "median_peak_rss_kib": 33328.0,
+        "ms": [
+          106.16,
+          108.978,
+          105.831,
+          108.511,
+          108.743,
+          113.183
+        ],
+        "peak_rss_kib": [
+          33392,
+          33392,
+          33264,
+          33392,
+          33264,
+          33008
+        ]
+      }
+    },
+    "stable_top_five": {
+      "command": null,
+      "stdin": null,
+      "saved": null,
+      "candidate_command": "range 1..100000 | each {|n| $n * 48271 % 2147483647} | wrap score | sort-by -r score | take 5 | to-json",
+      "candidate_stdin": null,
+      "reference_argv": [
+        "nu",
+        "--no-config-file",
+        "-c",
+        "1..100000 | each {|n| $n * 48271 mod 2147483647} | wrap score | sort-by -r score | first 5 | to json --indent 2"
+      ],
+      "output_sha256": "2f9f222c2aac2d40792ec967a2b97548ea72084ac83c8d81804b36e668ecb7ea",
+      "candidate": {
+        "median_ms": 20.624,
+        "median_peak_rss_kib": 8076.0,
+        "ms": [
+          20.798,
+          22.341,
+          19.364,
+          19.02,
+          20.45,
+          21.629
+        ],
+        "peak_rss_kib": [
+          7956,
+          8108,
+          8104,
+          7948,
+          8168,
+          8048
+        ]
+      },
+      "nu": {
+        "median_ms": 174.856,
+        "median_peak_rss_kib": 50544.0,
+        "ms": [
+          169.15,
+          165.992,
+          166.348,
+          180.561,
+          561.125,
+          217.698
+        ],
+        "peak_rss_kib": [
+          50544,
+          50352,
+          50544,
+          50800,
+          50884,
+          50416
+        ]
+      }
+    },
+    "full_sort": {
+      "command": null,
+      "stdin": null,
+      "saved": null,
+      "candidate_command": "range 1..100000 | sort -r | count",
+      "candidate_stdin": null,
+      "reference_argv": [
+        "nu",
+        "--no-config-file",
+        "-c",
+        "seq 1 100000 | sort -r | length"
+      ],
+      "output_sha256": "b80500a01f984c764f1a3b486622d0ef7cc5b13fa9bd57ec9015113eaf875597",
+      "candidate": {
+        "median_ms": 8.931,
+        "median_peak_rss_kib": 14304.0,
+        "ms": [
+          7.316,
+          11.434,
+          12.498,
+          9.593,
+          8.182,
+          8.27
+        ],
+        "peak_rss_kib": [
+          14436,
+          14452,
+          14248,
+          14312,
+          13548,
+          14296
+        ]
+      },
+      "nu": {
+        "median_ms": 25.003,
+        "median_peak_rss_kib": 33072.0,
+        "ms": [
+          24.353,
+          30.789,
+          25.653,
+          27.426,
+          22.059,
+          22.633
+        ],
+        "peak_rss_kib": [
+          33008,
+          32880,
+          33200,
+          33392,
+          33008,
+          33136
+        ]
+      }
+    },
+    "regex_replace": {
+      "command": null,
+      "stdin": null,
+      "saved": null,
+      "candidate_command": "range 1..20000 | wrap n | format \"abc{n}\" | str replace -r \"[0-9]+\" \"hi\" | unique -c | to-json",
+      "candidate_stdin": null,
+      "reference_argv": [
+        "nu",
+        "--no-config-file",
+        "-c",
+        "1..20000 | wrap n | format pattern \"abc{n}\" | str replace -r \"[0-9]+\" \"hi\" | uniq -c | to json --indent 2"
+      ],
+      "output_sha256": "c3d66509f534c7c71295a740ce97e5dfb9d7f97745cd744005bc47f096e9a7bd",
+      "candidate": {
+        "median_ms": 10.159,
+        "median_peak_rss_kib": 8506.0,
+        "ms": [
+          10.423,
+          10.805,
+          9.894,
+          9.675,
+          9.028,
+          10.494
+        ],
+        "peak_rss_kib": [
+          8536,
+          8364,
+          8476,
+          8808,
+          8364,
+          8592
+        ]
+      },
+      "nu": {
+        "median_ms": 28.648,
+        "median_peak_rss_kib": 33478.0,
+        "ms": [
+          31.343,
+          29.863,
+          27.337,
+          27.433,
+          30.623,
+          25.75
+        ],
+        "peak_rss_kib": [
+          33564,
+          33264,
+          33648,
+          33368,
+          33584,
+          33392
+        ]
+      }
+    },
+    "ndjson_filtered_sum": {
+      "command": null,
+      "stdin": "events.ndjson",
+      "saved": null,
+      "candidate_command": "from-ndjson | where n -gt 33333 | get n | math sum",
+      "candidate_stdin": "events.ndjson",
+      "reference_argv": [
+        "nu",
+        "--no-config-file",
+        "--stdin",
+        "-c",
+        "from json --objects --strict | where n > 33333 | get n | math sum"
+      ],
+      "output_sha256": "2b92013deacbc2c2b58827cd1d6d59a21101e921dc1cdd06cca258b7b4eabd44",
+      "candidate": {
+        "median_ms": 12.816,
+        "median_peak_rss_kib": 7814.0,
+        "ms": [
+          12.795,
+          12.837,
+          12.462,
+          12.49,
+          14.044,
+          16.278
+        ],
+        "peak_rss_kib": [
+          7852,
+          7852,
+          7844,
+          7784,
+          7624,
+          7664
+        ]
+      },
+      "nu": {
+        "median_ms": 236.346,
+        "median_peak_rss_kib": 35472.0,
+        "ms": [
+          226.108,
+          246.585,
+          219.529,
+          216.252,
+          368.02,
+          287.129
+        ],
+        "peak_rss_kib": [
+          35184,
+          35376,
+          35568,
+          35632,
+          35184,
+          35568
+        ]
+      }
+    },
+    "json_filtered_sum": {
+      "command": null,
+      "stdin": "events.json",
+      "saved": null,
+      "candidate_command": "from-json | where n -gt 33333 | get n | math sum",
+      "candidate_stdin": "events.json",
+      "reference_argv": [
+        "nu",
+        "--no-config-file",
+        "--stdin",
+        "-c",
+        "from json --strict | where n > 33333 | get n | math sum"
+      ],
+      "output_sha256": "2b92013deacbc2c2b58827cd1d6d59a21101e921dc1cdd06cca258b7b4eabd44",
+      "candidate": {
+        "median_ms": 9.831,
+        "median_peak_rss_kib": 10452.0,
+        "ms": [
+          9.409,
+          10.081,
+          9.384,
+          9.58,
+          10.673,
+          12.833
+        ],
+        "peak_rss_kib": [
+          10408,
+          10636,
+          10496,
+          10672,
+          10284,
+          10344
+        ]
+      },
+      "nu": {
+        "median_ms": 332.371,
+        "median_peak_rss_kib": 110096.0,
+        "ms": [
+          380.693,
+          292.814,
+          271.802,
+          371.929,
+          462.751,
+          251.186
+        ],
+        "peak_rss_kib": [
+          110192,
+          110192,
+          109808,
+          109936,
+          110256,
+          110000
+        ]
+      }
+    },
+    "csv_filtered_sum": {
+      "command": null,
+      "stdin": "events.csv",
+      "saved": null,
+      "candidate_command": "from-csv | where n -gt 33333 | get n | math sum",
+      "candidate_stdin": "events.csv",
+      "reference_argv": [
+        "nu",
+        "--no-config-file",
+        "--stdin",
+        "-c",
+        "from csv | where n > 33333 | get n | math sum"
+      ],
+      "output_sha256": "2b92013deacbc2c2b58827cd1d6d59a21101e921dc1cdd06cca258b7b4eabd44",
+      "candidate": {
+        "median_ms": 11.481,
+        "median_peak_rss_kib": 7636.0,
+        "ms": [
+          10.685,
+          11.838,
+          11.593,
+          11.369,
+          11.262,
+          13.789
+        ],
+        "peak_rss_kib": [
+          7716,
+          7616,
+          7588,
+          7656,
+          7848,
+          6952
+        ]
+      },
+      "nu": {
+        "median_ms": 162.298,
+        "median_peak_rss_kib": 35568.0,
+        "ms": [
+          163.113,
+          161.484,
+          161.132,
+          159.198,
+          169.729,
+          166.918
+        ],
+        "peak_rss_kib": [
+          35312,
+          35312,
+          35696,
+          35696,
+          35696,
+          35440
+        ]
+      }
+    },
+    "ndjson_top_five": {
+      "command": null,
+      "stdin": "events.ndjson",
+      "saved": null,
+      "candidate_command": "from-ndjson | sort-by -r n | take 5 | to-json",
+      "candidate_stdin": "events.ndjson",
+      "reference_argv": [
+        "nu",
+        "--no-config-file",
+        "--stdin",
+        "-c",
+        "from json --objects --strict | sort-by -r n | first 5 | to json --indent 2"
+      ],
+      "output_sha256": "52938cd306da386580b39b02f4c19f6af218cdb6c5346e7b21c4ff990f7b167a",
+      "candidate": {
+        "median_ms": 46.764,
+        "median_peak_rss_kib": 8168.0,
+        "ms": [
+          44.506,
+          60.061,
+          46.366,
+          47.163,
+          44.528,
+          47.979
+        ],
+        "peak_rss_kib": [
+          8196,
+          7336,
+          8000,
+          8392,
+          8140,
+          8212
+        ]
+      },
+      "nu": {
+        "median_ms": 149.725,
+        "median_peak_rss_kib": 79792.0,
+        "ms": [
+          146.048,
+          434.099,
+          161.187,
+          137.264,
+          132.154,
+          153.402
+        ],
+        "peak_rss_kib": [
+          79856,
+          79728,
+          79728,
+          80240,
+          79600,
+          80068
+        ]
+      }
+    },
+    "ndjson_to_csv": {
+      "command": null,
+      "stdin": "events.ndjson",
+      "saved": null,
+      "candidate_command": "from-ndjson | to-csv",
+      "candidate_stdin": "events.ndjson",
+      "reference_argv": [
+        "nu",
+        "--no-config-file",
+        "--stdin",
+        "-c",
+        "from json --objects --strict | to csv"
+      ],
+      "output_sha256": "48b29ed25b2eb166489f9b986d8f34236bcc0ed29498a5bf6c171063f7c63f31",
+      "candidate": {
+        "median_ms": 51.805,
+        "median_peak_rss_kib": 8654.0,
+        "ms": [
+          53.464,
+          49.408,
+          45.348,
+          50.145,
+          60.77,
+          58.955
+        ],
+        "peak_rss_kib": [
+          8700,
+          8608,
+          8552,
+          8572,
+          8868,
+          8732
+        ]
+      },
+      "nu": {
+        "median_ms": 179.393,
+        "median_peak_rss_kib": 28528.0,
+        "ms": [
+          180.842,
+          174.558,
+          177.943,
+          171.898,
+          390.458,
+          234.574
+        ],
+        "peak_rss_kib": [
+          28272,
+          28912,
+          28272,
+          28528,
+          28528,
+          28800
+        ]
+      }
+    },
+    "json_document_sum": {
+      "command": null,
+      "stdin": "events.json",
+      "saved": null,
+      "candidate_command": "from-json | math sum n",
+      "candidate_stdin": "events.json",
+      "reference_argv": [
+        "nu",
+        "--no-config-file",
+        "--stdin",
+        "-c",
+        "from json --strict | get n | math sum"
+      ],
+      "output_sha256": "f9cb6a31b60a88b69cb9a46e7873c7311a2a0ac9208ea9681cf8171c71ebfb7a",
+      "candidate": {
+        "median_ms": 8.977,
+        "median_peak_rss_kib": 10318.0,
+        "ms": [
+          7.277,
+          8.9,
+          8.362,
+          11.454,
+          11.997,
+          9.054
+        ],
+        "peak_rss_kib": [
+          10284,
+          10340,
+          10296,
+          10384,
+          9384,
+          10392
+        ]
+      },
+      "nu": {
+        "median_ms": 204.222,
+        "median_peak_rss_kib": 114658.0,
+        "ms": [
+          178.769,
+          382.804,
+          190.599,
+          212.138,
+          196.307,
+          643.945
+        ],
+        "peak_rss_kib": [
+          114780,
+          114452,
+          114736,
+          114580,
+          114836,
+          114404
+        ]
+      }
+    },
+    "json_array_prefix": {
+      "command": null,
+      "stdin": null,
+      "saved": null,
+      "candidate_command": "from-json --stream events.json | take 5 | to-json",
+      "candidate_stdin": null,
+      "reference_argv": [
+        "nu",
+        "--no-config-file",
+        "-c",
+        "open --raw events.json | from json --strict | first 5 | to json --indent 2"
+      ],
+      "output_sha256": "74774c41b994d317a5cbdb757f8622efbed9a9857a39eab9bca89d88f11f7ae5",
+      "candidate": {
+        "median_ms": 2.69,
+        "median_peak_rss_kib": 7942.0,
+        "ms": [
+          2.139,
+          3.53,
+          2.468,
+          3.125,
+          2.548,
+          2.832
+        ],
+        "peak_rss_kib": [
+          7976,
+          7992,
+          8040,
+          7908,
+          7852,
+          7860
+        ]
+      },
+      "nu": {
+        "median_ms": 165.607,
+        "median_peak_rss_kib": 110804.0,
+        "ms": [
+          242.635,
+          352.543,
+          173.885,
+          157.329,
+          147.406,
+          143.528
+        ],
+        "peak_rss_kib": [
+          110900,
+          110964,
+          110580,
+          110964,
+          110452,
+          110708
+        ]
+      }
+    },
+    "csv_sum": {
+      "command": null,
+      "stdin": "events.csv",
+      "saved": null,
+      "candidate_command": "from-csv | math sum n",
+      "candidate_stdin": "events.csv",
+      "reference_argv": [
+        "nu",
+        "--no-config-file",
+        "--stdin",
+        "-c",
+        "from csv | get n | math sum"
+      ],
+      "output_sha256": "f9cb6a31b60a88b69cb9a46e7873c7311a2a0ac9208ea9681cf8171c71ebfb7a",
+      "candidate": {
+        "median_ms": 11.952,
+        "median_peak_rss_kib": 7500.0,
+        "ms": [
+          11.97,
+          11.832,
+          11.39,
+          13.141,
+          11.934,
+          28.894
+        ],
+        "peak_rss_kib": [
+          7400,
+          7580,
+          7596,
+          7456,
+          7532,
+          7468
+        ]
+      },
+      "nu": {
+        "median_ms": 61.112,
+        "median_peak_rss_kib": 38256.0,
+        "ms": [
+          60.931,
+          58.077,
+          56.228,
+          64.407,
+          61.293,
+          87.035
+        ],
+        "peak_rss_kib": [
+          38512,
+          38256,
+          38640,
+          38192,
+          38128,
+          38256
+        ]
+      }
+    },
+    "csv_file_sum": {
+      "command": null,
+      "stdin": null,
+      "saved": null,
+      "candidate_command": "from-csv events.csv | math sum n",
+      "candidate_stdin": null,
+      "reference_argv": [
+        "nu",
+        "--no-config-file",
+        "-c",
+        "open events.csv | get n | math sum"
+      ],
+      "output_sha256": "f9cb6a31b60a88b69cb9a46e7873c7311a2a0ac9208ea9681cf8171c71ebfb7a",
+      "candidate": {
+        "median_ms": 13.782,
+        "median_peak_rss_kib": 7382.0,
+        "ms": [
+          13.923,
+          16.137,
+          11.375,
+          12.196,
+          14.567,
+          13.64
+        ],
+        "peak_rss_kib": [
+          7360,
+          6696,
+          6700,
+          7452,
+          7404,
+          7500
+        ]
+      },
+      "nu": {
+        "median_ms": 66.261,
+        "median_peak_rss_kib": 38740.0,
+        "ms": [
+          108.511,
+          73.145,
+          70.253,
+          62.268,
+          62.226,
+          61.959
+        ],
+        "peak_rss_kib": [
+          38836,
+          39028,
+          38644,
+          38644,
+          38516,
+          39028
+        ]
+      }
+    },
+    "grouped_summary": {
+      "command": null,
+      "stdin": "services.jsonl",
+      "saved": null,
+      "candidate_command": "from-ndjson --strict | summarize --by service count sum n min n max n | to-json",
+      "candidate_stdin": "services.jsonl",
+      "reference_argv": [
+        "nu",
+        "--no-config-file",
+        "--stdin",
+        "-c",
+        "from json --objects --strict | group-by service --to-table | each {|g| let ns = $g.items.n; {service: $g.service, count: ($ns | length), sum_n: ($ns | math sum), min_n: ($ns | math min), max_n: ($ns | math max)}} | to json --indent 2"
+      ],
+      "output_sha256": "bbde44fdb0076e4efcb3e5ee058255a80c8df43e6a3fe32b4c9c31e67c866733",
+      "candidate": {
+        "median_ms": 45.794,
+        "median_peak_rss_kib": 7962.0,
+        "ms": [
+          48.534,
+          45.871,
+          44.307,
+          45.717,
+          45.38,
+          60.381
+        ],
+        "peak_rss_kib": [
+          7964,
+          7960,
+          7824,
+          8068,
+          7268,
+          7976
+        ]
+      },
+      "nu": {
+        "median_ms": 147.816,
+        "median_peak_rss_kib": 83120.0,
+        "ms": [
+          160.112,
+          144.8,
+          148.423,
+          148.18,
+          147.452,
+          142.798
+        ],
+        "peak_rss_kib": [
+          82928,
+          82928,
+          83312,
+          82928,
+          83376,
+          83312
+        ]
+      }
+    }
+  },
+  "reference_tools": {
+    "nu": {
+      "version": "0.117.0",
+      "sha256": "2e8cf9091845a70f7132f932f11647fc0326322818e2cdc5ee88e2007b760db5"
+    }
+  }
+}
