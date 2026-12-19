@@ -590,6 +590,7 @@ impl CsvFraming {
     /// Borrow a complete LF or CRLF record directly from the reader.
     /// Copy split records and bare CRs. Quote parity carries across chunks
     /// even if a doubled quote or a quoted line ending straddles a refill.
+    #[inline(always)]
     pub(super) fn read<T>(
         &mut self,
         reader: &mut impl BufRead,
@@ -673,7 +674,12 @@ fn csv_rows(
     let mut framing = CsvFraming::default();
     let mut columns = None;
     let mut projection = projection;
-    let mut parse = move |bytes: &[u8], has_quotes| -> io::Result<Option<Value>> {
+    let mut parse = move |bytes: &[u8], has_quotes: bool| -> io::Result<Option<Value>> {
+        if !has_quotes && matches!(columns, Some(CsvColumns::Projected(None))) {
+            if let Some(nonblank) = schema.count_ascii_record(bytes)? {
+                return Ok(nonblank.then_some(Value::Null));
+            }
+        }
         let text = std::str::from_utf8(bytes).map_err(|error| {
             io::Error::other(format!(
                 "invalid UTF-8 at byte {} of record",

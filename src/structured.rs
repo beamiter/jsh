@@ -357,6 +357,32 @@ impl CsvSchema {
         Ok(())
     }
 
+    const SHORT_RECORD_BYTES: usize = 64;
+
+    /// Count a short unquoted row in the same pass that checks for
+    /// non-ASCII bytes. Leave those rows to the ordinary UTF-8 decoder
+    /// so that invalid bytes still take precedence over a width error.
+    #[inline]
+    pub(crate) fn count_ascii_record(&mut self, input: &[u8]) -> io::Result<Option<bool>> {
+        if input.len() >= Self::SHORT_RECORD_BYTES {
+            return Ok(None);
+        }
+        let mut mask = 0u8;
+        let mut commas = 0;
+        for &byte in input {
+            mask |= byte;
+            commas += usize::from(byte == b',');
+        }
+        if !mask.is_ascii() {
+            return Ok(None);
+        }
+        self.record_number += 1;
+        self.check_width(commas + 1)?;
+        // str::trim also treats vertical tabs as whitespace.
+        let blank = commas == 0 && input.iter().all(|b| b.is_ascii_whitespace() || *b == 11);
+        Ok(Some(!blank))
+    }
+
     /// Select one field of a complete record. The framing scanner has
     /// already seen every quote, including those after the selected cell.
     pub(crate) fn project_record<'a>(
@@ -378,21 +404,35 @@ impl CsvSchema {
         self.record_number += 1;
         let mut start = 0;
         let mut index = 0;
-        // Large text columns may dwarf the requested cell. Once it is
-        // found, only count separators in the rest of the record.
-        let mut commas = memchr::memchr_iter(b',', input.as_bytes());
-        if let Some(column) = column {
-            for end in commas.by_ref() {
-                if column == index {
-                    cell = Some(Cow::Borrowed(input[start..end].trim()));
+        if input.len() < Self::SHORT_RECORD_BYTES {
+            // A short row usually fits in a cache line. Avoid setting up
+            // two separate searches for the selected cell and the tail.
+            for (end, byte) in input.bytes().enumerate() {
+                if byte == b',' {
+                    if column == Some(index) {
+                        cell = Some(Cow::Borrowed(input[start..end].trim()));
+                    }
                     index += 1;
-                    break;
+                    start = end + 1;
                 }
-                index += 1;
-                start = end + 1;
             }
+        } else {
+            // Large text columns may dwarf the requested cell. Once it is
+            // found, only count separators in the rest of the record.
+            let mut commas = memchr::memchr_iter(b',', input.as_bytes());
+            if let Some(column) = column {
+                for end in commas.by_ref() {
+                    if column == index {
+                        cell = Some(Cow::Borrowed(input[start..end].trim()));
+                        index += 1;
+                        break;
+                    }
+                    index += 1;
+                    start = end + 1;
+                }
+            }
+            index += commas.count();
         }
-        index += commas.count();
         self.check_width(index + 1)?;
         // A comma always marks a nonblank record. Trimming also consumes
         // the final CR or LF retained by the streaming record reader.
@@ -586,6 +626,32 @@ pub fn write_json_stdout(records: &[Value]) {
 #[cfg(test)]
 mod csv_projection_tests {
     use super::CsvSchema;
+
+    #[test]
+    fn counting_short_ascii_rows_preserves_width_and_blank_semantics() {
+        let mut rows = CsvSchema::default();
+        rows.parse("a,b\n").unwrap();
+        for byte in 0u8..=127 {
+            if matches!(byte, b'"' | b'\r' | b'\n') {
+                continue;
+            }
+            let expected = !char::from(byte).is_whitespace();
+            assert_eq!(
+                rows.count_ascii_record(&[byte, b'\n']).unwrap(),
+                Some(expected)
+            );
+        }
+        let mut rows = CsvSchema::default();
+        rows.parse("a,b\n").unwrap();
+        assert_eq!(rows.count_ascii_record(b" , \r").unwrap(), Some(true));
+        assert_eq!(rows.count_ascii_record(b",,\xff").unwrap(), None);
+        assert_eq!(rows.count_ascii_record("二,3".as_bytes()).unwrap(), None);
+        assert_eq!(rows.count_ascii_record(&[b'x'; 64]).unwrap(), None);
+        assert_eq!(
+            rows.count_ascii_record(b",,").unwrap_err().to_string(),
+            "record 3: expected at most 2 fields, found 3"
+        );
+    }
 
     #[test]
     fn selecting_a_column_agrees_with_full_records_and_error_locations() {
