@@ -1,11 +1,14 @@
 //! Encode a table with a first-seen union of column names. A late new
-//! column can require padding every earlier record. Stage their CSV text
-//! with its width and length, keeping only the header and one row in RAM.
-use super::{writers::spool, Value, ValueStream};
+//! column can require padding every earlier record. Keep the body in its
+//! final form for tables with a stable header.
+use super::{
+    writers::{spool, Staged},
+    Value, ValueStream,
+};
 use indexmap::{IndexMap, IndexSet};
 use memchr::{memchr, memchr3, memchr_iter};
 use nix::libc;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 
 fn cell(bytes: &mut Vec<u8>, text: &str, single: bool) {
     // A one-cell empty row must be distinguishable from a blank line.
@@ -94,25 +97,34 @@ fn encode_record(
     )
 }
 
+struct CsvBody {
+    data: Staged,
+    columns: usize,
+    changes: Vec<(usize, usize)>,
+}
+
 /// Save requires records. The original to-csv command also accepts
 /// non-records and projects their missing cells as empty strings.
-pub(super) fn write_csv(
-    mut output: impl Write,
+fn encode_csv(
     rows: ValueStream,
     limit: libc::rlim_t,
     records_only: bool,
-) -> io::Result<()> {
+) -> io::Result<(Vec<u8>, CsvBody)> {
     let mut body = spool(limit);
-    let mut staged = BufWriter::new(&mut body);
+    let mut staged = BufWriter::with_capacity(64 * 1024, &mut body);
     let mut names = IndexSet::new();
     let mut line = Vec::new();
     let mut positions = Vec::new();
-    let mut count = 0;
+    let mut count = 0usize;
+    // The union only grows. Even a long, sparse stream needs at most
+    // one boundary per column, and a stable table needs no boundaries.
+    let mut changes = Vec::new();
     for row in rows {
         if crate::signal::pending_status().is_some() {
             return Err(io::ErrorKind::Interrupted.into());
         }
         line.clear();
+        let width = names.len();
         if let Value::Record(record) = &row {
             encode_record(&mut line, &mut names, record, &mut positions)?;
         } else if records_only {
@@ -122,46 +134,122 @@ pub(super) fn write_csv(
         } else {
             encode_values(&mut line, std::iter::repeat_n(None, names.len()))?;
         }
-        staged.write_all(&names.len().to_le_bytes())?;
-        staged.write_all(&line.len().to_le_bytes())?;
+        if width != names.len() && count != 0 {
+            changes.push((count, width));
+        }
+        line.push(b'\n');
         staged.write_all(&line)?;
-        count += 1usize;
+        count += 1;
     }
     staged.flush()?;
     drop(staged);
-    if records_only && count == 0 {
-        return Ok(());
-    }
+    let body = body.finish()?;
 
-    line.clear();
+    let mut header = Vec::new();
     for (index, name) in names.iter().enumerate() {
         if index != 0 {
-            line.push(b',');
+            header.push(b',');
         }
-        cell(&mut line, name, names.len() == 1);
+        cell(&mut header, name, names.len() == 1);
     }
-    output.write_all(&line)?;
-    output.write_all(b"\n")?;
-    let mut body = BufReader::new(body.finish()?);
-    for _ in 0..count {
+    if !records_only || count != 0 {
+        header.push(b'\n');
+    }
+    Ok((
+        header,
+        CsvBody {
+            data: body,
+            columns: names.len(),
+            changes,
+        },
+    ))
+}
+
+/// An intermediate converter owns its final byte vector. Padding can
+/// make a tiny input large, so write it directly into that vector.
+pub(super) fn csv_bytes(rows: ValueStream, limit: libc::rlim_t) -> io::Result<Vec<u8>> {
+    let (mut bytes, mut body) = encode_csv(rows, limit, false)?;
+    if body.changes.is_empty() {
+        let size = usize::try_from(body.data.remaining()).map_err(io::Error::other)?;
+        let offset = bytes.len();
+        bytes.try_reserve_exact(size).map_err(io::Error::other)?;
+        bytes.resize(offset + size, 0);
+        for chunk in bytes[offset..].chunks_mut(64 * 1024) {
+            if crate::signal::pending_status().is_some() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            body.data.read_exact(chunk)?;
+        }
+    } else {
+        write_padded(body, &mut bytes)?;
+    }
+    Ok(bytes)
+}
+
+pub(super) fn stage_csv(
+    rows: ValueStream,
+    limit: libc::rlim_t,
+    records_only: bool,
+) -> io::Result<Staged> {
+    let (header, body) = encode_csv(rows, limit, records_only)?;
+    if body.changes.is_empty() {
+        return Ok(body.data.with_header(header));
+    }
+    let mut padded = spool(limit);
+    let mut output = BufWriter::with_capacity(64 * 1024, &mut padded);
+    output.write_all(&header)?;
+    write_padded(body, &mut output)?;
+    output.flush()?;
+    drop(output);
+    padded.finish()
+}
+
+fn write_padded(body: CsvBody, mut output: impl Write) -> io::Result<()> {
+    // Only a table that acquired columns after its first row needs
+    // another pass. Quoted line breaks belong to their cell.
+    let mut input = BufReader::with_capacity(64 * 1024, body.data);
+    let mut line = Vec::new();
+    let mut start = 0;
+    for (end, width) in body.changes {
+        for _ in start..end {
+            line.clear();
+            let mut quoted = false;
+            loop {
+                if crate::signal::pending_status().is_some() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let offset = line.len();
+                if input.read_until(b'\n', &mut line)? == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                // Escaped quotes occur in pairs and leave parity unchanged.
+                quoted ^= memchr_iter(b'"', &line[offset..]).count() % 2 == 1;
+                if !quoted {
+                    break;
+                }
+            }
+            line.pop();
+            if width == 0 && body.columns == 1 {
+                line.extend_from_slice(b"\"\"");
+            }
+            let extra = body.columns - width.max(1);
+            line.resize(line.len() + extra, b',');
+            line.push(b'\n');
+            output.write_all(&line)?;
+        }
+        start = end;
+    }
+    // Rows after the final boundary already have the correct width.
+    loop {
         if crate::signal::pending_status().is_some() {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let mut bytes = [0; size_of::<usize>()];
-        body.read_exact(&mut bytes)?;
-        let width = usize::from_le_bytes(bytes);
-        body.read_exact(&mut bytes)?;
-        let length = usize::from_le_bytes(bytes);
-        line.resize(length, 0);
-        body.read_exact(&mut line)?;
-        // An empty record had no columns at all when we encoded it.
-        if width == 0 && names.len() == 1 {
-            line.extend_from_slice(b"\"\"");
+        let chunk = input.fill_buf()?;
+        if chunk.is_empty() {
+            return Ok(());
         }
-        let extra = names.len().saturating_sub(width.max(1));
-        line.resize(line.len() + extra, b',');
-        line.push(b'\n');
-        output.write_all(&line)?;
+        output.write_all(chunk)?;
+        let len = chunk.len();
+        input.consume(len);
     }
-    Ok(())
 }

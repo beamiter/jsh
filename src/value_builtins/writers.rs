@@ -1,7 +1,7 @@
 //! Structured exports. stdout can publish completed JSON lines immediately.
 //! File destinations are only opened after the entire input has succeeded.
 mod json;
-use super::csv_output::write_csv;
+use super::csv_output::{csv_bytes, stage_csv};
 use super::{detect_format, PipelineData, SerializableValue, ShellState, Value, ValueStream};
 use crate::pipeline_data::{check_stream_completion, record_stream_failure, stdout_destination};
 use nix::libc;
@@ -61,10 +61,9 @@ pub(super) fn vb_to_csv(
     _args: &[String],
     _state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
-    let mut output = Vec::new();
     let rows = input.into_value_iter()?;
-    file_size_limit()
-        .and_then(|limit| write_csv(&mut output, rows, limit, false))
+    let output = file_size_limit()
+        .and_then(|limit| csv_bytes(rows, limit))
         .map_err(|error| {
             eprintln!("to-csv: {error}");
             crate::signal::pending_status().unwrap_or(1)
@@ -189,9 +188,8 @@ pub(super) fn vb_save(
     Ok(PipelineData::Empty)
 }
 
-// A finite RLIMIT_FSIZE applies to each spill file too. CSV staging can
-// require two usize lengths per row, even for empty rows. Separate parts
-// let this metadata exceed the final file limit without raising SIGXFSZ.
+// A finite RLIMIT_FSIZE applies to each spill file too. Split large
+// temporary data before reaching that limit to avoid SIGXFSZ.
 const MEMORY_BYTES: usize = 1024 * 1024;
 const MAX_PARTS: usize = 16;
 
@@ -297,6 +295,17 @@ impl Spool {
 }
 
 impl Staged {
+    pub(super) fn remaining(&self) -> u64 {
+        self.remaining
+    }
+
+    pub(super) fn with_header(mut self, header: Vec<u8>) -> Self {
+        self.remaining += header.len() as u64;
+        self.parts
+            .push_front(tempfile::SpooledData::InMemory(io::Cursor::new(header)));
+        self
+    }
+
     fn check_destination(&self, path: &Path) -> io::Result<()> {
         use std::os::unix::fs::MetadataExt;
         // A previously closed /dev/fd/N (or a symlink to it) can now
@@ -390,12 +399,14 @@ fn stage_rows(
     limit: libc::rlim_t,
     saving: bool,
 ) -> io::Result<Staged> {
+    if format == "csv" {
+        return stage_csv(values, limit, saving);
+    }
     let mut staged = spool(limit);
     let mut output = io::BufWriter::with_capacity(64 * 1024, &mut staged);
     match format {
         "json" => json::write_array(&mut output, values)?,
         "ndjson" => json::write_lines(&mut output, values, false)?,
-        "csv" => write_csv(&mut output, values, limit, saving)?,
         _ => {
             for (index, value) in values.enumerate() {
                 if crate::signal::pending_status().is_some() {
