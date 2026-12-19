@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### 2026-12-19 — startup, script parsing and data pipelines
+
+- Dispatch builtins without first building the command discovery tables.
+  Skip terminal probes in noninteractive mode and import the environment once.
+- Noninteractive prompt expansions `\h` and `\H` now use the kernel host name
+  when available. This can differ from `/etc/hostname`. Interactive prompts
+  and inherited `HOSTNAME` keep their previous behavior.
+- Parse single-use scripts and syntax checks once. Reuse literal words,
+  command text and variable storage in the parser and executor.
+- Expand large braced argument indices such as `${8192}`. The unbraced
+  form `$10` still expands the first argument followed by a literal zero.
+- Borrow complete CSV records from the read buffer, project small JSON
+  summaries and reuse the sort window on ordered input.
+- Validate compact ASCII records in one pass for NDJSON projections.
+  Other records still receive full UTF-8 and JSON checks.
+- Compare startup latency using timed and blocking waits in the
+  [performance report](docs/PERFORMANCE_STARTUP_2026-12-19.md).
+
 ### 2026-12-19 — filtered columns, CSV export and shell loops
 
 - Read only the requested column for eligible `where FIELD OP VALUE | get FIELD`

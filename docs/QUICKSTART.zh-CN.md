@@ -94,6 +94,16 @@ from-ndjson --strict examples/pipelines/requests.jsonl | where ms -gt 20 | get m
 
 在这种写法中，Jsh 可以边读取边累加，同时检查其他字段是否合法。缺少 `ms` 的记录不会通过筛选。JSON、NDJSON、CSV 和 Shell 函数的测量结果见[后续性能报告](PERFORMANCE_FOLLOWUP_2026-12-19.md)。
 
+要比较两个 Linux 构建的启动耗时，在仓库根目录运行以下命令。把 `/path/to/old/jsh` 换成旧版路径。
+
+```sh
+python3 scripts/bench_startup.py --binary old /path/to/old/jsh \
+  --binary new target/release/jsh --samples 1000 --case simple \
+  --case short_script --output startup.json
+```
+
+每个版本都会启动独立进程。脚本同时记录带超时轮询和阻塞等待两种结果，便于判断 Python 等待子进程退出的方式对 P95 的影响。详见[启动延迟与性能复测](PERFORMANCE_STARTUP_2026-12-19.md)。
+
 ## 补全嵌套字段
 
 输入第一条命令到 `get items.0.sk` 时按 Tab，可补全 `sku`。第二条命令把列表展开后选取同一字段。键名与 `get` 选项重名时，可用 `get -- -i` 访问名为 `-i` 的字段。

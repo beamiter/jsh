@@ -1413,9 +1413,10 @@ cargo bench --bench bench_streaming
 ```
 
 The streaming benchmark compares individual operations on identical generated
-inputs. The [latest performance report](docs/PERFORMANCE_FOLLOWUP_2026-12-19.md)
-covers filtered columns, CSV export, shell functions and startup, with
-comparisons against the previous build, Nushell, Bash and jq. See also the
+inputs. The [startup and pipeline report](docs/PERFORMANCE_STARTUP_2026-12-19.md)
+covers median and tail latency, script parsing, loops, grouped summaries and
+narrow and wide CSV records. See also the [previous comparisons with Bash, jq
+and Nushell](docs/PERFORMANCE_FOLLOWUP_2026-12-19.md),
 [interactive measurements](docs/PERFORMANCE_2026-12-19.md) and
 [earlier results](docs/UPGRADE_2026-12-15.md).
 On Linux with GNU time, compare two local release binaries with
@@ -1431,6 +1432,17 @@ Add `--references` to include local Bash and jq commands. Add
 `--startup-samples 120` to time short invocations without GNU time.
 Pair it with `--startup-args 8192` to measure a second startup workload
 that checks the number of positional arguments.
+
+To measure launch latency on Linux, run the same commands with both a timed
+wait and a blocking wait. The latter avoids delays from Python polling for
+child exit. Each mode records every sample and reports median, P95 and P99.
+
+```sh
+python3 scripts/bench_startup.py --binary old /path/to/old/jsh \
+  --binary new target/release/jsh --samples 1000 --case simple \
+  --case short_script --output startup.json
+```
+
 With `nu` on PATH, run the separate 17-query Nushell comparison using
 
 ```sh
