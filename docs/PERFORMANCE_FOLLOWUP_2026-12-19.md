@@ -7,8 +7,13 @@ from 254.71 ms. With stream readers, filtered sums took 74–77% less
 time across NDJSON, CSV and JSON arrays.
 
 A loop making 50,000 function calls with one local variable took 89.77 ms,
-down from 195.32 ms. Unfiltered CSV reductions were slower in the main run.
-See the controls below for a second measurement of these queries.
+down from 195.32 ms.
+
+The first build showed a slowdown for unfiltered CSV reductions.
+After the fix, the [CSV reader retest](#csv-reader-retest) measured
+20–23% less time for counts and 11–14% less for sums from standard input
+compared with the original baseline.
+All other tables below describe the earlier builds identified in each section.
 
 ## How to read the measurements
 
@@ -204,7 +209,7 @@ It does not measure complete JSON validation.
 - Each GNU and static musl build passed 3,500 seeded pipeline checks,
   16,500 group means, 350 mixed averages and medians, 34,752 list expansion
   comparisons and all 26 Bash compatibility gate cases.
-- The final differential run matched 1,195 of 1,197 Bash probes. Jsh keeps
+- The differential run on `d15dc2e` matched 1,195 of 1,197 Bash probes. Jsh keeps
   its typed `let` syntax and JSON object literals. The `SECONDS` timing
   probe also differed on an earlier run.
 - A regression test delivers INT, HUP or TERM before registration of a
@@ -224,9 +229,65 @@ with `n >= 0`. Exact medians still retain samples.
 | CSV | 6,844 | 6,132 |
 | Complete JSON | 26,492 | 25,968 |
 
+## CSV reader retest
+
+The [updated reader](https://github.com/beamiter/jsh/commit/338961c655ee36cf81f7aa79dbabe9ffaa0bb860) scans
+unquoted records once, counts every field and trims only the field a query
+needs. It checks record width even for a count. A quote anywhere in a
+record sends the entire record through the original parser.
+
+We repeated five queries against the original `ed3867b` build, with 300,000
+rows and 20 measured runs per binary on each CPU. On CPUs 3 and 4, counts took
+20.1% and 23.2% less time, respectively. Sums from standard input took
+14.2% and 11.1% less time. The file sum uses the same named input on both
+builds. The tail query counts the last 299,999 rows.
+
+### [CPU 3](performance/followup_csv_3_2026-12-19.json)
+
+| Workload | Old ms | New ms | Change | Old MiB | New MiB |
+|---|---:|---:|---:|---:|---:|
+| `csv_count` | 24.91 | 19.90 | -20.1% | 7.31 | 7.12 |
+| `csv_sum` | 30.52 | 26.18 | -14.2% | 7.22 | 7.27 |
+| `csv_named_sum` | 27.67 | 22.01 | -20.5% | 7.22 | 7.14 |
+| `csv_filtered_sum` | 130.74 | 29.40 | -77.5% | 7.44 | 7.65 |
+| `csv_tail_count` | 24.71 | 18.77 | -24.0% | 7.18 | 6.95 |
+
+### [CPU 4](performance/followup_csv_4_2026-12-19.json)
+
+| Workload | Old ms | New ms | Change | Old MiB | New MiB |
+|---|---:|---:|---:|---:|---:|
+| `csv_count` | 25.10 | 19.28 | -23.2% | 7.31 | 7.16 |
+| `csv_sum` | 29.32 | 26.05 | -11.1% | 7.18 | 7.26 |
+| `csv_named_sum` | 26.51 | 20.58 | -22.4% | 7.27 | 7.19 |
+| `csv_filtered_sum` | 123.54 | 27.33 | -77.9% | 7.41 | 7.54 |
+| `csv_tail_count` | 23.84 | 18.10 | -24.1% | 7.22 | 6.96 |
+
+### [Nushell 0.117.0 on CPUs 0–3](performance/followup_csv_nu_2026-12-19.json)
+
+This comparison repeats the three CSV queries on 100,000 rows, with six
+measured runs per binary.
+
+| Workload | Tool | Tool ms | Jsh ms | Tool / Jsh | Tool MiB | Jsh MiB |
+|---|---|---:|---:|---:|---:|---:|
+| `csv_sum` | nu | 68.42 | 10.07 | 6.80× | 37.48 | 6.99 |
+| `csv_file_sum` | nu | 64.95 | 8.99 | 7.23× | 37.96 | 7.07 |
+| `csv_filtered_sum` | nu | 165.38 | 11.34 | 14.58× | 34.64 | 7.58 |
+
+### Checks on `338961c`
+
+The all-feature suite passed 2,205 tests with 8 ignored. Without default
+features, 2,094 passed with 4 ignored. All 750 pairs of CSV runs on 125
+inputs agreed with the earlier build, including 222 pairs with errors.
+The Bash corpus matched 1,194 of 1,197 probes. The three known differences
+were typed `let`, JSON object literals and the timing of `SECONDS`.
+
+Both release builds passed the pipeline, precision, list expansion and
+compatibility checks again. Under the same 96 MiB limit, the filtered sum
+over 1,100,000 CSV records used 6,788 KiB peak RSS on GNU and 5,764 KiB on musl.
+
 ## Reproduce
 
-Build both revisions in separate checkouts with
+Build `ed3867b` and `d15dc2e` in separate checkouts with
 `cargo build --locked --release --all-features`. Run the commands below from
 the updated checkout on Linux with GNU time, Bash, jq and Nu available.
 Set `GNU_TIME` to the timer path if it differs from `/usr/bin/time`.
@@ -290,4 +351,23 @@ taskset -c 4 python3 scripts/bench_value_pipelines.py --candidate "$new" \
 python3 scripts/check_value_pipelines.py --jsh "$new" --precision --large
 python3 scripts/check_list_splitting.py --jsh "$new"
 python3 scripts/bash_compat_gate.py --jsh "$new"
+```
+
+For the CSV retest, build `338961c` with the same flags. Keep `old` pointing
+to `ed3867b` and set `new` to the rebuilt binary.
+
+```sh
+for cpu in 3 4; do
+  taskset -c "$cpu" python3 scripts/bench_value_pipelines.py --candidate "$new" \
+    --baseline "$old" --baseline-ref ed3867bd1a21b94e6bb9668c76d3c06f5a1f6613 \
+    --rows 300000 --samples 20 --warmups 1 \
+    --case csv_count --case csv_sum --case csv_named_sum \
+    --case csv_filtered_sum --case csv_tail_count \
+    --output "followup_csv_${cpu}_2026-12-19.json"
+done
+
+taskset -c 0-3 python3 scripts/bench_value_pipelines.py --candidate "$new" \
+  --nushell --rows 100000 --samples 6 --warmups 1 \
+  --case csv_sum --case csv_file_sum --case csv_filtered_sum \
+  --output followup_csv_nu_2026-12-19.json
 ```

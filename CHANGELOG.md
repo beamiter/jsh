@@ -9,6 +9,8 @@
   Keep missing fields distinct from nulls and validate unselected input.
 - Recognize compact JSON records for numeric reductions, counts and small
   slices. Use the full decoder when a record needs it, including on late escapes.
+- Skip trimming unused fields during CSV counts and numeric reductions.
+  Check row widths and keep the full parser for quoted records.
 - Stage fixed-column CSV output once. Backfill earlier records only when
   the union of column names grows.
 - Move command arguments into shell functions, reuse call stack arrays and

@@ -1,0 +1,184 @@
+{
+  "baseline_ref": null,
+  "system": "Linux x86_64",
+  "cpu_affinity_count": 4,
+  "method": "Alternate fresh processes. Wall time includes GNU time. Peak RSS uses %M. Verify SHA-256 after every run.",
+  "binary_sha256": {
+    "candidate": "e86b9a63884e1a85b5ee9e2898fa05ac6ab1e38bf2167016254c77d695a27891"
+  },
+  "rows": 100000,
+  "warmups_per_binary": 1,
+  "samples_per_binary": 6,
+  "cases": {
+    "csv_sum": {
+      "command": null,
+      "stdin": "events.csv",
+      "saved": null,
+      "candidate_command": "from-csv | math sum n",
+      "candidate_stdin": "events.csv",
+      "reference_argv": [
+        "nu",
+        "--no-config-file",
+        "--stdin",
+        "-c",
+        "from csv | get n | math sum"
+      ],
+      "output_sha256": "f9cb6a31b60a88b69cb9a46e7873c7311a2a0ac9208ea9681cf8171c71ebfb7a",
+      "candidate": {
+        "median_ms": 10.066,
+        "median_peak_rss_kib": 7154.0,
+        "ms": [
+          9.667,
+          10.464,
+          9.345,
+          10.542,
+          9.648,
+          20.207
+        ],
+        "peak_rss_kib": [
+          7108,
+          7468,
+          7200,
+          6708,
+          6576,
+          7600
+        ]
+      },
+      "nu": {
+        "median_ms": 68.422,
+        "median_peak_rss_kib": 38384.0,
+        "ms": [
+          60.05,
+          64.828,
+          63.076,
+          72.015,
+          221.873,
+          353.618
+        ],
+        "peak_rss_kib": [
+          37872,
+          38640,
+          38192,
+          38640,
+          38576,
+          38000
+        ]
+      }
+    },
+    "csv_file_sum": {
+      "command": null,
+      "stdin": null,
+      "saved": null,
+      "candidate_command": "from-csv events.csv | math sum n",
+      "candidate_stdin": null,
+      "reference_argv": [
+        "nu",
+        "--no-config-file",
+        "-c",
+        "open events.csv | get n | math sum"
+      ],
+      "output_sha256": "f9cb6a31b60a88b69cb9a46e7873c7311a2a0ac9208ea9681cf8171c71ebfb7a",
+      "candidate": {
+        "median_ms": 8.986,
+        "median_peak_rss_kib": 7238.0,
+        "ms": [
+          11.022,
+          8.99,
+          8.716,
+          8.982,
+          8.549,
+          9.965
+        ],
+        "peak_rss_kib": [
+          7472,
+          7220,
+          7256,
+          7108,
+          7212,
+          7396
+        ]
+      },
+      "nu": {
+        "median_ms": 64.95,
+        "median_peak_rss_kib": 38868.0,
+        "ms": [
+          69.048,
+          71.566,
+          61.461,
+          63.581,
+          59.47,
+          66.318
+        ],
+        "peak_rss_kib": [
+          38900,
+          38900,
+          39156,
+          38260,
+          38836,
+          38836
+        ]
+      }
+    },
+    "csv_filtered_sum": {
+      "command": null,
+      "stdin": "events.csv",
+      "saved": null,
+      "candidate_command": "from-csv | where n -gt 33333 | get n | math sum",
+      "candidate_stdin": "events.csv",
+      "reference_argv": [
+        "nu",
+        "--no-config-file",
+        "--stdin",
+        "-c",
+        "from csv | where n > 33333 | get n | math sum"
+      ],
+      "output_sha256": "2b92013deacbc2c2b58827cd1d6d59a21101e921dc1cdd06cca258b7b4eabd44",
+      "candidate": {
+        "median_ms": 11.34,
+        "median_peak_rss_kib": 7760.0,
+        "ms": [
+          10.718,
+          11.514,
+          11.167,
+          10.881,
+          12.179,
+          12.946
+        ],
+        "peak_rss_kib": [
+          7892,
+          7680,
+          7792,
+          7640,
+          7884,
+          7728
+        ]
+      },
+      "nu": {
+        "median_ms": 165.375,
+        "median_peak_rss_kib": 35472.0,
+        "ms": [
+          164.64,
+          163.782,
+          166.111,
+          162.941,
+          183.399,
+          173.46
+        ],
+        "peak_rss_kib": [
+          35184,
+          35696,
+          35632,
+          35632,
+          35056,
+          35312
+        ]
+      }
+    }
+  },
+  "reference_tools": {
+    "nu": {
+      "version": "0.117.0",
+      "sha256": "2e8cf9091845a70f7132f932f11647fc0326322818e2cdc5ee88e2007b760db5"
+    }
+  }
+}
