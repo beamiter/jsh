@@ -1,5 +1,27 @@
 # Engineering handoff
 
+## 2026-12-19 — slice counts, grouped summaries and interactive edits
+
+- A bare `count` or `length` after a predictable slice can consume a row
+  count. Keep both commands in the executor loop for argument expansion
+  and status reporting. A streamed prefix must preserve the unread tail.
+  Check `json_tail_sum` as well as `json_document_large_tail` when measuring
+  changes to `last`. Only the sum needs the selected records.
+- JSON summary slots used by keys or first/last keep the original value
+  even when a numeric measure uses the same column. Finish decoding the
+  record before updating a group. CSV projections validate width and
+  quoting through the final cell of every requested record.
+- Field positions are hints. Check the name on each row. Numeric sort
+  keys include the original position for ties in both directions.
+  The JSON writer caches at most one layout of up to 64 fields with
+  at most 4,096 bytes of unescaped field names.
+- The history prefix filter only rules out candidates. Check original
+  text and directory before returning a match. Keep the ring of prefix
+  keys in sync on eviction and reload.
+- Reuse the painted input only when the cursor can move within the visible
+  rows, with unchanged text and hints. The PTY benchmark validates the
+  command output after insertion on wrapped ASCII and mixed-width input.
+
 ## 2026-12-15 — streaming numeric readers and editing
 
 - A projected stream still yields one value per valid row. Null is a

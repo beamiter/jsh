@@ -217,7 +217,9 @@ command has predictable arguments and is one of the following.
   Even `take 0` validates the entire input in document mode. Small tails
   can use a counting pass over the buffered input to avoid constructing
   earlier records. Large tails use a single pass with a rolling buffer.
-- `summarize` without `--runs` retains group keys and measures.
+- `summarize` without `--runs` decodes just the columns needed for keys
+  and measures. Multiple operations on the same field share a single
+  lookup. Keys, `first` and `last` keep the original values.
 - `count`, `length` and direct `math` reductions can skip constructing
   records. For example, `from-json events.json | math sum n` reads the
   numeric value of `n` and validates every other field. The last occurrence
@@ -227,8 +229,9 @@ A failed parse still tries the ordinary NDJSON fallback. Use
 `from-json --stream` to read a larger file or stop at an early prefix.
 
 With an immediately following `count`, `length` or numeric `math` reduction,
-`from-json --stream` and `from-ndjson` can extract just the requested
-number as each record arrives. Unselected fields are still validated.
+`from-json --stream`, `from-ndjson` and `from-csv` can extract just the
+requested number as each record arrives. CSV readers find the column
+once in the header. Unselected fields are still validated.
 For example, both of these queries consume the entire file.
 
 ```sh
@@ -238,6 +241,13 @@ from-ndjson --strict examples/pipelines/requests.jsonl | count
 
 The results are 126 and 6. Omitting `--strict` skips malformed NDJSON
 lines. A streamed JSON query fails if it reaches a malformed array element.
+
+For a direct `take`, `first`, `last`, `skip` or `drop` followed by a bare
+`count` or `length`, Jsh can compute the result without storing the selected
+rows. For example, `from-csv sales.csv | last 1000000 | count` validates
+the entire file and returns at most 1000000. A streaming `take` or `first`
+still stops at its limit. If you need the actual tail records, `last`
+still needs space for those rows.
 
 `to-ndjson` writes one compact JSON value per line. A final in-process
 stage can publish rows to a pipe or terminal as they arrive. A later error
@@ -1403,13 +1413,16 @@ cargo bench --bench bench_streaming
 ```
 
 The streaming benchmark compares individual operations on identical generated
-inputs. For whole-process measurements, see the [upgrade report](docs/UPGRADE_2026-12-15.md)
-and [raw samples](docs/performance/upgrade_2026-12-15.json).
+inputs. The [performance report](docs/PERFORMANCE_2026-12-19.md) covers
+whole-process measurements against the previous build, Nushell, Bash and
+jq, plus interactive edits. See also the [earlier measurements](docs/UPGRADE_2026-12-15.md).
 On Linux with GNU time, compare two local release binaries with
 
 ```sh
 python3 scripts/bench_value_pipelines.py --baseline /path/to/old/jsh \
   --candidate target/release/jsh --samples 6 --warmups 1 --output results.json
+python3 scripts/bench_editor.py --baseline /path/to/old/jsh \
+  --candidate target/release/jsh --samples 10 --output edits.json
 ```
 
 Add `--references` to include local Bash and jq commands. Add
@@ -1428,7 +1441,7 @@ To check a single build against Python's JSON, CSV and statistics libraries, run
 python3 scripts/check_value_pipelines.py --jsh target/release/jsh
 ```
 
-The release build job runs the default 1,650 checks with a fixed seed
+The release build job runs the default 3,100 checks with a fixed seed
 and adds `--precision` to compare integer means with exact fractions
 and test mixed integer and floating-point values that nearly cancel.
 On Linux, `--large` also checks 1.1 million rows in each of three formats

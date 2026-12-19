@@ -1,0 +1,130 @@
+{
+  "system": "Linux x86_64",
+  "method": "Alternate fresh 80x32 PTYs. Measure from bracketed paste to the next prompt, including 600 Ctrl-B, 100 Right, insertion of X, and submission to printf. Check the full output line and command status after every run.",
+  "warmups_per_binary": 1,
+  "samples_per_binary": 10,
+  "binary_sha256": {
+    "baseline": "b8436300a0fe692bd473e08e7833284963c152af0036bf6af084ee0bb9ad85c3",
+    "candidate": "ecde3c6a5395c97dcb0ed757c1c7c85edada5cb1354d54eef76e3070bc475e22"
+  },
+  "cases": {
+    "ascii": {
+      "output_sha256": "ede833c0c2174cb0d4b2307d219461b2ab334e4e8febd08ece2e83811292d31f",
+      "baseline": {
+        "median_ms": 73.672,
+        "median_pty_bytes": 950491.0,
+        "ms": [
+          93.403,
+          96.999,
+          69.155,
+          72.339,
+          63.501,
+          66.596,
+          70.084,
+          75.006,
+          79.552,
+          81.732
+        ],
+        "pty_bytes": [
+          950491,
+          950491,
+          950491,
+          950491,
+          950491,
+          950491,
+          950491,
+          950491,
+          950491,
+          950491
+        ]
+      },
+      "candidate": {
+        "median_ms": 38.934,
+        "median_pty_bytes": 11255.0,
+        "ms": [
+          39.295,
+          38.43,
+          43.378,
+          47.673,
+          38.33,
+          37.301,
+          38.574,
+          45.954,
+          36.902,
+          43.205
+        ],
+        "pty_bytes": [
+          11255,
+          11255,
+          11255,
+          11255,
+          11255,
+          11255,
+          11255,
+          11255,
+          11255,
+          11255
+        ]
+      }
+    },
+    "mixed": {
+      "output_sha256": "db245bf083ba5590b6f787c9d5991b706a0eb4a690230843e204509529917543",
+      "baseline": {
+        "median_ms": 165.825,
+        "median_pty_bytes": 1800724.0,
+        "ms": [
+          187.16,
+          165.902,
+          163.838,
+          165.749,
+          137.132,
+          163.855,
+          172.107,
+          164.353,
+          172.906,
+          172.664
+        ],
+        "pty_bytes": [
+          1800724,
+          1800724,
+          1800724,
+          1800724,
+          1800724,
+          1800724,
+          1800724,
+          1800724,
+          1800724,
+          1800724
+        ]
+      },
+      "candidate": {
+        "median_ms": 98.788,
+        "median_pty_bytes": 20877.0,
+        "ms": [
+          115.561,
+          97.625,
+          132.678,
+          81.317,
+          82.293,
+          92.863,
+          83.539,
+          105.07,
+          99.951,
+          156.517
+        ],
+        "pty_bytes": [
+          20877,
+          20877,
+          20877,
+          20877,
+          20877,
+          20877,
+          20877,
+          20877,
+          20877,
+          20877
+        ]
+      }
+    }
+  }
+}

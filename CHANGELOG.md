@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### 2026-12-19 — column selection, slice counts and interactive latency
+
+- Count slices without retaining their rows. Keep full validation for
+  documents and demand-driven prefix reads for streams.
+- Decode selected fields for JSON group summaries and CSV numeric reductions.
+  Reuse escaped JSON column names when consecutive records share a schema.
+- Cache numeric sort keys with their input positions and verify field names
+  before reusing a position for mixed records.
+- Avoid repainting fully visible wrapped input during cursor motion when
+  hints and text are unchanged. Filter history prefixes before matching
+  whole commands and directory preferences.
+- Add end-to-end tests for interactive edits, full sort order, CSV projections
+  and large counted tails under a 96 MiB address-space limit.
+
 ### 2026-12-15 — streaming queries, undo and nested completion
 
 - Extract numeric values directly for eligible streaming JSON and NDJSON

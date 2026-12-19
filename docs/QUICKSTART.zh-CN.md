@@ -69,7 +69,7 @@ echo '[{"sku":"A","factor":2},{"sku":"A","factor":3}]' \
 
 完整文档与标准输入有 64 MiB 总量上限。更大的文件请直接给流式读取命令传文件名。单项记录也有大小限制。分组过多或选取很大的字段仍会占用较多内存。
 
-流式 JSON 数组和 NDJSON 后直接接 `count` 或 `math sum 字段` 时，Jsh 可以逐条提取所需数值。其余字段仍会校验。下列命令分别得到 126 毫秒和 6 条记录。
+流式 JSON 数组、NDJSON 和 CSV 后直接接 `count` 或 `math sum 字段` 时，Jsh 可以逐条提取所需数值。CSV 读取器在表头定位列，其余字段仍会校验。下列命令分别得到 126 毫秒和 6 条记录。
 
 ```sh
 from-ndjson --strict examples/pipelines/requests.jsonl | math sum ms
@@ -77,6 +77,14 @@ from-ndjson --strict examples/pipelines/requests.jsonl | count
 ```
 
 完整文档模式下，只取末尾几项时，`last N` 可以先计数，再从已读入的字节中解析需要的记录。请求较多记录或文档很短时，Jsh 会扫描一次，随读随保留最后 N 项。
+
+如果只需行数，在 `take`、`first`、`last`、`skip` 或 `drop` 后直接接无参数的 `count` 或 `length`，Jsh 可省去暂存结果行的内存。例如，下面的命令读完整个文件、检查每一行并输出 6。即使上限设为一百万，也无需为一百万条记录预留空间。
+
+```sh
+from-ndjson --strict examples/pipelines/requests.jsonl | last 1000000 | count
+```
+
+若换成 `take 3 | count`，流式读取会在第三条记录后停止，后面的内容没有校验。性能数据和复测命令见[性能报告](PERFORMANCE_2026-12-19.md)。
 
 ## 补全嵌套字段
 
