@@ -927,11 +927,13 @@ fn run_value_stage(
 /// On error report both the originating stage and its status.
 fn execute_value_pipeline(cmds: &[Command], state: &mut ShellState) -> Result<(), (usize, i32)> {
     use crate::pipeline_data::{PipelineData, MAX_VALUE_PIPE_INPUT_BYTES};
-    use crate::value_builtins::{CountedSlice, JsonReduction, StreamProjection};
+    use crate::value_builtins::{CountedSlice, JsonReduction, RowProjection, StreamProjection};
     // Keep the original commands in the loop for signature checks, expansion
     // order and PIPESTATUS. Only the intermediate row storage is elided.
     enum Prepared {
         Reduce(JsonReduction),
+        Where(Option<JsonReduction>),
+        Get(Option<JsonReduction>),
         Slice(usize),
         Count(usize),
     }
@@ -1025,6 +1027,11 @@ fn execute_value_pipeline(cmds: &[Command], state: &mut ShellState) -> Result<()
         } else {
             None
         };
+        let filter = if document_reader || stream_reader.is_some() {
+            crate::shadowing::filtered_column(&cmds[i + 1..], state)
+        } else {
+            None
+        };
         let projected = stream_reader.and_then(|options| {
             let projection = if counted_slice.is_some() {
                 StreamProjection::Count
@@ -1041,6 +1048,14 @@ fn execute_value_pipeline(cmds: &[Command], state: &mut ShellState) -> Result<()
             };
         let result = if let Some(stage) = prepared.take() {
             match stage {
+                Prepared::Where(consumer) => {
+                    prepared = Some(Prepared::Get(consumer));
+                    Ok(data)
+                }
+                Prepared::Get(consumer) => {
+                    prepared = consumer.map(Prepared::Reduce);
+                    Ok(data)
+                }
                 Prepared::Reduce(reducer) => reducer.finish(data, state),
                 Prepared::Slice(len) => {
                     prepared = Some(Prepared::Count(len));
@@ -1055,9 +1070,36 @@ fn execute_value_pipeline(cmds: &[Command], state: &mut ShellState) -> Result<()
                 prepared = Some(Prepared::Count(len));
                 PipelineData::Empty
             })
+        } else if let Some(test) = filter {
+            if let Some(options) = stream_reader {
+                prepared = Some(Prepared::Where(None));
+                crate::value_builtins::projected_stream(
+                    name,
+                    options,
+                    RowProjection::Filter(Box::new(test)),
+                )
+            } else {
+                let bytes = crate::value_builtins::document_bytes(name, data, args)
+                    .map_err(|code| (i, code))?;
+                let consumer = cmds
+                    .get(i + 3)
+                    .and_then(|next| crate::shadowing::json_reduction(next, state));
+                if let Some((column, reduced)) = test.document(&bytes, consumer) {
+                    prepared = Some(Prepared::Where(reduced));
+                    Ok(column)
+                } else {
+                    PipelineData::Bytes(bytes)
+                        .into_values()
+                        .map(PipelineData::Values)
+                }
+            }
         } else if let Some((options, projection)) = projected {
             prepared = reduction.map(Prepared::Reduce);
-            crate::value_builtins::projected_stream(name, options, projection)
+            crate::value_builtins::projected_stream(
+                name,
+                options,
+                RowProjection::Reduce(projection),
+            )
         } else if document_reader && (counted_slice.is_some() || reduction.is_some()) {
             let bytes = crate::value_builtins::document_bytes(name, data, args)
                 .map_err(|code| (i, code))?;

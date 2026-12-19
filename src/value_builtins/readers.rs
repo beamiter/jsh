@@ -87,13 +87,70 @@ pub(crate) fn stream_from_stdin(
     }
 }
 
+/// Numeric reducers keep one item per record, while a fused where/get
+/// emits only matching cells. Some(Null) is a real value in either case.
+pub(crate) enum RowProjection {
+    Reduce(StreamProjection),
+    Filter(Box<super::FieldComparison>),
+}
+
+impl RowProjection {
+    pub(super) fn decode_prefix(&self, bytes: &[u8]) -> Option<(Option<Value>, usize)> {
+        use serde::Deserializer;
+        match self {
+            Self::Reduce(plan) => plan.decode_prefix(bytes).map(|(v, n)| (Some(v), n)),
+            Self::Filter(test) => {
+                let column = crate::value::JsonColumn(&test.field);
+                if let Some((cell, used)) = column.plain_object(bytes) {
+                    return Some((cell.filter(|v| test.matches_cell(v)), used));
+                }
+                let mut parser = serde_json::Deserializer::from_slice(bytes);
+                let cell = parser.deserialize_any(column).ok()?;
+                Some((
+                    cell.filter(|v| test.matches_cell(v)),
+                    parser.into_iter::<()>().byte_offset(),
+                ))
+            }
+        }
+    }
+
+    fn decode_line(&self, line: &str) -> serde_json::Result<Option<Value>> {
+        use serde::Deserializer;
+        match self {
+            Self::Reduce(plan) => plan.decode_line(line).map(Some),
+            Self::Filter(test) => {
+                let column = crate::value::JsonColumn(&test.field);
+                if let Some((cell, used)) = column.plain_object(line.as_bytes()) {
+                    if used == line.len() {
+                        return Ok(cell.filter(|v| test.matches_cell(v)));
+                    }
+                }
+                let mut parser = serde_json::Deserializer::from_str(line);
+                let cell = parser.deserialize_any(column)?;
+                parser.end()?;
+                Ok(cell.filter(|v| test.matches_cell(v)))
+            }
+        }
+    }
+
+    pub(super) fn project(&self, value: &Value) -> Option<Value> {
+        match self {
+            Self::Reduce(plan) => Some(plan.project(value)),
+            Self::Filter(test) => value
+                .get(&test.field)
+                .filter(|v| test.matches_cell(v))
+                .cloned(),
+        }
+    }
+}
+
 /// Called only for a file operand or a direct consumer that drains stdin.
 /// Keep the same readers, caps, interrupt points and source diagnostics as
 /// the ordinary row pipeline.
 pub(crate) fn projected_stream(
     name: &str,
     options: &ReaderArgs<'_>,
-    projection: StreamProjection,
+    projection: RowProjection,
 ) -> Result<PipelineData, i32> {
     if name == "from-ndjson" {
         let format = LineFormat::Json {
@@ -343,7 +400,7 @@ enum LineFormat {
     Text,
     Json {
         strict: bool,
-        projection: Option<StreamProjection>,
+        projection: Option<RowProjection>,
     },
 }
 
@@ -399,10 +456,10 @@ impl LineParser {
                 projection: Some(projection),
                 ..
             } => projection.decode_line(line),
-            _ => serde_json::from_str(line).map(|JsonValueInput(value)| value),
+            _ => serde_json::from_str(line).map(|JsonValueInput(value)| Some(value)),
         };
         match value {
-            Ok(value) => Some(value),
+            Ok(value) => value,
             Err(error) if matches!(self.format, LineFormat::Json { strict: true, .. }) => {
                 let detail = error.to_string();
                 let detail = detail
@@ -496,12 +553,16 @@ fn csv_number(cell: &str) -> Option<Value> {
     })
 }
 
+fn csv_cell(cell: std::borrow::Cow<'_, str>) -> Value {
+    csv_number(&cell).unwrap_or_else(|| Value::String(cell.into_owned()))
+}
+
 fn csv_value(headers: &[impl AsRef<str>], row: crate::structured::CsvRecord<'_>) -> Value {
     let mut cells = row.fields.into_iter();
     let mut rec = IndexMap::with_capacity(headers.len());
     for header in headers {
         let cell = cells.next().unwrap_or_default();
-        let val = csv_number(&cell).unwrap_or_else(|| Value::String(cell.into_owned()));
+        let val = csv_cell(cell);
         rec.insert(header.as_ref().to_owned(), val);
     }
     Value::Record(rec)
@@ -590,16 +651,18 @@ enum CsvColumns {
     // A count, a missing field or a scalar fold over records needs no
     // numeric cell. Emit null once per nonblank row in all three cases.
     Projected(Option<usize>),
+    Filtered(Option<usize>, Box<super::FieldComparison>),
 }
 
 fn csv_rows(
     mut reader: impl BufRead + Send + 'static,
-    projection: Option<StreamProjection>,
+    projection: Option<RowProjection>,
 ) -> PipelineData {
     let mut schema = crate::structured::CsvSchema::default();
     let mut buf = Vec::new();
     let mut framing = CsvFraming::default();
     let mut columns = None;
+    let mut projection = projection;
     let mut next_record = move || -> io::Result<Option<Value>> {
         while framing.read(&mut reader, &mut buf)? {
             let text = std::str::from_utf8(&buf).map_err(|error| {
@@ -620,7 +683,7 @@ fn csv_rows(
                 None => {
                     let (header, rest) = schema.parse(text)?;
                     debug_assert!(rest.is_empty());
-                    columns = Some(match &projection {
+                    columns = Some(match projection.take() {
                         None => CsvColumns::Records(
                             header
                                 .fields
@@ -628,9 +691,15 @@ fn csv_rows(
                                 .map(|name| name.into_owned())
                                 .collect(),
                         ),
-                        Some(StreamProjection::Field(name)) => CsvColumns::Projected(
-                            header.fields.iter().position(|field| field == name),
+                        Some(RowProjection::Filter(test)) => CsvColumns::Filtered(
+                            header.fields.iter().position(|field| field == &test.field),
+                            test,
                         ),
+                        Some(RowProjection::Reduce(StreamProjection::Field(name))) => {
+                            CsvColumns::Projected(
+                                header.fields.iter().position(|field| field == &name),
+                            )
+                        }
                         Some(_) => CsvColumns::Projected(None),
                     });
                 }
@@ -639,6 +708,23 @@ fn csv_rows(
                     debug_assert!(rest.is_empty());
                     if !row.blank {
                         return Ok(Some(csv_value(headers, row)));
+                    }
+                }
+                Some(CsvColumns::Filtered(column, test)) => {
+                    let mut cell = None;
+                    let (blank, rest) = schema.visit_record(text, |index, field| {
+                        if *column == Some(index) {
+                            cell = Some(field);
+                        }
+                    })?;
+                    debug_assert!(rest.is_empty());
+                    // A short record supplies an empty string, whereas an
+                    // absent header supplies no field at all.
+                    if !blank && column.is_some() {
+                        let cell = csv_cell(cell.unwrap_or_default());
+                        if test.matches_cell(&cell) {
+                            return Ok(Some(cell));
+                        }
                     }
                 }
                 Some(CsvColumns::Projected(column)) => {

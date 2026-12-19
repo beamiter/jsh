@@ -545,6 +545,21 @@ pub(crate) fn counts_rows(cmd: &Command) -> bool {
         && matches!(literal_head(simple), Some("count" | "length")))
 }
 
+pub(crate) fn filtered_column(
+    downstream: &[Command],
+    state: &ShellState,
+) -> Option<crate::value_builtins::FieldComparison> {
+    let [Command::Simple(filter), Command::Simple(get), ..] = downstream else {
+        return None;
+    };
+    if literal_head(filter)? != "where" || literal_head(get)? != "get" {
+        return None;
+    }
+    let args = preview_args(Vec::new(), &filter.words[1..], state)?;
+    let path = preview_args(Vec::new(), &get.words[1..], state)?;
+    crate::value_builtins::FieldComparison::for_projection(&args, &path, state)
+}
+
 pub(crate) fn counted_slice(
     downstream: &[Command],
     state: &ShellState,

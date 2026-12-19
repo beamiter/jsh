@@ -1,6 +1,9 @@
 //! Decode JSON straight into the pipeline's representation. This keeps
 //! array elements and object fields in one tree throughout an import.
+mod column;
+mod plain;
 use super::{NumericValue, Value};
+pub(crate) use column::JsonColumn;
 use indexmap::IndexMap;
 use serde::de::{Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use std::fmt;
@@ -174,6 +177,28 @@ pub(crate) fn visit_json_fields(
 /// A small tail gets a validation/count pass to locate its first row,
 /// avoiding the construction and destruction of all preceding records.
 pub(crate) fn json_slice(bytes: &[u8], limit: usize, tail: bool, rows: &mut Vec<Value>) -> bool {
+    // Retain byte slices only for a small selection. Even a short prefix
+    // in document mode must validate all rows, including those after it.
+    if limit <= 4096 {
+        let mut selected = std::collections::VecDeque::new();
+        if plain::array(bytes, None, |row, _| {
+            if tail && limit > 0 && selected.len() == limit {
+                selected.pop_front();
+            }
+            if selected.len() < limit {
+                selected.push_back(row);
+            }
+        }) {
+            for row in selected {
+                let Ok(JsonValueInput(value)) = serde_json::from_slice(row) else {
+                    return false;
+                };
+                rows.push(value);
+            }
+            return true;
+        }
+    }
+
     struct Slice<'a> {
         skip: usize,
         limit: usize,
@@ -233,6 +258,41 @@ impl NumberProjection<'_> {
     pub(crate) fn visit(self, bytes: &[u8], visit: impl FnMut(Option<NumericValue>)) -> bool {
         visit_rows(bytes, self, visit)
     }
+
+    fn field(&self) -> Option<&str> {
+        match self {
+            Self::Field(key) => Some(key),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn plain_object(self, bytes: &[u8]) -> Option<(Option<NumericValue>, usize)> {
+        let (sample, used) = plain::object(bytes, self.field())?;
+        Some((sample.and_then(plain::Cell::number), used))
+    }
+
+    pub(crate) fn plain_array(
+        self,
+        bytes: &[u8],
+        mut visit: impl FnMut(Option<NumericValue>),
+    ) -> bool {
+        plain::array(bytes, self.field(), |_, sample| {
+            visit(sample.and_then(plain::Cell::number))
+        })
+    }
+}
+
+/// Count only after validating the entire input. A late fallback restarts
+/// both the parser and the counter.
+pub(crate) fn json_count(bytes: &[u8]) -> Option<usize> {
+    let mut count = 0;
+    if plain::array(bytes, None, |_, _| count += 1) {
+        return Some(count);
+    }
+    count = 0;
+    NumberProjection::Skip
+        .visit(bytes, |_| count += 1)
+        .then_some(count)
 }
 
 struct FieldName<'a>(Option<&'a str>);
@@ -402,6 +462,56 @@ mod tests {
             let before = serde_json::from_str::<serde_json::Value>(text).unwrap_err();
             let after = serde_json::from_str::<JsonValueInput>(text).unwrap_err();
             assert_eq!(before.to_string(), after.to_string());
+        }
+    }
+
+    #[test]
+    fn compact_projection_matches_serde_on_single_byte_mutations() {
+        let sample = br#"[{"x":"ab","n":-23,"y":true},{"n":false,"n":"3.5"},{"n":4,"n":null}]"#;
+        let projection = NumberProjection::Field("n");
+        let check = |bytes: &[u8]| {
+            let mut fast = Vec::new();
+            if !projection.plain_array(bytes, |n| fast.push(n)) {
+                return false;
+            }
+            let mut expected = Vec::new();
+            assert!(projection.visit(bytes, |n| expected.push(n)), "{bytes:?}");
+            assert_eq!(format!("{fast:?}"), format!("{expected:?}"), "{bytes:?}");
+            true
+        };
+        assert!(check(sample));
+        let mut changed = sample.to_vec();
+        for (i, &original) in sample.iter().enumerate() {
+            for byte in 0..=u8::MAX {
+                changed[i] = byte;
+                check(&changed);
+            }
+            changed[i] = original;
+            changed.remove(i);
+            check(&changed);
+            changed.insert(i, original);
+        }
+    }
+
+    #[test]
+    fn compact_projection_defers_noncanonical_rows_to_serde() {
+        for row in [
+            r#"{"n":-0}"#,
+            r#"{"n":01}"#,
+            r#"{"n":0.5}"#,
+            r#"{"n":9999999999999999999}"#,
+            r#"{"n":1,"x":1e999}"#,
+            r#"{"n":1,"x":"λ"}"#,
+            r#"{"n":1,"x":"\uD800"}"#,
+            r#"{"n":1,}"#,
+            r#"{"n":1},"#,
+            r#"{"n": 1}"#,
+        ] {
+            let bytes = format!("[{row}]");
+            assert!(
+                !NumberProjection::Skip.plain_array(bytes.as_bytes(), |_| {}),
+                "{row}"
+            );
         }
     }
 

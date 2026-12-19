@@ -1,9 +1,9 @@
 //! Pull one member of a top-level JSON array from a buffered file.
 //!
-//! Only the outer delimiters are ours. serde_json validates each complete
-//! element, including numbers, UTF-8, nested syntax and escapes. Keeping the
-//! framing state across reads avoids repeatedly parsing a large partial row.
-use super::{aggregate::StreamProjection, PipelineData, Value, MAX_OPEN_FILE_BYTES};
+//! Validate complete elements before publishing them. Numeric projections
+//! recognize a subset of flat ASCII records and defer all other forms to
+//! serde_json. Keep framing state across reads to avoid rescanning split rows.
+use super::{readers::RowProjection, PipelineData, Value, MAX_OPEN_FILE_BYTES};
 use crate::pipeline_data::record_stream_failure;
 use crate::value::JsonValueInput;
 use std::io::{self, BufRead};
@@ -18,14 +18,14 @@ pub(super) fn rows(reader: impl BufRead + Send + 'static) -> PipelineData {
 
 pub(super) fn projected_rows(
     reader: impl BufRead + Send + 'static,
-    projection: StreamProjection,
+    projection: RowProjection,
 ) -> PipelineData {
     array_rows(reader, Some(projection))
 }
 
 fn array_rows(
     reader: impl BufRead + Send + 'static,
-    projection: Option<StreamProjection>,
+    projection: Option<RowProjection>,
 ) -> PipelineData {
     let mut array = ArrayReader::new(reader);
     array.projection = projection;
@@ -52,7 +52,7 @@ pub(crate) fn first_json_member(sample: &[u8]) -> Option<Value> {
 
 struct ArrayReader<R> {
     reader: R,
-    projection: Option<StreamProjection>,
+    projection: Option<RowProjection>,
     partial: Vec<u8>,
     element: usize,
     closed: bool,
@@ -69,18 +69,21 @@ fn whitespace(bytes: &[u8]) -> usize {
         .count()
 }
 
-/// Most rows fit in the current buffer. Let serde find their end while
+/// Most rows fit in the current buffer. Let the decoder find their end while
 /// decoding them, avoiding a separate framing scan. A successful parse
 /// alone is insufficient: "12" at a buffer boundary might start "123".
 /// Never consume input on a miss. The incremental scanner below handles
 /// split members and preserves the diagnostics for malformed framing.
-fn buffered_member(bytes: &[u8], projection: Option<&StreamProjection>) -> Option<(Value, usize)> {
+fn buffered_member(
+    bytes: &[u8],
+    projection: Option<&RowProjection>,
+) -> Option<(Option<Value>, usize)> {
     let (value, offset) = if let Some(projection) = projection {
         projection.decode_prefix(bytes)?
     } else {
         let mut parser = serde_json::Deserializer::from_slice(bytes).into_iter::<JsonValueInput>();
         let JsonValueInput(value) = parser.next()?.ok()?;
-        (value, parser.byte_offset())
+        (Some(value), parser.byte_offset())
     };
     let end = offset + whitespace(&bytes[offset..]);
     matches!(bytes.get(end), Some(b',' | b']')).then_some((value, end))
@@ -153,22 +156,27 @@ impl<R: BufRead> ArrayReader<R> {
                 }
                 _ => {}
             }
-            if member.len() >= 2 {
-                // Bound speculative work even when a Cursor exposes a
-                // whole document. Never retry the fast path after refill.
-                let window = &member[..member.len().min(BUFFER_BYTES).min(MAX_OPEN_FILE_BYTES + 1)];
-                if let Some((value, end)) = buffered_member(window, self.projection.as_ref()) {
-                    self.closed = member[end] == b']';
-                    self.reader.consume(spaces + end + 1);
-                    return Ok(Some(value));
-                }
+            let window = &member[..member.len().min(BUFFER_BYTES).min(MAX_OPEN_FILE_BYTES + 1)];
+            let cell = if let Some((value, end)) = buffered_member(window, self.projection.as_ref())
+            {
+                self.closed = member[end] == b']';
+                self.reader.consume(spaces + end + 1);
+                value
+            } else {
+                self.reader.consume(spaces);
+                self.read_split_member()?
+            };
+            if cell.is_some() {
+                return Ok(cell);
             }
-            self.reader.consume(spaces);
-            return self.read_split_member().map(Some);
+            // A rejected row still counts for source error locations.
+            if !self.closed {
+                self.element += 1;
+            }
         }
     }
 
-    fn read_split_member(&mut self) -> io::Result<Value> {
+    fn read_split_member(&mut self) -> io::Result<Option<Value>> {
         self.partial.clear();
         let mut frame = MemberFrame::default();
         loop {
@@ -194,13 +202,24 @@ impl<R: BufRead> ArrayReader<R> {
                     self.partial.extend_from_slice(&bytes[..end]);
                     self.partial.as_slice()
                 };
-                // A split row or failed fast parse goes through the ordinary
-                // decoder first, preserving the exact syntax diagnostics.
+                // A row spanning buffers can still avoid materializing a
+                // record. Retry only after a refill, and use the ordinary
+                // decoder on any miss to preserve syntax diagnostics.
+                if !self.partial.is_empty() {
+                    if let Some((value, used)) =
+                        self.projection.as_ref().and_then(|p| p.decode_prefix(item))
+                    {
+                        if used + whitespace(&item[used..]) == item.len() {
+                            self.reader.consume(end + 1);
+                            return Ok(value);
+                        }
+                    }
+                }
                 let JsonValueInput(value) = serde_json::from_slice(item).map_err(invalid)?;
                 self.reader.consume(end + 1);
                 return Ok(match &self.projection {
                     Some(projection) => projection.project(&value),
-                    None => value,
+                    None => Some(value),
                 });
             }
             self.partial.extend_from_slice(bytes);
@@ -295,6 +314,38 @@ mod tests {
             reader.read_member().unwrap_err().to_string(),
             "trailing data after array"
         );
+    }
+
+    #[test]
+    fn split_projections_match_complete_records_and_diagnostics() {
+        for input in [
+            r#"[{"n":2,"n":-13},{"n":0,"s":"λ"} ,{"n":true},{"n":"4.5"}]"#,
+            r#"[{"n":1}{"n":2}]"#,
+            r#"[{"n":1,"other":1e999}]"#,
+            r#"[{"n":1,"other":"\uD800"}]"#,
+            r#"[{"n":1},]"#,
+        ] {
+            for size in 1..=input.len() {
+                let mut plain = ArrayReader::new(input.as_bytes());
+                let mut fast = ArrayReader::new(BufReader::with_capacity(size, input.as_bytes()));
+                fast.projection = Some(RowProjection::Reduce(
+                    crate::value_builtins::StreamProjection::Field("n".to_owned()),
+                ));
+                loop {
+                    let expected = plain
+                        .read_member()
+                        .map(|row| {
+                            row.and_then(|row| fast.projection.as_ref().unwrap().project(&row))
+                        })
+                        .map_err(|e| e.to_string());
+                    let actual = fast.read_member().map_err(|e| e.to_string());
+                    assert_eq!(actual, expected, "{input}, chunk size {size}");
+                    if !matches!(actual, Ok(Some(_))) {
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -375,8 +375,12 @@ impl StreamProjection {
 
     pub(super) fn decode_prefix(&self, bytes: &[u8]) -> Option<(Value, usize)> {
         use serde::Deserializer;
+        let projection = self.visitor();
+        if let Some((number, used)) = projection.plain_object(bytes) {
+            return Some((Self::value(number), used));
+        }
         let mut parser = serde_json::Deserializer::from_slice(bytes);
-        let number = parser.deserialize_any(self.visitor()).ok()?;
+        let number = parser.deserialize_any(projection).ok()?;
         // The stream iterator starts at the deserializer's current offset.
         // The array reader still needs to verify the following delimiter.
         let offset = parser.into_iter::<()>().byte_offset();
@@ -385,8 +389,14 @@ impl StreamProjection {
 
     pub(super) fn decode_line(&self, line: &str) -> serde_json::Result<Value> {
         use serde::Deserializer;
+        let projection = self.visitor();
+        if let Some((number, used)) = projection.plain_object(line.as_bytes()) {
+            if used == line.len() {
+                return Ok(Self::value(number));
+            }
+        }
         let mut parser = serde_json::Deserializer::from_str(line);
-        let number = parser.deserialize_any(self.visitor())?;
+        let number = parser.deserialize_any(projection)?;
         parser.end()?;
         Ok(Self::value(number))
     }
@@ -397,6 +407,42 @@ impl StreamProjection {
             Self::Scalar => value.as_number(),
             Self::Field(field) => numeric_sample(value, Some(field)),
         })
+    }
+}
+
+impl super::FieldComparison {
+    /// A document must be validated before any output. When the projected
+    /// cells feed a reducer, retain its state instead of a second table.
+    pub(crate) fn document(
+        &self,
+        bytes: &[u8],
+        consumer: Option<JsonReduction>,
+    ) -> Option<(PipelineData, Option<JsonReduction>)> {
+        let column = crate::value::JsonColumn(&self.field);
+        if let Some(JsonReduction(Reduction::Numeric(initial, field))) = consumer {
+            let result = column.fold(
+                bytes,
+                || initial.clone(),
+                |acc, cell| {
+                    if !self.matches_cell(&cell) {
+                        return;
+                    }
+                    if matches!(acc.fold, Fold::Count) {
+                        acc.n += 1;
+                    } else if let Some(number) = numeric_sample(&cell, field.as_deref()) {
+                        acc.add(number);
+                    }
+                },
+            )?;
+            let reduced = JsonReduction(Reduction::Numeric(result, field));
+            return Some((PipelineData::Empty, Some(reduced)));
+        }
+        let rows = column.fold(bytes, Vec::new, |rows, cell| {
+            if self.matches_cell(&cell) {
+                rows.push(cell);
+            }
+        })?;
+        Some((PipelineData::Values(rows), None))
     }
 }
 
@@ -440,17 +486,26 @@ impl JsonReduction {
     pub(crate) fn decode(mut self, bytes: &[u8]) -> Option<Self> {
         let valid = match &mut self.0 {
             Reduction::Numeric(acc, _) if matches!(acc.fold, Fold::Count) => {
-                NumberProjection::Skip.visit(bytes, |_| acc.n += 1)
+                acc.n += crate::value::json_count(bytes)? as u64;
+                true
             }
             Reduction::Numeric(acc, field) => {
                 let projection = field
                     .as_deref()
                     .map_or(NumberProjection::Scalar, NumberProjection::Field);
-                projection.visit(bytes, |sample| {
+                // A late miss restarts from byte zero, including for median.
+                let initial = acc.clone();
+                let add = |acc: &mut Accumulator, sample| {
                     if let Some(value) = sample {
                         acc.add(value);
                     }
-                })
+                };
+                if projection.plain_array(bytes, |sample| add(acc, sample)) {
+                    true
+                } else {
+                    *acc = initial;
+                    projection.visit(bytes, |sample| add(acc, sample))
+                }
             }
             Reduction::Groups(groups) => groups.decode(bytes),
             Reduction::Slice { rows, limit, tail } => {
@@ -988,5 +1043,45 @@ fn numeric_math_result(value: NumericValue) -> Value {
             Value::Int(number as i64)
         }
         NumericValue::Float(number) => Value::Float(number),
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+
+    #[test]
+    fn late_fallback_never_repeats_a_numeric_prefix() {
+        for input in [
+            r#"[{"n":4},{"n":8},{"n":12}]"#,
+            r#"[{"n":4},{"n":8},{"n":12.0}]"#,
+            r#"[{"n":4},{"n":8},{"n":9,"\u006e":12}]"#,
+            r#"[{"n":4},{"n":8},{"n":12,"x":"λ"}]"#,
+            r#"[{"n":4},{"n":8}, {"n":12}]"#,
+        ] {
+            for (op, expected) in [("count", 3), ("sum", 24), ("median", 8), ("product", 384)] {
+                let plan = if op == "count" {
+                    JsonReduction::new(op, &[])
+                } else {
+                    JsonReduction::new("math", &[op.to_owned(), "n".to_owned()])
+                };
+                let Reduction::Numeric(acc, _) = plan.unwrap().decode(input.as_bytes()).unwrap().0
+                else {
+                    unreachable!()
+                };
+                assert_eq!(acc.n, 3, "{input} {op}");
+                assert_eq!(acc.finish().unwrap(), Value::Int(expected), "{input} {op}");
+            }
+        }
+    }
+
+    #[test]
+    fn line_projection_requires_the_whole_record() {
+        let plan = StreamProjection::Field("n".to_owned());
+        for input in [r#"{"n":4}{}"#, r#"{"n":4},"#, r#"{"n":4,"x":1e999}"#] {
+            let expected = serde_json::from_str::<serde_json::Value>(input).unwrap_err();
+            let actual = plan.decode_line(input).unwrap_err();
+            assert_eq!(actual.to_string(), expected.to_string(), "{input}");
+        }
     }
 }

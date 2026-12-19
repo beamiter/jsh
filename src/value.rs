@@ -12,7 +12,8 @@ use unicode_width::UnicodeWidthStr;
 
 mod json;
 pub(crate) use json::{
-    json_slice, visit_json_array, visit_json_fields, JsonValueInput, NumberProjection,
+    json_count, json_slice, visit_json_array, visit_json_fields, JsonColumn, JsonValueInput,
+    NumberProjection,
 };
 
 #[derive(Debug, Clone)]

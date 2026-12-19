@@ -33,7 +33,7 @@ pub(crate) use order::{sort, SortLimit};
 use order::{vb_sort, vb_sort_by};
 pub(crate) use readers::{
     document_bytes, ignores_input_with_args, projected_stream, reader_args, stream_from_stdin,
-    streams_stdin,
+    streams_stdin, RowProjection,
 };
 use readers::{read_document, vb_from_csv, vb_from_json, vb_from_ndjson, vb_lines};
 use text::{vb_fill, vb_format, vb_parse, vb_split, vb_str};
@@ -276,7 +276,7 @@ fn vb_where(
     input.filter_values(move |value| comparison.matches(value))
 }
 
-struct FieldComparison {
+pub(crate) struct FieldComparison {
     field: String,
     op: String,
     rhs: String,
@@ -298,10 +298,30 @@ impl FieldComparison {
     }
 
     fn matches(&self, value: &Value) -> bool {
+        value
+            .get(&self.field)
+            .is_some_and(|cell| self.matches_cell(cell))
+    }
+
+    // A matching row always contains the field. A subsequent get of the
+    // exact same field therefore cannot produce a missing-path error.
+    pub(crate) fn for_projection(
+        args: &[String],
+        get: &[String],
+        state: &ShellState,
+    ) -> Option<Self> {
+        let [field, op, rhs] = args else { return None };
+        let (path, _) = get_arguments(get)?;
+        if !matches!(parse_cell_path(path).as_slice(), [PathSeg::Field(name)] if name == field)
+            || lookup_closure(Some(field), state).is_some()
+        {
+            return None;
+        }
+        Self::new(field, op, rhs)
+    }
+
+    fn matches_cell(&self, field: &Value) -> bool {
         use std::borrow::Cow;
-        let Some(field) = value.get(&self.field) else {
-            return false;
-        };
         let text = || match field {
             Value::String(text) => Cow::Borrowed(text.as_str()),
             other => Cow::Owned(other.to_display_string()),
@@ -836,10 +856,7 @@ impl CountedSlice {
     }
 
     pub(crate) fn document(self, bytes: &[u8]) -> Option<usize> {
-        let mut total = 0;
-        crate::value::NumberProjection::Skip
-            .visit(bytes, |_| total += 1)
-            .then(|| self.len(total))
+        crate::value::json_count(bytes).map(|total| self.len(total))
     }
 
     pub(crate) fn stream(self, input: PipelineData) -> Result<usize, i32> {
