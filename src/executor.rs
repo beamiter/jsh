@@ -967,8 +967,8 @@ fn execute_value_pipeline(cmds: &[Command], state: &mut ShellState) -> Result<()
         }
         let name = &expanded[0];
         let args = &expanded[1..];
-        let f = match crate::value_builtins::VALUE_BUILTINS.get(name.as_str()) {
-            Some(f) => *f,
+        let f = match crate::value_builtins::value_builtin(name) {
+            Some(f) => f,
             None => {
                 eprintln!("jsh: {}: not value-aware (shouldn't happen)", name);
                 return Err((i, 1));
@@ -2081,9 +2081,7 @@ pub fn apply_closure(
                     }
                     let name = &expanded[0];
                     let extra_args = &expanded[1..];
-                    let f = crate::value_builtins::VALUE_BUILTINS
-                        .get(name.as_str())
-                        .ok_or(2_i32)?;
+                    let f = crate::value_builtins::value_builtin(name).ok_or(2_i32)?;
                     if let Some(sig) = crate::signature::SIGNATURES.get(name.as_str()) {
                         if let Err(msg) = sig.validate_args(extra_args) {
                             state.set_error(msg.clone(), 2);
@@ -2092,7 +2090,7 @@ pub fn apply_closure(
                         }
                     }
                     let result = run_value_stage(
-                        *f,
+                        f,
                         name,
                         data,
                         extra_args,

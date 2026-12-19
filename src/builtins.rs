@@ -65,11 +65,20 @@ pub fn reset_exit_request() {
     EXIT_REQUESTED.store(false, Ordering::SeqCst);
 }
 
-/// Low-level names accepted by the classic/fork-path builtin router.
-///
-/// User-facing discovery must go through [`crate::command_catalog`], which
-/// also includes value-only commands and stable help metadata.
-pub const BUILTIN_NAMES: &[&str] = &[
+// Keep ordinary dispatch independent of the help and completion indexes.
+// Both views of the classic router come from the same list.
+macro_rules! classic_names {
+    ($($name:literal),+ $(,)?) => {
+        /// Low-level classic routes. Discover commands through [`crate::command_catalog`].
+        pub const BUILTIN_NAMES: &[&str] = &[$($name),+];
+
+        pub(crate) fn is_classic_builtin(name: &str) -> bool {
+            matches!(name, $($name)|+)
+        }
+    };
+}
+
+classic_names! {
     "agent",
     "cd",
     "exit",
@@ -167,7 +176,7 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "dedupe",
     "shuffle",
     "uniq",
-];
+}
 
 #[cfg(feature = "ai")]
 fn builtin_agent(args: &[String], state: &mut ShellState) -> i32 {
@@ -558,10 +567,10 @@ pub(crate) fn run_builtin_in_pipeline(
         _ => {
             // File descriptors carry public bytes. Adjacent value adapters
             // in a forked pipeline can also pass a private typed payload.
-            if let Some(vfn) = crate::value_builtins::VALUE_BUILTINS.get(name) {
+            if let Some(vfn) = crate::value_builtins::value_builtin(name) {
                 stage.expect_output();
                 stage.publish_output_origin(crate::shadowing::adapter_output_origin(name, args));
-                return run_value_builtin_in_fork(name, *vfn, args, state, stage);
+                return run_value_builtin_in_fork(name, vfn, args, state, stage);
             }
             eprintln!("jsh: {}: builtin not yet implemented", name);
             1

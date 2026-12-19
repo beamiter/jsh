@@ -84,137 +84,154 @@ impl<S: AsRef<str>> RecordField<S> {
 
 pub type ValueBuiltin = fn(PipelineData, &[String], &mut ShellState) -> Result<PipelineData, i32>;
 
-pub static VALUE_BUILTINS: Lazy<HashMap<&'static str, ValueBuiltin>> = Lazy::new(|| {
-    let mut m: HashMap<&'static str, ValueBuiltin> = HashMap::new();
-    m.insert("from-json", vb_from_json);
-    m.insert("from-ndjson", vb_from_ndjson);
-    m.insert("to-json", vb_to_json);
-    m.insert("to-ndjson", vb_to_ndjson);
-    m.insert("to-table", vb_to_table);
-    m.insert("where", vb_where);
-    m.insert("sort-by", vb_sort_by);
-    m.insert("select", vb_select);
-    m.insert("group-by", vb_group_by);
-    m.insert("join-by", join::vb_join_by);
-    m.insert("unique", vb_unique);
-    m.insert("count", vb_count);
-    m.insert("math", aggregate::vb_math);
-    m.insert("summarize", aggregate::vb_summarize);
-    m.insert("from-csv", vb_from_csv);
-    m.insert("length", vb_count);
-    m.insert("first", vb_first);
-    m.insert("last", vb_last);
-    m.insert("reverse", vb_reverse);
-    m.insert("each", vb_each);
+// Dispatch a single name without building the entire public lookup map.
+// Keep VALUE_BUILTINS available to library clients and catalog discovery.
+macro_rules! value_routes {
+    ($($name:literal => $handler:expr),+ $(,)?) => {
+        pub(crate) fn value_builtin(name: &str) -> Option<ValueBuiltin> {
+            Some(match name {
+                $($name => $handler,)+
+                _ => return None,
+            })
+        }
+
+        pub static VALUE_BUILTINS: Lazy<HashMap<&'static str, ValueBuiltin>> = Lazy::new(|| {
+            [$($name),+].into_iter().map(|name| {
+                (name, value_builtin(name).expect("registered value builtin"))
+            }).collect()
+        });
+    };
+}
+
+value_routes! {
+    "from-json" => vb_from_json,
+    "from-ndjson" => vb_from_ndjson,
+    "to-json" => vb_to_json,
+    "to-ndjson" => vb_to_ndjson,
+    "to-table" => vb_to_table,
+    "where" => vb_where,
+    "sort-by" => vb_sort_by,
+    "select" => vb_select,
+    "group-by" => vb_group_by,
+    "join-by" => join::vb_join_by,
+    "unique" => vb_unique,
+    "count" => vb_count,
+    "math" => aggregate::vb_math,
+    "summarize" => aggregate::vb_summarize,
+    "from-csv" => vb_from_csv,
+    "length" => vb_count,
+    "first" => vb_first,
+    "last" => vb_last,
+    "reverse" => vb_reverse,
+    "each" => vb_each,
     // Phase 16b — parallel each
-    m.insert("par-each", vb_par_each);
-    m.insert("from-yaml", vb_from_yaml);
-    m.insert("to-yaml", vb_to_yaml);
-    m.insert("from-toml", vb_from_toml);
-    m.insert("to-toml", vb_to_toml);
-    m.insert("from-xml", vb_from_xml);
-    m.insert("to-xml", vb_to_xml);
-    m.insert("ls", vb_ls);
-    m.insert("ps", vb_ps);
-    m.insert("open", vb_open);
-    m.insert("save", vb_save);
-    m.insert("lines", vb_lines);
-    m.insert("split", vb_split);
-    m.insert("parse", vb_parse);
-    m.insert("str", vb_str);
-    m.insert("get", vb_get);
-    m.insert("update", |input, args, state| {
+    "par-each" => vb_par_each,
+    "from-yaml" => vb_from_yaml,
+    "to-yaml" => vb_to_yaml,
+    "from-toml" => vb_from_toml,
+    "to-toml" => vb_to_toml,
+    "from-xml" => vb_from_xml,
+    "to-xml" => vb_to_xml,
+    "ls" => vb_ls,
+    "ps" => vb_ps,
+    "open" => vb_open,
+    "save" => vb_save,
+    "lines" => vb_lines,
+    "split" => vb_split,
+    "parse" => vb_parse,
+    "str" => vb_str,
+    "get" => vb_get,
+    "update" => |input, args, state| {
         set_column("update", input, args, state)
-    });
-    m.insert("insert", |input, args, state| {
+    },
+    "insert" => |input, args, state| {
         set_column("insert", input, args, state)
-    });
-    m.insert("reject", vb_reject);
-    m.insert("wrap", vb_wrap);
-    m.insert("flatten", vb_flatten);
-    m.insert("into", vb_into);
-    m.insert("range", vb_range);
+    },
+    "reject" => vb_reject,
+    "wrap" => vb_wrap,
+    "flatten" => vb_flatten,
+    "into" => vb_into,
+    "range" => vb_range,
     // Phase 7a — iteration combinators
-    m.insert("reduce", vb_reduce);
-    m.insert("take", vb_take);
-    m.insert("skip", vb_skip);
-    m.insert("enumerate", vb_enumerate);
-    m.insert("zip", vb_zip);
+    "reduce" => vb_reduce,
+    "take" => vb_take,
+    "skip" => vb_skip,
+    "enumerate" => vb_enumerate,
+    "zip" => vb_zip,
     // Phase 7b — record/table shaping
-    m.insert("columns", vb_columns);
-    m.insert("values", vb_values);
-    m.insert("rename", vb_rename);
-    m.insert("move", vb_move);
-    m.insert("merge", vb_merge);
-    m.insert("upsert", |input, args, state| {
+    "columns" => vb_columns,
+    "values" => vb_values,
+    "rename" => vb_rename,
+    "move" => vb_move,
+    "merge" => vb_merge,
+    "upsert" => |input, args, state| {
         set_column("upsert", input, args, state)
-    });
-    m.insert("compact", vb_compact);
+    },
+    "compact" => vb_compact,
     // Phase 7c — predicates / reflection
-    m.insert("any", vb_any);
-    m.insert("all", vb_all);
-    m.insert("is-empty", vb_is_empty);
-    m.insert("describe", vb_describe);
+    "any" => vb_any,
+    "all" => vb_all,
+    "is-empty" => vb_is_empty,
+    "describe" => vb_describe,
     // Phase 7d — path / date
-    m.insert("path", vb_path);
-    m.insert("date", vb_date);
+    "path" => vb_path,
+    "date" => vb_date,
     // Phase 9b — format template
-    m.insert("format", vb_format);
+    "format" => vb_format,
     // Phase 9c — do (execute closure inline)
-    m.insert("do", vb_do);
+    "do" => vb_do,
     // Phase 10c — table utilities
-    m.insert("default", vb_default);
-    m.insert("transpose", vb_transpose);
-    m.insert("shuffle", vb_shuffle);
+    "default" => vb_default,
+    "transpose" => vb_transpose,
+    "shuffle" => vb_shuffle,
     // Phase 11a — more data utilities
-    m.insert("sort", vb_sort);
-    m.insert("to-csv", vb_to_csv);
-    m.insert("chunks", vb_chunks);
-    m.insert("window", vb_window);
-    m.insert("split-by", vb_split_by);
+    "sort" => vb_sort,
+    "to-csv" => vb_to_csv,
+    "chunks" => vb_chunks,
+    "window" => vb_window,
+    "split-by" => vb_split_by,
     // Phase 11b — encoding
-    m.insert("encode", vb_encode);
-    m.insert("decode", vb_decode);
+    "encode" => vb_encode,
+    "decode" => vb_decode,
     // Phase 12c — url parse/join
-    m.insert("url", vb_url);
+    "url" => vb_url,
     // Phase 13a — list utilities
-    m.insert("prepend", vb_prepend);
-    m.insert("append", vb_append);
-    m.insert("drop", vb_drop);
-    m.insert("headers", vb_headers);
+    "prepend" => vb_prepend,
+    "append" => vb_append,
+    "drop" => vb_drop,
+    "headers" => vb_headers,
     // Phase 13b — analytics + string distance
-    m.insert("histogram", vb_histogram);
+    "histogram" => vb_histogram,
     // Phase 13c — char / ansi / fill
-    m.insert("char", vb_char);
-    m.insert("ansi", vb_ansi);
-    m.insert("fill", vb_fill);
+    "char" => vb_char,
+    "ansi" => vb_ansi,
+    "fill" => vb_fill,
     // Phase 14a — structured errors + try/catch
-    m.insert("try", vb_try);
-    m.insert("error", vb_error);
+    "try" => vb_try,
+    "error" => vb_error,
     // Phase 14b — signatures / help
-    m.insert("help", vb_help);
+    "help" => vb_help,
     // Phase 15c — typed user functions
-    m.insert("def", vb_def);
+    "def" => vb_def,
     // Phase 16a — module import
-    m.insert("use", vb_use);
+    "use" => vb_use,
     // Phase 16c — http client
-    m.insert("http", vb_http);
-    m
-});
+    "http" => vb_http,
+}
 
 /// Builtins that are *always* treated as value-aware (override bash/external).
 /// `ls`/`ps` are intentionally excluded so a bare `ls` still runs the system
 /// command — they're only value-aware inside multi-command pipelines (see
 /// `is_value_aware_in_pipeline`).
 pub fn is_value_aware(name: &str) -> bool {
-    VALUE_BUILTINS.contains_key(name) && !is_context_only(name)
+    value_builtin(name).is_some() && !is_context_only(name)
 }
 
 /// Used by the pipeline pre-flight check: ls/ps participate as value-aware
 /// only when there's at least one other command in the pipeline (e.g.
 /// `ls | where ...`). For a bare `ls`, dispatch falls through to external.
 pub fn is_value_aware_in_pipeline(name: &str) -> bool {
-    VALUE_BUILTINS.contains_key(name)
+    value_builtin(name).is_some()
 }
 
 /// Value builtins that produce output without reading pipeline input.

@@ -212,7 +212,9 @@ pub fn contains(name: &str) -> bool {
 
 /// True when normal dispatch may invoke `name` as a shell builtin.
 pub fn is_builtin(name: &str) -> bool {
-    get(name).is_some_and(|command| command.is_builtin())
+    // A first invocation should not allocate and sort help metadata for
+    // every other command. Pipeline-only names stay external here.
+    crate::builtins::is_classic_builtin(name) || crate::value_builtins::is_value_aware(name)
 }
 
 /// Return a command's canonical name (for example, `.` resolves to `source`).
