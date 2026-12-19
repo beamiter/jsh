@@ -134,14 +134,13 @@ fn long_string(text: &[u8]) -> Option<(&[u8], &[u8])> {
     // original byte means non-ASCII. A byte below space sets the high
     // bit on subtraction. A borrow into another byte is possible only
     // after an invalid byte has already set a flag. JSON permits DEL.
-    let mut chunks = tail[..end].chunks_exact(8);
+    let (chunks, remainder) = tail[..end].as_chunks::<8>();
     let mut flags = 0_u64;
-    for chunk in &mut chunks {
-        let word = u64::from_ne_bytes(chunk.try_into().unwrap());
+    for &chunk in chunks {
+        let word = u64::from_ne_bytes(chunk);
         flags |= word | word.wrapping_sub(u64::from_ne_bytes([b' '; 8]));
     }
-    if !flags.to_ne_bytes().is_ascii() || chunks.remainder().iter().any(|b| !(32..128).contains(b))
-    {
+    if !flags.to_ne_bytes().is_ascii() || remainder.iter().any(|b| !(32..128).contains(b)) {
         return None;
     }
     Some((&text[..SHORT_STRING_BYTES + end], &tail[end + 1..]))
