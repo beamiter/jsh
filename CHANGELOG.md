@@ -2,6 +2,51 @@
 
 ## Unreleased
 
+### 2026-12-20 — shell substitutions, typed queries and terminal editing
+
+- Read `$(<"$path")` without forking. Parse quoted, continued and multiple
+  here-documents inside substitutions. Bound nested substitutions during
+  lexing and allow Ctrl-C to interrupt a blocked file substitution.
+- Release process substitution descriptors at the end of their pipeline.
+  Save the current shell's latest PID in `$!` and keep its exit status for
+  `wait`. Use `exec {fd}< <(command)` to retain a reader across commands.
+  Close a new descriptor if the shell cannot assign it to the chosen variable.
+- Expand command prefixes in order before opening redirect targets. Stop on
+  expansion errors before starting an external command or truncating a file.
+  A command without words commits its assignments before opening redirects.
+- Keep external `command` redirections in the child. Stop arithmetic
+  evaluation on a refused write, including a write to a readonly variable.
+- Check `set -u` at each variable read in expansion order. Skip unselected
+  `[[ ]]` operands, make regex captures available in the next test and
+  preserve the failed command's `PIPESTATUS` across `ERR` traps.
+- Look up array elements directly for `-v`. Keep associative keys literal
+  and propagate failures while evaluating an indexed subscript.
+- Speed up sequential `read` on seekable regular files. Rewind unused
+  bytes before the next command and avoid prefetching in background jobs.
+- Parse repeated `!` and `time` pipeline prefixes. Even pairs of negations
+  restore the original exit status and the usual `set -e` and `ERR` behavior.
+  A lone `!` suppresses nested failures when `-e` is on at pipeline entry.
+  Command groups and control flow retain the last inner `PIPESTATUS`,
+  including when their own redirections fail before the body runs.
+- Add exact nearest-rank percentiles `p0` through `p100` to `math` and
+  `summarize`. Multiple percentiles and the median share a sample buffer
+  for each field in a group. The median still averages the two middle
+  observations when the sample count is even.
+- Accumulate finite integer and floating-point inputs exactly for `sum`
+  and `avg`. Retain small residuals through cancellation and round mixed
+  integer and floating-point medians only after combining the two values.
+- Read just the columns needed by eligible filters, lookups, summaries and
+  numeric reductions over slices. Preserve strict singleton diagnostics,
+  unread stream tails and source error locations. Interrupting a lookup
+  while it waits for another row no longer reports a spurious missing key.
+- Reduce storage for sorted columns and bounded sorts. Keep stable ties and
+  validate the entire source even when the requested window is empty.
+- Scroll long commands with the cursor, reuse Unicode layout information,
+  batch bracketed paste and restore menu candidates on backspace. Clear
+  completion rows on Ctrl-C and discard queued input when a signal
+  interrupts an unfinished paste.
+- Add [reproducible query, memory and terminal measurements](docs/PERFORMANCE_2026-12-20.md).
+
 ### 2026-12-19 — startup, script parsing and data pipelines
 
 - Dispatch builtins without first building the command discovery tables.

@@ -7,6 +7,8 @@ use std::io::IsTerminal;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
+mod conditional;
+pub(crate) use conditional::run_words as run_conditional;
 mod getopts;
 mod limits;
 mod mapfile;
@@ -239,6 +241,30 @@ fn command_options(mut operands: &[String]) -> Result<CommandOptions<'_>, &str> 
     })
 }
 
+/// A plain `command external ...` can use the executor's existing child
+/// directly. Keep description modes, builtins and PATH-dependent shadows
+/// in the builtin dispatcher, which sees the final command environment.
+pub(crate) fn external_command<'a>(
+    mut args: &'a [String],
+    state: &ShellState,
+) -> Option<(&'a [String], bool)> {
+    loop {
+        let options = command_options(args).ok()?;
+        if options.describe.is_some() {
+            return None;
+        }
+        let (target, rest) = options.operands.split_first()?;
+        if !is_enabled_builtin(target, state) {
+            let default_path = options.default_path && !target.contains('/');
+            return Some((options.operands, default_path));
+        }
+        if target != "command" {
+            return None;
+        }
+        args = rest;
+    }
+}
+
 /// Whether an already-selected builtin will enter the value adapter if its
 /// setup succeeds. Used to mark redirected producers before opening files.
 pub(crate) fn resolves_value_adapter<'a>(
@@ -312,10 +338,14 @@ pub(crate) fn predict_value_adapter<'a>(
     }
 }
 
+pub(crate) fn default_program(name: &str) -> Option<String> {
+    executable_paths(name, Some(&default_command_path())).next()
+}
+
 fn command_system_program(name: &str, default_path: bool) -> Option<String> {
     if default_path {
         crate::shadowing::get(name)?;
-        executable_paths(name, Some(&default_command_path())).next()
+        default_program(name)
     } else {
         crate::shadowing::system_program(name)
     }
@@ -454,7 +484,7 @@ pub(crate) fn run_builtin_in_pipeline(
             }
             status
         }
-        "[[" => builtin_double_bracket(args, state),
+        "[[" => conditional::run_args(args, state),
         "command" => {
             let CommandOptions {
                 describe,
@@ -486,9 +516,7 @@ pub(crate) fn run_builtin_in_pipeline(
             stage.byte_output();
             stage.discard_files();
             if default_path && !cmd_name.contains('/') {
-                match program
-                    .or_else(|| executable_paths(cmd_name, Some(&default_command_path())).next())
-                {
+                match program.or_else(|| default_program(cmd_name)) {
                     Some(program) => {
                         let mut argv = args.to_vec();
                         argv[0] = program;
@@ -2206,7 +2234,8 @@ fn builtin_read(args: &[String], state: &mut ShellState) -> i32 {
 
     // The prompt and the silent mode only mean something on a terminal.
     // SAFETY: isatty only inspects the descriptor.
-    let terminal = unsafe { nix::libc::isatty(fd) } == 1;
+    let terminal =
+        (options.silent || options.prompt.is_some()) && unsafe { nix::libc::isatty(fd) } == 1;
     if let (Some(prompt), true) = (&options.prompt, terminal) {
         use std::io::Write;
         eprint!("{prompt}");
@@ -2215,7 +2244,14 @@ fn builtin_read(args: &[String], state: &mut ShellState) -> i32 {
     let echo_guard = (options.silent && terminal)
         .then(|| EchoGuard::disable(fd))
         .flatten();
-    let (input, status) = read_input(&options, deadline);
+    // A background job, subshell or sibling pipeline stage can be reading
+    // the same open file description. Rewinding a block would race it.
+    // Even a disowned job may still be using an inherited descriptor.
+    let may_share_offset = state.in_subshell
+        || state.last_bg_pid.is_some()
+        || !state.jobs.jobs.is_empty()
+        || state.shell_opts.lastpipe;
+    let (input, status) = read_input(&options, deadline, may_share_offset);
     drop(echo_guard);
 
     if status != 0 && status != 1 && status != READ_TIMEOUT_STATUS {
@@ -2327,6 +2363,33 @@ fn last_field(input: &ReadChars, ifs: &str) -> String {
 fn read_input(
     options: &ReadOptions,
     deadline: Option<std::time::Instant>,
+    may_share_offset: bool,
+) -> (Vec<(char, bool)>, i32) {
+    // A regular file can be read in blocks. Drop the reader here, before
+    // any assignments can invoke shell code that reads the same descriptor.
+    if !may_share_offset && deadline.is_none() && options.count.is_none() {
+        // SAFETY: builtin_read validated the descriptor for this call.
+        let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(options.fd) };
+        if let Some(mut reader) = crate::stream::RecordReader::for_read(fd) {
+            let (input, status) = read_chars(options, || {
+                reader.next_byte().map_err(|error| match error {
+                    crate::stream::RecordReadError::Signal(status) => status,
+                    _ => 1,
+                })
+            });
+            return (input, crate::signal::pending_status().unwrap_or(status));
+        }
+    }
+    read_chars(options, || {
+        let mut byte = [0];
+        let n = read_fd_interruptibly(options.fd, &mut byte, deadline)?;
+        Ok((n != 0).then_some(byte[0]))
+    })
+}
+
+fn read_chars(
+    options: &ReadOptions,
+    mut next: impl FnMut() -> Result<Option<u8>, i32>,
 ) -> (Vec<(char, bool)>, i32) {
     let mut chars: Vec<(char, bool)> = Vec::new();
     let mut bytes_read = 0usize;
@@ -2335,7 +2398,7 @@ fn read_input(
         if options.count.is_some_and(|count| chars.len() >= count) {
             break 0;
         }
-        let c = match read_char(options.fd, deadline) {
+        let c = match read_char(&mut next) {
             Ok(Some((c, width))) => {
                 bytes_read += width;
                 c
@@ -2367,36 +2430,30 @@ fn read_input(
     (chars, status)
 }
 
-/// Read one character from `fd`, a byte at a time so nothing beyond it is
-/// consumed (the next command reading the same descriptor must see the rest).
+/// Read one character. Both file and pipe paths use the same UTF-8 rules.
 /// A byte that does not start valid UTF-8 counts as one character and reads
 /// as U+FFFD. Returns the character and its width in bytes, or `None` at end
 /// of input.
 fn read_char(
-    fd: std::os::fd::RawFd,
-    deadline: Option<std::time::Instant>,
+    next: &mut impl FnMut() -> Result<Option<u8>, i32>,
 ) -> Result<Option<(char, usize)>, i32> {
-    let mut first = [0u8; 1];
-    if read_fd_interruptibly(fd, &mut first, deadline)? == 0 {
+    let Some(first) = next()? else {
         return Ok(None);
-    }
-    let width = match first[0] {
-        0x00..=0x7f => return Ok(Some((first[0] as char, 1))),
+    };
+    let width = match first {
+        0x00..=0x7f => return Ok(Some((first as char, 1))),
         0xc2..=0xdf => 2,
         0xe0..=0xef => 3,
         0xf0..=0xf4 => 4,
         _ => return Ok(Some((char::REPLACEMENT_CHARACTER, 1))),
     };
-    let mut buffer = [first[0], 0, 0, 0];
+    let mut buffer = [first, 0, 0, 0];
     let mut filled = 1;
     while filled < width {
-        let mut next = [0u8; 1];
-        if read_fd_interruptibly(fd, &mut next, deadline)? == 0 {
-            break;
-        }
-        buffer[filled] = next[0];
+        let Some(byte) = next()? else { break };
+        buffer[filled] = byte;
         filled += 1;
-        if next[0] & 0xc0 != 0x80 {
+        if byte & 0xc0 != 0x80 {
             break;
         }
     }
@@ -2552,7 +2609,11 @@ fn builtin_test(name: &str, args: &[String], state: &mut ShellState) -> i32 {
         args
     };
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    match evaluate_test(&args, state) {
+    let result = evaluate_test(&args, state);
+    if let Some(status) = crate::executor::report_expansion_error(state) {
+        return status;
+    }
+    match result {
         TestResult::True => 0,
         TestResult::False => 1,
         TestResult::Error(message) => {
@@ -2638,7 +2699,7 @@ fn is_test_binary_op(op: &str) -> bool {
 fn parse_or_expr(args: &[&str], idx: usize, state: &mut ShellState) -> (TestResult, usize) {
     let (mut left, mut new_idx) = parse_and_expr(args, idx, state);
 
-    while new_idx < args.len() && args[new_idx] == "-o" {
+    while state.expansion_error.is_none() && new_idx < args.len() && args[new_idx] == "-o" {
         new_idx += 1;
         let (right, next_idx) = parse_and_expr(args, new_idx, state);
 
@@ -2656,7 +2717,7 @@ fn parse_or_expr(args: &[&str], idx: usize, state: &mut ShellState) -> (TestResu
 fn parse_and_expr(args: &[&str], idx: usize, state: &mut ShellState) -> (TestResult, usize) {
     let (mut left, mut new_idx) = parse_primary(args, idx, state);
 
-    while new_idx < args.len() && args[new_idx] == "-a" {
+    while state.expansion_error.is_none() && new_idx < args.len() && args[new_idx] == "-a" {
         new_idx += 1;
         let (right, next_idx) = parse_primary(args, new_idx, state);
 
@@ -2698,7 +2759,7 @@ fn parse_primary(args: &[&str], idx: usize, state: &mut ShellState) -> (TestResu
     }
 
     if idx + 1 < args.len() {
-        if let Some(result) = unary_test(args[idx], args[idx + 1], state) {
+        if let Some(result) = unary_test(args[idx], args[idx + 1], true, state) {
             return (TestResult::from_bool(result), idx + 2);
         }
     }
@@ -2757,7 +2818,7 @@ fn compare_integers(op: &str, a: i64, b: i64) -> bool {
 
 /// The unary primaries `test`, `[` and `[[ ]]` share. `None` means `op` is
 /// not a unary operator, so the caller can treat it as an ordinary string.
-fn unary_test(op: &str, operand: &str, state: &mut ShellState) -> Option<bool> {
+fn unary_test(op: &str, operand: &str, expand_key: bool, state: &mut ShellState) -> Option<bool> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     // Everything except -h/-L follows symbolic links, like stat(2).
     let metadata = || std::fs::metadata(operand).ok();
@@ -2796,7 +2857,7 @@ fn unary_test(op: &str, operand: &str, state: &mut ShellState) -> Option<bool> {
                 unsafe { nix::libc::isatty(fd) == 1 }
             }),
         "-o" => set_option_is_known(operand) && shell_option_enabled(state, operand),
-        "-v" => variable_is_set(operand, state),
+        "-v" => variable_is_set(operand, expand_key, state),
         "-R" => is_nameref(operand, state),
         _ => return None,
     })
@@ -2827,82 +2888,88 @@ fn binary_file_test(op: &str, left: &str, right: &str) -> Option<bool> {
     })
 }
 
-/// `-v NAME`, `-v NAME[SUBSCRIPT]`: is the variable (or element) set, even to
-/// the empty string? A bare array name asks about element 0, as in bash, and
-/// `NAME[@]` about any element. An indexed subscript is an arithmetic
-/// expression (`arr[i+1]`, `arr[-1]`); an associative one is a key.
-fn variable_is_set(name: &str, state: &mut ShellState) -> bool {
-    let (base, subscript) = match name.find('[') {
-        Some(bracket) if name.ends_with(']') && bracket + 1 < name.len() - 1 => {
-            (&name[..bracket], Some(&name[bracket + 1..name.len() - 1]))
-        }
-        Some(_) => return false,
-        None => (name, None),
-    };
-    if subscript.is_none() && !base.is_empty() && base.bytes().all(|b| b.is_ascii_digit()) {
-        return match base.parse::<usize>() {
-            Ok(0) => true,
-            Ok(n) => n <= state.positional_params.len(),
-            Err(_) => false,
-        };
+/// `-v NAME` and `-v NAME[SUBSCRIPT]` test presence, including empty
+/// values. Look up the selected key directly, even for sparse arrays.
+fn variable_is_set(name: &str, expand_key: bool, state: &mut ShellState) -> bool {
+    use crate::variables::VarValue;
+    if !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) {
+        return name
+            .parse::<usize>()
+            .is_ok_and(|n| n <= state.positional_params.len());
     }
-    if !crate::environment::is_valid_identifier(base) {
+    let Some((base, subscript)) = variable_target(name) else {
         return false;
-    }
-    let is_array = state.is_array(base);
+    };
+    // A reference to a single element is not itself an array. An
+    // explicit subscript on it still has to run for its side effects.
+    let target = is_nameref(base, state).then(|| state.resolve_nameref(base));
+    let base = match &target {
+        Some(Ok(reference)) if reference.subscript.is_none() => Some(reference.name.as_str()),
+        Some(_) => None,
+        None => Some(base),
+    };
+    let present = |state: &ShellState| {
+        base.is_some_and(|name| state.is_dynamic_var(name) || state.get_var(name).is_some())
+    };
     let Some(subscript) = subscript else {
-        return if is_array {
-            state.array_keys(base).iter().any(|key| key == "0")
-        } else {
-            state.get_var(base).is_some()
-        };
+        return present(state);
     };
-    if subscript == "@" || subscript == "*" {
-        return if is_array {
-            state.array_length(base) > 0
+    let var = base.and_then(|name| state.find_variable(name));
+    if var.is_some_and(|v| v.is_assoc()) {
+        // A quoted 'map[$key]' can defer its parameter until the lookup.
+        // Never reparse an expanded key as shell or arithmetic code.
+        let expanded;
+        let key = if expand_key && simple_key_parameter(subscript) {
+            expanded = crate::expand::expand_subscript_text(subscript, state);
+            if expanded.is_empty() && state.expansion_error.is_none() {
+                eprintln!("jsh: {name}: bad array subscript");
+            }
+            &expanded
         } else {
-            state.get_var(base).is_some()
+            subscript
+        };
+        let var = base.and_then(|name| state.find_variable(name));
+        return matches!(var.map(|v| &v.value), Some(VarValue::Assoc(map)) if map.contains_key(key));
+    }
+    if matches!(subscript, "@" | "*") {
+        return match var.map(|v| &v.value) {
+            Some(VarValue::Indexed(array)) => !array.is_empty(),
+            _ => present(state),
         };
     }
-    let keys = if is_array {
-        state.array_keys(base)
-    } else if state.get_var(base).is_some() {
-        // A scalar is a one-element array.
-        vec!["0".to_string()]
-    } else {
-        Vec::new()
-    };
-    if keys.iter().any(|key| key == subscript) {
-        return true;
-    }
-    // Only indexed arrays have purely numeric keys; anything else is
-    // associative, and its subscript is a key that was not found.
-    let mut max_index: Option<i64> = None;
-    for key in &keys {
-        match key.parse::<i64>() {
-            Ok(index) => max_index = Some(max_index.map_or(index, |max| max.max(index))),
-            Err(_) => return false,
+    // Even an unset indexed array evaluates its subscript. An assignment
+    // inside it may change the array, so look up the element afterwards.
+    let index = match state.eval_assignment_index(subscript) {
+        Ok(index) => index,
+        Err((message, kind)) => {
+            state.raise_expansion_error(message, kind);
+            return false;
         }
-    }
-    let saved_error = state.expansion_error.take();
-    let value = crate::expand::expand_arithmetic(subscript, state);
-    // A bad subscript makes the answer "not set", not a failed command.
-    let failed = std::mem::replace(&mut state.expansion_error, saved_error).is_some();
-    let Ok(mut index) = value.parse::<i64>() else {
-        return false;
     };
-    if failed {
-        return false;
+    let var = base.and_then(|name| state.find_variable(name));
+    if let Some(VarValue::Indexed(array)) = var.map(|v| &v.value) {
+        if let Some(index) = array.resolve(index) {
+            return array.get(index).is_some();
+        }
+    } else if index >= 0 {
+        return index == 0 && present(state);
     }
-    if index < 0 {
-        // Negative subscripts count back from one past the highest index.
-        index = max_index.map_or(index, |max| max.saturating_add(1).saturating_add(index));
-    }
-    keys.iter().any(|key| *key == index.to_string())
+    eprintln!("jsh: {}: bad array subscript", base.unwrap_or(name));
+    false
 }
 
-/// `-R NAME`: is NAME a nameref? jsh has no namerefs (`declare -n`), so no
-/// variable ever is one.
+fn simple_key_parameter(text: &str) -> bool {
+    let Some(param) = text.strip_prefix('$') else {
+        return false;
+    };
+    let name = param
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .unwrap_or(param);
+    crate::environment::is_valid_identifier(name)
+}
+
+/// `-R NAME` tests the variable's own attributes without following a reference.
 fn is_nameref(name: &str, state: &ShellState) -> bool {
     state
         .find_variable(name)
@@ -3799,261 +3866,6 @@ fn builtin_dirs(args: &[String], state: &mut ShellState) -> i32 {
 }
 
 // ============================================================
-// [[ ]] with real regex support (Phase 2)
-// ============================================================
-
-fn builtin_double_bracket(args: &[String], state: &mut ShellState) -> i32 {
-    // Only the final token closes the conditional. An expansion in an
-    // operand can also yield the string "]]".
-    let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
-    if args.last() == Some(&"]]") {
-        args.pop();
-    }
-    if args.is_empty() {
-        return 1;
-    }
-    let mut cond = Conditional {
-        args: &args,
-        pos: 0,
-        state,
-    };
-    let status = cond.or(true);
-    if cond.pos < args.len() && status != 2 {
-        eprintln!("jsh: [[: syntax error near `{}'", args[cond.pos]);
-        return 2;
-    }
-    status
-}
-
-/// Evaluator for the expanded operands of `[[ ]]`: 0 true, 1 false, 2 error.
-///
-/// `&&` and `||` short-circuit as in bash: the skipped side is still parsed
-/// (so the position stays right) but not evaluated, because evaluating can
-/// assign (`[[ x -eq y++ ]]`) or fail (`[[ -n $x || 1/0 -eq 0 ]]`).
-struct Conditional<'a, 'b> {
-    args: &'a [&'a str],
-    pos: usize,
-    state: &'b mut ShellState,
-}
-
-impl Conditional<'_, '_> {
-    fn or(&mut self, evaluate: bool) -> i32 {
-        let mut result = self.and(evaluate);
-        while self.args.get(self.pos) == Some(&"||") {
-            self.pos += 1;
-            let right = self.and(evaluate && result == 1);
-            if evaluate && result == 1 {
-                result = right;
-            }
-        }
-        result
-    }
-
-    fn and(&mut self, evaluate: bool) -> i32 {
-        let mut result = self.primary(evaluate);
-        while self.args.get(self.pos) == Some(&"&&") {
-            self.pos += 1;
-            let right = self.primary(evaluate && result == 0);
-            if evaluate && result == 0 {
-                result = right;
-            }
-        }
-        result
-    }
-
-    fn primary(&mut self, evaluate: bool) -> i32 {
-        let args = self.args;
-        let Some(&word) = args.get(self.pos) else {
-            return 1;
-        };
-        // A binary operator in the middle wins over reading the left operand
-        // as a unary operator, negation or grouping. In `[[ $1 == -v ]]`
-        // even a `$1` containing `-n`, `!` or `(` is an operand.
-        if self.pos + 2 < args.len() && is_cond_binary_op(args[self.pos + 1]) {
-            let (left, op, right) = (word, args[self.pos + 1], args[self.pos + 2]);
-            self.pos += 3;
-            return if evaluate {
-                self.binary(left, op, right)
-            } else {
-                0
-            };
-        }
-        if word == "!" && self.pos + 1 < args.len() {
-            self.pos += 1;
-            return match self.primary(evaluate) {
-                0 => 1,
-                1 => 0,
-                error => error,
-            };
-        }
-        if word == "(" {
-            self.pos += 1;
-            let result = self.or(evaluate);
-            if args.get(self.pos) == Some(&")") {
-                self.pos += 1;
-            }
-            return result;
-        }
-        if self.pos + 1 < args.len() && is_unary_test_op(word) {
-            let operand = args[self.pos + 1];
-            self.pos += 2;
-            // Skipped operands are not evaluated: `-v a[i++]` has effects.
-            return if !evaluate || unary_test(word, operand, self.state).unwrap_or(false) {
-                0
-            } else {
-                1
-            };
-        }
-        self.pos += 1;
-        if word.is_empty() {
-            1
-        } else {
-            0
-        }
-    }
-
-    fn binary(&mut self, left: &str, op: &str, right: &str) -> i32 {
-        let status = |value: bool| if value { 0 } else { 1 };
-        match op {
-            // The expander escaped quoted metacharacters on the right,
-            // so this operand can always be interpreted as a pattern.
-            "==" | "=" => status(cond_pattern_match(right, left, self.state)),
-            "!=" => status(!cond_pattern_match(right, left, self.state)),
-            "<" => status(left < right),
-            ">" => status(left > right),
-            "=~" => eval_regex_match(left, right, self.state),
-            "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
-                match (self.arithmetic(left), self.arithmetic(right)) {
-                    (Some(a), Some(b)) => status(compare_integers(op, a, b)),
-                    _ => 1,
-                }
-            }
-            _ => status(binary_file_test(op, left, right).unwrap_or(false)),
-        }
-    }
-
-    /// Inside `[[ ]]` the operands of `-eq` and friends are arithmetic
-    /// expressions: `[[ 1+1 -eq 2 ]]` is true and `010` is octal. A malformed
-    /// expression is reported and makes the test false, as in bash.
-    fn arithmetic(&mut self, expr: &str) -> Option<i64> {
-        let saved_error = self.state.expansion_error.take();
-        let value = crate::expand::expand_arithmetic(expr, self.state);
-        let error = std::mem::replace(&mut self.state.expansion_error, saved_error);
-        match error {
-            Some(message) => {
-                eprintln!("jsh: [[: {message}");
-                None
-            }
-            None => value.parse().ok(),
-        }
-    }
-}
-
-fn is_unary_test_op(op: &str) -> bool {
-    matches!(
-        op,
-        "-n" | "-z"
-            | "-a"
-            | "-e"
-            | "-f"
-            | "-d"
-            | "-b"
-            | "-c"
-            | "-p"
-            | "-S"
-            | "-h"
-            | "-L"
-            | "-s"
-            | "-g"
-            | "-u"
-            | "-k"
-            | "-r"
-            | "-w"
-            | "-x"
-            | "-O"
-            | "-G"
-            | "-N"
-            | "-t"
-            | "-o"
-            | "-v"
-            | "-R"
-    )
-}
-
-fn is_cond_binary_op(op: &str) -> bool {
-    matches!(
-        op,
-        "==" | "="
-            | "!="
-            | "<"
-            | ">"
-            | "-eq"
-            | "-ne"
-            | "-lt"
-            | "-le"
-            | "-gt"
-            | "-ge"
-            | "=~"
-            | "-nt"
-            | "-ot"
-            | "-ef"
-    )
-}
-
-/// `[[ left =~ right ]]`. Quoted parts of the operand were already escaped by
-/// the expander, so `right` is always a regex here.
-///
-/// BASH_REMATCH is populated with the whole match followed by the capture
-/// groups; `=~` is close to useless without it.
-fn eval_regex_match(left: &str, right: &str, state: &mut ShellState) -> i32 {
-    let built = regex::RegexBuilder::new(right)
-        .case_insensitive(crate::expand::nocasematch(state))
-        .build();
-    match built {
-        Ok(re) => {
-            if let Some(captures) = re.captures(left) {
-                let mut rematch = Vec::new();
-                for i in 0..captures.len() {
-                    rematch.push(
-                        captures
-                            .get(i)
-                            .map(|m| m.as_str().to_string())
-                            .unwrap_or_default(),
-                    );
-                }
-                state.set_array("BASH_REMATCH", rematch);
-                0
-            } else {
-                state.set_array("BASH_REMATCH", Vec::new());
-                1
-            }
-        }
-        Err(e) => {
-            // Loud, like bash: a bad regex is a usage error, not "no match".
-            eprintln!("jsh: [[: {}: invalid regex: {}", right, e);
-            2
-        }
-    }
-}
-
-/// Bash enables extended patterns inside `[[ ]]` independently of the
-/// shell option. Keep the original characters for [:upper:] and [:lower:].
-fn cond_pattern_match(pattern: &str, text: &str, state: &ShellState) -> bool {
-    let nocase = crate::expand::nocasematch(state);
-    if !nocase && !pattern.contains(['*', '?', '[', '(', '\\']) {
-        return pattern == text;
-    }
-    crate::glob_match::pattern_match_with(
-        pattern,
-        text,
-        crate::glob_match::MatchOptions {
-            extglob: true,
-            nocase,
-        },
-    )
-}
-
-// ============================================================
 // declare (Phase 1)
 // ============================================================
 
@@ -4529,6 +4341,17 @@ fn exit_status(status: nix::sys::wait::WaitStatus) -> Option<(i32, i32)> {
     }
 }
 
+/// Process substitutions are reaped between commands. Keep their results
+/// available to an explicit `wait "$!"` just like completed jobs.
+pub(crate) fn remember_procsub_status(
+    state: &mut BuiltinState,
+    status: nix::sys::wait::WaitStatus,
+) {
+    if let Some((pid, code)) = exit_status(status) {
+        remember_status(&mut state.reaped, pid, code);
+    }
+}
+
 /// Block until `pid` finishes and return its status. A job the shell already
 /// reaped (an interactive shell polls its background jobs) answers from the
 /// job table or from the remembered statuses.
@@ -4625,6 +4448,12 @@ fn wait_for_next(pids: Option<Vec<i32>>, state: &mut ShellState) -> Result<(i32,
     let mut candidates = Vec::new();
     if let Some(pids) = pids {
         for number in pids {
+            if state.procsub_pids.contains(&number) {
+                // Process substitutions accept an explicit wait, but are
+                // not jobs eligible for `wait -n`.
+                eprintln!("jsh: wait: {number}: no such job");
+                continue;
+            }
             let pid = Pid::from_raw(number);
             if state.jobs.jobs.iter().any(|job| job.contains_pid(pid)) {
                 candidates.push(number);
@@ -4809,8 +4638,14 @@ fn builtin_wait(args: &[String], state: &mut ShellState) -> i32 {
 
     let observe_stop = !force && shell_option_enabled(state, "monitor");
     if index == args.len() {
-        // `wait` alone waits for every job and returns 0.
-        let jobs: Vec<i32> = state.jobs.jobs.iter().map(|job| job.pid.as_raw()).collect();
+        // `wait` alone waits for jobs and process substitutions and returns 0.
+        let jobs: Vec<i32> = state
+            .jobs
+            .jobs
+            .iter()
+            .map(|job| job.pid.as_raw())
+            .chain(state.procsub_pids.iter().copied())
+            .collect();
         for pid in jobs {
             if let Err(code) = wait_for_pid(pid, observe_stop, state) {
                 if code != 127 {

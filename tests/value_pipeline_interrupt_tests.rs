@@ -8,7 +8,7 @@
 #[path = "support/signal.rs"]
 mod signal;
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -58,6 +58,58 @@ fn assert_interrupted(script: &str) {
 #[test]
 fn a_lazy_source_into_an_aggregate_stops_on_a_signal() {
     assert_interrupted("range 0..100000000000 | count");
+}
+
+fn interrupt_blocked_reader(stage: &str) {
+    for (reader, prefix) in [
+        ("from-ndjson --strict", "{\"p\":1,\"socre\":2}\n"),
+        ("from-json --stream", "[{\"p\":1,\"socre\":2},"),
+        ("from-csv", "p,socre\n1,2\n"),
+    ] {
+        let script = format!("{reader} | {stage} | to-ndjson");
+        let mut child = signal::spawn_ready(
+            Command::new(env!("CARGO_BIN_EXE_jsh"))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped()),
+            &script,
+        );
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(prefix.as_bytes())
+            .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        assert_eq!(
+            signal_until_exit(child, nix::sys::signal::Signal::SIGINT),
+            Some(130),
+            "{script}"
+        );
+        let mut output = String::new();
+        stdout.read_to_string(&mut output).unwrap();
+        stderr.read_to_string(&mut output).unwrap();
+        assert!(output.is_empty(), "{script}: {output}");
+    }
+}
+
+#[test]
+fn interrupted_get_lookahead_is_not_a_missing_field_or_a_parse_error() {
+    // The first matching row lacks score. Keep the writer open so get
+    // has to wait for a second match before it can decide if this is a table.
+    interrupt_blocked_reader("where p -gt 0 | get score | first");
+}
+
+#[test]
+fn interrupted_sort_publishes_neither_a_partial_window_nor_a_parse_error() {
+    interrupt_blocked_reader("sort-by p | first 1");
+    interrupt_blocked_reader("sort-by p | get p");
+}
+
+#[test]
+fn interrupted_reduction_does_not_publish_a_partial_result() {
+    interrupt_blocked_reader("math sum p");
+    interrupt_blocked_reader("summarize count p95 p");
 }
 
 #[test]

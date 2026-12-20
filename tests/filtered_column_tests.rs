@@ -59,6 +59,13 @@ null
         "where n != x | get n | to-ndjson",
         "6\n8\n3\nnull\n\"7\"\n[12]\nfalse\n{\"n\":5}\nstatus 0 0 0 0 0\n",
     );
+    for (consumer, answer) in [("count", 8), ("math sum", 24), ("math sum n", 5)] {
+        check_json(
+            rows,
+            &format!("where n != x | get n | {consumer}"),
+            &format!("{answer}\nstatus 0 0 0 0 0\n"),
+        );
+    }
     check_json(
         rows,
         "where n == '' | get n | to-ndjson",
@@ -77,6 +84,15 @@ fn csv_short_records_keep_the_same_empty_value_as_blank_cells() {
         "3\n\"\"\n\"\"\n2\n-1\n\"a,b\"\nstatus 0 0 0 0 0\n",
         "",
     );
+    for (consumer, answer) in [("count", 6), ("math sum", 4), ("math median", 2)] {
+        check(
+            "from-csv",
+            csv,
+            &format!("where n != x | get n | {consumer}"),
+            &format!("{answer}\nstatus 0 0 0 0 0\n"),
+            "",
+        );
+    }
     check(
         "from-csv",
         csv,
@@ -210,6 +226,57 @@ fn filtering_survives_empty_batches_and_keys_after_a_large_skipped_value() {
 }
 
 #[test]
+fn strict_get_keeps_the_first_matching_record_across_many_rejected_rows() {
+    let rows = format!(
+        "{}{}\n",
+        "{\"p\":1,\"score\":8,\"p\":0}\n{}\n".repeat(4_096),
+        r#"{"p":1,"score":{"nested":7}}"#
+    );
+    check_json(
+        &rows,
+        "where p -gt 0 | get score | to-ndjson",
+        "{\"nested\":7}\nstatus 0 0 0 0 0\n",
+    );
+    let csv = format!("p,socre,extra\r\n{}1,15,x\r\n", "0,9,\r\n".repeat(4_096));
+    check(
+        "from-csv",
+        &csv,
+        "where p -gt 0 | get score | to-ndjson",
+        "status 1 0 0 1 1\n",
+        "jsh: get: path 'score' not found, did you mean 'socre'?\n",
+    );
+}
+
+#[test]
+fn strict_get_validates_rejected_rows_before_the_first_match() {
+    for (reader, rows, error) in [
+        (
+            "from-json --stream",
+            r#"[{"p":0},{"p":0}oops,{"p":1,"score":15}]"#,
+            "jsh: from-json: array element 2: trailing characters at line 1 column 8\n",
+        ),
+        (
+            "from-ndjson --strict",
+            "{\"p\":0}\n{\"p\":0}junk\n{\"p\":1,\"score\":15}\n",
+            "jsh: from-ndjson: line 2, column 8: invalid JSON: trailing characters\n",
+        ),
+        (
+            "from-csv",
+            "p,score\n0,2\n0,2,3\n1,15\n",
+            "jsh: from-csv: record 3: expected at most 2 fields, found 3\n",
+        ),
+    ] {
+        check(
+            reader,
+            rows,
+            "where p -gt 0 | get score | to-ndjson",
+            "status 1 1 1 1 1\n",
+            error,
+        );
+    }
+}
+
+#[test]
 fn different_or_computed_columns_keep_singleton_errors_and_expand_once() {
     let rows = r#"[{"n":1,"x":6},{"n":5,"x":1}]"#;
     for (source, input) in [
@@ -269,5 +336,225 @@ fn filtered_document_keeps_aggregates_when_a_late_row_requires_full_json() {
         "where n == x | get n | math sum",
         "status 1 0 0 0 1\n",
         "math: no numeric values\n",
+    );
+}
+
+#[test]
+fn projected_get_distinguishes_one_missing_key_from_a_null_or_a_table() {
+    let rows = r#"{"id":1,"nmae":4}
+{"id":2,"name":null}
+{"id":3,"name":4}"#;
+    let array = format!("[{}]", rows.lines().collect::<Vec<_>>().join(","));
+    for (reader, input, prefix) in [
+        ("from-json", array.as_str(), ""),
+        ("from-json --stream", array.as_str(), "jsh: "),
+        ("from-ndjson --strict", rows, "jsh: "),
+    ] {
+        check(
+            reader,
+            input,
+            "where id == 1 | get name | count",
+            "status 1 0 0 1 1\n",
+            &format!("{prefix}get: path 'name' not found, did you mean 'nmae'?\n"),
+        );
+    }
+    for stage in [
+        "where id == 1 | get --optional name | count",
+        "where id == 2 | get name | count",
+    ] {
+        check_json(rows, stage, "1\nstatus 0 0 0 0 0\n");
+    }
+    check_json(
+        rows,
+        "where id -ge 1 | get name | to-ndjson",
+        "null\nnull\n4\nstatus 0 0 0 0 0\n",
+    );
+    check_json(rows, "get name | math sum", "4\nstatus 0 0 0 0\n");
+    check_json(
+        rows,
+        "get --optional missing | count",
+        "3\nstatus 0 0 0 0\n",
+    );
+}
+
+#[test]
+fn projected_get_preserves_nested_values_and_lazy_source_errors() {
+    let rows = r#"{"ok":1,"r":{"n":3}}
+{"ok":0,"r":[]}
+{"ok":1,"r":null,"\u0072":{"n":9}}"#;
+    check_json(
+        rows,
+        "where ok == 1 | get r | math sum n",
+        "12\nstatus 0 0 0 0 0\n",
+    );
+    check_json(
+        rows,
+        "where ok == 1 | get -i r | to-ndjson",
+        "{\"n\":3}\n{\"n\":9}\nstatus 0 0 0 0 0\n",
+    );
+    check(
+        "from-ndjson --strict",
+        &format!("{rows}\nbad"),
+        "get --optional r | take 1 | to-ndjson",
+        "{\"n\":3}\nstatus 0 0 0 0 0\n",
+        "",
+    );
+    check(
+        "from-csv",
+        "ok,name\n1\n1,A\n0,B\n",
+        "where ok == 1 | get --optional name | to-ndjson",
+        "\"\"\n\"A\"\nstatus 0 0 0 0 0\n",
+        "",
+    );
+}
+
+#[test]
+fn integer_equality_uses_display_spelling_and_ordering_uses_numeric_values() {
+    let rows = r#"{"k":1}
+{"k":"1"}
+{"k":"01"}
+{"k":"+1"}
+{"k":0}
+{"k":"-0"}
+{"k":true}
+{"k":"NaN"}
+{"k":null}
+{}"#;
+    for (op, expected) in [
+        ("== 1", 2),
+        ("== 01", 1),
+        ("= +1", 1),
+        ("== -0", 1),
+        ("!= 0", 8),
+        ("== true", 1),
+        ("-ge 1", 5),
+        ("-gt 1", 0),
+        ("-le 0", 3),
+        ("-lt 0", 1),
+    ] {
+        check_json(
+            rows,
+            &format!("where k {op} | count"),
+            &format!("{expected}\nstatus 0 0 0 0\n"),
+        );
+    }
+}
+
+#[test]
+fn filtered_reductions_keep_the_predicate_type_and_last_duplicate() {
+    let rows = r#"{"k":"01","n":5,"n":7}
+{"n":900,"k":"01","\u006b":null}
+{"n":99}
+{"k":"01","n":"3"}
+{"k":"1","n":true}
+{"k":1,"n":2}
+{"k":"01","x":false}
+{"k":null,"n":-5}
+[]
+null
+42"#;
+    for (stage, value) in [
+        ("where k == 01 | math sum n", 10),
+        ("where k == 01 | math sum k", 3),
+        ("where k == 01 | count", 3),
+        ("where k == '' | math sum n", 895),
+        ("where k != Z | length", 7),
+    ] {
+        check_json(rows, stage, &format!("{value}\nstatus 0 0 0 0\n"));
+    }
+    check_json(
+        rows,
+        "where k != Z | summarize --by k count first n last n sum n | to-ndjson",
+        concat!(
+            "{\"k\":\"01\",\"count\":3,\"first_n\":7,\"last_n\":null,\"sum_n\":10}\n",
+            "{\"k\":null,\"count\":2,\"first_n\":900,\"last_n\":-5,\"sum_n\":895}\n",
+            "{\"k\":\"1\",\"count\":1,\"first_n\":true,\"last_n\":true,\"sum_n\":1}\n",
+            "{\"k\":1,\"count\":1,\"first_n\":2,\"last_n\":2,\"sum_n\":2}\n",
+            "status 0 0 0 0 0\n"
+        ),
+    );
+    check_json(
+        rows,
+        "where k == X | summarize count sum n | to-ndjson",
+        "{\"count\":0,\"sum_n\":null}\nstatus 0 0 0 0 0\n",
+    );
+}
+
+#[test]
+fn filtered_csv_summaries_keep_blank_cells_and_validate_unused_columns() {
+    let rows = "n,id,k\r\n1,0,ok\n2,1\n3,2,\n4,3,\"a,b\"\r\n5,4,\"a\nb\"\r\n6,5,ok\n";
+    check(
+        "from-csv",
+        rows,
+        "where k == '' | math sum n",
+        "5\nstatus 0 0 0 0\n",
+        "",
+    );
+    check(
+        "from-csv",
+        rows,
+        "where missing != X | length",
+        "0\nstatus 0 0 0 0\n",
+        "",
+    );
+    check(
+        "from-csv",
+        rows,
+        "where k != bad | summarize --by k count first id last id sum n sum missing | to-ndjson",
+        concat!(
+            "{\"k\":\"ok\",\"count\":2,\"first_id\":0,\"last_id\":5,\"sum_n\":7,\"sum_missing\":null}\n",
+            "{\"k\":\"\",\"count\":2,\"first_id\":1,\"last_id\":2,\"sum_n\":5,\"sum_missing\":null}\n",
+            "{\"k\":\"a,b\",\"count\":1,\"first_id\":3,\"last_id\":3,\"sum_n\":4,\"sum_missing\":null}\n",
+            "{\"k\":\"a\\nb\",\"count\":1,\"first_id\":4,\"last_id\":4,\"sum_n\":5,\"sum_missing\":null}\n",
+            "status 0 0 0 0 0\n",
+        ),
+        "",
+    );
+    check(
+        "from-csv",
+        "k,n,x\nkeep,1,a\nno,10,z,extra\n",
+        "where k == keep | summarize sum n",
+        "status 1 1 1 1\n",
+        "jsh: from-csv: record 3: expected at most 3 fields, found 4\n",
+    );
+}
+
+#[test]
+fn projected_groups_validate_entire_rows_and_restore_boundaries_on_fallback() {
+    let padding = "λ".repeat(36_000);
+    let rows = format!(
+        r#"{{"k":"no","n":8}}
+{{"n":6,"k":"no","other":"{padding}","\u006b":"ok","\u006e":9}}
+{{"k":"ok","n":3,"n":5}}"#
+    );
+    check_json(&rows, "where k == ok | math sum n", "14\nstatus 0 0 0 0\n");
+    check_json(
+        &rows,
+        "where k == ok | summarize --by k count first n last n sum n | to-ndjson",
+        "{\"k\":\"ok\",\"count\":2,\"first_n\":9,\"last_n\":5,\"sum_n\":14}\nstatus 0 0 0 0 0\n",
+    );
+    let invalid = "{\"k\":1,\"n\":9223372036854775807}\n{\"k\":1,\"n\":1}\n{\"k\":0,\"x\":1e999}\n";
+    for stage in ["math sum n", "summarize sum n", "count"] {
+        check(
+            "from-ndjson --strict",
+            invalid,
+            &format!("where k == 1 | {stage}"),
+            "status 1 1 1 1\n",
+            "jsh: from-ndjson: line 3, column 16: invalid JSON: number out of range\n",
+        );
+    }
+    check(
+        "from-ndjson",
+        invalid,
+        "where k == 1 | math sum n",
+        "status 1 0 0 1\n",
+        "math sum: integer result is outside the i64 range\n",
+    );
+    check(
+        "from-json",
+        "[{\"k\":1,\"n\":900}]\n{\"k\":1,\"n\":2}\n",
+        "where k == 1 | math sum n",
+        "2\nstatus 0 0 0 0\n",
+        "",
     );
 }

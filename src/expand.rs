@@ -52,7 +52,9 @@ fn expand_word_into(word: &Word, state: &mut ShellState, out: &mut Vec<String>) 
             return;
         }
         [WordPart::Variable(name)] if param::is_simple_parameter(name) => {
-            let value = simple_value(name, state);
+            let Some(value) = simple_value(name, state) else {
+                return unbound_parameter(name, state);
+            };
             if value.is_empty() {
                 return;
             }
@@ -100,6 +102,9 @@ fn expand_word_into(word: &Word, state: &mut ShellState, out: &mut Vec<String>) 
                     }
                 }
                 expand_word_into(&new_word, state, out);
+                if state.expansion_error.is_some() {
+                    break;
+                }
             }
             return;
         }
@@ -110,6 +115,9 @@ fn expand_word_into(word: &Word, state: &mut ShellState, out: &mut Vec<String>) 
     // act as glob metacharacters; `"$@"`-style lists already separate fields.
     let mut builder = FieldBuilder::default();
     builder.push_parts(word, state, FieldContext::Unquoted);
+    if state.expansion_error.is_some() {
+        return;
+    }
 
     // Globbing applies per resulting field, after word splitting.
     glob_fields(split_fields(builder, state), state, out);
@@ -1064,6 +1072,9 @@ impl FieldBuilder {
         let mut content = false;
         for part in parts {
             content |= self.push_part(part, state, context);
+            if state.expansion_error.is_some() {
+                break;
+            }
         }
         content
     }
@@ -1108,8 +1119,11 @@ impl FieldBuilder {
                 return quoted || !state.positional_params.is_empty();
             }
             WordPart::Variable(body) if param::is_simple_parameter(body) => {
-                let value = simple_value(body, state);
-                self.push(&value, !quoted, !quoted, quoted);
+                if let Some(value) = simple_value(body, state) {
+                    self.push(&value, !quoted, !quoted, quoted);
+                } else {
+                    unbound_parameter(body, state);
+                }
             }
             WordPart::Variable(body) => {
                 if body.is_empty() || subscript_is_malformed(body) {
@@ -1191,6 +1205,25 @@ pub fn expand_word_to_string(word: &[WordPart], state: &mut ShellState) -> Strin
     result
 }
 
+/// Expand only the substitutions in an unquoted here-document. Check
+/// nounset in order: `${x:=value} $x` can set a later reference in the same
+/// body. Do not start further commands once a substitution has failed.
+pub(crate) fn expand_here_doc(input: &str, state: &mut ShellState) -> String {
+    if !input.contains(['$', '`', '\\']) {
+        return input.to_owned();
+    }
+    let parts = match crate::parser::parse::parse_here_doc_parts(input) {
+        Ok(parts) => parts,
+        Err(message) => {
+            state.expansion_error = Some(format!("here-document: {message}"));
+            return String::new();
+        }
+    };
+    let mut result = String::with_capacity(input.len());
+    append_parts(&mut result, &parts, state);
+    result
+}
+
 fn append_parts(out: &mut String, word: &[WordPart], state: &mut ShellState) {
     for part in word {
         match part {
@@ -1198,9 +1231,16 @@ fn append_parts(out: &mut String, word: &[WordPart], state: &mut ShellState) {
             WordPart::Escaped(ch) => out.push(*ch),
             WordPart::DoubleQuoted(parts) => append_parts(out, parts, state),
             WordPart::Variable(name) if param::is_simple_parameter(name) => {
-                out.push_str(&simple_value(name, state));
+                if let Some(value) = simple_value(name, state) {
+                    out.push_str(&value);
+                } else {
+                    unbound_parameter(name, state);
+                }
             }
             _ => out.push_str(&expand_part(part, state)),
+        }
+        if state.expansion_error.is_some() {
+            break;
         }
     }
 }
@@ -1314,6 +1354,9 @@ fn expand_interpolated(parts: &[InterpPart], state: &mut ShellState) -> String {
             InterpPart::Lit(s) => out.push_str(s),
             InterpPart::Expr(w) => out.push_str(&expand_word_to_string(w, state)),
         }
+        if state.expansion_error.is_some() {
+            break;
+        }
     }
     out
 }
@@ -1348,21 +1391,38 @@ fn parameter_text<'a>(name: &str, state: &'a ShellState) -> Option<Cow<'a, str>>
     }
 }
 
-// Plain parameters are checked for nounset before command execution. As in
-// expand_parameter, an unset shell variable falls back to a typed binding.
-fn simple_value<'a>(name: &str, state: &'a ShellState) -> Cow<'a, str> {
-    parameter_text(name, state).unwrap_or_else(|| {
-        state
-            .let_vars
-            .get(name)
-            .map(|value| Cow::Owned(value.to_display_string()))
-            .unwrap_or_default()
-    })
+/// Check `set -u` at the point of use. Earlier expansions, even in the same
+/// word, can set this variable. Read dynamic parameters such as RANDOM once.
+fn simple_value<'a>(name: &str, state: &'a ShellState) -> Option<Cow<'a, str>> {
+    if let Some(value) = parameter_text(name, state) {
+        return Some(value);
+    }
+    if let Some(value) = state.let_vars.get(name) {
+        return Some(Cow::Owned(value.to_display_string()));
+    }
+    (!state.shell_opts.nounset || state.is_array(name)).then_some(Cow::Borrowed(""))
+}
+
+#[cold]
+fn unbound_parameter(name: &str, state: &mut ShellState) {
+    let dollar = if name.as_bytes()[0].is_ascii_digit() {
+        "$"
+    } else {
+        ""
+    };
+    state.raise_expansion_error(
+        format!("{dollar}{name}: unbound variable"),
+        AbortKind::Unbound,
+    );
 }
 
 fn expand_variable(name: &str, state: &mut ShellState) -> String {
     if param::is_simple_parameter(name) {
-        return simple_value(name, state).into_owned();
+        if let Some(value) = simple_value(name, state) {
+            return value.into_owned();
+        }
+        unbound_parameter(name, state);
+        return String::new();
     }
     // `${}` and a malformed array subscript are hard errors in bash ("bad
     // substitution", status 1), not silently empty expansions. Rejecting them
@@ -1399,6 +1459,65 @@ pub(crate) fn expand_subscript_text(raw: &str, state: &mut ShellState) -> String
         return raw.to_string();
     }
     expand_word_to_string(&crate::parser::parse_word_parts(raw), state)
+}
+
+/// In a command prefix, Bash exports `name=(...)` as a parenthesized
+/// scalar. Expand its parts once, without field splitting or globbing.
+pub(crate) fn expand_array_prefix(words: &[Word], state: &mut ShellState) -> String {
+    fn append(value: &mut String, word: &Word, state: &mut ShellState) {
+        for part in word {
+            match part {
+                // In the parenthesized scalar these are literal punctuation.
+                WordPart::Tilde(user) => {
+                    value.push('~');
+                    value.push_str(user);
+                }
+                WordPart::BraceRange { start, end, step } => {
+                    value.push_str(&format!("{{{start}..{end}"));
+                    if let Some(step) = step {
+                        value.push_str("..");
+                        value.push_str(step);
+                    }
+                    value.push('}');
+                }
+                WordPart::BraceExpansion(items) => {
+                    value.push('{');
+                    for (i, item) in items.iter().enumerate() {
+                        if i != 0 {
+                            value.push(',');
+                        }
+                        append(value, item, state);
+                        if state.expansion_error.is_some() {
+                            return;
+                        }
+                    }
+                    value.push('}');
+                }
+                // The parser preserves the unexpanded text of [key].
+                WordPart::Glob(raw) if raw.starts_with('[') && raw.ends_with(']') => {
+                    value.push('[');
+                    value.push_str(&expand_subscript_text(&raw[1..raw.len() - 1], state));
+                    value.push(']');
+                }
+                _ => value.push_str(&expand_part(part, state)),
+            }
+            if state.expansion_error.is_some() {
+                return;
+            }
+        }
+    }
+    let mut value = String::from("(");
+    for (index, word) in words.iter().enumerate() {
+        if index != 0 {
+            value.push(' ');
+        }
+        append(&mut value, word, state);
+        if state.expansion_error.is_some() {
+            break;
+        }
+    }
+    value.push(')');
+    value
 }
 
 /// Expand the elements of a compound assignment `name=(...)`. A `[key]=value`
@@ -1512,12 +1631,9 @@ pub(crate) fn expand_assoc_compound_element(
 
 /// Expand the words of a declaration builtin (`declare`, `local`, ...).
 ///
-/// Bash treats an argument that looks like an assignment as one: its value is
-/// neither word-split nor globbed (`local x=$y` keeps spaces, `declare g=*`
-/// stays `*`) and a `~` after the `=` is expanded. A compound assignment the
-/// parser recorded in `compound` is passed through as its source text, to be
-/// expanded element by element by the builtin; the indices of those arguments
-/// (counted from the first argument after the command name) are returned.
+/// Scalar assignment arguments keep whitespace and suppress globbing.
+/// Syntactic compound assignments bind as their word is expanded, before
+/// the next operand and before opening any redirection.
 pub(crate) fn expand_declaration_words(
     words: &[Word],
     compound: &[(usize, String)],
@@ -1528,10 +1644,9 @@ pub(crate) fn expand_declaration_words(
     let mut compound_indices = Vec::new();
     for (i, word) in words.iter().enumerate() {
         if let Some((_, raw)) = compound.iter().find(|(index, _)| *index == i) {
-            if !result.is_empty() {
-                compound_indices.push(result.len() - 1);
-            }
-            result.push(raw.clone());
+            let name = crate::var_builtins::expand_compound_argument(&result, raw, state);
+            compound_indices.push(result.len() - 1);
+            result.push(name);
         } else if let Some(prefix_len) = assignment_prefix(word).filter(|_| i > 0) {
             let word = with_assignment_tilde(word, prefix_len);
             result.push(expand_word_to_string(&word, state));
@@ -1636,6 +1751,9 @@ pub fn expand_pattern_word(word: &Word, state: &mut ShellState) -> String {
     let mut out = String::new();
     for part in word {
         push_pattern_part(part, state, false, &mut out);
+        if state.expansion_error.is_some() {
+            break;
+        }
     }
     out
 }
@@ -1659,6 +1777,9 @@ fn push_pattern_part(part: &WordPart, state: &mut ShellState, quoted: bool, out:
         WordPart::DoubleQuoted(inner) => {
             for p in inner {
                 push_pattern_part(p, state, true, out);
+                if state.expansion_error.is_some() {
+                    break;
+                }
             }
         }
         WordPart::Variable(_)
@@ -1710,16 +1831,14 @@ pub fn pattern_matches(pattern: &str, value: &str, state: &ShellState) -> bool {
 }
 
 fn expand_brace_items(items: &[Vec<WordPart>], state: &mut ShellState) -> Vec<String> {
-    items
-        .iter()
-        .map(|parts| {
-            let mut s = String::new();
-            for p in parts {
-                s.push_str(&expand_part(p, state));
-            }
-            s
-        })
-        .collect()
+    let mut expanded = Vec::with_capacity(items.len());
+    for parts in items {
+        expanded.push(expand_word_to_string(parts, state));
+        if state.expansion_error.is_some() {
+            break;
+        }
+    }
+    expanded
 }
 
 fn expand_brace_range(start: &str, end: &str, step: Option<&str>) -> Vec<String> {
@@ -1833,10 +1952,11 @@ fn expand_tilde(user: &str, state: &mut ShellState) -> String {
 ///
 /// Command substitutions clear `errexit` unless `inherit_errexit` is enabled,
 /// and reset an inherited ERR trap unless `errtrace`/`-E` is enabled. This
-/// happens before parsing the body, so a trap explicitly installed by the body
+/// happens before executing the body, so a trap explicitly installed by the body
 /// remains authoritative.
 fn prepare_command_substitution_child(state: &mut ShellState) {
     state.interactive = false;
+    state.substitution_depth += 1;
     if !state.shell_opts.inherit_errexit {
         state.shell_opts.errexit = false;
     }
@@ -1847,27 +1967,169 @@ fn prepare_command_substitution_child(state: &mut ShellState) {
     state.call_stack.line_offset = state.call_stack.nested_line_offset();
 }
 
+/// Bash reads the file itself for a lone input redirection on stdin. Check
+/// the parsed command: another redirect, an assignment, or a pipeline makes
+/// this an ordinary command substitution, even if its text starts with '<'.
+fn substitution_input(program: &[crate::parser::ast::CompleteCommand]) -> Option<&Word> {
+    use crate::parser::ast::{Command, RedirectKind};
+
+    let [only] = program else { return None };
+    let pipeline = &only.list.first;
+    if only.background || !only.list.rest.is_empty() || pipeline.timed.is_some() {
+        return None;
+    }
+    let [Command::Simple(simple)] = pipeline.commands.as_slice() else {
+        return None;
+    };
+    let [redir] = simple.redirects.as_slice() else {
+        return None;
+    };
+    (simple.words.is_empty()
+        && simple.assignments.is_empty()
+        && redir.kind == RedirectKind::Input
+        && redir.fd.unwrap_or(0) == 0
+        && redir.fd_var.is_none())
+    .then_some(&redir.target)
+}
+
+/// A FIFO may block in open(2) before there is a writer. File::open retries
+/// every EINTR, including the shell's request to terminate.
+fn open_substitution_input(path: &str, state: &mut ShellState) -> Option<std::os::fd::OwnedFd> {
+    use nix::fcntl::{open, OFlag};
+    use nix::sys::stat::Mode;
+
+    // A trap queued by a previous part of the word does not mean this
+    // open was interrupted. After EINTR always recheck the caught signals.
+    let mut check_traps = !crate::signal::trap_pending();
+    let traps = ["INT", "HUP", "TERM"]
+        .iter()
+        .any(|name| {
+            state
+                .traps
+                .get(*name)
+                .is_some_and(|action| !action.is_empty())
+        })
+        .then(crate::signal::interruptible_open_traps);
+    while crate::signal::pending_status().is_none() {
+        // Check before blocking and again on EINTR. The executor runs the
+        // trap after this command, with the failed open's status.
+        if check_traps && traps.as_ref().is_some_and(|guard| guard.trap_pending()) {
+            crate::executor::redirect_error(path, nix::errno::Errno::EINTR.into(), state);
+            return None;
+        }
+        match open(path, OFlag::O_RDONLY | OFlag::O_CLOEXEC, Mode::empty()) {
+            Ok(file) => return Some(file),
+            Err(nix::errno::Errno::EINTR) => check_traps = true,
+            Err(error) => {
+                crate::executor::redirect_error(path, error.into(), state);
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// Both file and pipe substitutions discard NULs and trailing line feeds.
+/// Preserve carriage returns, embedded newlines and the allocation when the
+/// captured bytes are already UTF-8.
+fn read_substitution_output(input: impl std::os::fd::AsFd) -> String {
+    use std::io::Write;
+
+    let mut output = Vec::new();
+    let mut buf = [0u8; 8192];
+    while crate::signal::pending_status().is_none() {
+        match nix::unistd::read(&input, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => output.extend_from_slice(&buf[..n]),
+            // An unrelated signal is not EOF. A terminating signal belongs
+            // to the shell's ordinary cancellation path.
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => break,
+        }
+    }
+    if memchr::memchr(0, &output).is_some() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "jsh: warning: command substitution: ignored null byte in input"
+        );
+        output.retain(|&b| b != 0);
+    }
+    while output.last() == Some(&b'\n') {
+        output.pop();
+    }
+    String::from_utf8(output).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// Connect a forked substitution to its pipe even when a closed standard
+/// descriptor was reused by pipe(2).
+fn install_substitution_pipe(pipe: std::os::fd::OwnedFd, target: i32) {
+    use std::os::fd::{AsRawFd, IntoRawFd};
+    if pipe.as_raw_fd() == target {
+        let _ = pipe.into_raw_fd();
+        return;
+    }
+    let installed = match target {
+        0 => nix::unistd::dup2_stdin(pipe),
+        1 => nix::unistd::dup2_stdout(pipe),
+        _ => unreachable!("a substitution only connects stdin or stdout"),
+    };
+    if installed.is_err() {
+        std::process::exit(1);
+    }
+}
+
 fn expand_command_sub(cmd: &str, state: &mut ShellState) -> String {
+    let output = capture_command_sub(cmd, state);
+    if let Some(status) = crate::signal::pending_status() {
+        // Never install partial output in an assignment or run the command
+        // (including its redirects) after cancellation. The executor owns
+        // the signal and its exit status.
+        state.last_command_sub_status = Some(status);
+        state.expansion_error = Some("command substitution interrupted".into());
+        return String::new();
+    }
+    output
+}
+
+fn capture_command_sub(cmd: &str, state: &mut ShellState) -> String {
     use nix::errno::Errno;
     use nix::sys::wait::WaitStatus;
-    use nix::unistd::{close, fork, pipe, read, ForkResult};
-    use std::os::unix::io::{BorrowedFd, IntoRawFd};
+    use nix::unistd::{fork, pipe, ForkResult};
+
+    let Ok(program) = crate::parser::parse(cmd) else {
+        state.last_command_sub_status = Some(2);
+        return String::new();
+    };
+    if let Some(target) = substitution_input(&program) {
+        // The filename expands in the caller: e.g. ${path:=default} and an
+        // increment in an array subscript are visible after the substitution.
+        let path = state
+            .without_pending_prefix(|state| crate::executor::expand_redirect_path(target, state));
+        let _signals = state
+            .interactive
+            .then(crate::signal::interruptible_substitution);
+        let file = path.and_then(|path| open_substitution_input(&path, state));
+        state.last_command_sub_status = Some(i32::from(file.is_none()));
+        return file.map(read_substitution_output).unwrap_or_default();
+    }
 
     let (r, w) = match pipe() {
-        Ok(fds) => (fds.0.into_raw_fd(), fds.1.into_raw_fd()),
+        Ok(fds) => fds,
         Err(_) => {
             state.last_command_sub_status = Some(1);
             return String::new();
         }
     };
 
+    // Let the substitution shell inherit interruptible reads too, including
+    // when it is itself evaluating a nested substitution.
+    let _signals = state
+        .interactive
+        .then(crate::signal::interruptible_substitution);
     match unsafe { fork() } {
         Ok(ForkResult::Child) => {
-            close(r).ok();
-            unsafe {
-                nix::libc::dup2(w, 1);
-            }
-            close(w).ok();
+            drop(r);
+            install_substitution_pipe(w, 1);
 
             prepare_command_substitution_child(state);
             // Bash numbers the body from its first non-blank line.
@@ -1879,37 +2141,28 @@ fn expand_command_sub(cmd: &str, state: &mut ShellState) -> String {
                 .call_stack
                 .line_offset
                 .saturating_sub(leading_blank_lines);
-            match crate::parser::parse(cmd) {
-                // A command substitution is a complete non-interactive shell
-                // program. Reuse its program-level exit/control-flow/errexit
-                // gates rather than executing every parsed command
-                // unconditionally and letting a later command overwrite the
-                // status from `exit` or `set -e`. Its own EXIT trap runs as
-                // it ends.
-                Ok(cmds) => {
-                    let status = crate::executor::execute_program(&cmds, state);
-                    crate::executor::exit_subshell(state, status)
-                }
-                Err(_) => std::process::exit(2),
-            }
+            // A substitution is a complete non-interactive program, with
+            // its own exit/control-flow/errexit gates and EXIT trap.
+            let status = crate::executor::execute_program(&program, state);
+            crate::executor::exit_subshell(state, status)
         }
         Ok(ForkResult::Parent { child }) => {
-            close(w).ok();
-            let mut output = Vec::new();
-            let mut buf = [0u8; 4096];
-            loop {
-                // Safe because r is a valid file descriptor
-                match unsafe { read(BorrowedFd::borrow_raw(r), &mut buf) } {
-                    Ok(0) => break,
-                    Ok(n) => output.extend_from_slice(&buf[..n]),
-                    // An unrelated signal is not EOF. Preserve cancellation
-                    // ownership when the shell has a pending terminating signal.
-                    Err(Errno::EINTR) if crate::signal::pending_status().is_none() => continue,
-                    Err(_) => break,
-                }
-            }
-            close(r).ok();
+            drop(w);
+            let output = read_substitution_output(r);
+            let mut forwarded = None;
             let status = loop {
+                // This child runs the shell's substitution body, not a
+                // registered foreground job. A signal addressed to us can
+                // interrupt either the pipe read or the subsequent wait. Let
+                // the child cancel its own foreground job before we reap it.
+                if let Some(status) = crate::signal::pending_status() {
+                    if forwarded != Some(status) {
+                        if let Ok(signal) = nix::sys::signal::Signal::try_from(status - 128) {
+                            let _ = nix::sys::signal::kill(child, signal);
+                        }
+                        forwarded = Some(status);
+                    }
+                }
                 match nix::sys::wait::waitpid(child, None) {
                     Ok(WaitStatus::Exited(_, code)) => break code,
                     Ok(WaitStatus::Signaled(_, signal, _)) => break 128 + signal as i32,
@@ -1924,15 +2177,9 @@ fn expand_command_sub(cmd: &str, state: &mut ShellState) -> String {
             // command substitution. Record this after reaping so multiple
             // substitutions naturally leave the rightmost one's status.
             state.last_command_sub_status = Some(status);
-            let mut s = String::from_utf8_lossy(&output).to_string();
-            while s.ends_with('\n') {
-                s.pop();
-            }
-            s
+            output
         }
         Err(_) => {
-            close(r).ok();
-            close(w).ok();
             state.last_command_sub_status = Some(1);
             String::new()
         }
@@ -1940,38 +2187,34 @@ fn expand_command_sub(cmd: &str, state: &mut ShellState) -> String {
 }
 
 fn expand_process_sub(cmd: &str, kind: &ProcessSubKind, state: &mut ShellState) -> String {
-    use nix::unistd::{close, fork, pipe, ForkResult};
-    use std::os::unix::io::IntoRawFd;
+    spawn_process_sub(cmd, kind, state).unwrap_or_else(|error| {
+        state.expansion_error = Some(format!("process substitution: {error}"));
+        String::new()
+    })
+}
 
-    let (r, w) = match pipe() {
-        Ok(fds) => (fds.0.into_raw_fd(), fds.1.into_raw_fd()),
-        Err(_) => return String::new(),
-    };
+fn spawn_process_sub(
+    cmd: &str,
+    kind: &ProcessSubKind,
+    state: &mut ShellState,
+) -> std::io::Result<String> {
+    use nix::unistd::{pipe, ForkResult};
+    use std::os::fd::AsRawFd;
 
-    match unsafe { fork() } {
-        Ok(ForkResult::Child) => {
+    let (r, w) = pipe()?;
+    match unsafe { crate::signal::fork_for_reset() }? {
+        ForkResult::Child => {
             match kind {
                 ProcessSubKind::Input => {
-                    // <(cmd): child writes to pipe, parent reads from /dev/fd/N
-                    close(r).ok();
-                    unsafe {
-                        nix::libc::dup2(w, 1);
-                    }
-                    close(w).ok();
+                    drop(r);
+                    install_substitution_pipe(w, 1);
                 }
                 ProcessSubKind::Output => {
-                    // >(cmd): child reads from pipe, parent writes to /dev/fd/N
-                    close(w).ok();
-                    unsafe {
-                        nix::libc::dup2(r, 0);
-                    }
-                    close(r).ok();
+                    drop(w);
+                    install_substitution_pipe(r, 0);
                 }
             }
             crate::signal::reset_child_signals();
-            // Same inheritance as command substitution: clear errexit unless
-            // inherit_errexit, drop ERR trap unless errtrace, then run as a
-            // complete non-interactive program (exit/errexit gates).
             prepare_command_substitution_child(state);
             match crate::parser::parse(cmd) {
                 Ok(cmds) => {
@@ -1981,23 +2224,23 @@ fn expand_process_sub(cmd: &str, kind: &ProcessSubKind, state: &mut ShellState) 
                 Err(_) => std::process::exit(2),
             }
         }
-        Ok(ForkResult::Parent { child }) => {
+        ForkResult::Parent { child } => {
             state.procsub_pids.push(child.as_raw());
-            match kind {
+            state.last_bg_pid = Some(child.as_raw() as u32);
+            let endpoint = match kind {
                 ProcessSubKind::Input => {
-                    close(w).ok();
-                    format!("/dev/fd/{}", r)
+                    drop(w);
+                    r
                 }
                 ProcessSubKind::Output => {
-                    close(r).ok();
-                    format!("/dev/fd/{}", w)
+                    drop(r);
+                    w
                 }
-            }
-        }
-        Err(_) => {
-            close(r).ok();
-            close(w).ok();
-            String::new()
+            };
+            let fd = crate::executor::process_pipe_fd(endpoint)?;
+            let path = format!("/dev/fd/{}", fd.as_raw_fd());
+            state.procsub_fds.push(Some(fd));
+            Ok(path)
         }
     }
 }
@@ -2010,7 +2253,11 @@ pub fn expand_arithmetic(expr: &str, state: &mut ShellState) -> String {
         Ok(value) => value.to_string(),
         Err(ArithFailure::Expansion) => "0".into(),
         Err(ArithFailure::Eval(message)) => {
-            state.raise_expansion_error(message, AbortKind::Arithmetic);
+            // An unbound name during evaluation has already raised a
+            // fatal expansion error. Keep its original recovery mode.
+            if state.expansion_error.is_none() {
+                state.raise_expansion_error(message, AbortKind::Arithmetic);
+            }
             "0".into()
         }
     }
@@ -2136,19 +2383,6 @@ pub fn expand_arithmetic_text<'a>(
     };
     let mut text = String::with_capacity(expr.len());
     for part in crate::parser::parse::parse_arithmetic_parts(expr) {
-        // Word expansion leaves `set -u` to the executor, which skips
-        // arithmetic text; check the references spliced in here.
-        if let WordPart::Variable(name) = &part {
-            if state.shell_opts.nounset {
-                if let Some(param) = crate::executor::unset_parameter(name, state) {
-                    state.raise_expansion_error(
-                        format!("{param}: unbound variable"),
-                        AbortKind::Unbound,
-                    );
-                    return None;
-                }
-            }
-        }
         let piece = expand_part(&part, state);
         if state.expansion_error.is_some() {
             return None;
@@ -2748,7 +2982,7 @@ impl<'t> ArithParser<'t, '_> {
             None => right,
         };
         if evaluate {
-            self.write(&target, value);
+            self.write(&target, value)?;
         }
         Ok(value)
     }
@@ -2849,7 +3083,7 @@ impl<'t> ArithParser<'t, '_> {
             return Ok(0);
         }
         let value = self.read(&target)?.wrapping_add(delta);
-        self.write(&target, value);
+        self.write(&target, value)?;
         Ok(value)
     }
 
@@ -2874,7 +3108,7 @@ impl<'t> ArithParser<'t, '_> {
         }
         let value = self.read(&target)?;
         if let Some(delta) = step {
-            self.write(&target, value.wrapping_add(delta));
+            self.write(&target, value.wrapping_add(delta))?;
         }
         Ok(value)
     }
@@ -2983,18 +3217,20 @@ impl<'t> ArithParser<'t, '_> {
         text.map_or(Ok(ArithValue::Number(0)), ArithValue::from_text)
     }
 
-    fn write(&mut self, target: &ArithTarget<'_>, value: i64) {
+    fn write(&mut self, target: &ArithTarget<'_>, value: i64) -> ArithResult<()> {
         if target.key.is_none() && self.state.try_store_arithmetic_scalar(target.name, value) {
-            return;
+            return Ok(());
         }
-        let value = value.to_string();
-        match &target.key {
-            Some(key) => self.state.set_array_element(target.name, key, &value),
-            None if self.state.is_array(target.name) => {
-                self.state.set_array_element(target.name, "0", &value)
-            }
-            None => self.state.set_var(target.name, &value),
-        }
+        self.state
+            .assign_arithmetic(target.name, target.key.as_deref(), &value.to_string())
+            .map_err(|(message, kind)| {
+                let mut error = match message.split_once(": ") {
+                    Some((name, detail)) => ArithError::at(name, detail),
+                    None => ArithError::from(message),
+                };
+                error.0.fatal = kind == AbortKind::Unbound;
+                error
+            })
     }
 }
 
@@ -3164,14 +3400,15 @@ pub fn expand_conditional_words(words: &[Word], state: &mut ShellState) -> Vec<S
     for (index, word) in words.iter().enumerate() {
         // words[0] is `[[`, so an operator needs index 2 or later to have a
         // left operand.
-        let operator = index
-            .checked_sub(1)
-            .filter(|&op_index| op_index > 1)
-            .and_then(|op_index| conditional_pattern_operator(&words[op_index]));
-        result.push(match operator {
-            Some(kind) => expand_conditional_pattern(word, kind, state),
-            None => expand_word_to_string(word, state),
-        });
+        let operator =
+            index
+                .checked_sub(1)
+                .filter(|&i| i > 1)
+                .and_then(|i| match words[i].as_slice() {
+                    [WordPart::Literal(op)] => Some(op.as_str()),
+                    _ => None,
+                });
+        result.push(expand_conditional_operand(word, operator, state));
         if state.expansion_error.is_some() {
             break;
         }
@@ -3179,39 +3416,20 @@ pub fn expand_conditional_words(words: &[Word], state: &mut ShellState) -> Vec<S
     result
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ConditionalPattern {
-    Glob,
-    Regex,
-}
-
-/// The pattern operators of `[[ ]]`. The parser stores an operator as a single
-/// bare literal, so a quoted `"=="` operand is never mistaken for one.
-fn conditional_pattern_operator(word: &Word) -> Option<ConditionalPattern> {
-    match word.as_slice() {
-        [WordPart::Literal(op)] => match op.as_str() {
-            "==" | "=" | "!=" => Some(ConditionalPattern::Glob),
-            "=~" => Some(ConditionalPattern::Regex),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// Expand a `[[ ]]` pattern operand, making every quoted character literal.
-fn expand_conditional_pattern(
+/// Expand one selected operand. An operator must be literal shell syntax.
+/// Only the right side of a pattern comparison needs quote-aware escaping.
+pub(crate) fn expand_conditional_operand(
     word: &Word,
-    kind: ConditionalPattern,
+    operator: Option<&str>,
     state: &mut ShellState,
 ) -> String {
-    if kind == ConditionalPattern::Glob {
-        return expand_pattern_word(word, state);
-    }
+    let regex = match operator {
+        Some("==" | "=" | "!=") => false,
+        Some("=~") => true,
+        _ => return expand_word_to_string(word, state),
+    };
     let mut pattern = String::new();
     for part in word {
-        let text = expand_part(part, state);
-        // The regex operand's unquoted text arrives as literal parts, so
-        // only real quoting makes text literal.
         if matches!(
             part,
             WordPart::Escaped(_)
@@ -3219,9 +3437,24 @@ fn expand_conditional_pattern(
                 | WordPart::DoubleQuoted(_)
                 | WordPart::Interpolated(_)
         ) {
-            pattern.push_str(&regex::escape(&text));
+            let text = expand_part(part, state);
+            if regex {
+                pattern.push_str(&regex::escape(&text));
+            } else {
+                // Bash quotes every character in a quoted portion of
+                // the pattern, including ordinary letters in xtrace.
+                for c in text.chars() {
+                    pattern.push('\\');
+                    pattern.push(c);
+                }
+            }
+        } else if regex {
+            pattern.push_str(&expand_part(part, state));
         } else {
-            pattern.push_str(&text);
+            push_pattern_part(part, state, false, &mut pattern);
+        }
+        if state.expansion_error.is_some() {
+            break;
         }
     }
     pattern

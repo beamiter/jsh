@@ -542,14 +542,14 @@ const SIGS: &[Signature] = &[
         input: Type::Table,
         output: Type::Table,
         params: &[p_rest("aggregates", Type::String)],
-        desc: "Summarize in one pass. Repeat --by FIELD to group, then count or first/last/sum/avg/min/max/median/product/variance/stddev FIELD. Exact median stores numeric samples per group. First and last preserve input order and use null for missing fields. Defaults to count. With --runs, summarize consecutive equal keys separately. Example: summarize --by service count avg ms max ms.",
+        desc: "Summarize in one pass. Repeat --by FIELD to group, then count or first/last/sum/avg/min/max/median/p0..p100/product/variance/stddev FIELD. Nearest-rank percentiles and median share numeric samples per field and group. First and last preserve input order and use null for missing fields. Defaults to count. With --runs, summarize consecutive equal keys separately. Try summarize --by service count avg ms p95 ms.",
     },
     Signature {
         name: "math",
         input: Type::List,
         output: Type::Number,
         params: PARAMS_MATH,
-        desc: "Reduce with sum, avg, min, max, median, product, variance or stddev. Map with abs, ceil, floor, round, sqrt, log, log2 or log10.",
+        desc: "Reduce with sum, avg, min, max, median, p0..p100, product, variance or stddev. Percentiles use nearest rank. Map with abs, ceil, floor, round, sqrt, log, log2 or log10.",
     },
     Signature {
         name: "range",
@@ -1091,47 +1091,11 @@ pub static SIGNATURES: Lazy<HashMap<&'static str, &'static Signature>> = Lazy::n
 /// in the segment that ENDS at that delimiter.
 fn segment_around(buffer: &str, cursor: usize) -> (usize, usize) {
     let bytes = buffer.as_bytes();
-    let cursor = cursor.min(buffer.len());
-    let mut start = 0usize;
-    for (i, &byte) in bytes.iter().enumerate().take(cursor) {
-        let c = byte as char;
-        if c == '|' || c == ';' || c == '\n' {
-            start = i + 1;
-        }
-    }
-    let mut end = buffer.len();
-    for (i, &byte) in bytes.iter().enumerate().skip(cursor) {
-        let c = byte as char;
-        if c == '|' || c == ';' || c == '\n' {
-            end = i;
-            break;
-        }
-    }
+    let cursor = cursor.min(bytes.len());
+    let start = memchr::memrchr3(b'|', b';', b'\n', &bytes[..cursor]).map_or(0, |i| i + 1);
+    let end =
+        memchr::memchr3(b'|', b';', b'\n', &bytes[cursor..]).map_or(bytes.len(), |i| cursor + i);
     (start, end)
-}
-
-/// Tokenize a segment into (token_start, token_text) pairs by whitespace.
-/// Ignores quoting subtleties — this is best-effort for hint display.
-fn tokenize_segment(seg: &str, seg_start: usize) -> Vec<(usize, String)> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut cur_start: Option<usize> = None;
-    for (i, ch) in seg.char_indices() {
-        if ch.is_whitespace() {
-            if let Some(s) = cur_start.take() {
-                out.push((s + seg_start, std::mem::take(&mut cur)));
-            }
-        } else {
-            if cur_start.is_none() {
-                cur_start = Some(i);
-            }
-            cur.push(ch);
-        }
-    }
-    if let Some(s) = cur_start {
-        out.push((s + seg_start, cur));
-    }
-    out
 }
 
 /// Render a one-line signature hint for the command segment containing `cursor`.
@@ -1144,78 +1108,85 @@ pub fn hint_for(
     cursor: usize,
     user_sigs: &std::collections::HashMap<String, RuntimeSignature>,
 ) -> Option<String> {
-    if buffer.trim().is_empty() {
-        return None;
-    }
-    let (seg_start, seg_end) = segment_around(buffer, cursor);
-    let seg = &buffer[seg_start..seg_end];
-    let toks = tokenize_segment(seg, seg_start);
-    let (cmd_tok_start, cmd_name) = toks.first()?.clone();
-    // Cursor before/at the command-name token start → don't hint yet.
-    if cursor <= cmd_tok_start {
+    let (start, end) = segment_around(buffer, cursor);
+    let segment = buffer[start..end].trim_start();
+    let cmd_name = segment.split_whitespace().next()?;
+    if cursor <= end - segment.len() {
         return None;
     }
 
-    // Active positional index: count non-flag tokens after the command,
-    // up to (but not including) the cursor's token.
-    // If the cursor is inside a token, that token is the active one;
-    // if between tokens (whitespace), the NEXT positional is active.
-    let active = toks
-        .iter()
-        .skip(1)
-        .filter(|(_, token)| !is_flag(token))
-        .take_while(|(start, text)| cursor > start + text.len())
-        .count();
-
-    // Pull params from runtime sig first, then static.
-    let (params, desc): (Vec<(String, String, bool, bool)>, String) =
-        if let Some(rs) = user_sigs.get(&cmd_name) {
-            (
-                rs.params
-                    .iter()
-                    .map(|p| (p.name.clone(), p.kind.render(), p.optional, p.rest))
-                    .collect(),
-                rs.desc.clone(),
-            )
+    // Most commands have no signature. Only scan the arguments after finding
+    // one, and leave the token at the caret active until the next whitespace.
+    let active = || {
+        let complete = if cursor > end {
+            segment
         } else {
-            let s = SIGNATURES.get(cmd_name.as_str())?;
-            (
-                s.params
-                    .iter()
-                    .map(|p| (p.name.to_string(), p.kind.render(), p.optional, p.rest))
-                    .collect(),
-                s.desc.to_string(),
-            )
+            buffer[start..buffer.ceil_char_boundary(cursor)]
+                .rsplit_once(char::is_whitespace)
+                .map_or("", |(head, _)| head)
         };
+        complete
+            .split_whitespace()
+            .skip(1)
+            .filter(|arg| !is_flag(arg))
+            .count()
+    };
+    if let Some(sig) = user_sigs.get(cmd_name) {
+        render_hint(
+            cmd_name,
+            &sig.desc,
+            sig.params
+                .iter()
+                .map(|p| (p.name.as_str(), p.kind, p.optional, p.rest)),
+            active(),
+        )
+    } else {
+        let sig = SIGNATURES.get(cmd_name)?;
+        render_hint(
+            cmd_name,
+            sig.desc,
+            sig.params
+                .iter()
+                .map(|p| (p.name, p.kind, p.optional, p.rest)),
+            active(),
+        )
+    }
+}
 
-    if params.is_empty() && desc.is_empty() {
+fn render_hint<'a>(
+    cmd: &str,
+    desc: &str,
+    params: impl ExactSizeIterator<Item = (&'a str, Type, bool, bool)>,
+    active: usize,
+) -> Option<String> {
+    let has_params = params.len() != 0;
+    if !has_params && desc.is_empty() {
         return None;
     }
 
-    let mut parts: Vec<String> = Vec::with_capacity(params.len());
-    for (i, (name, kind, opt, rest)) in params.iter().enumerate() {
-        let tag = param_tag(*opt, *rest);
-        let is_active = if *rest { i <= active } else { i == active };
-        let piece = format!("{}{}:{}", tag, name, kind);
-        if is_active {
-            // ANSI: bold + cyan; reset before continuing
-            parts.push(format!("\x1b[1;36m{}\x1b[0;2m", piece));
-        } else {
-            parts.push(piece);
+    let mut line = format!("\x1b[2m{cmd} ");
+    for (i, (name, kind, optional, rest)) in params.enumerate() {
+        if i > 0 {
+            line.push(' ');
+        }
+        let highlight = i == active || (rest && i < active);
+        if highlight {
+            line.push_str("\x1b[1;36m");
+        }
+        line.push_str(param_tag(optional, rest));
+        line.push_str(name);
+        line.push(':');
+        line.push_str(&kind.render());
+        if highlight {
+            line.push_str("\x1b[0;2m");
         }
     }
-    let params_str = if parts.is_empty() {
-        String::new()
-    } else {
-        parts.join(" ")
-    };
-    let mut line = format!("\x1b[2m{} {}", cmd_name, params_str);
     if !desc.is_empty() {
-        if !params_str.is_empty() {
+        if has_params {
             line.push_str("  ");
         }
         line.push_str("— ");
-        line.push_str(&desc);
+        line.push_str(desc);
     }
     line.push_str("\x1b[0m");
     Some(line)
@@ -1299,6 +1270,47 @@ mod tests {
         let cur = src.find("where").unwrap() + 5;
         let h = hint_for(src, cur, &empty).expect("where is known");
         assert!(h.contains("where"), "got: {}", h);
+    }
+
+    #[test]
+    fn hint_tracks_the_cursor_without_counting_flags_or_later_tokens() {
+        let empty = Default::default();
+        let line = "x;  where --flag 雪\u{3000}-3 more| get a b\nselect c";
+        let active = |cursor| {
+            let hint = hint_for(line, cursor, &empty)?;
+            Some(
+                hint.split_once("\x1b[1;36m")?
+                    .1
+                    .split_once("\x1b[0;2m")?
+                    .0
+                    .to_string(),
+            )
+        };
+        assert_eq!(active(line.find("where").unwrap()), None);
+        for at in ["here", "--flag", "雪", "\u{3000}"] {
+            assert_eq!(
+                active(line.find(at).unwrap()).as_deref(),
+                Some("predicate_or_field:closure | string")
+            );
+        }
+        assert_eq!(
+            active(line.find("-3").unwrap()).as_deref(),
+            Some("?op:string")
+        );
+        assert_eq!(
+            active(line.find('|').unwrap()).as_deref(),
+            Some("?value:any")
+        );
+        assert_eq!(
+            active(line.find('\n').unwrap()).as_deref(),
+            Some("...path:string")
+        );
+        assert_eq!(active(line.len()).as_deref(), Some("...cols:string"));
+        // Public callers can supply a byte inside a multi-byte character.
+        assert_eq!(
+            active(line.find("雪").unwrap() + 1),
+            active(line.find("雪").unwrap())
+        );
     }
 
     #[test]

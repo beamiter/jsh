@@ -37,6 +37,79 @@ fn run(script: &str, stdin: &str) -> (String, String, i32) {
 }
 
 #[test]
+fn strict_get_peeks_only_when_the_first_matching_field_is_missing() {
+    let tail = r#"| where p -gt 0 | get score | first | to-ndjson
+echo status "$?" "${PIPESTATUS[*]}"
+IFS= read -r tail
+echo "tail=<$tail>""#;
+    let ndjson = "from-ndjson --strict";
+    let missing = "jsh: get: path 'score' not found, did you mean 'socre'?\n";
+    for (reader, input, stdout, stderr) in [
+        (
+            ndjson,
+            "{\"p\":1,\"socre\":2}\n{\"p\":0}\n{\nsentinel\n",
+            "status 1 1 1 1 1 1\ntail=<sentinel>\n",
+            "jsh: from-ndjson: line 3, column 1: invalid JSON: EOF while parsing an object\n",
+        ),
+        (
+            ndjson,
+            "{\"p\":1,\"socre\":2}\n{\"p\":0}\n",
+            "status 1 0 0 1 1 1\ntail=<>\n",
+            missing,
+        ),
+        (
+            ndjson,
+            "{\"p\":1,\"score\":null}\n{\nsentinel\n",
+            "null\nstatus 0 0 0 0 0 0\ntail=<{>\n",
+            "",
+        ),
+        (
+            ndjson,
+            "{\"p\":1}\n{\"p\":0}\n{\"p\":1,\"score\":7}\nsentinel\n",
+            "null\nstatus 0 0 0 0 0 0\ntail=<sentinel>\n",
+            "",
+        ),
+        (
+            "from-csv",
+            "p,score\n1\n0,8\n",
+            "\"\"\nstatus 0 0 0 0 0 0\ntail=<0,8>\n",
+            "",
+        ),
+        (
+            "from-csv",
+            "p,socre\n1,2\n0,8\n",
+            "status 1 0 0 1 1 1\ntail=<>\n",
+            missing,
+        ),
+        (
+            "from-csv",
+            "p,socre\n1,2\n0,8\n1,3\nsentinel\n",
+            "null\nstatus 0 0 0 0 0 0\ntail=<sentinel>\n",
+            "",
+        ),
+    ] {
+        let (out, err, code) = run(&format!("{reader} {tail}"), input);
+        assert_eq!(code, 0, "{input}: {err}");
+        assert_eq!(err, stderr, "{input}");
+        assert_eq!(out, stdout, "{input}");
+    }
+    // The peeked cell is already projected. Its own score field must not
+    // make the next get pull apply the projection a second time.
+    let rows = concat!(
+        "{\"p\":1}\n{\"p\":0}\n",
+        "{\"p\":2,\"score\":{\"score\":8}}\nsentinel\n"
+    );
+    let two = tail.replace("first |", "first 2 |");
+    let (out, err, code) = run(&format!("{ndjson} {two}"), rows);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.is_empty(), "{err}");
+    assert_eq!(
+        out,
+        "null\n{\"score\":8}\nstatus 0 0 0 0 0 0\ntail=<sentinel>\n"
+    );
+}
+
+#[test]
 fn from_json_where_select_to_json() {
     let script = r#"echo '[{"name":"a","age":20},{"name":"b","age":40},{"name":"c","age":50}]' | from-json | where age -gt 30 | select name | to-json"#;
     let (out, err, code) = run(script, "");

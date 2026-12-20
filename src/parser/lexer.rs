@@ -41,6 +41,9 @@ pub enum RedirectOp {
     Input,
     DupOutput, // N>&M  duplicate output fd
     DupInput,  // N<&M  duplicate input fd
+    HereDoc,
+    HereDocStrip,
+    HereString,
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +64,7 @@ enum LexicalIssue {
     UnclosedExtendedGlob,
     UnclosedCompoundAssignment,
     TrailingEscape,
+    NestingLimit,
 }
 
 pub struct Lexer<'a> {
@@ -71,7 +75,12 @@ pub struct Lexer<'a> {
     /// Only `!(` needs this context. Keep one bit instead of a copy of
     /// the previous token, which could contain a large argument.
     at_command_start: bool,
+    /// Recursive quote/substitution scanning shares one depth budget,
+    /// including when a case or here-document needs a nested token scan.
+    substitution_depth: u8,
 }
+
+const MAX_SUBSTITUTION_DEPTH: u8 = 128;
 
 pub(super) fn starts_word_after(c: char) -> bool {
     matches!(
@@ -83,15 +92,16 @@ pub(super) fn starts_word_after(c: char) -> bool {
 /// Return the byte offset of the `]` closing a leading array subscript.
 /// Brackets inside quotes and substitutions are part of the key or expression.
 pub(crate) fn matching_subscript_end(text: &str) -> Option<usize> {
-    subscript_end(text, true)
+    subscript_end(text, true, 0)
 }
 
 pub(super) fn matching_expanded_subscript_end(text: &str) -> Option<usize> {
-    subscript_end(text, false)
+    subscript_end(text, false, 0)
 }
 
-fn subscript_end(text: &str, shell_syntax: bool) -> Option<usize> {
+fn subscript_end(text: &str, shell_syntax: bool, substitution_depth: u8) -> Option<usize> {
     let mut lexer = Lexer::new(text.strip_prefix('[')?);
+    lexer.substitution_depth = substitution_depth;
     let mut depth = 1;
     let mut ignored = String::new();
     while let Some(c) = lexer.next_char() {
@@ -146,6 +156,7 @@ impl<'a> Lexer<'a> {
             lenient: false,
             issue: None,
             at_command_start: true,
+            substitution_depth: 0,
         }
     }
 
@@ -156,6 +167,7 @@ impl<'a> Lexer<'a> {
             lenient: true,
             issue: None,
             at_command_start: true,
+            substitution_depth: 0,
         }
     }
 
@@ -167,6 +179,22 @@ impl<'a> Lexer<'a> {
 
     pub(super) fn has_incomplete_construct(&self) -> bool {
         self.issue.is_some()
+    }
+
+    pub(super) fn nesting_limit_exceeded(&self) -> bool {
+        self.issue == Some(LexicalIssue::NestingLimit)
+    }
+
+    fn scan_nested(&mut self, scan: impl FnOnce(&mut Self) -> bool) -> bool {
+        if self.substitution_depth >= MAX_SUBSTITUTION_DEPTH {
+            self.record_issue(LexicalIssue::NestingLimit);
+            self.pos = self.input.len();
+            return false;
+        }
+        self.substitution_depth += 1;
+        let closed = scan(self);
+        self.substitution_depth -= 1;
+        closed
     }
 
     fn peek_char(&self) -> Option<char> {
@@ -259,10 +287,22 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    pub(super) fn read_command_substitution(&mut self, word: &mut String) -> bool {
+        self.read_paren_body(word, LexicalIssue::UnclosedCommandSubstitution)
+    }
+
     /// Read through a parenthesized substitution or compound assignment. Quotes,
     /// nested substitutions and comments can contain literal parentheses.
     fn read_paren_body(&mut self, word: &mut String, issue: LexicalIssue) -> bool {
+        self.scan_nested(|lexer| lexer.read_paren_body_inner(word, issue))
+    }
+
+    fn read_paren_body_inner(&mut self, word: &mut String, issue: LexicalIssue) -> bool {
         let compound_assignment = issue == LexicalIssue::UnclosedCompoundAssignment;
+        let input_start = self.pos;
+        let output_start = word.len();
+        let arithmetic =
+            issue == LexicalIssue::UnclosedCommandSubstitution && self.peek_char() == Some('(');
         let mut depth = 1usize;
         let mut at_word_start = true;
 
@@ -274,6 +314,40 @@ impl<'a> Lexer<'a> {
                     return false;
                 }
             };
+
+            let here_doc = c == '<' && self.peek_char() == Some('<');
+            let case_word = c == 'c'
+                && at_word_start
+                && self
+                    .remaining_input()
+                    .strip_prefix("ase")
+                    .is_some_and(|s| s.starts_with([' ', '\t', '\n']));
+            // A case label can contain an unmatched ')' and here-doc bodies
+            // are opaque. Switch to tokens before any recursive scan too:
+            // otherwise a later '<<' would rescan every nested substitution
+            // twice per level. Double quotes can themselves nest commands.
+            let nested = match c {
+                '"' => true,
+                '$' => matches!(self.peek_char(), Some('(' | '{' | '[')),
+                '<' | '>' => self.peek_char() == Some('('),
+                _ => false,
+            };
+            if !compound_assignment && !arithmetic && (here_doc || case_word || nested) {
+                let input = &self.input[input_start..];
+                let mut nested = Lexer::new(input);
+                nested.substitution_depth = self.substitution_depth;
+                let end = super::parse::substitution_end(&mut nested);
+                if nested.nesting_limit_exceeded() {
+                    self.record_issue(LexicalIssue::NestingLimit);
+                }
+                self.pos = input_start + end.unwrap_or(input.len());
+                word.truncate(output_start);
+                word.push_str(&self.input[input_start..self.pos]);
+                if end.is_none() {
+                    self.record_issue(issue);
+                }
+                return end.is_some();
+            }
 
             match c {
                 '#' if at_word_start => {
@@ -563,9 +637,13 @@ impl<'a> Lexer<'a> {
     /// The caller consumed '$'. Array subscripts and the older arithmetic
     /// form share the same balanced, quote-aware square bracket rules.
     fn read_dollar_bracket(&mut self, word: &mut String) -> bool {
+        self.scan_nested(|lexer| lexer.read_dollar_bracket_inner(word))
+    }
+
+    fn read_dollar_bracket_inner(&mut self, word: &mut String) -> bool {
         word.push('$');
         let rest = &self.input[self.pos..];
-        if let Some(end) = matching_subscript_end(rest) {
+        if let Some(end) = subscript_end(rest, true, self.substitution_depth) {
             word.push_str(&rest[..=end]);
             self.pos += end + 1;
             true
@@ -585,7 +663,40 @@ impl<'a> Lexer<'a> {
         self.read_paren_body(word, LexicalIssue::UnclosedCommandSubstitution);
     }
 
+    /// Here-document bodies bypass word tokenization. Scan their parameter
+    /// and bracket expansions with the same nesting budget as ordinary words.
+    pub(super) fn read_here_doc_expansion(&mut self) -> Result<&'a str, &'static str> {
+        let start = self.pos;
+        let mut scratch = String::new();
+        let (closed, error) = match self.peek_char() {
+            Some('{') => {
+                self.next_char();
+                (
+                    self.read_brace_body(&mut scratch),
+                    "bad substitution: no closing '}'",
+                )
+            }
+            Some('[') => (
+                self.read_dollar_bracket(&mut scratch),
+                "unclosed arithmetic expansion",
+            ),
+            _ => unreachable!("expected a parameter or bracket expansion"),
+        };
+        if self.nesting_limit_exceeded() {
+            return Err("maximum substitution nesting exceeded");
+        }
+        if !closed {
+            return Err(error);
+        }
+        // Keep the original spelling, including quoted backslashes.
+        Ok(&self.input[start + 1..self.pos - 1])
+    }
+
     fn read_brace_body(&mut self, word: &mut String) -> bool {
+        self.scan_nested(|lexer| lexer.read_brace_body_inner(word))
+    }
+
+    fn read_brace_body_inner(&mut self, word: &mut String) -> bool {
         loop {
             let c = match self.next_char() {
                 Some(c) => c,
@@ -916,6 +1027,24 @@ impl<'a> Lexer<'a> {
         word
     }
 
+    /// The caller consumed the first '<'. Keep an explicit descriptor
+    /// attached to all three here-input operators (e.g. `3<<-EOF`).
+    fn read_here_operator(&mut self, fd: Option<i32>) -> Token {
+        self.next_char(); // the second '<'
+        let (token, op) = match self.peek_char() {
+            Some('<') => {
+                self.next_char();
+                (Token::HereString, RedirectOp::HereString)
+            }
+            Some('-') => {
+                self.next_char();
+                (Token::HereDocStrip, RedirectOp::HereDocStrip)
+            }
+            _ => (Token::HereDoc, RedirectOp::HereDoc),
+        };
+        fd.map_or(token, |fd| Token::RedirectFd(fd, op))
+    }
+
     pub fn next_token(&mut self) -> SpannedToken {
         self.skip_whitespace();
         let start = self.pos;
@@ -1019,20 +1148,7 @@ impl<'a> Lexer<'a> {
             Some('<') => {
                 self.next_char();
                 match self.peek_char() {
-                    Some('<') => {
-                        self.next_char();
-                        match self.peek_char() {
-                            Some('<') => {
-                                self.next_char();
-                                Token::HereString
-                            }
-                            Some('-') => {
-                                self.next_char();
-                                Token::HereDocStrip
-                            }
-                            _ => Token::HereDoc,
-                        }
-                    }
+                    Some('<') => self.read_here_operator(None),
                     Some('(') => {
                         // Process substitution <(cmd) -- back up and read as word
                         self.pos = start;
@@ -1083,6 +1199,7 @@ impl<'a> Lexer<'a> {
                         let fd: i32 = num_str.parse().unwrap_or(0);
                         self.next_char();
                         match self.peek_char() {
+                            Some('<') => self.read_here_operator(Some(fd)),
                             Some('&') => {
                                 self.next_char();
                                 Token::RedirectFd(fd, RedirectOp::DupInput)

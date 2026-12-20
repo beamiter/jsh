@@ -3,7 +3,7 @@
 use crate::ai::{
     AiConfig, AiContext, AiRequest, AiRequestKind, AiResponse, AiSubmitError, AiWorker,
 };
-use crate::completer::{self, common_prefix, Completion, CompletionKind};
+use crate::completer::{self, common_prefix, Completion};
 use crate::environment::ShellState;
 use crate::highlighter;
 use crate::history::History;
@@ -13,6 +13,7 @@ use crate::suggest;
 use crate::workflows;
 
 mod input;
+mod menu;
 
 use input::{InputEvent, InputPoll, TerminalInput};
 
@@ -82,8 +83,8 @@ struct Edits {
     typing: bool,
 }
 
-// Only a fully visible prompt without transient overlays can be reused.
-// Keep the hint too, since its highlighted parameter follows the cursor.
+// Reuse only visible rows without transient overlays. Keep the hint too,
+// since its highlighted parameter follows the cursor.
 #[derive(Default)]
 struct PaintedInput {
     buffer: String,
@@ -92,6 +93,79 @@ struct PaintedInput {
     prompt_width: usize,
     continuation_width: usize,
     rows_above: u16,
+    last_input_row: u16,
+    clipped_at: Option<usize>,
+    checkpoints: Vec<CaretCheckpoint>,
+}
+
+// A checkpoint starts at a grapheme boundary, never inside a Unicode
+// sequence. Keep one at each logical line and roughly every 64 bytes, so
+// repeated moves scan a short suffix instead of measuring the whole draft.
+struct CaretCheckpoint {
+    byte: usize,
+    row: u16,
+    col: u16,
+}
+
+impl PaintedInput {
+    fn caret(&mut self, cursor: usize, term_width: u16) -> (u16, u16) {
+        let columns = usize::from(term_width.max(1));
+        if self.checkpoints.is_empty() && !self.buffer.contains('\x1b') {
+            let display = &self.buffer[..self.clipped_at.unwrap_or(self.buffer.len())];
+            let mut start = 0;
+            let mut row = 0;
+            for line in display.split('\n') {
+                let mut extent = if start == 0 {
+                    self.prompt_width
+                } else {
+                    self.continuation_width
+                };
+                let mut save = |byte: usize, extent: usize| {
+                    self.checkpoints.push(CaretCheckpoint {
+                        byte,
+                        row: (row + extent / columns).min(u16::MAX as usize) as u16,
+                        col: (extent % columns) as u16,
+                    });
+                };
+                save(start, extent);
+                let mut next = 64;
+                for (offset, g) in line.grapheme_indices(true) {
+                    if offset >= next {
+                        save(start + offset, extent);
+                        next = offset + 64;
+                    }
+                    extent = cluster_extent(extent, g, columns);
+                }
+                row += 1 + extent.saturating_sub(1) / columns;
+                start += line.len() + 1;
+            }
+        }
+        if self.checkpoints.is_empty() {
+            let geometry = input_geometry(
+                self.prompt_width,
+                self.continuation_width,
+                &self.buffer,
+                cursor,
+                "",
+                term_width,
+            );
+            return (geometry.cursor_row, geometry.cursor_col);
+        }
+        let index = self.checkpoints.partition_point(|p| p.byte <= cursor);
+        let point = &self.checkpoints[index - 1];
+        let prefix = &self.buffer[point.byte..cursor];
+        let before = raw_extent(usize::from(point.col), prefix, columns);
+        let caret = self.buffer[cursor..]
+            .chars()
+            .next()
+            .map_or(before, |ch| glyph_start(before, char_width(ch), columns));
+        (
+            point
+                .row
+                .saturating_add((caret / columns).min(u16::MAX as usize) as u16),
+            (caret % columns) as u16,
+        )
+    }
 }
 
 pub struct Editor {
@@ -160,6 +234,9 @@ struct WorkflowMode {
 
 struct CompletionMenu {
     completions: Vec<Completion>,
+    // Indices into the original ranked response. Never rerun a completion
+    // function while the user is filtering or backing up in a menu.
+    matches: Vec<usize>,
     selected: usize,
     word_start: usize,
     original_word: String,
@@ -344,11 +421,7 @@ impl Editor {
                 return Ok(None);
             }
             if SIGINT_RECEIVED.swap(false, Ordering::SeqCst) {
-                self.input.reset();
-                self.buffer.clear();
-                self.cursor = 0;
-                print!("^C\r\n");
-                return Ok(Some(String::new()));
+                return self.finish_interrupt();
             }
             // The terminal may resize without delivering SIGWINCH. A stale
             // width miscounts soft wraps and leaves stale prompt rows behind.
@@ -404,10 +477,7 @@ impl Editor {
                                 self.repaint_for_submit(state, stdout())?;
                                 return Ok(None);
                             }
-                            KeyAction::Interrupt => {
-                                print!("^C\r\n");
-                                return Ok(Some(String::new()));
-                            }
+                            KeyAction::Interrupt => return self.finish_interrupt(),
                         }
 
                         // Panel cancellation preserves the original ghost,
@@ -443,6 +513,19 @@ impl Editor {
                 }
             }
         }
+    }
+
+    fn finish_interrupt(&mut self) -> io::Result<Option<String>> {
+        self.input.interrupt()?;
+        self.buffer.clear();
+        self.cursor = 0;
+        // A preview, menu or multiline suffix can extend below the caret.
+        // Clear it before the next prompt reuses those rows.
+        let mut out = stdout();
+        out.queue(Clear(ClearType::FromCursorDown))?;
+        out.queue(Print("^C\r\n"))?;
+        out.flush()?;
+        Ok(Some(String::new()))
     }
 
     fn cancel_completion(&mut self) {
@@ -710,7 +793,9 @@ impl Editor {
     ) -> KeyAction {
         // Accept completion if menu is open
         if let Some(menu) = self.completion_menu.take() {
-            let completion = &menu.completions[menu.selected];
+            let Some(completion) = menu.current() else {
+                return KeyAction::Continue;
+            };
             let text = &completion.text;
             self.record_accepted_completion(menu.word_start, text, state);
             self.buffer
@@ -1536,11 +1621,12 @@ impl Editor {
         let Some(menu) = self.completion_menu.as_mut() else {
             return;
         };
-        let mut word = menu.original_word.clone();
         match key {
-            KeyCode::Char(ch) if !crate::terminal_text::is_terminal_ambiguous(ch) => word.push(ch),
+            KeyCode::Char(ch) if !crate::terminal_text::is_terminal_ambiguous(ch) => {
+                menu.original_word.push(ch);
+            }
             KeyCode::Backspace => {
-                if !pop_grapheme(&mut word) {
+                if !pop_grapheme(&mut menu.original_word) {
                     self.cancel_completion();
                     return;
                 }
@@ -1548,29 +1634,12 @@ impl Editor {
             _ => return,
         }
 
-        let matching: Vec<Completion> = menu
-            .completions
-            .iter()
-            .filter(|candidate| !completer::match_positions(&candidate.text, &word).is_empty())
-            .cloned()
-            .collect();
-
-        // Put the word back on the line as typed, whatever happens next.
-        let word_start = menu.word_start;
-        self.buffer.replace_range(word_start..self.cursor, &word);
-        self.cursor = word_start + word.len();
-
-        if matching.is_empty() {
-            self.completion_menu = None;
-            return;
+        menu.refilter(key == KeyCode::Backspace);
+        if menu.matches.is_empty() {
+            self.cancel_completion();
+        } else {
+            self.step_completion_menu(0);
         }
-        menu.original_word = word;
-        menu.completions = matching;
-        menu.selected = 0;
-        // Show what accepting the first survivor would give.
-        let text = menu.completions[0].text.clone();
-        self.buffer.replace_range(word_start..self.cursor, &text);
-        self.cursor = word_start + text.len();
     }
 
     /// What separates one accepted piece of a suggestion from the next.
@@ -1621,25 +1690,21 @@ impl Editor {
         let Some(menu) = self.completion_menu.as_mut() else {
             return;
         };
-        let count = menu.completions.len();
+        let count = menu.matches.len();
         if count == 0 {
             return;
         }
         let selected = menu.selected as isize + step;
         menu.selected = selected.rem_euclid(count as isize) as usize;
-        let text = menu.completions[menu.selected].text.clone();
-        let word_start = menu.word_start;
-        self.buffer.replace_range(word_start..self.cursor, &text);
-        self.cursor = word_start + text.len();
+        let text = &menu.current().unwrap().text;
+        self.buffer
+            .replace_range(menu.word_start..self.cursor, text);
+        self.cursor = menu.word_start + text.len();
     }
 
     fn handle_tab(&mut self, state: &mut ShellState) {
-        if let Some(ref mut menu) = self.completion_menu {
-            menu.selected = (menu.selected + 1) % menu.completions.len();
-            let text = menu.completions[menu.selected].text.clone();
-            self.buffer
-                .replace_range(menu.word_start..self.cursor, &text);
-            self.cursor = menu.word_start + text.len();
+        if self.completion_menu.is_some() {
+            self.step_completion_menu(1);
             return;
         }
 
@@ -1664,18 +1729,9 @@ impl Editor {
                     self.cursor = word_start + common.len();
                 } else {
                     let original_word = self.buffer[word_start..self.cursor].to_string();
-                    self.completion_menu = Some(CompletionMenu {
-                        completions,
-                        selected: 0,
-                        word_start,
-                        original_word,
-                    });
-                    // Immediately apply first completion inline
-                    if let Some(ref menu) = self.completion_menu {
-                        let text = menu.completions[0].text.clone();
-                        self.buffer.replace_range(word_start..self.cursor, &text);
-                        self.cursor = word_start + text.len();
-                    }
+                    self.completion_menu =
+                        Some(CompletionMenu::new(completions, word_start, original_word));
+                    self.step_completion_menu(0);
                 }
             }
         }
@@ -1996,7 +2052,12 @@ impl Editor {
         if self.search_mode.is_some() {
             return;
         }
-        if self.completion_menu.is_some() || self.workflow_mode.is_some() {
+        // A ghost is only painted and accepted at the end of the draft.
+        // Avoid history scans and filesystem probes while editing its middle.
+        if self.cursor != self.buffer.len()
+            || self.completion_menu.is_some()
+            || self.workflow_mode.is_some()
+        {
             self.suggestion = None;
             return;
         }
@@ -2091,26 +2152,20 @@ impl Editor {
             if let Some(previous) = &mut self.painted_input {
                 if previous.cursor != self.cursor
                     && previous.hint == hint
+                    && previous.clipped_at.is_none_or(|end| self.cursor < end)
                     && previous.buffer == self.buffer
                 {
-                    let geometry = input_geometry(
-                        previous.prompt_width,
-                        previous.continuation_width,
-                        &self.buffer,
-                        self.cursor,
-                        "",
-                        self.terminal_width,
-                    );
-                    let row = previous.rows_above.saturating_add(geometry.cursor_row);
-                    if row <= self.last_rendered_lines
-                        && self.last_rendered_lines < self.terminal_height
+                    let (input_row, col) = previous.caret(self.cursor, self.terminal_width);
+                    let row = previous.rows_above.saturating_add(input_row);
+                    if row <= previous.last_input_row
+                        && row_visible(row, self.last_rendered_lines, self.terminal_height)
                     {
                         if row < self.last_cursor_row {
                             out.queue(MoveUp(self.last_cursor_row - row))?;
                         } else if row > self.last_cursor_row {
                             out.queue(MoveDown(row - self.last_cursor_row))?;
                         }
-                        out.queue(MoveToColumn(geometry.cursor_col))?;
+                        out.queue(MoveToColumn(col))?;
                         out.flush()?;
                         previous.cursor = self.cursor;
                         self.last_cursor_row = row;
@@ -2295,9 +2350,66 @@ impl Editor {
             rendered_lines += rows_above_input;
             out.queue(Print(&self.cached_prompt))?;
 
-            // Render highlighted buffer with continuation prompts
-            let spans = highlighter::highlight(&self.buffer, state);
             let cont_prompt = prompt::render_continuation_prompt();
+            let continuation_width = painted_extent(0, &cont_prompt, columns);
+            let ghost = self
+                .suggestion
+                .as_deref()
+                .filter(|_| self.cursor == self.buffer.len())
+                .unwrap_or_default();
+            // Paint the duration while still on the prompt row. Waiting
+            // until after a multiline draft would overwrite its last line.
+            let rprompt_w = prompt::rprompt_width(state);
+            if rprompt_w > 0 {
+                let first_width = match self.buffer.split_once('\n') {
+                    Some((first, _)) => display_width(first),
+                    None => display_width(&self.buffer) + display_width(ghost),
+                };
+                if prompt_width + first_width + rprompt_w + 2 < columns {
+                    out.queue(cursor::SavePosition)?;
+                    out.queue(MoveToColumn((columns - rprompt_w) as u16))?;
+                    out.queue(Print(prompt::render_rprompt(state)))?;
+                    out.queue(cursor::RestorePosition)?;
+                }
+            }
+            let menu_rows = self
+                .completion_menu
+                .as_ref()
+                .map_or(0, |menu| menu.rows(self.terminal_height));
+            let input_height = self.terminal_height.saturating_sub(menu_rows).max(1);
+            let mut display = self.buffer.as_str();
+            let geometry = (!submitting).then(|| {
+                let measure = |text| {
+                    input_geometry(
+                        prompt_width,
+                        continuation_width,
+                        text,
+                        self.cursor,
+                        ghost,
+                        self.terminal_width,
+                    )
+                };
+                let full = measure(display);
+                // A terminal cannot move the caret back into scrollback. If
+                // the suffix would push it offscreen, leave some context below
+                // the caret and show an ellipsis. Submit always prints it all.
+                if (plain_input || self.completion_menu.is_some())
+                    && full.extra_rows.saturating_sub(full.cursor_row) >= input_height
+                {
+                    let last = full
+                        .cursor_row
+                        .saturating_add(input_height.saturating_sub(2) / 2);
+                    let end =
+                        input_prefix_end(display, prompt_width, continuation_width, columns, last);
+                    display = &display[..end.max(self.grapheme_end_at(self.cursor))];
+                    measure(display)
+                } else {
+                    full
+                }
+            });
+
+            // Render highlighted buffer with continuation prompts
+            let spans = highlighter::highlight(display, state);
             for span in &spans {
                 if let Some(color) = span.fg {
                     out.queue(SetForegroundColor(color))?;
@@ -2332,60 +2444,53 @@ impl Editor {
                 out.queue(SetAttribute(Attribute::Reset))?;
             }
 
-            // Render right prompt on first line if there's room
-            let rprompt = prompt::render_rprompt(state);
-            let rprompt_w = prompt::rprompt_width(state);
-            if rprompt_w > 0 {
-                let first_line = self.buffer.split('\n').next().unwrap_or("");
-                let prompt_last = self
-                    .cached_prompt
-                    .rsplit('\n')
-                    .next()
-                    .unwrap_or(&self.cached_prompt);
-                let content_width = display_width(prompt_last) + display_width(first_line);
-                let available = self.terminal_width as usize;
-                if content_width + rprompt_w + 2 < available {
-                    out.queue(cursor::SavePosition)?;
-                    out.queue(MoveToColumn((available - rprompt_w) as u16))?;
-                    out.queue(Print(&rprompt))?;
-                    out.queue(cursor::RestorePosition)?;
-                }
-            }
-
-            if submitting {
+            let Some(mut geometry) = geometry else {
                 // The cursor is at the end of the painted input. Start output
                 // below it before any editing caret movement or auxiliary UI.
                 // This also takes a pending wrap directly to the output row.
                 out.queue(Print("\r\n"))?;
                 return out.flush();
-            }
+            };
 
-            // The ghost widens the painted area but never moves the caret.
-            let ghost = self
-                .suggestion
-                .as_deref()
-                .filter(|_| self.cursor == self.buffer.len())
-                .unwrap_or_default();
-            if !ghost.is_empty() {
+            // A long history suggestion must not scroll the typed text
+            // offscreen, even after a resize. Discard it as well as hiding
+            // it so Right cannot accept an invisible suffix.
+            if !ghost.is_empty()
+                && geometry.extra_rows.saturating_sub(geometry.cursor_row) >= input_height
+            {
+                self.suggestion = None;
+                geometry = input_geometry(
+                    prompt_width,
+                    continuation_width,
+                    display,
+                    self.cursor,
+                    "",
+                    self.terminal_width,
+                );
+            } else if !ghost.is_empty() {
                 out.queue(SetForegroundColor(Color::DarkGrey))?;
                 out.queue(Print(ghost))?;
                 out.queue(ResetColor)?;
             }
-            let continuation_width = painted_extent(0, &cont_prompt, columns);
-            if plain_input {
-                painted_layout = Some((prompt_width, continuation_width, rows_above_input));
-            }
-            let geometry = input_geometry(
-                prompt_width,
-                continuation_width,
-                &self.buffer,
-                self.cursor,
-                ghost,
-                self.terminal_width,
-            );
+            let clipped_at = (display.len() < self.buffer.len()).then_some(display.len());
             rendered_lines = rendered_lines.saturating_add(geometry.extra_rows);
             cursor_row = rows_above_input.saturating_add(geometry.cursor_row);
             cursor_col = geometry.cursor_col;
+            // At an exact wrap, reserve the pending caret row before a hint,
+            // menu or truncation marker can occupy it.
+            if cursor_row > rendered_lines {
+                out.queue(Print("\r\n"))?;
+                rendered_lines = cursor_row;
+            }
+            if plain_input {
+                painted_layout = Some((
+                    prompt_width,
+                    continuation_width,
+                    rows_above_input,
+                    rendered_lines,
+                    clipped_at,
+                ));
+            }
 
             if let Some(ref explanation) = self.ai_explanation {
                 out.queue(Print("\r\n"))?;
@@ -2408,246 +2513,33 @@ impl Editor {
                 out.queue(Print(error))?;
                 out.queue(ResetColor)?;
                 rendered_lines += 1 + wrap_extra_rows(display_width(error), self.terminal_width);
-            } else if let Some(hint) = &hint {
+            } else if clipped_at.is_some() && input_height > 1 {
                 out.queue(Print("\r\n"))?;
-                out.queue(Print(hint))?;
-                rendered_lines += 1 + wrap_extra_rows(display_width(hint), self.terminal_width);
+                out.queue(SetAttribute(Attribute::Dim))?;
+                out.queue(Print("…"))?;
+                out.queue(SetAttribute(Attribute::Reset))?;
+                rendered_lines = rendered_lines.saturating_add(1);
+            } else if let Some(hint) = &hint {
+                let last = rendered_lines
+                    .saturating_add(1)
+                    .saturating_add(rows_consumed(hint, self.terminal_width));
+                if row_visible(cursor_row, last, self.terminal_height) {
+                    out.queue(Print("\r\n"))?;
+                    out.queue(Print(hint))?;
+                    rendered_lines = last;
+                } else {
+                    // A later cursor move might leave room for the hint.
+                    painted_layout = None;
+                }
             }
         }
 
-        // Render completion menu if active
-        if let Some(ref menu) = self.completion_menu {
-            out.queue(Print("\r\n"))?;
-            rendered_lines += 1;
-
-            // Group completions by kind for better organization
-            let mut builtins = Vec::new();
-            let mut aliases = Vec::new();
-            let mut functions = Vec::new();
-            let mut subcommands = Vec::new();
-            let mut flags = Vec::new();
-            let mut dirs = Vec::new();
-            let mut files = Vec::new();
-            let mut variables = Vec::new();
-            let mut commands = Vec::new();
-            let mut others = Vec::new();
-
-            for comp in &menu.completions {
-                match comp.kind {
-                    CompletionKind::Builtin => builtins.push(comp),
-                    CompletionKind::Alias => aliases.push(comp),
-                    CompletionKind::Function => functions.push(comp),
-                    CompletionKind::Subcommand => subcommands.push(comp),
-                    CompletionKind::Flag => flags.push(comp),
-                    CompletionKind::Directory => dirs.push(comp),
-                    CompletionKind::File => files.push(comp),
-                    CompletionKind::Variable => variables.push(comp),
-                    CompletionKind::Command => commands.push(comp),
-                    CompletionKind::Other => others.push(comp),
-                }
-            }
-
-            // Render grouped completions with type badges
-            let groups: Vec<(&str, &str, Vec<&Completion>)> = vec![
-                ("S", "Subcommands", subcommands),
-                ("F", "Flags", flags),
-                ("/", "Directories", dirs),
-                (".", "Files", files),
-                ("$", "Variables", variables),
-                ("B", "Builtins", builtins),
-                ("A", "Aliases", aliases),
-                ("f", "Functions", functions),
-                ("C", "Commands", commands),
-                ("*", "Others", others),
-            ];
-
-            // Flatten groups into ordered items with badge info
-            let non_empty_groups: Vec<_> = groups
-                .iter()
-                .filter(|(_, _, items)| !items.is_empty())
-                .collect();
-            let single_group = non_empty_groups.len() == 1;
-
-            struct FlatItem<'a> {
-                comp: &'a Completion,
-                badge: &'a str,
-                group_start: bool,
-                group_header: &'a str,
-            }
-            let mut flat_items: Vec<FlatItem> = Vec::new();
-            for (badge, header, items) in &groups {
-                if items.is_empty() {
-                    continue;
-                }
-                for (i, comp) in items.iter().enumerate() {
-                    flat_items.push(FlatItem {
-                        comp,
-                        badge,
-                        group_start: i == 0 && !single_group,
-                        group_header: header,
-                    });
-                }
-            }
-
-            let total = flat_items.len();
-            let max_visible = (self.terminal_height as usize / 2).max(5).min(total);
-
-            // Compute scroll window to keep selected item visible
-            let scroll_offset = if menu.selected < max_visible / 2 {
-                0
-            } else if menu.selected + max_visible / 2 >= total {
-                total.saturating_sub(max_visible)
-            } else {
-                menu.selected - max_visible / 2
-            };
-
-            // Where the selection sits in the whole list. With scrolling, the
-            // visible rows alone never say how much there is to choose from.
-            if total > max_visible {
-                out.queue(SetAttribute(Attribute::Dim))?;
-                out.queue(SetForegroundColor(Color::DarkGrey))?;
-                out.queue(Print(format!("  {}/{} matches", menu.selected + 1, total)))?;
-                out.queue(ResetColor)?;
-                out.queue(SetAttribute(Attribute::Reset))?;
-                out.queue(Print("\r\n"))?;
-                rendered_lines += 1;
-            }
-
-            // Show "↑ N above" indicator
-            if scroll_offset > 0 {
-                out.queue(SetAttribute(Attribute::Dim))?;
-                out.queue(SetForegroundColor(Color::DarkGrey))?;
-                out.queue(Print(format!("  ↑ {} more above", scroll_offset)))?;
-                out.queue(ResetColor)?;
-                out.queue(Print("\r\n"))?;
-                rendered_lines += 1;
-            }
-
-            let mut prev_group_header = "";
-            for (idx, item) in flat_items
-                .iter()
-                .enumerate()
-                .skip(scroll_offset)
-                .take(max_visible)
-            {
-                let is_selected = idx == menu.selected;
-
-                // Print group header if this is first item of a new group in visible range
-                if !single_group && item.group_start && item.group_header != prev_group_header {
-                    if idx > scroll_offset {
-                        out.queue(Print("\r\n"))?;
-                        rendered_lines += 1;
-                    }
-                    out.queue(SetForegroundColor(Color::DarkYellow))?;
-                    out.queue(SetAttribute(Attribute::Dim))?;
-                    out.queue(Print(format!("[{}] ", item.badge)))?;
-                    out.queue(SetForegroundColor(Color::Cyan))?;
-                    out.queue(Print(item.group_header))?;
-                    out.queue(ResetColor)?;
-                    out.queue(Print("\r\n"))?;
-                    rendered_lines += 1;
-                }
-                if !single_group {
-                    prev_group_header = item.group_header;
-                }
-
-                // Type badge
-                if !is_selected {
-                    out.queue(SetForegroundColor(Color::DarkYellow))?;
-                    out.queue(SetAttribute(Attribute::Dim))?;
-                }
-                if single_group {
-                    out.queue(Print(format!("{} ", item.badge)))?;
-                } else {
-                    out.queue(Print("  "))?;
-                }
-                if !is_selected {
-                    out.queue(ResetColor)?;
-                }
-
-                // Highlight selected item
-                if is_selected {
-                    out.queue(SetBackgroundColor(Color::Rgb {
-                        r: 50,
-                        g: 50,
-                        b: 80,
-                    }))?;
-                    out.queue(SetForegroundColor(Color::White))?;
-                    out.queue(SetAttribute(Attribute::Bold))?;
-                } else if item.comp.is_dir {
-                    out.queue(SetForegroundColor(Color::Blue))?;
-                }
-
-                // Display name, with the characters the typed text matched
-                // underlined — a fuzzy match is otherwise unexplained, and
-                // `chk` landing on `checkout` looks arbitrary without it.
-                let name_width = 20usize.min(self.terminal_width as usize / 3);
-                let (display_name, display_name_width) =
-                    history_panel_text(&item.comp.display, name_width);
-                let matched = completer::match_positions(&display_name, &menu.original_word);
-                if matched.is_empty() {
-                    out.queue(Print(display_name))?;
-                } else {
-                    for (offset, ch) in display_name.grapheme_indices(true) {
-                        if matched
-                            .iter()
-                            .any(|i| (offset..offset + ch.len()).contains(i))
-                        {
-                            out.queue(SetAttribute(Attribute::Underlined))?;
-                            out.queue(Print(ch))?;
-                            out.queue(SetAttribute(Attribute::NoUnderline))?;
-                        } else {
-                            out.queue(Print(ch))?;
-                        }
-                    }
-                }
-                out.queue(Print(
-                    " ".repeat(name_width.saturating_sub(display_name_width)),
-                ))?;
-
-                if is_selected {
-                    out.queue(SetBackgroundColor(Color::Reset))?;
-                    out.queue(ResetColor)?;
-                    out.queue(SetAttribute(Attribute::Reset))?;
-                } else if item.comp.is_dir {
-                    out.queue(ResetColor)?;
-                }
-
-                // Description, after the name. The selected row keeps its
-                // description too — it is the one whose meaning is being
-                // asked for — but undimmed, so the highlight stays readable.
-                if let Some(ref d) = item.comp.description {
-                    // Generic kind labels repeat the badge; the badge said it.
-                    if d != "builtin" && d != "alias" && d != "function" {
-                        if is_selected {
-                            out.queue(SetForegroundColor(Color::Cyan))?;
-                        } else {
-                            out.queue(SetAttribute(Attribute::Dim))?;
-                            out.queue(SetForegroundColor(Color::White))?;
-                        }
-                        let max_desc =
-                            (self.terminal_width as usize).saturating_sub(name_width + 5);
-                        let (description, _) = history_panel_text(d, max_desc);
-                        out.queue(Print(description))?;
-                        out.queue(ResetColor)?;
-                        out.queue(SetAttribute(Attribute::Reset))?;
-                    }
-                }
-
-                out.queue(Print("\r\n"))?;
-                rendered_lines += 1;
-            }
-
-            // Show "↓ N below" indicator
-            let items_below = total.saturating_sub(scroll_offset + max_visible);
-            if items_below > 0 {
-                out.queue(SetAttribute(Attribute::Dim))?;
-                out.queue(SetForegroundColor(Color::DarkGrey))?;
-                out.queue(Print(format!("  ↓ {} more below", items_below)))?;
-                out.queue(ResetColor)?;
-                out.queue(Print("\r\n"))?;
-                rendered_lines += 1;
-            }
+        if let Some(menu) = &self.completion_menu {
+            rendered_lines = rendered_lines.saturating_add(menu.render(
+                &mut out,
+                self.terminal_width,
+                self.terminal_height,
+            )?);
         }
 
         // Render workflow panel if active
@@ -2922,8 +2814,15 @@ impl Editor {
             self.terminal_height,
         )?;
         out.flush()?;
-        if let Some((prompt_width, continuation_width, rows_above)) = painted_layout {
-            if self.prompt_origin_saved {
+        if let Some((prompt_width, continuation_width, rows_above, last_input_row, clipped_at)) =
+            painted_layout
+        {
+            // Bound the paint snapshot by the same budget as an undo
+            // snapshot, and never cache a saturated terminal row number.
+            if self.buffer.len() <= MAX_EDIT_BYTES
+                && self.last_rendered_lines != u16::MAX
+                && row_visible(cursor_row, self.last_rendered_lines, self.terminal_height)
+            {
                 let mut snapshot = previous.unwrap_or_default();
                 snapshot.buffer.clone_from(&self.buffer);
                 snapshot.cursor = self.cursor;
@@ -2931,6 +2830,9 @@ impl Editor {
                 snapshot.prompt_width = prompt_width;
                 snapshot.continuation_width = continuation_width;
                 snapshot.rows_above = rows_above;
+                snapshot.last_input_row = last_input_row;
+                snapshot.clipped_at = clipped_at;
+                snapshot.checkpoints.clear();
                 self.painted_input = Some(snapshot);
             }
         }
@@ -3459,6 +3361,11 @@ fn history_panel_fragments(
 }
 
 fn history_panel_text(value: &str, max_width: usize) -> (String, usize) {
+    // Most menu names and labels fit in one row of printable ASCII.
+    // Avoid allocating a separate escaped fragment for every letter.
+    if value.len() <= max_width && value.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+        return (value.to_owned(), value.len());
+    }
     let (fragments, width) = history_panel_fragments(value, &[], max_width);
     (
         fragments
@@ -3544,6 +3451,38 @@ fn rows_consumed(text: &str, term_width: u16) -> u16 {
         rows = rows.saturating_add(wrap_extra_rows(width, term_width));
     }
     rows
+}
+
+fn row_visible(row: u16, last: u16, height: u16) -> bool {
+    row <= last && last - row < height
+}
+
+// Stop at the last complete grapheme that fits on or before `last`. Include
+// a hard line break only if its continuation prompt fits too.
+fn input_prefix_end(
+    buffer: &str,
+    prompt_width: usize,
+    cont_width: usize,
+    columns: usize,
+    last: u16,
+) -> usize {
+    let mut row = 0usize;
+    let mut start = 0usize;
+    for line in buffer.split('\n') {
+        let mut extent = if start == 0 { prompt_width } else { cont_width };
+        if row + extent.saturating_sub(1) / columns > usize::from(last) {
+            return start.saturating_sub(1);
+        }
+        for (byte, cluster) in line.grapheme_indices(true) {
+            extent = cluster_extent(extent, cluster, columns);
+            if row + extent.saturating_sub(1) / columns > usize::from(last) {
+                return start + byte;
+            }
+        }
+        row += 1 + extent.saturating_sub(1) / columns;
+        start += line.len() + 1;
+    }
+    buffer.len()
 }
 
 /// Materialize the caret's row before cancelling delayed terminal autowrap.
@@ -3675,16 +3614,20 @@ fn raw_extent(mut position: usize, s: &str, columns: usize) -> usize {
         return position + s.bytes().filter(|b| !b.is_ascii_control()).count();
     }
     for cluster in s.graphemes(true) {
-        let width = grapheme_width(cluster);
-        if width > 1 {
-            // Halfwidth kana plus a sound mark is a single editing unit,
-            // but its two narrow glyphs can straddle a terminal margin.
-            let first_width = char_width(cluster.chars().next().unwrap());
-            position = glyph_start(position, first_width.min(width), columns);
-        }
-        position += width;
+        position = cluster_extent(position, cluster, columns);
     }
     position
+}
+
+fn cluster_extent(mut position: usize, cluster: &str, columns: usize) -> usize {
+    let width = grapheme_width(cluster);
+    if width > 1 {
+        // Halfwidth kana plus a sound mark is a single editing unit,
+        // but its two narrow glyphs can straddle a terminal margin.
+        let first_width = char_width(cluster.chars().next().unwrap());
+        position = glyph_start(position, first_width.min(width), columns);
+    }
+    position + width
 }
 
 // Use the width of the complete cluster so emoji modifiers don't add
@@ -3717,6 +3660,7 @@ fn find_next_word_boundary(s: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::completer::CompletionKind;
 
     fn vi_test_editor(
         buffer: &str,
@@ -4421,7 +4365,9 @@ mod tests {
 
     #[test]
     fn undo_discards_previews_and_only_restores_committed_completion_text() {
-        let (_dir, mut editor, mut state, mut history) = vi_test_editor("git checkout tail", 12);
+        // Complete the command itself so accepting a preview here cannot
+        // teach the shared ranking database a preference for a git argument.
+        let (_dir, mut editor, mut state, mut history) = vi_test_editor("    checkout tail", 12);
         editor.vi_mode = ViMode::Insert;
         let undo = KeyEvent::new(KeyCode::Char('_'), KeyModifiers::CONTROL);
         let redo = KeyEvent::new(KeyCode::Char('_'), KeyModifiers::ALT);
@@ -4431,7 +4377,7 @@ mod tests {
             .unwrap();
         editor.handle_key(undo, &mut state, &mut history).unwrap();
         assert!(editor.completion_menu.is_none());
-        assert_eq!((editor.buffer.as_str(), editor.cursor), ("git ch tail", 6));
+        assert_eq!((editor.buffer.as_str(), editor.cursor), ("    ch tail", 6));
         assert!(editor.edits.undo.states.is_empty());
 
         editor.completion_menu = Some(menu_of(&["checkout", "cherry-pick"], "ch"));
@@ -4441,11 +4387,11 @@ mod tests {
         editor
             .handle_key(KeyCode::Enter.into(), &mut state, &mut history)
             .unwrap();
-        assert_eq!(editor.buffer, "git cherry-pick  tail");
+        assert_eq!(editor.buffer, "    cherry-pick  tail");
         editor.handle_key(undo, &mut state, &mut history).unwrap();
-        assert_eq!((editor.buffer.as_str(), editor.cursor), ("git ch tail", 6));
+        assert_eq!((editor.buffer.as_str(), editor.cursor), ("    ch tail", 6));
         editor.handle_key(redo, &mut state, &mut history).unwrap();
-        assert_eq!(editor.buffer, "git cherry-pick  tail");
+        assert_eq!(editor.buffer, "    cherry-pick  tail");
     }
 
     #[test]
@@ -5145,21 +5091,17 @@ mod tests {
     }
 
     fn menu_of(texts: &[&str], word: &str) -> CompletionMenu {
-        CompletionMenu {
-            completions: texts
-                .iter()
-                .map(|text| Completion {
-                    text: (*text).to_string(),
-                    display: (*text).to_string(),
-                    description: None,
-                    kind: CompletionKind::Subcommand,
-                    is_dir: false,
-                })
-                .collect(),
-            selected: 0,
-            word_start: 4,
-            original_word: word.to_string(),
-        }
+        let completions = texts
+            .iter()
+            .map(|text| Completion {
+                text: (*text).to_string(),
+                display: (*text).to_string(),
+                description: None,
+                kind: CompletionKind::Subcommand,
+                is_dir: false,
+            })
+            .collect();
+        CompletionMenu::new(completions, 4, word.to_string())
     }
 
     #[test]
@@ -5522,7 +5464,7 @@ mod tests {
         editor.narrow_completion_menu(KeyCode::Char('h'));
         let menu = editor.completion_menu.as_ref().expect("menu stays open");
         assert_eq!(menu.original_word, "ch");
-        assert_eq!(menu.completions.len(), 2);
+        assert_eq!(menu.matches.len(), 2);
         assert_eq!(menu.selected, 0);
         // The line shows what accepting the first survivor would give.
         assert_eq!(editor.buffer, "git checkout");
@@ -5531,7 +5473,98 @@ mod tests {
         editor.narrow_completion_menu(KeyCode::Backspace);
         let menu = editor.completion_menu.as_ref().unwrap();
         assert_eq!(menu.original_word, "c");
-        assert_eq!(menu.completions.len(), 2, "narrowing does not restore");
+        assert_eq!(menu.matches, [0, 1, 2]);
+        editor.narrow_completion_menu(KeyCode::Char('m'));
+        assert_eq!(editor.buffer, "git commit");
+        editor.narrow_completion_menu(KeyCode::Backspace);
+        editor.narrow_completion_menu(KeyCode::Backspace);
+        assert_eq!(editor.completion_menu.as_ref().unwrap().matches, [0, 1, 2]);
+    }
+
+    #[test]
+    fn mixed_completion_kinds_keep_highlight_preview_and_acceptance_together() {
+        let mut editor = Editor::new();
+        let mut menu = menu_of(&["first", "second", "third"], "");
+        menu.word_start = 0;
+        menu.completions[0].kind = CompletionKind::Command;
+        menu.completions[1].kind = CompletionKind::File;
+        menu.completions[2].kind = CompletionKind::Builtin;
+        editor.completion_menu = Some(menu);
+
+        for (step, marker, name) in [(0, "C", "first"), (1, ".", "second"), (1, "B", "third")] {
+            editor.step_completion_menu(step);
+            assert_eq!(editor.buffer, name);
+            let menu = editor.completion_menu.as_ref().unwrap();
+            let mut out = Vec::new();
+            assert_eq!(menu.render(&mut out, 80, 8).unwrap(), 3);
+            let painted = String::from_utf8(out).unwrap();
+            assert!(
+                painted.contains(&format!("▸ {marker} {name}")),
+                "{painted:?}"
+            );
+            assert!(painted.find("first").unwrap() < painted.find("second").unwrap());
+            assert!(painted.find("second").unwrap() < painted.find("third").unwrap());
+        }
+        let mut state = ShellState::new(false);
+        let dir = tempfile::tempdir().unwrap();
+        let mut history = History::new_for_test(0, dir.path().join("history"));
+        editor.handle_enter(&mut state, &mut history, false);
+        assert_eq!(editor.buffer, "third ");
+    }
+
+    #[test]
+    fn completion_rows_fit_narrow_windows_and_keep_the_selected_item_visible() {
+        let mut menu = menu_of(&["first", "second", "third", "雪👍🏽e\u{301}雪ﾊﾟ", "last"], "");
+        menu.selected = 3;
+        for height in [1, 2, 3, 4, 5, 8, 24] {
+            for width in [1, 2, 4, 8, 13, 30, 80] {
+                let mut out = Vec::new();
+                let rows = menu.render(&mut out, width, height).unwrap();
+                assert!(rows < height);
+                if height >= 3 {
+                    assert!(height - rows >= 2, "text above a wrapped caret must fit");
+                }
+                let painted = String::from_utf8(out).unwrap();
+                assert_eq!(rows_consumed(&painted, width), rows, "{painted:?}");
+                if width > 1 && height > 1 {
+                    assert!(painted.contains('▸'), "{painted:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_completion_in_the_middle_of_a_long_draft_keeps_the_caret_above_the_menu() {
+        let mut state = ShellState::new(false);
+        for height in [1, 2, 3, 4, 5, 8, 24] {
+            let mut editor = Editor::new();
+            editor.terminal_width = 12;
+            editor.terminal_height = height;
+            editor.buffer = format!("git ch {}TAIL", "雪👍🏽".repeat(90));
+            editor.cursor = 6;
+            editor.completion_menu = Some(menu_of(
+                &["checkout", "cherry-pick", "choice", "change", "check"],
+                "ch",
+            ));
+            editor.step_completion_menu(1);
+            let mut out = Vec::new();
+            editor
+                .repaint_with_options(&mut state, false, false, &mut out)
+                .unwrap();
+            assert!(row_visible(
+                editor.last_cursor_row,
+                editor.last_rendered_lines,
+                height
+            ));
+            let painted = String::from_utf8(out).unwrap();
+            assert!(!painted.contains("TAIL"));
+            if height > 1 {
+                assert!(painted.contains('▸'));
+            }
+            editor.cancel_completion();
+            assert_eq!(editor.buffer, format!("git ch {}TAIL", "雪👍🏽".repeat(90)));
+            assert_eq!(editor.cursor, 6);
+        }
     }
 
     #[test]
@@ -5621,22 +5654,7 @@ mod tests {
         let mut editor = Editor::new();
         editor.buffer = "git pu".to_string();
         editor.cursor = editor.buffer.len();
-        let completions = ["push", "pull"]
-            .iter()
-            .map(|text| Completion {
-                text: (*text).to_string(),
-                display: (*text).to_string(),
-                description: None,
-                kind: CompletionKind::Subcommand,
-                is_dir: false,
-            })
-            .collect::<Vec<_>>();
-        editor.completion_menu = Some(CompletionMenu {
-            completions,
-            selected: 0,
-            word_start: 4,
-            original_word: "pu".to_string(),
-        });
+        editor.completion_menu = Some(menu_of(&["push", "pull"], "pu"));
 
         editor.step_completion_menu(1);
         assert_eq!(editor.buffer, "git pull");
@@ -5661,12 +5679,7 @@ mod tests {
         editor.step_completion_menu(1);
         assert_eq!(editor.buffer, "ls");
 
-        editor.completion_menu = Some(CompletionMenu {
-            completions: Vec::new(),
-            selected: 0,
-            word_start: 0,
-            original_word: String::new(),
-        });
+        editor.completion_menu = Some(menu_of(&[], ""));
         editor.step_completion_menu(-1);
         assert_eq!(editor.buffer, "ls");
     }
@@ -6003,6 +6016,151 @@ mod tests {
     }
 
     #[test]
+    fn indexed_carets_match_full_layout_at_every_scalar_boundary() {
+        let line = format!(
+            "{}{}\n\n{}\n",
+            "a".repeat(63),
+            "👍🏽e\u{301}雪ﾊﾟ🇯🇵".repeat(5),
+            "🦀!界".repeat(22)
+        );
+        for width in [1, 2, 3, 5, 28, 80] {
+            let mut input = PaintedInput {
+                buffer: line.clone(),
+                prompt_width: 5,
+                continuation_width: 3,
+                ..Default::default()
+            };
+            for byte in line.char_indices().map(|(i, _)| i).chain([line.len()]) {
+                let expected = input_geometry(5, 3, &line, byte, "", width);
+                assert_eq!(
+                    input.caret(byte, width),
+                    (expected.cursor_row, expected.cursor_col),
+                    "width {width}, byte {byte}"
+                );
+            }
+            assert!(input.checkpoints.len() > line.lines().count() + 1);
+        }
+    }
+
+    #[test]
+    fn caret_offsets_do_not_wrap_after_sixty_four_kibibytes() {
+        let mut editor = Editor::new();
+        editor.terminal_width = 90;
+        editor.terminal_height = 24;
+        editor.buffer = format!("echo {}TAIL", "a雪".repeat(18_000));
+        editor.cursor = editor.buffer.len();
+        let mut state = ShellState::new(false);
+        editor
+            .repaint_with_options(&mut state, false, false, io::sink())
+            .unwrap();
+        editor.cursor -= 4;
+        let mut bytes = Vec::new();
+        editor
+            .repaint_with_options(&mut state, false, false, &mut bytes)
+            .unwrap();
+        // 54,005 cells, with the final four ASCII cells still ahead.
+        assert_eq!(editor.last_cursor_row, 600);
+        assert_eq!(bytes, b"\x1b[6G");
+    }
+
+    #[test]
+    fn scrolling_an_oversized_draft_keeps_the_caret_in_view_and_submits_the_whole_draft() {
+        let mut editor = Editor::new();
+        editor.cached_prompt = "> ".into();
+        editor.terminal_width = 11;
+        editor.terminal_height = 5;
+        editor.buffer = format!(
+            "echo {}\n{}TAIL",
+            "a雪👍🏽e\u{301}ﾊﾟ".repeat(12),
+            "abc".repeat(60)
+        );
+        let mut state = ShellState::new(false);
+        let mut paint = |editor: &mut Editor, cursor, resized| {
+            editor.cursor = cursor;
+            let mut out = Vec::new();
+            editor
+                .repaint_with_options(&mut state, false, resized, &mut out)
+                .unwrap();
+            assert!(row_visible(
+                editor.last_cursor_row,
+                editor.last_rendered_lines,
+                editor.terminal_height
+            ));
+            String::from_utf8(out).unwrap()
+        };
+        let end = editor.buffer.len();
+        assert!(paint(&mut editor, end, false).contains("TAIL"));
+        assert!(!editor.prompt_origin_saved);
+        // The visible tail can still be reused after the prompt scrolled off.
+        assert!(!paint(&mut editor, end - 1, false).contains("TAIL"));
+        let head = paint(&mut editor, 0, false);
+        assert!(head.contains("echo") && head.contains("…") && !head.contains("TAIL"));
+        assert!(!paint(&mut editor, 1, false).contains("echo"));
+        let cutoff = editor.painted_input.as_ref().unwrap().clipped_at.unwrap();
+        assert_eq!(editor.grapheme_start_at(cutoff), cutoff);
+        assert!(paint(&mut editor, cutoff, false).contains("echo"));
+        assert!(paint(&mut editor, end, false).contains("TAIL"));
+        editor.terminal_width = 8;
+        assert!(paint(&mut editor, 2, true).contains("…"));
+
+        let mut out = Vec::new();
+        editor.repaint_for_submit(&mut state, &mut out).unwrap();
+        let submitted = String::from_utf8(out).unwrap();
+        assert!(submitted.contains("TAIL") && !submitted.contains("…"));
+    }
+
+    #[test]
+    fn hidden_history_suggestions_reappear_at_the_end_of_the_draft() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut history = History::new_for_test(20, directory.path().join("history"));
+        history.add("echo 雪山");
+        let mut editor = Editor::new();
+        let state = ShellState::new(false);
+        editor.buffer = "echo 雪".into();
+        for (cursor, expected) in [
+            (editor.buffer.len(), Some("山")),
+            (5, None),
+            (editor.buffer.len(), Some("山")),
+        ] {
+            editor.cursor = cursor;
+            editor.update_suggestion(&history, &state);
+            assert_eq!(editor.suggestion.as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn oversized_history_suggestions_never_hide_the_draft_or_accept_invisible_text() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut history = History::new_for_test(20, directory.path().join("history"));
+        history.add(&format!(": {}TAIL", "雪a".repeat(64)));
+        let mut editor = Editor::new();
+        editor.cached_prompt = "> ".into();
+        editor.buffer = ": ".into();
+        editor.cursor = editor.buffer.len();
+        editor.terminal_width = 80;
+        editor.terminal_height = 6;
+        let mut state = ShellState::new(false);
+        editor.update_suggestion(&history, &state);
+        let mut out = Vec::new();
+        editor
+            .repaint_with_options(&mut state, false, false, &mut out)
+            .unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("TAIL"));
+
+        editor.terminal_width = 20;
+        let mut out = Vec::new();
+        editor
+            .repaint_with_options(&mut state, false, true, &mut out)
+            .unwrap();
+        assert!(!String::from_utf8(out).unwrap().contains("TAIL"));
+        assert_eq!(editor.last_rendered_lines, editor.last_cursor_row);
+        editor
+            .handle_key(KeyCode::Right.into(), &mut state, &mut history)
+            .unwrap();
+        assert_eq!(editor.buffer, ": ");
+    }
+
+    #[test]
     fn cursor_motion_repaints_changed_hints_ghosts_and_pending_wraps() {
         let mut editor = Editor::new();
         let mut state = ShellState::new(false);
@@ -6047,6 +6205,51 @@ mod tests {
         let painted = String::from_utf8(bytes).unwrap();
         assert!(painted.contains("\x1b[J") || painted.contains("\x1b[0J"));
         assert!(!painted.contains("GHOST"));
+    }
+
+    #[test]
+    fn pending_wrap_never_moves_the_caret_into_a_signature_hint() {
+        let mut editor = Editor::new();
+        editor.terminal_width = 28;
+        editor.terminal_height = 24;
+        editor.buffer = format!("where {}", "x".repeat(22));
+        let mut state = ShellState::new(false);
+        editor.cursor = editor.buffer.len() - 1;
+        editor
+            .repaint_with_options(&mut state, false, false, io::sink())
+            .unwrap();
+        let rows = editor.last_rendered_lines;
+        assert!(rows > 0);
+        editor.cursor += 1;
+        let mut out = Vec::new();
+        editor
+            .repaint_with_options(&mut state, false, false, &mut out)
+            .unwrap();
+        assert_eq!(editor.last_cursor_row, 1);
+        assert_eq!(editor.last_rendered_lines, rows + 1);
+        assert!(out.windows(4).any(|s| s == b"\r\n\r\n"));
+    }
+
+    #[test]
+    fn the_right_prompt_never_overwrites_a_continuation_or_ghost() {
+        let mut editor = Editor::new();
+        editor.terminal_width = 20;
+        editor.buffer = "echo x\n0123456789abcdefgh".into();
+        let mut state = ShellState::new(false);
+        state.last_command_duration = Some(std::time::Duration::from_secs(2));
+        let mut paint = |editor: &mut Editor| {
+            editor.cursor = editor.buffer.len();
+            let mut out = Vec::new();
+            editor
+                .repaint_with_options(&mut state, false, false, &mut out)
+                .unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let multiline = paint(&mut editor);
+        assert!(multiline.find("2.0s").unwrap() < multiline.find("0123456789").unwrap());
+        editor.buffer = "echo x".into();
+        editor.suggestion = Some("0123456789".into());
+        assert!(!paint(&mut editor).contains("2.0s"));
     }
 
     #[test]

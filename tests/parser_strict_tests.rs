@@ -29,6 +29,19 @@ fn strict_parser_rejects_unclosed_quotes_and_substitutions() {
 }
 
 #[test]
+fn arithmetic_openers_are_adjacent_and_nested_subshells_still_parse() {
+    assert!(parse("for ( (i=0;i<1;i++)); do echo ok; done").is_err());
+    for source in [
+        "for ((i=0;i<1;i++)); do ((x <<= 1)); done",
+        "( (echo hi) )",
+        "((echo hi) )",
+        "((echo hi) || echo no)",
+    ] {
+        parse(source).unwrap_or_else(|error| panic!("{source:?}: {error}"));
+    }
+}
+
+#[test]
 fn command_and_process_substitutions_respect_quoted_delimiters() {
     for source in [
         r#"echo $(printf '%s' ")")"#,
@@ -79,6 +92,39 @@ fn comments_and_here_docs_do_not_activate_embedded_syntax() {
 #[test]
 fn missing_here_doc_delimiter_is_incomplete() {
     assert_incomplete("cat <<EOF\nbody\n");
+    assert_incomplete("cat <<END <<END\nfirst\nEND\nsecond\n");
+    assert_incomplete("cat 4<<-END\nbody\n");
+    assert_incomplete("echo $(cat <<END\nliteral )\nEND\n");
+    assert_incomplete("echo $(cat <<END\nliteral )\n");
+}
+
+#[test]
+fn nested_here_docs_and_case_labels_do_not_close_a_substitution() {
+    for source in [
+        "echo $(cat <<'END'\n' \" $( ! )\\\nEND\n)",
+        "cat <(case x in x) printf ok;; esac)",
+        "a=(\"$(cat <<END\nword )\nEND\n)\" tail)",
+        "printf '%s' \"$(case x in x) cat <<A <<B\nfirst (\nA\nsecond )\nB\n;; esac)\"",
+        "echo $(n=2; ((n<<=1)); echo $n)",
+    ] {
+        assert!(!is_incomplete(source), "input was incomplete: {source:?}");
+        parse(source).unwrap_or_else(|error| panic!("{source:?}: {error}"));
+    }
+}
+
+#[test]
+fn excessive_substitution_nesting_is_a_syntax_error() {
+    for (open, close) in [
+        ("$(case x in x) echo ", ";; esac)"),
+        ("\"$(echo ", ")\""),
+        ("<(echo ", ")"),
+        ("${x:-", "}"),
+    ] {
+        let script = format!("echo {}x{}", open.repeat(1024), close.repeat(1024));
+        let error = parse(&script).expect_err("excessive substitution depth");
+        assert!(error.to_string().contains("nesting"), "{open}: {error}");
+        assert!(!is_incomplete(&script));
+    }
 }
 
 #[test]
@@ -102,6 +148,17 @@ fn command_mode_returns_syntax_status_two() {
             "source: {source:?}, stderr: {:?}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+}
+
+#[test]
+fn a_newline_already_terminates_a_bare_pipeline_prefix() {
+    for source in ["!\n;", "{ !\n; }", "( ! ! # note\n; )", "time -p !\n; true"] {
+        assert!(parse(source).is_err(), "{source:?}");
+        assert!(!is_incomplete(source), "{source:?}");
+    }
+    for source in ["!", "{ !\n}", "( ! !; )", "time !;\n\ntrue"] {
+        parse(source).unwrap_or_else(|error| panic!("{source:?}: {error}"));
     }
 }
 

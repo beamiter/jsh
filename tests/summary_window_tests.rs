@@ -44,6 +44,42 @@ fn summary_checks_key_and_metric_names_on_every_row() {
 }
 
 #[test]
+fn repeated_single_keys_keep_typed_identity_through_collisions_and_growth() {
+    let mut keys = vec![
+        json!("a-12345678"),
+        json!("b-12345678"),
+        json!(1),
+        json!(257),
+        json!(1.0),
+        json!(true),
+        json!("1"),
+        Value::Null,
+        json!([1]),
+        json!({"id": 1}),
+    ];
+    let mut rows = Vec::new();
+    for _ in 0..3 {
+        rows.extend(keys.iter().map(|key| json!({"key": key})));
+    }
+    let first = keys.len();
+    keys.extend((1000..1300).map(|key| json!(key)));
+    rows.extend(keys.iter().map(|key| json!({"key": key})));
+    rows.extend(keys.iter().rev().map(|key| json!({"key": key})));
+    let expected = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| json!({"key": key, "count": if i < first { 5 } else { 2 }}))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        query(
+            &serde_json::to_string(&rows).unwrap(),
+            "summarize --by key count"
+        ),
+        Value::Array(expected),
+    );
+}
+
+#[test]
 fn ordered_window_keeps_a_late_candidate_and_breaks_ties_by_input_order() {
     for next in [0, 9, 11, 12, 13, 14] {
         let scores = (0..14).chain([next, 12, 15, 11]).collect::<Vec<_>>();

@@ -951,6 +951,190 @@ failed: false arg
     );
 }
 
+#[test]
+fn pipeline_negations_cancel_including_errexit_and_err() {
+    expect(
+        r#"set -eo pipefail
+trap 'echo ERR:$?' ERR
+! ! ! true
+echo "odd:$?:${PIPESTATUS[*]}"
+! ! (exit 17) | true
+echo unreachable"#,
+        "odd:1:0\nERR:17\n",
+        17,
+    );
+    expect(
+        r#"set -e
+f() { false; echo continued; }
+! ! ! f
+! ! f
+echo unreachable"#,
+        "continued\n",
+        1,
+    );
+}
+
+#[test]
+fn negation_only_suppresses_nested_failures_when_errexit_was_enabled() {
+    expect(
+        r#"set -E
+trap 'echo "ERR:$?"' ERR
+f() { false; echo ran; }
+! f
+! f || echo recovered
+set -e
+! f
+echo done"#,
+        "ERR:1\nran\nran\nrecovered\nran\ndone\n",
+        0,
+    );
+    expect("f() { set -e; false; echo ran; }; ! f; echo after", "", 1);
+}
+
+#[test]
+fn bare_and_continued_pipeline_prefixes() {
+    expect(
+        r#"false
+! # one complete command
+echo "$?:${PIPESTATUS[*]}"
+! !
+echo "$?:${PIPESTATUS[*]}"
+! \
+! \
+! false
+echo "$?:${PIPESTATUS[*]}"
+TIMEFORMAT=timer
+{ ! time ! time ! false; } 2>&1
+echo "$?""#,
+        "1:0\n0:0\n0:1\ntimer\n0\n",
+        0,
+    );
+    expect("printf abc | ! ! true", "", 2);
+    expect("! ! && echo unreachable", "", 2);
+}
+
+#[test]
+fn repeated_negation_preserves_input_substitution_and_literal_bangs() {
+    expect(
+        r#"printf 'one two\n' >f
+x=$(! ! <f); echo "$x:$?"
+x=$(! ! ! <f); echo "$x:$?"
+! ! [[ ! -n '' ]] && printf '<%s>' ! ! !! \! '! !'"#,
+        "one two:0\none two:0\n<!><!><!!><!><! !>",
+        0,
+    );
+}
+
+#[test]
+fn negated_conditionals_record_their_own_status_outside_pipes() {
+    expect(
+        r#"! ! ! [[ -n x ]]
+echo "$?:${PIPESTATUS[*]}"
+! ! ! ((0))
+echo "$?:${PIPESTATUS[*]}"
+! ! ! [[ -n x ]] | false
+echo "$?:${PIPESTATUS[*]}""#,
+        "1:1\n0:0\n0:0 1\n",
+        0,
+    );
+}
+
+#[test]
+fn nounset_in_compound_pipeline_stages() {
+    expect(
+        r#"set -u; unset missing
+{ [[ missing -eq 1 ]]; echo unreachable; } | cat
+echo "${PIPESTATUS[*]}"
+: | if true; then [[ $((missing)) == 1 ]]; fi | cat
+echo "${PIPESTATUS[*]}"
+f() { [[ missing -eq 1 ]]; }
+f | cat
+echo "${PIPESTATUS[*]}"
+{ f; } | cat
+echo "${PIPESTATUS[*]}""#,
+        "1 0\n0 1 0\n127 0\n1 0\n",
+        0,
+    );
+}
+
+#[test]
+fn compound_pipestatus() {
+    expect(
+        r#"! { false | true; }
+echo "$?:${PIPESTATUS[*]}"
+if true | false; then echo unreachable; fi
+echo "$?:${PIPESTATUS[*]}"
+while false | false; do echo unreachable; done
+echo "$?:${PIPESTATUS[*]}"
+(exit 3) | (exit 4)
+for i in; do :; done
+case z in a) true;; esac
+f() { false | true; }
+echo "$?:${PIPESTATUS[*]}"
+! f
+echo "$?:${PIPESTATUS[*]}"
+! (exit 17)
+echo "$?:${PIPESTATUS[*]}""#,
+        "1:1 0\n0:0 1\n0:1 1\n0:3 4\n1:0\n0:17\n",
+        0,
+    );
+}
+
+#[test]
+fn nounset_inside_pipeline_builtins() {
+    expect(
+        r#"set -u; unset missing
+eval '[[ missing -eq 1 ]]' | cat
+echo "${PIPESTATUS[*]}"
+eval "$missing" | cat
+echo "${PIPESTATUS[*]}"
+let missing | cat
+echo "${PIPESTATUS[*]}"
+f() { eval '[[ missing -eq 1 ]]'; }
+f | cat
+echo "${PIPESTATUS[*]}""#,
+        "1 0\n127 0\n1 0\n127 0\n",
+        0,
+    );
+}
+
+#[test]
+fn negated_compound_redirects() {
+    expect(
+        r#"(exit 5) | (exit 3)
+! { echo unreachable; } 2>/dev/null <missing
+echo "$?:${PIPESTATUS[*]}"
+! { true 2>/dev/null <missing; }
+echo "$?:${PIPESTATUS[*]}"
+(exit 5) | (exit 3)
+! { { true; } 2>/dev/null <missing; }
+echo "$?:${PIPESTATUS[*]}"
+! (false) 2>/dev/null <missing
+echo "$?:${PIPESTATUS[*]}"
+! { true; } 2>/dev/null <missing | false
+echo "$?:${PIPESTATUS[*]}""#,
+        "1:5 3\n0:1\n0:5 3\n1:0\n0:1 1\n",
+        0,
+    );
+}
+
+#[test]
+fn conditional_redirects() {
+    expect(
+        r#"(exit 5) | (exit 3)
+! ((1)) 2>/dev/null <missing
+echo "$?:${PIPESTATUS[*]}"
+(exit 5) | (exit 3)
+! [[ -n $(echo expanded >side) ]] 2>/dev/null <missing
+echo "$?:${PIPESTATUS[*]}"
+[[ ! -e side ]] && echo skipped
+! [[ -n $(echo x) ]] </dev/null
+echo "$?:${PIPESTATUS[*]}""#,
+        "1:5 3\n1:5 3\nskipped\n1:1\n",
+        0,
+    );
+}
+
 /// `time` keeps the pipeline status and writes to the shell's stderr.
 #[test]
 fn time_reports_on_stderr_and_keeps_status() {
@@ -1389,4 +1573,55 @@ f
     let out = run_in(dir.path(), &["--norc", "script"]);
     assert_eq!(status_of(&out), Some(0));
     assert_eq!(out.stdout, b"line=2\nline=3 fn=f main at=4 0\n");
+}
+
+#[test]
+fn prefix_binding_expands_left_to_right_and_restores_the_parent_scope() {
+    expect(
+        r#"unset x y; set -u
+           x=old; x=new x+=er y="$x" /bin/sh -c 'echo "$x:$y"'
+           echo "$x:${y-unset}"
+           x=7 y=$((x++)) /bin/sh -c 'echo "$x:$y"'
+           echo "$x:${y-unset}"
+           x=left y=$x /bin/sh -c 'echo "$x:$y"' | cat
+           echo "$x:${y-unset}""#,
+        "newer:newer\nold:unset\n8:7\n8:unset\nleft:left\n8:unset\n",
+        0,
+    );
+}
+
+#[test]
+fn prefixes_use_plain_exported_scalars_and_honor_readonly_before_expansion() {
+    expect(
+        r#"declare -i n=4; declare -u tag=old; readonly fixed=original
+           n=2+3 tag=raw fixed=${missing:?bad} /bin/sh -c 'echo "$n:$tag:${fixed-unset}"'
+           n+=2+3 tag+=tail /bin/sh -c 'echo "$n:$tag"'
+           tag= y=${tag:=changed} z=$tag /bin/sh -c 'echo "$tag:$y:$z"'
+           echo "$n:$tag:$fixed""#,
+        "2+3:raw:unset\n9:OLDTAIL\nchanged:CHANGED:changed\n4:CHANGED:original\n",
+        0,
+    );
+}
+
+#[test]
+fn arithmetic_rejects_readonly_writes_before_the_next_operand() {
+    expect(
+        r#"readonly x=1; i=0; ((x++,i++)); echo "$?:$i"
+           a=(7); readonly a; ((a[0]=4,i++)); echo "$?:$i"
+           y=$((x++)) /bin/echo NEVER; echo NEVER"#,
+        "1:0\n1:0\n",
+        1,
+    );
+}
+
+#[test]
+fn command_forwards_the_original_argv_to_the_missing_command_handler() {
+    expect(
+        r#"command_not_found_handle(){ echo "$1:$2:$flag"; flag=child; return 43; }
+           flag=outer
+           flag=one command jsh_missing_33a1 "a b"; echo "$?:$flag"
+           flag=two command -p jsh_missing_33a1 "a b"; echo "$?:$flag""#,
+        "jsh_missing_33a1:a b:one\n43:outer\njsh_missing_33a1:a b:two\n43:outer\n",
+        0,
+    );
 }

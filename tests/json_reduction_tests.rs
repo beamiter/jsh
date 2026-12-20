@@ -51,6 +51,35 @@ fn success(input: &str, stage: &str, result: &str) {
 }
 
 #[test]
+fn projected_means_divide_the_exact_mixed_total() {
+    // Both integer endpoints round to powers of two as f64. Their sum
+    // is actually -1, making the final ratio an integer.
+    let rows = br#"[{"k":1,"m":0},{"k":0,"m":1e16},
+        {"k":0,"m":9223372036854775807},{"k":0,"m":-9223372036854775808}]"#;
+    for stage in ["where k = 0", "last 3"] {
+        check(
+            rows,
+            &format!("{stage} | math avg m"),
+            "3333333333333333\nstatus 0 0 0 0\n",
+            "",
+        );
+        check(
+            rows,
+            &format!("{stage} | summarize count avg m | to-ndjson"),
+            "{\"count\":3,\"avg_m\":3333333333333333}\nstatus 0 0 0 0 0\n",
+            "",
+        );
+    }
+    // 9007199254740997 / 5 is closer to .5 than to .25 in binary64.
+    check(
+        b"[0,1.0,1,1,9007199254740993,1]",
+        "skip 1 | math avg",
+        "1801439850948199.5\nstatus 0 0 0 0\n",
+        "",
+    );
+}
+
+#[test]
 fn field_folds_use_the_last_key_and_skip_nested_or_missing_numbers() {
     let rows = r#"[
         {"n":4,"n":6,"extra":{"n":17}}, {"n":"2"}, {"n":12,"n":null},
@@ -75,6 +104,8 @@ fn field_folds_use_the_last_key_and_skip_nested_or_missing_numbers() {
 #[test]
 fn scalar_folds_keep_integer_precision_and_mixed_input_rules() {
     success("[9007199254740993,2]", "math sum", "9007199254740995");
+    success("[0.1,0.2,0.3]", "math avg", "0.2");
+    success("[1e50,1,1e100,-1e50,-1e100]", "math sum", "1");
     success(
         "[9223372036854775807,1,-1]",
         "math sum",
@@ -212,6 +243,58 @@ fn projected_reductions_validate_unselected_fields_and_keep_the_last_duplicate()
     success("[1,2]\n3\n5\n", "math product", "15");
     success("[1,2]\n3\n5\n", "math median", "4");
     check(b"[]", "math median", "status 1 0 1\n", "no numeric values");
+}
+
+#[test]
+fn streamed_reductions_attribute_failures_to_the_reader_or_the_consumer() {
+    let dir = tempfile::tempdir().unwrap();
+    let pipeline = |source: &str, stage: &str| {
+        run(
+            dir.path(),
+            &format!("range 1..5 | {source} rows | {stage} | to-ndjson"),
+            b"",
+        )
+    };
+    for (source, bad, diagnostic, empty) in [
+        (
+            "from-json --stream",
+            r#"[{"n":1},{"n":2},{"n":3},]"#,
+            "array element 4: trailing comma",
+            r#"[{"n":"non-numeric"}]"#,
+        ),
+        (
+            "from-ndjson --strict",
+            "{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n!\n",
+            "line 4, column 1: invalid JSON",
+            r#"{"n":"non-numeric"}"#,
+        ),
+        (
+            "from-csv",
+            "n\n1\n2\n3\n\"oops",
+            "record 5: unterminated quoted field",
+            "n\nnon-numeric\n",
+        ),
+    ] {
+        fs::write(dir.path().join("rows"), bad).unwrap();
+        for stage in ["count", "math avg n", "summarize count p95 n"] {
+            for (prefix, status) in [
+                ("", "status 1 0 1 1 1\n"),
+                ("where n -gt 0 | ", "status 1 0 1 1 1 1\n"),
+            ] {
+                let (out, err) = pipeline(source, &format!("{prefix}{stage}"));
+                assert_eq!(out, status, "{source} | {prefix}{stage}: {err}");
+                assert!(
+                    err.contains(diagnostic),
+                    "{source} | {prefix}{stage}: {err}"
+                );
+                assert_eq!(err.lines().count(), 1, "{err}");
+            }
+        }
+        fs::write(dir.path().join("rows"), empty).unwrap();
+        let (out, err) = pipeline(source, "math avg n");
+        assert_eq!(out, "status 1 0 0 1 1\n", "{source}: {err}");
+        assert_eq!(err, "math: no numeric values\n");
+    }
 }
 
 #[test]
@@ -376,4 +459,158 @@ fn counted_slices_expand_substitutions_only_at_the_original_stage() {
     assert_eq!(out, "2\nstatus 0 0 0 0\n");
     assert!(err.is_empty());
     assert_eq!(fs::read_to_string(seen).unwrap(), "marker\n");
+}
+
+#[test]
+fn numeric_slices_count_rows_before_skipping_nonnumeric_cells() {
+    let dir = tempfile::tempdir().unwrap();
+    let lines = r#"{"n":99}
+{"n":3,"n":null}
+{"n":-5}
+{"n":[1000]}
+{"x":4}
+{"n":"8"}
+{"n":1,"\u006e":2}"#;
+    let array = format!("[{}]", lines.lines().collect::<Vec<_>>().join(","));
+    let csv = "x,n\r\n,99\r\n,\r\n,-5\r\n,\"ignored,\r\nvalue\"\r\n4\r\n,8\r\n,2";
+    for (reader, input) in [
+        ("from-json", array.as_str()),
+        ("from-json --stream", array.as_str()),
+        ("from-ndjson --strict", lines),
+        ("from-csv", csv),
+    ] {
+        fs::write(dir.path().join("rows"), input).unwrap();
+        for (stage, value) in [
+            ("take 3 | math avg n", "47"),
+            ("first | math max n", "99"),
+            ("last 4 | math sum n", "10"),
+            ("last 6 | math median n", "2"),
+            ("skip 2 | math product n", "-80"),
+            ("drop 3 | math min n", "-5"),
+            ("drop 0 | math sum n", "104"),
+            ("last 1 | math sum n | math sum", "2"),
+        ] {
+            for (file, stdin) in [("", input), (" rows", "")] {
+                let script = format!("{reader}{file} | {stage}");
+                let (out, err) = run(dir.path(), &script, stdin.as_bytes());
+                let statuses = " 0".repeat(script.matches('|').count() + 1);
+                assert_eq!(
+                    out,
+                    format!("{value}\nstatus 0{statuses}\n"),
+                    "{script}: {err}"
+                );
+                assert!(err.is_empty(), "{script}: {err}");
+            }
+        }
+    }
+}
+
+#[test]
+fn numeric_slices_keep_boundary_sizes_order_and_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let rows = (1..=5010)
+        .map(|n| format!(r#"{{"n":{n}}}"#))
+        .collect::<Vec<_>>();
+    let data = format!(
+        r#"[{},{{"padding":"{}","\u006e":5011}}]"#,
+        rows.join(","),
+        "λ".repeat(36000)
+    );
+    let total = 5011usize * 5012 / 2;
+    for n in [1, 4096, 4097, 5010, 5011, usize::MAX] {
+        let skipped = 5011usize.saturating_sub(n);
+        let prefix = skipped * (skipped + 1) / 2;
+        for (slice, expected) in [("last", total - prefix), ("drop", prefix)] {
+            if expected == 0 {
+                continue;
+            }
+            for reader in ["from-json", "from-json --stream"] {
+                let script = format!("{reader} | {slice} {n} | math sum n");
+                let (out, err) = run(dir.path(), &script, data.as_bytes());
+                assert_eq!(
+                    out,
+                    format!("{expected}\nstatus 0 0 0 0\n"),
+                    "{script}: {err}"
+                );
+                assert!(err.is_empty(), "{script}: {err}");
+            }
+        }
+    }
+    check(
+        b"[99,30]\n7\n8\n",
+        "skip 1 | math sum",
+        "15\nstatus 0 0 0 0\n",
+        "",
+    );
+    check(
+        b"[0,9007199254740993,1,-9007199254740992]",
+        "last 3 | math sum",
+        "2\nstatus 0 0 0 0\n",
+        "",
+    );
+}
+
+#[test]
+fn numeric_slices_preserve_demand_and_original_failure_stage() {
+    let dir = tempfile::tempdir().unwrap();
+    for (source, input, tail) in [
+        ("from-ndjson --strict", "1\nbad\n", "bad"),
+        ("from-json --stream", "[1,bad]\n", "bad]"),
+        ("from-csv", "n\n1\n2,extra\n", "2,extra"),
+    ] {
+        let field = if source == "from-csv" { " n" } else { "" };
+        let script = format!(r#"{source} | first | math sum{field}; read -r rest; echo "$rest""#);
+        let (out, err) = run(dir.path(), &script, input.as_bytes());
+        assert_eq!(out, format!("1\n{tail}\nstatus 0 0\n"), "{script}: {err}");
+        assert!(err.is_empty());
+        for stage in ["last 0", "skip 4", "drop 1"] {
+            let script = format!("{source} | {stage} | math sum{field}");
+            let (out, err) = run(dir.path(), &script, input.as_bytes());
+            assert_eq!(out, "status 1 1 1 1\n", "{script}: {err}");
+            assert!(
+                err.contains(source.split_whitespace().next().unwrap()),
+                "{script}: {err}"
+            );
+            assert!(!err.contains("math:"), "{err}");
+        }
+    }
+    check(
+        b"[1,2,]",
+        "take 1 | math sum",
+        "status 1 1 1 1\n",
+        "trailing comma",
+    );
+    for stage in ["last 0", "drop 2", "skip 2", "take 0"] {
+        check(
+            b"[1,2]",
+            &format!("{stage} | math sum"),
+            "status 1 0 0 1\n",
+            "math: no numeric values",
+        );
+    }
+    check(
+        b"[9223372036854775807,1]",
+        "last 2 | math sum",
+        "status 1 0 0 1\n",
+        "outside the i64 range",
+    );
+    let (out, err) = run(
+        dir.path(),
+        "range 1..5 | each {|x| $x / (5 - $x)} | last 2 | math sum",
+        b"",
+    );
+    assert_eq!(out, "status 1 0 1 1 1\n");
+    assert!(err.contains("division by zero"));
+}
+
+#[test]
+fn sliced_math_substitutions_keep_their_evaluation_point() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"from-ndjson --strict | last 2 | math "$(printf m >> seen; echo sum)""#;
+    let (out, err) = run(dir.path(), script, b"1\nbad\n");
+    assert_eq!(out, "status 1 1 1 1\n", "{err}");
+    assert!(!dir.path().join("seen").exists());
+    let (out, err) = run(dir.path(), script, b"1\n2\n3\n");
+    assert_eq!(out, "5\nstatus 0 0 0 0\n", "{err}");
+    assert_eq!(fs::read(dir.path().join("seen")).unwrap(), b"m");
 }

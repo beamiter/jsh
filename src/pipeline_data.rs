@@ -879,6 +879,15 @@ fn stream_failure_pending() -> bool {
     STREAM_FAILURE.with(|slot| slot.borrow().is_some())
 }
 
+/// Preserve the producer's position when a later stage pulls a failed reader.
+pub(crate) fn attribute_stream_failure(index: usize) {
+    STREAM_FAILURE.with(|slot| {
+        if let Some(error) = slot.borrow_mut().as_mut() {
+            error.stage.get_or_insert(index);
+        }
+    });
+}
+
 /// Check that a drained stream completed before committing a result.
 /// Leave the diagnostic pending so the pipeline runner can report it.
 pub(crate) fn check_stream_completion() -> Result<(), i32> {
@@ -1089,11 +1098,7 @@ impl PipelineData {
                         // Attribute on the first iterator to see the failure.
                         // Successful rows need no thread-local access.
                         if let Some(index) = stage {
-                            STREAM_FAILURE.with(|slot| {
-                                if let Some(error) = slot.borrow_mut().as_mut() {
-                                    error.stage.get_or_insert(index);
-                                }
-                            });
+                            attribute_stream_failure(index);
                         }
                     }
                     value

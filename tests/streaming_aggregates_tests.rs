@@ -451,6 +451,16 @@ fn means_and_even_medians_round_after_combining_the_middle_values() {
     let base = 1_i64 << 53;
     for (a, b, expected) in [
         (Value::Int(base + 1), Value::Float(-(base as f64)), 0.5),
+        (
+            Value::Int(base + 1),
+            Value::Float(1e-17),
+            4_503_599_627_370_497.0,
+        ),
+        (
+            Value::Int(-base - 1),
+            Value::Float(-1e-17),
+            -4_503_599_627_370_497.0,
+        ),
         (Value::Int(-base - 1), Value::Float(base as f64), -0.5),
         (Value::Int(i64::MAX), Value::Float(i64::MIN as f64), -0.5),
         (
@@ -520,7 +530,7 @@ fn grouped_results_in_cli_have_deterministic_columns_and_expose_source_errors() 
 }
 
 #[test]
-fn compensated_sums_and_scaled_spread_handle_extreme_finite_inputs() {
+fn exact_sums_and_scaled_spread_handle_extreme_finite_inputs() {
     let large = 9_007_199_254_740_993_i64;
     let mut state = ShellState::new(false);
     for (op, values, expected) in [
@@ -555,6 +565,17 @@ fn compensated_sums_and_scaled_spread_handle_extreme_finite_inputs() {
             0.5,
         ),
         ("avg", vec![Value::Float(f64::MAX); 2], f64::MAX),
+        (
+            "sum",
+            vec![
+                Value::Float(1e50),
+                Value::Int(1),
+                Value::Float(1e100),
+                Value::Float(-1e50),
+                Value::Float(-1e100),
+            ],
+            1.0,
+        ),
         (
             "stddev",
             vec![Value::Float(-1e308), Value::Float(1e308)],

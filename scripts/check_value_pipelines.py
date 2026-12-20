@@ -30,6 +30,11 @@ def encode(value: object) -> bytes:
     return json.dumps(value, ensure_ascii=False).encode()
 
 
+def percentile(values: list[int], p: int) -> int:
+    """Nearest rank, with p0 defined as the smallest observation."""
+    return sorted(values)[max(1, math.ceil(Fraction(p * len(values), 100))) - 1]
+
+
 def file_digest(path: Path) -> bytes:
     result = hashlib.sha256()
     with path.open("rb") as stream:
@@ -113,6 +118,8 @@ def randomized(exe: Path, work: Path, trials: int, seed: int) -> None:
         assert int(run(f"from-json rows.json | drop {limit} | length")) == max(len(rows) - limit, 0)
         scores = [row["score"] for row in rows]
         assert decode("from-json | math median score", data) == [statistics.median(scores)]
+        p = trial * 37 % 101
+        assert decode(f"from-json | math p{p} score", data) == [percentile(scores, p)]
         assert decode("from-json | math product score", encode(rows[:10])) == [math.prod(scores[:10])]
         for stage in ["each", "par-each -t 4"]:
             mapped = decode(f"from-json | {stage} {{|n| $n * 2 + 1}}", encode(scores))
@@ -146,7 +153,50 @@ def randomized(exe: Path, work: Path, trials: int, seed: int) -> None:
             ("from-json --stream", events_json),
             ("from-csv", buf.getvalue().encode()),
         ):
-            pipeline = f"{reader} | where n -gt {threshold} | get n"
+            # Test the row window independently of the fold. Vary the
+            # bounds while leaving at least one numeric value for math.
+            width = 1 + limit % len(scores)
+            removed = len(scores) - width
+            for stage, selected in (
+                (f"take {width}", scores[:width]),
+                (f"last {width}", scores[-width:]),
+                (f"skip {removed}", scores[removed:]),
+                (f"drop {removed}", scores[:width]),
+            ):
+                op = ("sum", "median", "min", "max")[trial % 4]
+                reference = {"sum": sum, "median": statistics.median, "min": min, "max": max}[op]
+                query = f"{reader} | {stage} | math {op} n"
+                actual = decode(query, source)
+                assert actual == [reference(selected)], (trial, query, selected, actual)
+
+            ids = [row["id"] for row in events if row["n"] > threshold]
+            matches = f"{reader} | where n -gt {threshold}"
+            assert int(run(f"{matches} | math sum id", source)) == sum(ids)
+            assert decode(f"{matches} | get id | math p95", source) == [percentile(ids, 95)]
+            assert decode(f"{matches} | get --optional id", source) == ids
+            assert int(run(f"{matches} | count", source)) == len(ids)
+            summary = decode(
+                f"{matches} | summarize count sum id first id last id p99 id median id p50 id",
+                source,
+            )
+            assert summary == [
+                {
+                    "count": len(ids), "sum_id": sum(ids), "first_id": ids[0], "last_id": ids[-1],
+                    "p99_id": percentile(ids, 99), "median_id": statistics.median(ids),
+                    "p50_id": percentile(ids, 50),
+                }
+            ]
+            assert decode(f"{reader} | sort-by -r n | get n", source) == sorted(scores, reverse=True)
+            # Compare entire rows. A key-only check cannot detect reordering
+            # of equal scores or errors in a retained non-key field.
+            reverse = trial % 2 == 0
+            ordered = sorted(events, key=lambda row: row["n"], reverse=reverse)
+            stage = "sort-by -r n" if reverse else "sort-by n"
+            tail = trial % 4 < 2
+            window = f"last {width}" if tail else f"take {width}"
+            expected_rows = ordered[-width:] if tail else ordered[:width]
+            assert decode(f"{reader} | {stage} | {window}", source) == expected_rows
+            pipeline = f"{matches} | get n"
             for op, expected in (("math sum", sum(filtered)), ("count", len(filtered))):
                 command = f"{pipeline} | {op}"
                 actual = int(run(command, source))
@@ -176,8 +226,13 @@ def randomized(exe: Path, work: Path, trials: int, seed: int) -> None:
         runs = []
         for key, group in itertools.groupby(rows, tag):
             values = [r["score"] for r in group]
-            runs.append({"tag": json.loads(key), "count": len(values), "sum_score": sum(values)})
-        actual = decode("from-json --stream | summarize --runs --by tag count sum score", data)
+            runs.append({
+                "tag": json.loads(key), "count": len(values), "sum_score": sum(values),
+                "p95_score": percentile(values, 95),
+            })
+        actual = decode(
+            "from-json --stream | summarize --runs --by tag count sum score p95 score", data
+        )
         assert encode(actual) == encode(runs)
         # Bound the largest possible product independently of the number of trials.
         products = decode(
@@ -208,7 +263,8 @@ def randomized(exe: Path, work: Path, trials: int, seed: int) -> None:
             groups.setdefault(json.dumps(row["tag"]), []).append(row)
         command = (
             " | summarize --by tag count sum score avg score min score max score "
-            "stddev score variance score avg shifted median shifted first payload last payload"
+            "stddev score variance score avg shifted p99 shifted median shifted p0 shifted "
+            "p95 score first payload last payload"
         )
         summaries = decode("from-json --stream" + command, data)
         assert decode("from-json" + command, data) == summaries
@@ -236,6 +292,9 @@ def randomized(exe: Path, work: Path, trials: int, seed: int) -> None:
             middle = center + Fraction(statistics.median(values))
             expected = int(middle) if middle.denominator == 1 else float(middle)
             assert summary["median_shifted"] == expected, (trial, key, middle, summary)
+            assert summary["p0_shifted"] == center + min(values)
+            assert summary["p99_shifted"] == center + percentile(values, 99)
+            assert summary["p95_score"] == percentile(values, 95)
             assert summary["min_score"] == min(values) and summary["max_score"] == max(values)
             for op, reference in {"avg": statistics.mean, **moments}.items():
                 actual = summary[f"{op}_score"]
@@ -338,6 +397,38 @@ def precision(exe: Path, work: Path) -> None:
                     checks += 1
     print(f"Verified {len(expected)} group means and {checks} mixed averages and medians")
 
+    # Round only the final exact ratio. Supply binary64 values as
+    # round-tripping decimal strings to isolate the numeric fold from the
+    # reader's handling of JSON number literals.
+    cases = []
+    with (work / "mixed.jsonl").open("wb") as stream:
+        for i in range(2048):
+            powers = [
+                math.ldexp(rng.random() + 0.5, rng.randrange(-1074, 1010))
+                for _ in range(rng.randrange(1, 16))
+            ]
+            values = [*powers, *(-v for v in powers)]
+            if i % 4 == 0:
+                # The smallest term decides which side of a tie to round.
+                values.extend([2**53 + 1, rng.choice((-1e-17, 1e-17))])
+            elif i % 4 == 1:
+                values.extend([rng.randrange(lo, hi), rng.random(), -rng.random()])
+            elif i % 4 == 2:
+                values.append(math.ldexp(1.0, rng.randrange(-1074, -1021)))
+            else:
+                values.extend(powers[::2])
+            rng.shuffle(values)
+            for value in values:
+                stream.write(encode({"i": i, "v": str(value)}) + b"\n")
+            total = sum(map(Fraction, values), Fraction())
+            cases.append({"i": i, "sum_v": float(total), "avg_v": float(total / len(values))})
+    for mode in ("", " --runs"):
+        command = f"from-ndjson --strict mixed.jsonl | summarize{mode} --by i sum v avg v | to-json"
+        result = query(command)
+        for item, reference in zip(result, cases, strict=True):
+            assert item == reference, (command, item, reference)
+    print(f"Verified {len(cases)} exact mixed sums and means in grouped and adjacent summaries")
+
 
 def large(exe: Path, work: Path) -> None:
     n = 1_100_000
@@ -360,8 +451,14 @@ def large(exe: Path, work: Path) -> None:
         document.write(b"]\n")
         compact.write(b"]\n")
 
-    def check(command: str, oversized_stdin: str | None = None) -> bytes:
-        script = "ulimit -v 98304 || exit 99; " + command
+    def check(
+        command: str,
+        oversized_stdin: str | None = None,
+        *,
+        expected_error: bytes | None = None,
+        limit_mib: int = 96,
+    ) -> bytes:
+        script = f"ulimit -v {limit_mib * 1024} || exit 99; " + command
         stats = work / "peak"
         source = work / oversized_stdin if oversized_stdin else Path(os.devnull)
         with source.open("rb") as stream:
@@ -378,6 +475,9 @@ def large(exe: Path, work: Path) -> None:
         if oversized_stdin:
             assert proc.returncode == 1 and not proc.stdout, proc
             assert b"67108864 byte limit" in proc.stderr, proc
+        elif expected_error:
+            assert proc.returncode == 1 and not proc.stdout, proc
+            assert proc.stderr == expected_error, proc
         else:
             assert proc.returncode == 0 and not proc.stderr, proc
         return proc.stdout
@@ -386,6 +486,14 @@ def large(exe: Path, work: Path) -> None:
         {"grp": f"g{i}", "count": n // 10, "sum_n": (n // 10) * (2 * i + n - 10) // 2}
         for i in (9, 8, 7)
     ]
+    width = n - n // 4
+    windows = [
+        (f"last {width}", width * (2 * n - width - 1) // 2),
+        (f"drop {width}", (n - width) * (n - width - 1) // 2),
+    ]
+    descending = hashlib.sha256()
+    for i in reversed(range(n)):
+        descending.update(b"%d\n" % i)
     for reader, path in (
         ("from-ndjson --strict", "data.jsonl"),
         ("from-json --stream", "data.json"),
@@ -401,25 +509,72 @@ def large(exe: Path, work: Path) -> None:
         filtered = f"{reader} {path} | where n -gt {threshold} | get n | math sum"
         assert int(check(filtered)) == (n * (n - 1) - threshold * (threshold + 1)) // 2
         assert int(check(f"{reader} {path} | count")) == n
+        column = check(f"{reader} {path} | sort-by -r n | get n | to-ndjson")
+        assert hashlib.sha256(column).digest() == descending.digest()
+        top = check(f"{reader} {path} | sort-by -r n | first 5 | to-json")
+        assert json.loads(top) == [
+            {"n": i, "grp": f"g{i % 10}", "note": text.decode()}
+            for i in range(n - 1, n - 6, -1)
+        ]
+        selected = f"{reader} {path} | where grp == g9"
+        assert int(check(selected + " | math sum n")) == expected[0]["sum_n"]
+        assert json.loads(check(selected + " | summarize --by grp count sum n | to-json")) == expected[:1]
         assert int(check(f"{reader} {path} | last {n - 1} | count")) == n - 1
+        for stage, expected_sum in windows:
+            assert int(check(f"{reader} {path} | {stage} | math sum n")) == expected_sum
         check(f"{reader} | math sum n", oversized_stdin=path)
+    # One row past a power of two forces the window to grow. Include a
+    # wraparound, then compute multiple ranks without a second full buffer.
+    tail = (1 << 20) + 1
+    ranks = check(
+        f"from-ndjson --strict data.jsonl | last {tail} | summarize p0 n median n p95 n | to-json",
+        limit_mib=64,
+    )
+    assert json.loads(ranks) == [{
+        "p0_n": n - tail,
+        "median_n": n - tail + tail // 2,
+        "p95_n": n - tail + (tail * 95 + 99) // 100 - 1,
+    }]
     # This whole document fits the byte limit. Retaining all of its decoded
     # records would exceed the address space limit before the reducer runs.
     assert int(check("from-json compact.json | math sum n")) == n * (n - 1) // 2
     assert int(check("from-json compact.json | count")) == n
+    selected = "from-json compact.json | where k == 9"
+    assert int(check(selected + " | math sum n")) == expected[0]["sum_n"]
+    assert int(check(selected + " | get n | math sum")) == expected[0]["sum_n"]
+    assert int(check("from-json compact.json | get n | math sum")) == n * (n - 1) // 2
+    check(
+        f"from-json compact.json | where n == {n - 1} | get nn | count",
+        expected_error=b"get: path 'nn' not found, did you mean 'n'?\n",
+    )
+    assert json.loads(check(selected + " | summarize --by k count sum n | to-json")) == [
+        {"k": 9, "count": n // 10, "sum_n": expected[0]["sum_n"]}
+    ]
     projected = "from-json compact.json | where n -ge 0 | get n"
     assert int(check(projected + " | math sum")) == n * (n - 1) // 2
     assert int(check(projected + " | count")) == n
     assert int(check(f"from-json compact.json | last {n - 1} | length")) == n - 1
+    for stage, expected_sum in windows:
+        assert int(check(f"from-json compact.json | {stage} | math sum n")) == expected_sum
     assert int(check("from-json compact.json | last | get n")) == n - 1
     assert int(check("from-json compact.json | take 1 | get n")) == 0
+    column = check("from-json compact.json | sort-by -r n | get n | to-ndjson")
+    assert hashlib.sha256(column).digest() == descending.digest()
+    top = check("from-json compact.json | sort-by -r n | first 5 | to-json")
+    assert json.loads(top) == [{"n": i, "k": i % 10} for i in range(n - 1, n - 6, -1)]
     summary = check("from-json compact.json | summarize --by k first n last n count | to-json")
     assert json.loads(summary) == [
         {"k": i, "first_n": i, "last_n": n - 10 + i, "count": n // 10} for i in range(10)
     ]
-    medians = check("from-json compact.json | summarize --by k median n | to-json")
-    assert json.loads(medians) == [
-        {"k": i, "median_n": (n - 10) // 2 + i} for i in range(10)
+    stats = check(
+        "from-json compact.json | summarize --by k p99 n p50 n median n p90 n p95 n | to-json"
+    )
+    assert json.loads(stats) == [
+        {
+            "k": i, "median_n": (n - 10) // 2 + i,
+            **{f"p{p}_n": i + 10 * (p * (n // 10) // 100 - 1) for p in (50, 90, 95, 99)},
+        }
+        for i in range(10)
     ]
     assert int(check("lines data.jsonl | count")) == n
     assert int(check("from-csv data.csv | summarize --runs --by n | count")) == n
@@ -436,7 +591,7 @@ def large(exe: Path, work: Path) -> None:
         assert file_digest(work / "rows.csv") == file_digest(work / "data.csv")
     assert not check("from-json --stream data.json | save final.json")
     assert int(check("from-json --stream final.json | math sum n")) == n * (n - 1) // 2
-    print(f"Verified {n} rows per format under a 96 MiB address space limit")
+    print(f"Verified {n} rows per format under 96 MiB and a {tail}-row rank window under 64 MiB")
 
 
 def main() -> None:
@@ -445,7 +600,9 @@ def main() -> None:
     parser.add_argument("--trials", type=int, default=50)
     parser.add_argument("--seed", type=int, default=92173)
     parser.add_argument(
-        "--precision", action="store_true", help="also check large integer means and medians"
+        "--precision",
+        action="store_true",
+        help="also check exact integer and mixed-input sums, averages and medians",
     )
     parser.add_argument(
         "--large", action="store_true", help="also check large files and input caps"

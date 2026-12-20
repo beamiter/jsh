@@ -520,3 +520,157 @@ set -e; set -- outer; echo 'f inside' >part; trap 'echo "end $? [$*] [${FUNCNAME
 set -e; trap 'echo "end $? $x [$*] [${FUNCNAME[*]}] <$BASH_COMMAND>"' EXIT; x=top; f(){ local x=f; g b 2>/dev/null; }; g(){ local x=g; false; }; f a 2>/dev/null
 ### errexit_two_redirected_calls_in_subshell
 (set -e; trap 'echo "end $? $x [$*] [${FUNCNAME[*]}] <$BASH_COMMAND>"' EXIT; x=top; f(){ local x=f; g b 2>/dev/null; }; g(){ local x=g; false; }; f a 2>/dev/null)
+### pipeline_bare_negations
+false
+! # one complete command
+printf '%s <%s>\n' "$?" "${PIPESTATUS[*]}"
+! !
+printf '%s <%s>\n' "$?" "${PIPESTATUS[*]}"
+### pipeline_negated_pipefail
+set -eo pipefail
+trap 'printf "ERR %s\n" "$?"' ERR
+! ! ! true
+printf '%s <%s>\n' "$?" "${PIPESTATUS[*]}"
+! ! (exit 17) | true
+echo unreachable
+### pipeline_negated_conditionals
+! [[ -n x ]]
+printf '%s <%s>\n' "$?" "${PIPESTATUS[*]}"
+! ((0))
+printf '%s <%s>\n' "$?" "${PIPESTATUS[*]}"
+! ! ! [[ -n x ]] | false
+printf '%s <%s>\n' "$?" "${PIPESTATUS[*]}"
+### pipeline_negated_function
+set -e
+f() { false; echo continued; }
+! ! ! f
+! ! f
+echo unreachable
+### pipeline_negated_input
+printf 'a b\n' >input
+x=$(! ! <input)
+printf '%s <%s>\n' "$?" "$x"
+! ! [[ ! -n '' ]] && printf '<%s>\n' ! ! !! \! '! !'
+### pipeline_bang_time
+TIMEFORMAT=timer
+{ ! time ! time ! false; } 2>&1
+printf '%s <%s>\n' "$?" "${PIPESTATUS[*]}"
+### compound_pipestatus
+! { false | true; }
+echo "$?:${PIPESTATUS[*]}"
+if true | false; then echo unreachable; fi
+echo "$?:${PIPESTATUS[*]}"
+while false | false; do echo unreachable; done
+echo "$?:${PIPESTATUS[*]}"
+(exit 3) | (exit 4)
+for i in; do :; done
+case z in a) true;; esac
+f() { false | true; }
+echo "$?:${PIPESTATUS[*]}"
+! f
+echo "$?:${PIPESTATUS[*]}"
+! (exit 17)
+echo "$?:${PIPESTATUS[*]}"
+### negated_compound_redirects
+(exit 5) | (exit 3)
+! { echo unreachable; } 2>/dev/null <missing
+echo "$?:${PIPESTATUS[*]}"
+! { true 2>/dev/null <missing; }
+echo "$?:${PIPESTATUS[*]}"
+(exit 5) | (exit 3)
+! { { true; } 2>/dev/null <missing; }
+echo "$?:${PIPESTATUS[*]}"
+! (false) 2>/dev/null <missing
+echo "$?:${PIPESTATUS[*]}"
+! { true; } 2>/dev/null <missing | false
+echo "$?:${PIPESTATUS[*]}"
+### conditional_redirects
+(exit 5) | (exit 3)
+! ((1)) 2>/dev/null <missing
+echo "$?:${PIPESTATUS[*]}"
+(exit 5) | (exit 3)
+! [[ -n $(echo expanded >side) ]] 2>/dev/null <missing
+echo "$?:${PIPESTATUS[*]}"
+[[ ! -e side ]] && echo skipped
+! [[ -n $(echo x) ]] </dev/null
+echo "$?:${PIPESTATUS[*]}"
+### prefix_ordered_external
+unset x y; set -u; x=one x+=two y="$x" /bin/sh -c 'echo "$x:$y"'; echo "${x-unset}:${y-unset}"
+### prefix_substitution_failure_external
+unset missing; set -u; x=$(<"$missing") /bin/echo marker; echo after
+### prefix_substitution_failure_pipeline
+unset missing; set -u; x=$(<"$missing") /bin/echo marker | cat; echo "$?:${PIPESTATUS[*]}"
+### prefix_ordinary_assignment_redirect
+unset x; set -u; x=first >"$x" y=$x; echo "$?:$x:$y"; test -f first; echo "$?"
+### prefix_redirect_before_command
+x=before; >"$x" x=now y=$x /bin/sh -c 'echo "$x:$y"'; echo "$?:$x"; cat before
+### prefix_outer_redirect
+printf first >a; printf second >b
+x=a; x=b y=$(<"$x") z=$(cat "$x") /bin/sh -c 'echo "$x:$y:$z"'; echo "$x"
+### prefix_arithmetic_writes
+x=2; x=17 y=$((x++)) /bin/sh -c 'echo "$x:$y"'; echo after=$x
+### prefix_attribute_and_readonly
+unset fixed; declare -i n=4; readonly fixed=original
+n+=2+3 fixed=${missing:?bad} /bin/sh -c 'echo "$n:${fixed-unset}"'; echo "$n:$fixed"
+### prefix_empty_command_word
+x=old; empty=; x=new $empty >"$x"; echo "$?:$x"; test -f new; echo "$?"
+### prefix_null_named_fd
+unset fd; x=old; x=new {fd}>out y=$fd; echo "$?:$x:$y:${fd-unset}"
+exec {fd}>open; {fd}>&-; echo still-open >&$fd; exec {fd}>&-; cat open
+### prefix_refused_fd_move
+printf 'payload\n' >input; exec 5<input; readonly fd=91
+printf NEVER {fd}<&5-; status=$?; read -r line <&5; echo "$status:$fd:$line"
+### prefix_readonly_arithmetic
+readonly x=1; i=0; ((x++,i++)); echo "$?:$i"
+a=(7); readonly a; ((a[0]=4,i++)); echo "$?:$i"
+### prefix_external_command_redirect_scope
+i=1; command -p sh -c 'echo external' >"$((i++))"; echo "$?:$i"; cat 1
+command echo builtin >"$((i++))"; echo "$?:$i"; cat 1
+### prefix_missing_command_handler
+command_not_found_handle(){ echo "$1:$2:$flag"; flag=child; return 43; }; flag=outer
+flag=one command missing_jsh_33a1 "a b"; echo "$?:$flag"
+flag=two command -p missing_jsh_33a1 "a b"; echo "$?:$flag"
+### nounset_assignment_in_word
+set -u; unset x y; echo "${x:=value}-$x" "${y:=$x}-$y"; echo "$x:$y"
+### nounset_selected_parameter_operand
+set -u; unset missing x; x=ok; echo "${x:-$missing}" "${missing:+$missing}"; echo after
+### nounset_nested_assignment_failure
+set -u; unset missing x; x="${x:-$missing}" /bin/echo marker >out; echo after
+### nounset_ordered_declaration
+set -u; unset x; declare -a a=("${x:=one}" "$x" "two words"); printf '<%s>\n' "${a[@]}" "$x"
+### conditional_ordered_operands
+i=0; [[ i++ -eq $i && "$i" == 1 ]]; echo "$?:$i"; [[ 1/0 -eq i++ ]]; echo "$?:$i"
+### conditional_selected_only
+set -u; unset x missing
+[[ "" && $(echo unexpected >skipped) || yes && ${x:=ready} && "$x" == ready ]]; echo "$?:$x"
+[[ yes || ( "$missing" && $(echo unexpected >skipped) ) ]]; echo "$?"; test ! -f skipped
+### conditional_data_and_escaped_operators
+for x in '&&' '||' '!' '(' ')' '-n' '-v' '==' '=~' ']]'; do [[ "$x" && $x == "$x" ]]; echo "$?:$x"; done
+[[ \&\& && \|\| && \-n && \! && \( && \) && \]\] && ! "" ]]; echo "$?"
+### conditional_immediate_captures
+set -u; [[ abc =~ ^(a)(b)c$ && ${BASH_REMATCH[1]} == a && ${BASH_REMATCH[2]} == b ]]; echo "$?"
+[[ yes || abc =~ ^(z)$ ]]; echo "${BASH_REMATCH[*]}"
+### conditional_invalid_regex_negation
+bad='['
+[[ x =~ $bad ]]; echo "$?:${PIPESTATUS[*]}"
+[[ x =~ $bad && yes ]]; echo "$?"
+[[ x =~ $bad || yes ]]; echo "$?"
+[[ ! ! x =~ $bad ]]; echo "$?"
+[[ ! ( ! x =~ $bad ) ]]; echo "$?"
+### conditional_trap_redirects
+trap 'echo "ERR $?:${PIPESTATUS[*]}"' ERR; false | true; [[ "" ]] >out; echo "$?:${PIPESTATUS[*]}"; cat out
+false | true; (( 0 )) >out; echo "$?:${PIPESTATUS[*]}"; cat out
+### conditional_errexit_traps
+set -e; trap 'echo "ERR $?:${PIPESTATUS[*]}"' ERR; trap 'echo "EXIT $?:${PIPESTATUS[*]}"' EXIT
+false | true; [[ "" ]]; echo unreachable
+### conditional_nounset_function
+set -u; unset missing; trap 'echo "EXIT $?:${PIPESTATUS[*]}"' EXIT
+f() { [[ yes && "$missing" ]]; }; ! f; echo unreachable
+### conditional_compound_pipeline
+set -u; unset missing
+[[ "$missing" ]] | cat; echo "$?:${PIPESTATUS[*]}"
+(( missing )) | cat; echo "$?:${PIPESTATUS[*]}"
+! : | [[ missing -eq 1 ]]; echo "$?:${PIPESTATUS[*]}"
+### conditional_lastpipe
+shopt -s lastpipe; trap 'echo "ERR $?:${PIPESTATUS[*]}"' ERR
+: | [[ "" ]]; echo "after $?:${PIPESTATUS[*]}"

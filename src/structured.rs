@@ -331,10 +331,10 @@ impl CsvSchema {
         )
     }
 
-    /// A streaming consumer can select one column without allocating a
-    /// vector for each row. Still parse all fields and check the width
+    /// A streaming consumer can select columns without constructing a
+    /// complete record. Still parse all fields and check the width
     /// before publishing any value to the consumer.
-    fn visit_record<'a>(
+    pub(crate) fn visit_record<'a>(
         &mut self,
         input: &'a str,
         visit: impl FnMut(usize, Cow<'a, str>),

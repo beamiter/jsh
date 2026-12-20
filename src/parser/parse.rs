@@ -9,8 +9,7 @@
 ///   simple_command  = (assignment)* word+ (redirect)*
 use super::ast::*;
 use super::lexer::{
-    matching_expanded_subscript_end, matching_subscript_end, starts_word_after, Lexer, RedirectOp,
-    SpannedToken, Token,
+    matching_expanded_subscript_end, matching_subscript_end, Lexer, RedirectOp, SpannedToken, Token,
 };
 
 #[derive(Debug)]
@@ -194,6 +193,18 @@ fn scan_double_paren(src: &str) -> DoubleParenEnd {
     DoubleParenEnd::Incomplete
 }
 
+/// Keep the unconsumed source available via `Chars::as_str` so a word
+/// parser can delegate to the lexer without copying the rest of the word.
+trait PeekChar {
+    fn peek_char(&self) -> Option<char>;
+}
+
+impl PeekChar for std::str::Chars<'_> {
+    fn peek_char(&self) -> Option<char> {
+        self.clone().next()
+    }
+}
+
 /// Split the body of an array literal (`arr=(...)`) into element words. Quoting
 /// is honored, so `("a b" c)` is two elements and not three, and `#` starting a
 /// word begins a comment as it does in bash. Return `None` for unclosed syntax
@@ -204,7 +215,7 @@ fn split_array_elements(s: &str) -> Option<Vec<String>> {
     // Whitespace does not separate elements inside quotes or substitutions.
     // Constructs may nest, so `"$(echo "1 2")"` is one element.
     let mut open: Vec<char> = Vec::new();
-    let mut chars = s.chars().peekable();
+    let mut chars = s.chars();
 
     while let Some(c) = chars.next() {
         let top = open.last().copied();
@@ -215,7 +226,7 @@ fn split_array_elements(s: &str) -> Option<Vec<String>> {
             }
             // In $'...' a backslash can protect the closing quote. Both forms
             // are literal text inside double quotes.
-            '\'' | '$' if top != Some('"') && (c == '\'' || chars.peek() == Some(&'\'')) => {
+            '\'' | '$' if top != Some('"') && (c == '\'' || chars.peek_char() == Some('\'')) => {
                 let ansi_c = c == '$';
                 cur.push(c);
                 if ansi_c {
@@ -231,7 +242,7 @@ fn split_array_elements(s: &str) -> Option<Vec<String>> {
                     open.push(c);
                 }
             }
-            '$' | '<' | '>' if (c == '$' || top != Some('"')) && chars.peek() == Some(&'(') => {
+            '$' | '<' | '>' if (c == '$' || top != Some('"')) && chars.peek_char() == Some('(') => {
                 cur.push(c);
                 cur.push(chars.next().expect("peeked"));
                 if !read_parenthesized_substitution(&mut chars, &mut cur) {
@@ -239,7 +250,7 @@ fn split_array_elements(s: &str) -> Option<Vec<String>> {
                 }
                 cur.push(')');
             }
-            '$' if chars.peek() == Some(&'{') => {
+            '$' if chars.peek_char() == Some('{') => {
                 cur.push(c);
                 cur.push(chars.next().expect("peeked"));
                 open.push('}');
@@ -249,7 +260,7 @@ fn split_array_elements(s: &str) -> Option<Vec<String>> {
                 cur.push(c);
             }
             '#' if open.is_empty() && cur.is_empty() => {
-                while let Some(&c2) = chars.peek() {
+                while let Some(c2) = chars.peek_char() {
                     if c2 == '\n' {
                         break;
                     }
@@ -293,10 +304,9 @@ pub struct Parser<'a> {
     current: SpannedToken,
     peeked: Option<SpannedToken>,
     input: &'a str,
-    // Pending here-doc body regions to skip: (newline_trigger_pos, resume_pos).
-    // When the line-ending newline at trigger is consumed, the lexer jumps to
-    // resume, stepping over the here-doc body that was already collected.
-    heredoc_skips: Vec<(usize, usize)>,
+    // End of the bodies queued for the next unquoted newline. Multiple
+    // here-documents on one line consume successive regions of the input.
+    heredoc_resume: Option<usize>,
     /// Byte offset of every newline in `input`, collected on first use so a
     /// line lookup is a binary search rather than a rescan of the prefix.
     newlines: Option<Vec<usize>>,
@@ -335,7 +345,7 @@ impl<'a> Parser<'a> {
             current,
             peeked: None,
             input,
-            heredoc_skips: Vec::new(),
+            heredoc_resume: None,
             newlines: None,
             prev_span: (0, 0),
             recording: None,
@@ -384,6 +394,7 @@ impl<'a> Parser<'a> {
     }
 
     fn advance(&mut self) {
+        self.apply_heredoc_skip();
         self.prev_span = self.current.span;
         if let Some(record) = self.recording.as_mut() {
             // Line breaks inside a header (`for x\nin ...`) are not part of
@@ -401,7 +412,13 @@ impl<'a> Parser<'a> {
                     Token::DupFd
                         | Token::HereDoc
                         | Token::HereDocStrip
-                        | Token::RedirectFd(_, RedirectOp::DupOutput | RedirectOp::DupInput)
+                        | Token::RedirectFd(
+                            _,
+                            RedirectOp::DupOutput
+                                | RedirectOp::DupInput
+                                | RedirectOp::HereDoc
+                                | RedirectOp::HereDocStrip
+                        )
                 );
             }
         }
@@ -410,28 +427,21 @@ impl<'a> Parser<'a> {
         } else {
             self.current = next_parser_token(&mut self.lexer);
         }
-        self.apply_heredoc_skip();
     }
 
-    /// If the current token is a line-ending newline that has a pending here-doc
-    /// body after it, jump the lexer past that body.
+    /// Skip when we are about to read *past* the newline. By then the
+    /// delimiter immediately before it has also registered its body.
     fn apply_heredoc_skip(&mut self) {
-        if self.current.token != Token::Newline || self.heredoc_skips.is_empty() {
-            return;
-        }
-        let pos = self.current.span.0;
-        if let Some(i) = self
-            .heredoc_skips
-            .iter()
-            .position(|(trigger, _)| *trigger == pos)
-        {
-            let (_, resume) = self.heredoc_skips.remove(i);
-            self.lexer.set_pos(resume.min(self.input.len()));
-            self.peeked = None;
+        if self.current.token == Token::Newline {
+            if let Some(resume) = self.heredoc_resume.take() {
+                self.lexer.set_pos(resume);
+                self.peeked = None;
+            }
         }
     }
 
     fn peek(&mut self) -> &Token {
+        self.apply_heredoc_skip();
         if self.peeked.is_none() {
             self.peeked = Some(next_parser_token(&mut self.lexer));
         }
@@ -453,64 +463,33 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Collect a here-doc body. `after_delim` is the input offset just past the
-    /// delimiter word. The body begins at the first newline at/after that offset
-    /// (so any same-line tokens like `| sort` are left for normal lexing) and runs
-    /// until a line equal to the delimiter. A skip is registered so the lexer steps
-    /// over the body once the line-ending newline is consumed.
+    /// A pipeline, continued header or quoted newline can follow the
+    /// delimiter. Find the first newline token, once per header.
     fn collect_here_doc_content(
         &mut self,
         delimiter: &str,
         strip_tabs: bool,
-        after_delim: usize,
+        expand: bool,
     ) -> Result<String, ParseError> {
-        let input = self.input;
-        let after_delim = after_delim.min(input.len());
-
-        // Find the newline that ends the line carrying the `<<` operator.
-        let nl1 = match input[after_delim..].find('\n') {
-            Some(off) => after_delim + off,
-            None => return Err(ParseError::Incomplete),
+        let body_start = if let Some(resume) = self.heredoc_resume {
+            resume
+        } else if self.current.token == Token::Newline {
+            self.current.span.1
+        } else {
+            let mut probe = Lexer::new(self.input);
+            probe.set_pos(self.current.span.1);
+            loop {
+                match probe.next_token().token {
+                    Token::Newline => break probe.pos(),
+                    Token::Eof => return Err(ParseError::Incomplete),
+                    _ => {}
+                }
+            }
         };
-        let body_start = nl1 + 1;
-
-        let remaining = &input[body_start..];
-        let mut content = String::new();
-        let mut line_start = 0usize;
-        let mut resume = input.len();
-        let mut found_delimiter = false;
-
-        for segment in remaining.split_inclusive('\n') {
-            let line = segment.strip_suffix('\n').unwrap_or(segment);
-            let line_len = segment.len();
-            let trimmed = if strip_tabs {
-                line.trim_start_matches('\t')
-            } else {
-                line
-            };
-
-            if trimmed == delimiter {
-                resume = (body_start + line_start + line_len).min(input.len());
-                found_delimiter = true;
-                break;
-            }
-
-            content.push_str(trimmed);
-            if segment.ends_with('\n') {
-                content.push('\n');
-            }
-            line_start += line_len;
-        }
-
-        if !found_delimiter {
-            return Err(ParseError::Incomplete);
-        }
-
-        // Defer the body skip until the line-ending newline at nl1 is consumed.
-        self.heredoc_skips.push((nl1, resume));
-        // If that newline is the current (or buffered) token, the skip must fire now.
-        self.apply_heredoc_skip();
-
+        let (content, length) =
+            here_doc_body(&self.input[body_start..], delimiter, strip_tabs, expand)
+                .ok_or(ParseError::Incomplete)?;
+        self.heredoc_resume = Some(body_start + length);
         Ok(content)
     }
 
@@ -579,19 +558,21 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_redirect(&mut self) -> Result<Redirect, ParseError> {
-        let is_heredoc_strip = self.current.token == Token::HereDocStrip;
-        let (fd, kind, is_here_doc) = match &self.current.token {
-            Token::RedirectOut => (None, RedirectKind::Output, false),
-            Token::RedirectClobber => (None, RedirectKind::Clobber, false),
-            Token::RedirectAppend => (None, RedirectKind::Append, false),
-            Token::RedirectIn => (None, RedirectKind::Input, false),
-            Token::HereString => (None, RedirectKind::HereString, true),
-            Token::HereDoc | Token::HereDocStrip => (None, RedirectKind::HereDoc, true),
-            Token::DupFd => (None, RedirectKind::DupOutput, false),
-            Token::RedirectAllOut => (None, RedirectKind::OutputAll, false),
-            Token::RedirectAllAppend => (None, RedirectKind::AppendAll, false),
+        let strip_tabs = matches!(
+            self.current.token,
+            Token::HereDocStrip | Token::RedirectFd(_, RedirectOp::HereDocStrip)
+        );
+        let (fd, kind) = match &self.current.token {
+            Token::RedirectOut => (None, RedirectKind::Output),
+            Token::RedirectClobber => (None, RedirectKind::Clobber),
+            Token::RedirectAppend => (None, RedirectKind::Append),
+            Token::RedirectIn => (None, RedirectKind::Input),
+            Token::HereString => (None, RedirectKind::HereString),
+            Token::HereDoc | Token::HereDocStrip => (None, RedirectKind::HereDoc),
+            Token::DupFd => (None, RedirectKind::DupOutput),
+            Token::RedirectAllOut => (None, RedirectKind::OutputAll),
+            Token::RedirectAllAppend => (None, RedirectKind::AppendAll),
             Token::RedirectFd(n, op) => {
-                let fd = Some(*n);
                 let kind = match op {
                     RedirectOp::Output => RedirectKind::Output,
                     RedirectOp::Clobber => RedirectKind::Clobber,
@@ -599,54 +580,42 @@ impl<'a> Parser<'a> {
                     RedirectOp::Input => RedirectKind::Input,
                     RedirectOp::DupOutput => RedirectKind::DupOutput,
                     RedirectOp::DupInput => RedirectKind::DupInput,
+                    RedirectOp::HereDoc | RedirectOp::HereDocStrip => RedirectKind::HereDoc,
+                    RedirectOp::HereString => RedirectKind::HereString,
                 };
-                (fd, kind, false)
+                (Some(*n), kind)
             }
             _ => return Err(ParseError::Unexpected("expected redirect".into())),
         };
         self.advance();
-        // Anchor here-doc body collection to the end of the delimiter token, before
-        // expect_word advances the lexer (and any look-ahead) past it.
-        let delim_span_end = self.current.span.1;
-        let target_str = self.expect_word()?;
-
-        // For here-doc and here-string, collect the content
-        let here_doc_opt = if is_here_doc {
-            let delimiter = target_str.clone();
-
-            let (content, expand_vars) = if kind == RedirectKind::HereDoc {
-                // A quoted or backslash-escaped delimiter suppresses expansion.
-                let quoted = delimiter.starts_with('\\')
-                    || delimiter.starts_with('\'')
-                    || delimiter.starts_with('"');
-                let clean_delim = delimiter
-                    .trim_matches(|c| c == '\\' || c == '\'' || c == '"')
-                    .to_string();
-                let c =
-                    self.collect_here_doc_content(&clean_delim, is_heredoc_strip, delim_span_end)?;
-                (c, !quoted)
-            } else {
-                // HereString: content is the target string itself; expansion happens
-                // later via the word-part stage (which respects its own quoting).
-                (format!("{}\n", delimiter), true)
-            };
-
-            Some(HereDocOptions {
-                delimiter,
+        let raw = self.expect_word()?;
+        let (target, here_doc) = if kind == RedirectKind::HereDoc {
+            // The delimiter receives quote removal only. In particular,
+            // `<<$name` has a literal '$' even under `set -u`.
+            let (delimiter, quoted) = here_doc_delimiter(&raw);
+            let content = self.collect_here_doc_content(&delimiter, strip_tabs, !quoted)?;
+            let options = HereDocOptions {
+                delimiter: raw,
                 content,
-                strip_tabs: is_heredoc_strip,
-                expand_vars,
-            })
+                strip_tabs,
+                expand_vars: !quoted,
+            };
+            (vec![WordPart::Literal(delimiter)], Some(options))
         } else {
-            None
+            let target = parse_word_parts(&raw);
+            let options = (kind == RedirectKind::HereString).then(|| HereDocOptions {
+                content: format!("{raw}\n"),
+                delimiter: raw,
+                strip_tabs: false,
+                expand_vars: true,
+            });
+            (target, options)
         };
-
-        let target = parse_word_parts(&target_str);
         Ok(Redirect {
             fd,
             kind,
             target,
-            here_doc: here_doc_opt,
+            here_doc,
             fd_var: None,
         })
     }
@@ -685,37 +654,9 @@ impl<'a> Parser<'a> {
         };
         let outer_recording = self.begin_recording();
 
-        // Parse leading assignments (VAR=value, arr[idx]=value, arr=(a b c), var+=value)
-        loop {
-            let is_assign = if let Token::Word(w) = &self.current.token {
-                words.is_empty() && is_assignment(w)
-            } else {
-                false
-            };
-            if is_assign {
-                let w = if let Token::Word(w) = &mut self.current.token {
-                    std::mem::take(w)
-                } else {
-                    unreachable!()
-                };
-                let assign = match parse_assignment(&w, self) {
-                    Ok(assign) => assign,
-                    Err(error) => {
-                        self.finish_recording(outer_recording);
-                        return Err(error);
-                    }
-                };
-                assignments.push(assign);
-                if line == 0 {
-                    line = self.end_line(self.prev_span);
-                }
-                continue;
-            }
-            break;
-        }
-
         let mut compound_args = Vec::new();
         let result = self.parse_simple_command_rest(
+            &mut assignments,
             &mut words,
             &mut redirects,
             &mut compound_args,
@@ -744,9 +685,11 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// The words and redirections of a simple command, after its assignments.
+    /// Redirects can occur between assignments. Only the first ordinary
+    /// command word ends the prefix, so `>log X=y cmd` still binds X.
     fn parse_simple_command_rest(
         &mut self,
+        assignments: &mut Vec<Assignment>,
         words: &mut Vec<Word>,
         redirects: &mut Vec<Redirect>,
         compound_args: &mut Vec<(usize, String)>,
@@ -765,6 +708,14 @@ impl<'a> Parser<'a> {
                     *line = self.end_line(self.prev_span);
                 }
             } else if let Token::Word(w) = &mut self.current.token {
+                if words.is_empty() && is_assignment(w) {
+                    let text = std::mem::take(w);
+                    assignments.push(parse_assignment(&text, self)?);
+                    if *line == 0 {
+                        *line = self.end_line(self.prev_span);
+                    }
+                    continue;
+                }
                 let conditional = words.is_empty() && w == "[[";
                 if is_declaration_command(words) && split_compound_assignment(w).is_some() {
                     compound_args.push((words.len(), w.clone()));
@@ -792,11 +743,15 @@ impl<'a> Parser<'a> {
             let op = match &self.current.token {
                 Token::Word(w) => {
                     let w = w.clone();
-                    words.push(parse_word_parts(&w));
-                    self.advance();
                     if w == "]]" {
+                        words.push(vec![WordPart::Literal(w)]);
+                        self.advance();
                         return Ok(());
                     }
+                    // Even an escaped ordinary character can distinguish
+                    // an operand from syntax here, e.g. \-n and \&\&.
+                    words.push(parse_word_parts_with_escapes(&w, true));
+                    self.advance();
                     // The right operand of `=~` is a regex, not an expression:
                     // it has to survive as ONE word. `(a|z)bc` reaches us as
                     // LParen/Word/Pipe/Word/RParen/Word, and pushing those
@@ -972,12 +927,9 @@ impl<'a> Parser<'a> {
         let outer_recording = self.begin_recording();
         self.advance(); // consume "for"
 
-        // Check if this is C-style for: for ((
-        if let Token::LParen = self.current.token {
-            if let Token::LParen = self.peek() {
-                self.finish_recording(outer_recording);
-                return self.parse_c_style_for();
-            }
+        if self.at_double_paren() {
+            self.finish_recording(outer_recording);
+            return self.parse_c_style_for();
         }
 
         let header = self.parse_loop_header();
@@ -1164,51 +1116,33 @@ impl<'a> Parser<'a> {
 
     /// Heuristic: is the current `select` token followed by `var in ...; do`?
     /// If not, the user means our value-aware projection builtin.
-    fn looks_like_select_compound(&mut self) -> bool {
-        // We're sitting on Word("select"). Look at the next two tokens by
-        // saving lexer state, then restoring.
-        let pos_before = self.lexer.pos();
-        let cur_save = self.current.clone();
-        let peek_save = self.peeked.clone();
-        let mut found = false;
-        // peek the token after `select`
-        let next = self.peek().clone();
-        if let Token::Word(w) = &next {
-            // bash select var must be a plain identifier (no flags, no dots).
-            if !w.is_empty()
-                && w.chars()
-                    .next()
-                    .map(|c| c.is_alphabetic() || c == '_')
-                    .unwrap_or(false)
-                && w.chars().all(|c| c.is_alphanumeric() || c == '_')
-            {
-                // Now peek one further: tentatively advance past `select` and the var.
-                let saved_current = self.current.clone();
-                let saved_peeked = self.peeked.clone();
-                self.advance(); // consume select
-                self.advance(); // consume var
-                                // skip newlines / semicolons
-                while matches!(self.current.token, Token::Newline | Token::Semi) {
-                    self.advance();
-                }
-                if let Token::Word(kw) = &self.current.token {
-                    if kw == "in" || kw == "do" {
-                        found = true;
+    fn looks_like_select_compound(&self) -> bool {
+        // Probe independently. Speculatively advancing the real parser
+        // would consume the pending here-doc region in "cat <<END | select k"
+        // and expose its contents as commands when we rewind.
+        let mut probe = Lexer::new(self.input);
+        probe.set_pos(self.current.span.1);
+        let Token::Word(name) = next_parser_token(&mut probe).token else {
+            return false;
+        };
+        if !name.starts_with(|c: char| c.is_alphabetic() || c == '_')
+            || !name.chars().all(|c| c.is_alphanumeric() || c == '_')
+        {
+            return false;
+        }
+        let mut resume = self.heredoc_resume;
+        loop {
+            match next_parser_token(&mut probe).token {
+                Token::Newline => {
+                    if let Some(pos) = resume.take() {
+                        probe.set_pos(pos);
                     }
                 }
-                // restore
-                self.current = saved_current;
-                self.peeked = saved_peeked;
-                self.lexer.set_pos(pos_before);
+                Token::Semi => {}
+                Token::Word(keyword) => return keyword == "in" || keyword == "do",
+                _ => return false,
             }
         }
-        // restore on the negative branches too (peek() doesn't consume, but be safe)
-        self.current = cur_save;
-        self.peeked = peek_save;
-        if !found {
-            self.lexer.set_pos(pos_before);
-        }
-        found
     }
 
     fn parse_select(&mut self) -> Result<Command, ParseError> {
@@ -1247,25 +1181,19 @@ impl<'a> Parser<'a> {
     }
 
     /// Is the current `(` immediately followed by another `(`?
-    fn at_double_paren(&mut self) -> bool {
-        if self.current.token != Token::LParen || *self.peek() != Token::LParen {
-            return false;
-        }
-        let end = self.current.span.1;
-        self.peeked.as_ref().is_some_and(|next| next.span.0 == end)
+    fn at_double_paren(&self) -> bool {
+        self.current.token == Token::LParen
+            && self.input.as_bytes().get(self.current.span.1) == Some(&b'(')
     }
 
-    /// With `((` as the current and peeked tokens, take the text up to the
-    /// matching `))` verbatim from the source and resume lexing after it. The
+    /// With `((` at the current position, take the text up to the matching
+    /// `))` verbatim from the source and resume lexing after it. The
     /// shell lexer must never see that text: it would turn `<=`, `>=`, `<<=`
     /// and `>>=` into redirections or a here-doc. `None` (nothing consumed)
     /// means the parentheses close as nested subshells instead.
     fn read_double_paren_body(&mut self) -> Result<Option<String>, ParseError> {
-        self.peek();
-        let start = self
-            .peeked
-            .as_ref()
-            .map_or(self.current.span.1, |next| next.span.1);
+        debug_assert!(self.at_double_paren());
+        let start = self.current.span.1 + 1;
         match scan_double_paren(&self.input[start..]) {
             DoubleParenEnd::Arithmetic(len) => {
                 let body = self.input[start..start + len].to_string();
@@ -1381,32 +1309,47 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_pipeline(&mut self) -> Result<Pipeline, ParseError> {
-        // `time` and `!` prefix a pipeline in either order.
+        // Each unquoted `!` toggles the entire pipeline. Even pairs also
+        // cancel the exemption from errexit and ERR, as in Bash.
         let mut negated = false;
         let mut timed = None;
         loop {
-            if !negated && self.is_keyword("!") {
+            if self.is_keyword("!") {
                 self.advance();
-                negated = true;
-            } else if timed.is_none() && self.is_keyword("time") {
+                negated = !negated;
+            } else if self.is_keyword("time") {
                 self.advance();
-                timed = Some(TimeFormat::Shell);
+                timed.get_or_insert(TimeFormat::Shell);
                 if self.is_keyword("-p") {
+                    self.advance();
+                    timed = Some(TimeFormat::Posix);
+                }
+                if self.is_keyword("--") {
                     self.advance();
                     timed = Some(TimeFormat::Posix);
                 }
             } else {
                 break;
             }
-        }
 
-        // A bare `time` reports the (empty) timing of nothing, as in bash.
-        if timed.is_some() && !self.is_command_start() {
-            return Ok(Pipeline {
-                negated,
-                commands: Vec::new(),
-                timed,
-            });
+            // A bare prefix times or negates an empty command. An unescaped
+            // newline ends it, unlike a newline after `|` or `&&`.
+            if matches!(
+                self.current.token,
+                Token::Semi | Token::Newline | Token::Eof
+            ) {
+                return Ok(Pipeline {
+                    negated,
+                    commands: Vec::new(),
+                    timed,
+                });
+            }
+            if !self.is_command_start() {
+                return Err(ParseError::Unexpected(format!(
+                    "expected command, got {:?}",
+                    self.current.token
+                )));
+            }
         }
 
         let mut commands = vec![self.parse_command()?];
@@ -1414,6 +1357,9 @@ impl<'a> Parser<'a> {
         while self.current.token == Token::Pipe || self.current.token == Token::PipeAnd {
             self.advance();
             self.skip_newlines();
+            if self.is_keyword("!") {
+                return Err(ParseError::Unexpected("unexpected '!' after pipe".into()));
+            }
             commands.push(self.parse_command()?);
         }
 
@@ -1487,12 +1433,13 @@ impl<'a> Parser<'a> {
 
         while self.is_command_start() {
             let mut command = self.parse_complete_command()?;
-            // consume separators
-            while self.current.token == Token::Semi || self.current.token == Token::Newline {
-                command.ends_line |= self.current.token == Token::Newline;
+            // A semicolon may precede line breaks. After a newline it
+            // would start an empty command, even after a bare `!` or `time`.
+            if self.current.token == Token::Semi {
                 self.advance();
             }
-            command.ends_line |= self.current.token == Token::Eof;
+            command.ends_line = matches!(self.current.token, Token::Newline | Token::Eof);
+            self.skip_newlines();
             commands.push(command);
         }
 
@@ -1501,6 +1448,11 @@ impl<'a> Parser<'a> {
 
     pub fn parse_program(&mut self) -> Result<Vec<CompleteCommand>, ParseError> {
         let parsed = self.parse_command_list();
+        if self.lexer.nesting_limit_exceeded() {
+            return Err(ParseError::Unexpected(
+                "maximum substitution nesting exceeded".into(),
+            ));
+        }
         // A strict lexer preserves word tokens for downstream parsing, but records
         // any construct that reached EOF without its delimiter. Check that state
         // even when the recursive-descent parser produced another error first.
@@ -1547,6 +1499,234 @@ pub fn parse(input: &str) -> Result<Vec<CompleteCommand>, ParseError> {
 }
 
 // --- Helper functions ---
+
+/// Remove shell quoting from a here-doc delimiter without evaluating it.
+/// A quoted fragment anywhere in the word suppresses expansion of the
+/// body. Quotes inside a literal `$(...)` or `${...}` stay in that spelling.
+pub(super) fn here_doc_delimiter(raw: &str) -> (String, bool) {
+    let mut chars = raw.chars();
+    let mut out = String::with_capacity(raw.len());
+    let mut quoted = false;
+    let mut double = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                quoted = true;
+                if let Some(next) = chars.next() {
+                    if double && !matches!(next, '$' | '`' | '"' | '\\' | '\n') {
+                        out.push('\\');
+                    }
+                    if next != '\n' {
+                        out.push(next);
+                    }
+                }
+            }
+            '"' => {
+                quoted = true;
+                double = !double;
+            }
+            '\'' if !double => {
+                quoted = true;
+                out.extend(chars.by_ref().take_while(|&ch| ch != '\''));
+            }
+            '$' if !double && chars.peek_char() == Some('\'') => {
+                quoted = true;
+                chars.next();
+                let mut body = String::new();
+                if copy_single_quote_body(&mut chars, &mut body, true).is_some() {
+                    body.pop();
+                }
+                out.push_str(&decode_ansi_c(&body));
+            }
+            '$' if !double && chars.peek_char() == Some('"') => {
+                // The following double quote starts a quoted fragment.
+            }
+            '$' if chars.peek_char() == Some('(') => {
+                chars.next();
+                out.push_str("$(");
+                if read_parenthesized_substitution(&mut chars, &mut out) {
+                    out.push(')');
+                }
+            }
+            '$' if matches!(chars.peek_char(), Some('{' | '[')) => {
+                let open = chars.next().expect("peeked");
+                let close = if open == '{' { '}' } else { ']' };
+                out.push('$');
+                out.push(open);
+                if read_expansion_body(&mut chars, &mut out, close) {
+                    out.push(close);
+                }
+            }
+            '`' => {
+                copy_backtick_substitution(&mut chars, &mut out);
+            }
+            _ => out.push(c),
+        }
+    }
+    (out, quoted)
+}
+
+/// Read through the terminating delimiter, returning the logical body and
+/// the number of source bytes consumed. Unquoted bodies fold escaped
+/// newlines *before* checking for the delimiter or stripping leading tabs.
+fn here_doc_body(
+    input: &str,
+    delimiter: &str,
+    strip_tabs: bool,
+    expand: bool,
+) -> Option<(String, usize)> {
+    let mut body = String::new();
+    let mut consumed = 0;
+    let mut joined = String::new();
+    for segment in input.split_inclusive('\n') {
+        consumed += segment.len();
+        let line = segment.strip_suffix('\n').unwrap_or(segment);
+        if expand
+            && segment.ends_with('\n')
+            && line.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+        {
+            joined.push_str(&line[..line.len() - 1]);
+            continue;
+        }
+        let line = if joined.is_empty() {
+            line
+        } else {
+            joined.push_str(line);
+            joined.as_str()
+        };
+        let stripped = if strip_tabs {
+            line.trim_start_matches('\t')
+        } else {
+            line
+        };
+        // A quoted delimiter may itself start with a tab.
+        if stripped == delimiter || (strip_tabs && line == delimiter) {
+            return Some((body, consumed));
+        }
+        body.push_str(stripped);
+        body.push('\n');
+        joined.clear();
+    }
+    None
+}
+
+/// A `case` pattern may have a closing parenthesis without an opening one,
+/// and a here-document may contain arbitrary text. For substitutions with
+/// either construct, follow shell tokens to find the outer closing paren.
+/// Nested substitutions are words here, so no inner program is expanded.
+pub(super) fn substitution_end(lexer: &mut Lexer<'_>) -> Option<usize> {
+    let mut pending: Vec<(String, bool)> = Vec::new();
+    let mut groups = 0usize;
+    let mut cases = 0usize;
+    let mut pattern = false;
+    let mut command_start = true;
+    loop {
+        let token = next_parser_token(lexer);
+        command_start = match token.token {
+            Token::Eof => return None,
+            Token::Newline => {
+                for (raw, strip_tabs) in pending.drain(..) {
+                    let (delimiter, quoted) = here_doc_delimiter(&raw);
+                    let (_, length) =
+                        here_doc_body(lexer.remaining_input(), &delimiter, strip_tabs, !quoted)?;
+                    lexer.set_pos(lexer.pos() + length);
+                }
+                true
+            }
+            Token::HereDoc
+            | Token::HereDocStrip
+            | Token::RedirectFd(_, RedirectOp::HereDoc | RedirectOp::HereDocStrip) => {
+                let strip_tabs = matches!(
+                    token.token,
+                    Token::HereDocStrip | Token::RedirectFd(_, RedirectOp::HereDocStrip)
+                );
+                let Token::Word(delimiter) = next_parser_token(lexer).token else {
+                    return None;
+                };
+                pending.push((delimiter, strip_tabs));
+                false
+            }
+            Token::Word(word) if !pattern && command_start && word == "case" => {
+                // Skip the subject (which itself can be called 'case' or
+                // 'esac') and the `in` keyword before parsing patterns.
+                if !matches!(next_parser_token(lexer).token, Token::Word(_)) {
+                    return None;
+                }
+                loop {
+                    match next_parser_token(lexer).token {
+                        Token::Newline => continue,
+                        Token::Word(keyword) if keyword == "in" => break,
+                        _ => return None,
+                    }
+                }
+                cases += 1;
+                pattern = true;
+                true
+            }
+            Token::Word(word) if command_start && cases > 0 && word == "esac" => {
+                cases -= 1;
+                pattern = false;
+                false
+            }
+            Token::DoubleSemi | Token::SemiAmp | Token::DoubleSemiAmp if cases > 0 => {
+                pattern = true;
+                true
+            }
+            Token::LParen if pattern => false,
+            Token::RParen if pattern => {
+                pattern = false;
+                true
+            }
+            Token::LParen => {
+                // Keep bit shifts in `((...))` out of the here-doc queue.
+                if let Some(expr) = lexer.remaining_input().strip_prefix('(') {
+                    if let DoubleParenEnd::Arithmetic(length) = scan_double_paren(expr) {
+                        lexer.set_pos(lexer.pos() + 1 + length + 2);
+                        command_start = false;
+                        continue;
+                    }
+                }
+                groups += 1;
+                true
+            }
+            Token::RParen if groups == 0 => return pending.is_empty().then_some(lexer.pos()),
+            Token::RParen => {
+                groups -= 1;
+                // A function header `name()` can be followed by a group.
+                true
+            }
+            Token::Word(word) if command_start && word == "function" => {
+                if !matches!(next_parser_token(lexer).token, Token::Word(_)) {
+                    return None;
+                }
+                true
+            }
+            Token::Semi
+            | Token::Amp
+            | Token::AmpBang
+            | Token::And
+            | Token::Or
+            | Token::Pipe
+            | Token::PipeAnd => !pattern,
+            Token::Word(word) => {
+                command_start
+                    && matches!(
+                        word.as_str(),
+                        "{" | "!"
+                            | "if"
+                            | "then"
+                            | "else"
+                            | "elif"
+                            | "while"
+                            | "until"
+                            | "do"
+                            | "time"
+                    )
+            }
+            _ => false,
+        };
+    }
+}
 
 fn token_is_redirect(token: &Token) -> bool {
     matches!(
@@ -1838,7 +2018,7 @@ struct BraceBody {
 
 /// Scan a brace body the way bash's `brace_gobbler` does, starting just after
 /// the `{`. Returns `None` when nothing closes it.
-fn scan_brace_body(mut chars: std::iter::Peekable<std::str::Chars<'_>>) -> Option<BraceBody> {
+fn scan_brace_body(mut chars: std::str::Chars<'_>) -> Option<BraceBody> {
     let mut body = BraceBody {
         content: String::new(),
         max_depth: 1,
@@ -1875,7 +2055,7 @@ fn scan_brace_body(mut chars: std::iter::Peekable<std::str::Chars<'_>>) -> Optio
                     }
                 }
             }
-            '$' if matches!(chars.peek(), Some('{' | '(' | '[')) => {
+            '$' if matches!(chars.peek_char(), Some('{' | '(' | '[')) => {
                 // `${x:-a,b}` and `$(echo a,b)` are single alternatives.
                 let open = chars.next()?;
                 let close = match open {
@@ -2004,10 +2184,7 @@ fn try_parse_closure(raw: &str) -> Option<WordPart> {
 
 /// Copy a backtick substitution through its first unescaped closing backtick.
 /// Its escapes and quotes are source text for the later word-part stage.
-fn copy_backtick_substitution(
-    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
-    body: &mut String,
-) -> bool {
+fn copy_backtick_substitution(chars: &mut std::str::Chars<'_>, body: &mut String) -> bool {
     body.push('`');
     while let Some(c) = chars.next() {
         body.push(c);
@@ -2024,130 +2201,81 @@ fn copy_backtick_substitution(
     false
 }
 
+/// Remove the outer layer of escaping in a backquoted command. Other
+/// backslashes belong to the program being captured (e.g. printf 'a\n').
+fn read_backtick_command(chars: &mut std::str::Chars<'_>, double_quoted: bool) -> (String, bool) {
+    let mut cmd = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '`' => return (cmd, true),
+            '\\' => match chars.next() {
+                Some('\n') => {}
+                Some(next @ ('$' | '`' | '\\')) => cmd.push(next),
+                Some('"') if double_quoted => cmd.push('"'),
+                Some(next) => {
+                    cmd.push('\\');
+                    cmd.push(next);
+                }
+                None => break,
+            },
+            _ => cmd.push(c),
+        }
+    }
+    (cmd, false)
+}
+
 /// Read `$((...))` after its two opening parentheses. Ordinary nested
 /// parentheses each have their own depth; only `))` at depth zero closes the
 /// substitution. Pair-counting loses inner parentheses or includes the outer
 /// terminator in the expression when arithmetic is nested or quoted.
-fn read_arithmetic_sub(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+fn read_arithmetic_sub(chars: &mut std::str::Chars<'_>) -> String {
     let mut expression = String::new();
+    read_arithmetic_body(chars, &mut expression);
+    expression
+}
+
+fn read_arithmetic_body(chars: &mut std::str::Chars<'_>, expression: &mut String) -> bool {
     let mut depth = 0usize;
     while let Some(ch) = chars.next() {
         match ch {
             '(' => depth += 1,
-            ')' if depth == 0 && chars.peek() == Some(&')') => {
+            ')' if depth == 0 && chars.peek_char() == Some(')') => {
                 chars.next();
-                break;
+                return true;
             }
             ')' => depth = depth.saturating_sub(1),
             _ => {}
         }
         expression.push(ch);
     }
-    expression
+    false
 }
 
-fn read_command_sub(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+fn read_command_sub(chars: &mut std::str::Chars<'_>) -> String {
     let mut cmd = String::new();
     read_parenthesized_substitution(chars, &mut cmd);
     cmd
 }
 
-/// Copy a substitution body, consuming its closing parenthesis if present.
-fn read_parenthesized_substitution(
-    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
-    cmd: &mut String,
-) -> bool {
-    let mut depth = 1;
-    let mut at_word_start = true;
-    while let Some(c) = chars.next() {
-        match c {
-            '#' if at_word_start => {
-                cmd.push(c);
-                for comment in chars.by_ref() {
-                    cmd.push(comment);
-                    if comment == '\n' {
-                        break;
-                    }
-                }
-                continue;
-            }
-            '\\' => {
-                cmd.push(c);
-                if let Some(next) = chars.next() {
-                    cmd.push(next);
-                    if next == '\n' {
-                        continue;
-                    }
-                }
-            }
-            '\'' | '$' if c == '\'' || chars.peek() == Some(&'\'') => {
-                let ansi_c = c == '$';
-                cmd.push(c);
-                if ansi_c {
-                    cmd.push(chars.next().expect("peeked"));
-                }
-                if copy_single_quote_body(chars, cmd, ansi_c).is_none() {
-                    return false;
-                }
-            }
-            '"' => {
-                cmd.push(c);
-                if !read_double_quote_body(chars, cmd) {
-                    return false;
-                }
-                cmd.push(c);
-            }
-            '`' => {
-                if !copy_backtick_substitution(chars, cmd) {
-                    return false;
-                }
-            }
-            '$' if chars.peek() == Some(&'(') => {
-                cmd.push('$');
-                cmd.push(chars.next().unwrap());
-                if !read_parenthesized_substitution(chars, cmd) {
-                    return false;
-                }
-                cmd.push(')');
-            }
-            '$' if chars.peek() == Some(&'[') => {
-                cmd.push(c);
-                cmd.push(chars.next().expect("peeked"));
-                if !read_expansion_body(chars, cmd, ']') {
-                    return false;
-                }
-                cmd.push(']');
-            }
-            '$' if chars.peek() == Some(&'{') => {
-                cmd.push(c);
-                cmd.push(chars.next().expect("peeked"));
-                if !read_parameter_expansion_body(chars, cmd) {
-                    return false;
-                }
-                cmd.push('}');
-            }
-            '(' => {
-                depth += 1;
-                cmd.push(c);
-            }
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return true;
-                }
-                cmd.push(c);
-            }
-            _ => cmd.push(c),
-        }
-        at_word_start = starts_word_after(c);
+/// Use the same scanner for lexer tokens, arithmetic, array elements and
+/// quoted words. The lexer consumes the closing parenthesis too.
+fn read_parenthesized_substitution(chars: &mut std::str::Chars<'_>, cmd: &mut String) -> bool {
+    let mut lexer = Lexer::new(chars.as_str());
+    let closed = lexer.read_command_substitution(cmd);
+    *chars = lexer.remaining_input().chars();
+    if closed {
+        cmd.pop();
     }
-
-    false
+    closed
 }
 
-fn read_parameter_expansion(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> WordPart {
+fn read_parameter_expansion(chars: &mut std::str::Chars<'_>) -> WordPart {
     let mut inner = String::new();
     read_parameter_expansion_body(chars, &mut inner);
+    parameter_part(inner)
+}
+
+fn parameter_part(inner: String) -> WordPart {
     if inner == "*" {
         WordPart::BracedStar
     } else {
@@ -2155,14 +2283,11 @@ fn read_parameter_expansion(chars: &mut std::iter::Peekable<std::str::Chars<'_>>
     }
 }
 
-fn read_parameter_expansion_body(
-    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
-    inner: &mut String,
-) -> bool {
+fn read_parameter_expansion_body(chars: &mut std::str::Chars<'_>, inner: &mut String) -> bool {
     read_expansion_body(chars, inner, '}')
 }
 
-fn read_bracket_arithmetic(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> WordPart {
+fn read_bracket_arithmetic(chars: &mut std::str::Chars<'_>) -> WordPart {
     chars.next(); // [
     let mut expression = String::new();
     read_expansion_body(chars, &mut expression, ']');
@@ -2171,11 +2296,7 @@ fn read_bracket_arithmetic(chars: &mut std::iter::Peekable<std::str::Chars<'_>>)
 
 /// The lexer has already checked the closing delimiter. Keep quotes,
 /// nested substitutions and subscripts intact for the arithmetic parser.
-fn read_expansion_body(
-    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
-    inner: &mut String,
-    close: char,
-) -> bool {
+fn read_expansion_body(chars: &mut std::str::Chars<'_>, inner: &mut String, close: char) -> bool {
     let mut depth = 1;
     while let Some(c) = chars.next() {
         match c {
@@ -2185,7 +2306,7 @@ fn read_expansion_body(
                     inner.push(next);
                 }
             }
-            '\'' | '$' if c == '\'' || chars.peek() == Some(&'\'') => {
+            '\'' | '$' if c == '\'' || chars.peek_char() == Some('\'') => {
                 let ansi_c = c == '$';
                 inner.push(c);
                 if ansi_c {
@@ -2211,7 +2332,7 @@ fn read_expansion_body(
             // pattern character, and counting it as an opener stole the closing
             // brace of expansions such as `${opt%%[<{().[]*}`, leaving the
             // pattern with a trailing `}` that matched nothing.
-            '$' if chars.peek() == Some(&'{') => {
+            '$' if chars.peek_char() == Some('{') => {
                 inner.push(c);
                 inner.push(chars.next().unwrap());
                 if close == '}' {
@@ -2227,7 +2348,7 @@ fn read_expansion_body(
                 depth += 1;
                 inner.push(c);
             }
-            '$' if chars.peek() == Some(&'(') => {
+            '$' if chars.peek_char() == Some('(') => {
                 inner.push(c);
                 inner.push(chars.next().unwrap());
                 if !read_parenthesized_substitution(chars, inner) {
@@ -2249,16 +2370,13 @@ fn read_expansion_body(
     false
 }
 
-fn read_double_quoted(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+fn read_double_quoted(chars: &mut std::str::Chars<'_>) -> String {
     let mut inner = String::new();
     read_double_quote_body(chars, &mut inner);
     inner
 }
 
-fn read_double_quote_body(
-    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
-    inner: &mut String,
-) -> bool {
+fn read_double_quote_body(chars: &mut std::str::Chars<'_>, inner: &mut String) -> bool {
     while let Some(c) = chars.next() {
         match c {
             '"' => return true,
@@ -2268,7 +2386,7 @@ fn read_double_quote_body(
                     inner.push(next);
                 }
             }
-            '$' if chars.peek() == Some(&'(') => {
+            '$' if chars.peek_char() == Some('(') => {
                 inner.push('$');
                 inner.push(chars.next().unwrap());
                 if !read_parenthesized_substitution(chars, inner) {
@@ -2276,7 +2394,7 @@ fn read_double_quote_body(
                 }
                 inner.push(')');
             }
-            '$' if chars.peek() == Some(&'[') => {
+            '$' if chars.peek_char() == Some('[') => {
                 inner.push(c);
                 inner.push(chars.next().expect("peeked"));
                 if !read_expansion_body(chars, inner, ']') {
@@ -2284,7 +2402,7 @@ fn read_double_quote_body(
                 }
                 inner.push(']');
             }
-            '$' if chars.peek() == Some(&'{') => {
+            '$' if chars.peek_char() == Some('{') => {
                 inner.push('$');
                 inner.push(chars.next().unwrap());
                 if !read_parameter_expansion_body(chars, inner) {
@@ -2309,20 +2427,20 @@ fn read_double_quote_body(
 /// Only consumes characters that look like a path: `.` must be followed by
 /// an alphanumeric or `_`; `[` must contain digits (optionally `-`) and `]`.
 /// Otherwise we leave the chars alone so bash-style `$name.txt` keeps working.
-fn try_read_path(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Vec<PathSeg> {
+fn try_read_path(chars: &mut std::str::Chars<'_>) -> Vec<PathSeg> {
     let mut path = Vec::new();
     loop {
-        match chars.peek() {
-            Some(&'.') => {
+        match chars.peek_char() {
+            Some('.') => {
                 let mut probe = chars.clone();
                 probe.next();
-                let ok = matches!(probe.peek(), Some(&c) if c.is_alphanumeric() || c == '_');
+                let ok = matches!(probe.peek_char(), Some(c) if c.is_alphanumeric() || c == '_');
                 if !ok {
                     break;
                 }
                 chars.next();
                 let mut field = String::new();
-                while let Some(&c) = chars.peek() {
+                while let Some(c) = chars.peek_char() {
                     if c.is_alphanumeric() || c == '_' {
                         field.push(c);
                         chars.next();
@@ -2338,16 +2456,16 @@ fn try_read_path(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Vec<Pa
                 }
                 path.push(PathSeg::Field(field));
             }
-            Some(&'[') => {
+            Some('[') => {
                 let mut probe = chars.clone();
                 probe.next();
-                let neg = probe.peek() == Some(&'-');
+                let neg = probe.peek_char() == Some('-');
                 if neg {
                     probe.next();
                 }
                 let mut idx = String::new();
                 let mut closed = false;
-                while let Some(&c) = probe.peek() {
+                while let Some(c) = probe.peek_char() {
                     if c == ']' {
                         closed = true;
                         break;
@@ -2381,10 +2499,10 @@ fn try_read_path(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Vec<Pa
 
 /// Read body of a `$"...($expr)..."` interpolated string. Caller has already
 /// consumed the opening `$"`. Stops at the closing `"`.
-fn read_interpolated(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Vec<InterpPart> {
+fn read_interpolated(chars: &mut std::str::Chars<'_>) -> Vec<InterpPart> {
     let mut parts = Vec::new();
     let mut lit = String::new();
-    while let Some(&c) = chars.peek() {
+    while let Some(c) = chars.peek_char() {
         match c {
             '"' => {
                 chars.next();
@@ -2411,7 +2529,7 @@ fn read_interpolated(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Ve
                 chars.next();
                 let mut body = String::new();
                 let mut depth = 1;
-                while let Some(&c2) = chars.peek() {
+                while let Some(c2) = chars.peek_char() {
                     chars.next();
                     if c2 == '(' {
                         depth += 1;
@@ -2471,10 +2589,10 @@ fn parse_word_parts_with_escapes(raw: &str, preserve_escapes: bool) -> Word {
         return vec![closure];
     }
     let mut parts = Vec::new();
-    let mut chars = raw.chars().peekable();
+    let mut chars = raw.chars();
     let mut literal = String::new();
 
-    while let Some(&c) = chars.peek() {
+    while let Some(c) = chars.peek_char() {
         match c {
             '\'' => {
                 if !literal.is_empty() {
@@ -2482,7 +2600,7 @@ fn parse_word_parts_with_escapes(raw: &str, preserve_escapes: bool) -> Word {
                 }
                 chars.next();
                 let mut s = String::new();
-                while let Some(&c2) = chars.peek() {
+                while let Some(c2) = chars.peek_char() {
                     if c2 == '\'' {
                         chars.next();
                         break;
@@ -2505,16 +2623,16 @@ fn parse_word_parts_with_escapes(raw: &str, preserve_escapes: bool) -> Word {
                     parts.push(WordPart::Literal(std::mem::take(&mut literal)));
                 }
                 chars.next();
-                match chars.peek() {
-                    Some(&'\'') => {
+                match chars.peek_char() {
+                    Some('\'') => {
                         // ANSI-C quoting $'...' -- decode escapes, no further expansion.
                         chars.next();
                         let mut raw = String::new();
-                        while let Some(&c2) = chars.peek() {
+                        while let Some(c2) = chars.peek_char() {
                             if c2 == '\\' {
                                 raw.push('\\');
                                 chars.next();
-                                if let Some(&c3) = chars.peek() {
+                                if let Some(c3) = chars.peek_char() {
                                     raw.push(c3);
                                     chars.next();
                                 }
@@ -2529,10 +2647,10 @@ fn parse_word_parts_with_escapes(raw: &str, preserve_escapes: bool) -> Word {
                         }
                         parts.push(WordPart::SingleQuoted(decode_ansi_c(&raw)));
                     }
-                    Some(&'[') => parts.push(read_bracket_arithmetic(&mut chars)),
-                    Some(&'(') => {
+                    Some('[') => parts.push(read_bracket_arithmetic(&mut chars)),
+                    Some('(') => {
                         chars.next();
-                        if chars.peek() == Some(&'(') {
+                        if chars.peek_char() == Some('(') {
                             // Arithmetic $((...))
                             chars.next();
                             let expr = read_arithmetic_sub(&mut chars);
@@ -2543,18 +2661,18 @@ fn parse_word_parts_with_escapes(raw: &str, preserve_escapes: bool) -> Word {
                             parts.push(WordPart::CommandSub(cmd));
                         }
                     }
-                    Some(&'{') => {
+                    Some('{') => {
                         chars.next();
                         // Stopping at the first `}` cut `${x:-${y}}` short and
                         // left the extra brace in the word.
                         parts.push(read_parameter_expansion(&mut chars));
                     }
-                    Some(&'"') => {
+                    Some('"') => {
                         chars.next();
                         let interp = read_interpolated(&mut chars);
                         parts.push(WordPart::Interpolated(interp));
                     }
-                    Some(&c2)
+                    Some(c2)
                         if c2.is_alphanumeric()
                             || c2 == '_'
                             || c2 == '?'
@@ -2572,7 +2690,7 @@ fn parse_word_parts_with_escapes(raw: &str, preserve_escapes: bool) -> Word {
                             var.push(c2);
                             chars.next();
                         } else {
-                            while let Some(&c3) = chars.peek() {
+                            while let Some(c3) = chars.peek_char() {
                                 if c3.is_alphanumeric() || c3 == '_' {
                                     var.push(c3);
                                     chars.next();
@@ -2598,29 +2716,13 @@ fn parse_word_parts_with_escapes(raw: &str, preserve_escapes: bool) -> Word {
                     parts.push(WordPart::Literal(std::mem::take(&mut literal)));
                 }
                 chars.next();
-                let mut cmd = String::new();
-                while let Some(&c2) = chars.peek() {
-                    if c2 == '`' {
-                        chars.next();
-                        break;
-                    }
-                    if c2 == '\\' {
-                        chars.next();
-                        if let Some(&c3) = chars.peek() {
-                            cmd.push(c3);
-                            chars.next();
-                        }
-                        continue;
-                    }
-                    cmd.push(c2);
-                    chars.next();
-                }
+                let (cmd, _) = read_backtick_command(&mut chars, false);
                 parts.push(WordPart::CommandSub(cmd));
             }
             '~' if literal.is_empty() && parts.is_empty() => {
                 chars.next();
                 let mut user = String::new();
-                while let Some(&c2) = chars.peek() {
+                while let Some(c2) = chars.peek_char() {
                     if c2 == '/' || c2 == ':' {
                         break;
                     }
@@ -2653,7 +2755,7 @@ fn parse_word_parts_with_escapes(raw: &str, preserve_escapes: bool) -> Word {
                 // A parameter operand still needs quote removal and field
                 // splitting inside bracket expressions.
                 if c == '[' && !preserve_escapes {
-                    while let Some(&c2) = chars.peek() {
+                    while let Some(c2) = chars.peek_char() {
                         glob.push(c2);
                         chars.next();
                         if c2 == ']' {
@@ -2745,7 +2847,7 @@ fn parse_word_parts_with_escapes(raw: &str, preserve_escapes: bool) -> Word {
 }
 
 fn parse_word_parts_inner(input: &str) -> Vec<WordPart> {
-    parse_double_quoted_body(input, false)
+    parse_double_quoted_body(input, QuoteMode::Double).unwrap_or_default()
 }
 
 /// Parse arithmetic text (`$((...))`, `((...))`, a `for ((...))` clause or an
@@ -2753,24 +2855,38 @@ fn parse_word_parts_inner(input: &str) -> Vec<WordPart> {
 /// the text expands as if inside double quotes, except that unescaped double
 /// quotes are dropped rather than kept, so `$(( "1" + 2 ))` is 3.
 pub fn parse_arithmetic_parts(expr: &str) -> Vec<WordPart> {
-    parse_double_quoted_body(expr, true)
+    parse_double_quoted_body(expr, QuoteMode::Arithmetic).unwrap_or_default()
 }
 
-fn parse_double_quoted_body(input: &str, arithmetic: bool) -> Vec<WordPart> {
+/// Here-documents expand variables, arithmetic and commands. Quotes are
+/// ordinary text and a backslash before a quote is preserved. The lexer
+/// skipped the body, so unclosed substitutions need checking here.
+pub(crate) fn parse_here_doc_parts(input: &str) -> Result<Word, &'static str> {
+    parse_double_quoted_body(input, QuoteMode::HereDoc)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuoteMode {
+    Double,
+    Arithmetic,
+    HereDoc,
+}
+
+fn parse_double_quoted_body(input: &str, mode: QuoteMode) -> Result<Word, &'static str> {
     let mut parts = Vec::new();
-    let mut chars = input.chars().peekable();
+    let mut chars = input.chars();
     let mut literal = String::new();
 
-    while let Some(&c) = chars.peek() {
+    while let Some(c) = chars.peek_char() {
         if c == '\\' {
             // Inside double quotes, backslash only escapes $ ` " \ (and newline).
             chars.next();
-            match chars.peek() {
-                Some(&c2 @ ('$' | '`' | '"' | '\\')) => {
+            match chars.peek_char() {
+                Some(c2 @ ('$' | '`' | '"' | '\\')) if c2 != '"' || mode != QuoteMode::HereDoc => {
                     literal.push(c2);
                     chars.next();
                 }
-                Some(&'\n') => {
+                Some('\n') => {
                     chars.next();
                 } // line continuation
                 _ => literal.push('\\'),
@@ -2780,22 +2896,9 @@ fn parse_double_quoted_body(input: &str, arithmetic: bool) -> Vec<WordPart> {
                 parts.push(WordPart::Literal(std::mem::take(&mut literal)));
             }
             chars.next();
-            let mut cmd = String::new();
-            while let Some(&c2) = chars.peek() {
-                if c2 == '`' {
-                    chars.next();
-                    break;
-                }
-                if c2 == '\\' {
-                    chars.next();
-                    if let Some(&c3) = chars.peek() {
-                        cmd.push(c3);
-                        chars.next();
-                    }
-                    continue;
-                }
-                cmd.push(c2);
-                chars.next();
+            let (cmd, closed) = read_backtick_command(&mut chars, mode == QuoteMode::Double);
+            if !closed && mode == QuoteMode::HereDoc {
+                return Err("unclosed backtick substitution");
             }
             parts.push(WordPart::CommandSub(cmd));
         } else if c == '$' {
@@ -2803,8 +2906,8 @@ fn parse_double_quoted_body(input: &str, arithmetic: bool) -> Vec<WordPart> {
                 parts.push(WordPart::Literal(std::mem::take(&mut literal)));
             }
             chars.next();
-            match chars.peek() {
-                Some(&c2)
+            match chars.peek_char() {
+                Some(c2)
                     if c2.is_alphanumeric()
                         || c2 == '_'
                         || c2 == '?'
@@ -2821,7 +2924,7 @@ fn parse_double_quoted_body(input: &str, arithmetic: bool) -> Vec<WordPart> {
                         var.push(c2);
                         chars.next();
                     } else {
-                        while let Some(&c3) = chars.peek() {
+                        while let Some(c3) = chars.peek_char() {
                             if c3.is_alphanumeric() || c3 == '_' {
                                 var.push(c3);
                                 chars.next();
@@ -2837,27 +2940,47 @@ fn parse_double_quoted_body(input: &str, arithmetic: bool) -> Vec<WordPart> {
                         parts.push(WordPart::VariablePath { name: var, path });
                     }
                 }
-                Some(&'{') => {
+                Some(open @ ('{' | '[')) if mode == QuoteMode::HereDoc => {
+                    let mut lexer = Lexer::new(chars.as_str());
+                    let body = lexer.read_here_doc_expansion()?.to_owned();
+                    chars = lexer.remaining_input().chars();
+                    parts.push(if open == '{' {
+                        parameter_part(body)
+                    } else {
+                        WordPart::Arithmetic(body)
+                    });
+                }
+                Some('{') => {
                     chars.next();
                     parts.push(read_parameter_expansion(&mut chars));
                 }
-                Some(&'[') => parts.push(read_bracket_arithmetic(&mut chars)),
-                Some(&'(') => {
+                Some('[') => parts.push(read_bracket_arithmetic(&mut chars)),
+                Some('(') => {
                     chars.next();
-                    if chars.peek() == Some(&'(') {
+                    if chars.peek_char() == Some('(') {
                         // Arithmetic $((...))
                         chars.next();
-                        let expr = read_arithmetic_sub(&mut chars);
+                        let mut expr = String::new();
+                        if !read_arithmetic_body(&mut chars, &mut expr)
+                            && mode == QuoteMode::HereDoc
+                        {
+                            return Err("unclosed arithmetic expansion");
+                        }
                         parts.push(WordPart::Arithmetic(expr));
                     } else {
                         // Command substitution $(...)
-                        let cmd = read_command_sub(&mut chars);
+                        let mut cmd = String::new();
+                        if !read_parenthesized_substitution(&mut chars, &mut cmd)
+                            && mode == QuoteMode::HereDoc
+                        {
+                            return Err("unclosed command substitution");
+                        }
                         parts.push(WordPart::CommandSub(cmd));
                     }
                 }
                 _ => literal.push('$'),
             }
-        } else if arithmetic && c == '"' {
+        } else if mode == QuoteMode::Arithmetic && c == '"' {
             chars.next();
         } else {
             literal.push(c);
@@ -2868,7 +2991,7 @@ fn parse_double_quoted_body(input: &str, arithmetic: bool) -> Vec<WordPart> {
     if !literal.is_empty() {
         parts.push(WordPart::Literal(literal));
     }
-    parts
+    Ok(parts)
 }
 
 /// Decode ANSI-C escape sequences for $'...' quoting.
@@ -2998,6 +3121,18 @@ mod tests {
         let mut commands = list.first.commands;
         assert_eq!(commands.len(), 1, "{src}");
         commands.remove(0)
+    }
+
+    #[test]
+    fn here_doc_parameter_nesting_matches_word_limit() {
+        for (start, end) in [("${x:-", "}"), ("${x:-\"", "\"}")] {
+            let nested = |n| format!("{}z{}", start.repeat(n), end.repeat(n));
+            assert!(super::parse_here_doc_parts(&nested(128)).is_ok());
+            assert_eq!(
+                super::parse_here_doc_parts(&nested(129)).unwrap_err(),
+                "maximum substitution nesting exceeded"
+            );
+        }
     }
 
     #[test]

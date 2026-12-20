@@ -538,41 +538,93 @@ pub(crate) fn stage_prefix_demand(
     None
 }
 
-/// Check for a bare count in an already resolved value pipeline. Even an
-/// apparently empty argument may need to run a command substitution.
-pub(crate) fn counts_rows(cmd: &Command) -> bool {
-    matches!(cmd, Command::Simple(simple) if simple.words.len() == 1
-        && matches!(literal_head(simple), Some("count" | "length")))
-}
-
-pub(crate) fn filtered_column(
+pub(crate) fn projected_column(
     downstream: &[Command],
     state: &ShellState,
-) -> Option<crate::value_builtins::FieldComparison> {
-    let [Command::Simple(filter), Command::Simple(get), ..] = downstream else {
+) -> Option<crate::value_builtins::GetColumn> {
+    let (filter, get) = match downstream {
+        [Command::Simple(first), Command::Simple(second), ..]
+            if literal_head(first)? == "where" =>
+        {
+            (Some(first), second)
+        }
+        [Command::Simple(first), ..] => (None, first),
+        _ => return None,
+    };
+    if literal_head(get)? != "get" {
+        return None;
+    }
+    let test = match filter {
+        Some(filter) => {
+            let args = preview_args(Vec::new(), &filter.words[1..], state)?;
+            Some(crate::value_builtins::FieldComparison::from_args(
+                &args, state,
+            )?)
+        }
+        None => None,
+    };
+    let args = preview_args(Vec::new(), &get.words[1..], state)?;
+    crate::value_builtins::GetColumn::new(&args, test)
+}
+
+/// A field predicate can feed a numeric or grouped fold. A following get
+/// keeps its own missing-path rules and must not be bypassed here.
+pub(crate) fn filtered_reduction(
+    downstream: &[Command],
+    state: &ShellState,
+) -> Option<(
+    crate::value_builtins::FieldComparison,
+    crate::value_builtins::JsonReduction,
+)> {
+    let [Command::Simple(filter), next @ Command::Simple(consumer), ..] = downstream else {
         return None;
     };
-    if literal_head(filter)? != "where" || literal_head(get)? != "get" {
+    if literal_head(filter)? != "where"
+        || !matches!(
+            literal_head(consumer)?,
+            "math" | "count" | "length" | "summarize"
+        )
+    {
         return None;
     }
     let args = preview_args(Vec::new(), &filter.words[1..], state)?;
-    let path = preview_args(Vec::new(), &get.words[1..], state)?;
-    crate::value_builtins::FieldComparison::for_projection(&args, &path, state)
+    let test = crate::value_builtins::FieldComparison::from_args(&args, state)?;
+    Some((test, json_reduction(next, state)?))
 }
 
-pub(crate) fn counted_slice(
+/// Look through one slice only when both commands are predictable. Dynamic
+/// arguments must expand at their normal stage, even when the input is empty.
+pub(crate) fn sliced_reduction(
     downstream: &[Command],
     state: &ShellState,
-) -> Option<crate::value_builtins::CountedSlice> {
-    let [Command::Simple(slice), count, ..] = downstream else {
+) -> Option<crate::value_builtins::SliceReduction> {
+    let [Command::Simple(slice), next, ..] = downstream else {
         return None;
     };
-    if !counts_rows(count) {
+    let name = literal_head(slice)?;
+    if !matches!(name, "take" | "first" | "last" | "skip" | "drop") {
         return None;
     }
-    let name = literal_head(slice)?;
     let args = preview_args(Vec::new(), &slice.words[1..], state)?;
-    crate::value_builtins::CountedSlice::new(name, &args)
+    slice_consumer(name, &args, next, state)
+}
+
+pub(crate) fn slice_consumer(
+    name: &str,
+    args: &[String],
+    next: &Command,
+    state: &ShellState,
+) -> Option<crate::value_builtins::SliceReduction> {
+    let Command::Simple(simple) = next else {
+        return None;
+    };
+    if !matches!(
+        literal_head(simple)?,
+        "math" | "count" | "length" | "summarize"
+    ) {
+        return None;
+    }
+    crate::value_builtins::SliceReduction::new(name, args, json_reduction(next, state)?)
 }
 
 /// Only inspect a direct, already resolved builtin consumer. Substitutions
@@ -595,6 +647,60 @@ pub(crate) fn json_reduction(
     crate::value_builtins::JsonReduction::new(name, &args)
 }
 
+/// A direct single-key sort may only need a column or a bounded window.
+/// The real commands still expand their arguments in pipeline order.
+pub(crate) fn sort_projection(
+    downstream: &[Command],
+    state: &ShellState,
+) -> Option<crate::value_builtins::SortPlan> {
+    let [Command::Simple(sort), rest @ ..] = downstream else {
+        return None;
+    };
+    if literal_head(sort)? != "sort-by" {
+        return None;
+    }
+    let args = preview_args(Vec::new(), &sort.words[1..], state)?;
+    if let Some(plan) = sorted_column(&args, rest, state) {
+        return Some(plan);
+    }
+    crate::value_builtins::SortPlan::new(&args, Some(sort_limit(rest, state)?))
+}
+
+pub(crate) fn sorted_column(
+    args: &[String],
+    downstream: &[Command],
+    state: &ShellState,
+) -> Option<crate::value_builtins::SortPlan> {
+    let [Command::Simple(get), rest @ ..] = downstream else {
+        return None;
+    };
+    if literal_head(get)? != "get" {
+        return None;
+    }
+    let get = preview_args(Vec::new(), &get.words[1..], state)?;
+    // A sort must finish before the following get. Its sorted column can
+    // stay compact for a consumer that handles streams and lists alike.
+    // Preserve native collection rendering and all other shape-sensitive uses.
+    let stream = match rest.first() {
+        Some(Command::Simple(next)) => match literal_head(next) {
+            Some(
+                "to-ndjson" | "to-json" | "to-csv" | "count" | "length" | "first" | "take" | "last",
+            ) => true,
+            Some("math") => preview_args(Vec::new(), &next.words[1..], state)
+                .is_some_and(|args| crate::value_builtins::math_reduces(&args)),
+            _ => false,
+        },
+        _ => false,
+    };
+    let plan = crate::value_builtins::SortPlan::column(args, &get, stream)?;
+    // A small head or tail can discard keys as well as payloads. For a
+    // large window prefer a compact column over retaining entire records.
+    if sort_limit(downstream, state).is_some_and(|limit| limit.size() <= 4096) {
+        return None;
+    }
+    Some(plan)
+}
+
 /// A sort can retain just the rows that a following slice will inspect.
 /// Only used after resolving the in-process builtin pipeline. Previewing a
 /// count must never run a substitution, expand a glob, or advance RANDOM.
@@ -602,8 +708,10 @@ pub(crate) fn sort_limit(
     downstream: &[Command],
     state: &ShellState,
 ) -> Option<crate::value_builtins::SortLimit> {
-    use crate::value_builtins::{row_count, SortLimit};
+    use crate::parser::ast::PathSeg;
+    use crate::value_builtins::{get_arguments, parse_cell_path, row_count, SortLimit};
     let mut skipped = 0usize;
+    let mut minimum = 0usize;
     let mut reversed = false;
     let mut indexed = false;
     for cmd in downstream {
@@ -611,30 +719,56 @@ pub(crate) fn sort_limit(
             return None;
         };
         let name = literal_head(simple)?;
-        // Only look through total, one-to-one projections. Filters, fallible
-        // conversions and shell code can change which rows a slice observes.
-        // Even an unused argument may change a later count on expansion.
+        // Filters, fallible conversions and shell code can change which
+        // rows a slice observes. Even an unused argument can have effects.
         let args = preview_args(Vec::new(), &simple.words[1..], state)?;
-        match name {
+        let (count, tail) = match name {
             "select" | "reject" | "wrap" | "rename" | "move" => continue,
-            "enumerate" => indexed = true,
-            "reverse" if skipped == 0 && !indexed => reversed = !reversed,
-            "skip" => skipped = skipped.checked_add(row_count(&args)?)?,
-            "take" | "first" | "last" => {
-                // Dropping a prefix would change row numbers and the
-                // effect of skip. The slice itself still executes normally.
-                if name == "last" && (skipped != 0 || indexed) {
+            "enumerate" => {
+                indexed = true;
+                continue;
+            }
+            "reverse" if skipped == 0 && !indexed => {
+                reversed = !reversed;
+                continue;
+            }
+            "skip" => {
+                skipped = skipped.checked_add(row_count(&args)?)?;
+                continue;
+            }
+            "get" => {
+                let (path, optional) = get_arguments(&args)?;
+                let path = parse_cell_path(path);
+                let Some(PathSeg::Index(i)) = path.first() else {
+                    // A missing field is an error only for a singleton.
+                    // Keep enough rows to distinguish it after every skip.
+                    if !optional {
+                        minimum = minimum.max(skipped.checked_add(2)?);
+                    }
+                    continue;
+                };
+                // A failed nested lookup can suggest a field from any
+                // record, including ones outside the selected window.
+                if !optional && path.len() > 1 {
                     return None;
                 }
-                let n = skipped.checked_add(row_count(&args)?)?;
-                return Some(if reversed != (name == "last") {
-                    SortLimit::Last(n)
-                } else {
-                    SortLimit::First(n)
-                });
+                let offset = usize::try_from(i.unsigned_abs()).ok()?;
+                (offset.checked_add(usize::from(*i >= 0))?, *i < 0)
             }
+            "take" | "first" | "last" => (row_count(&args)?, name == "last"),
             _ => return None,
+        };
+        // Dropping a prefix would change row numbers and the effect of
+        // skip. The slice or indexed get itself still executes normally.
+        if tail && (skipped != 0 || indexed) {
+            return None;
         }
+        let n = skipped.checked_add(count)?.max(minimum);
+        return Some(if reversed != tail {
+            SortLimit::Last(n)
+        } else {
+            SortLimit::First(n)
+        });
     }
     None
 }
@@ -1364,6 +1498,21 @@ mod tests {
             ("reverse | skip 2 | select b | first", Some(Last(3))),
             ("reverse | last 2", Some(First(2))),
             ("reverse | reverse | take 1", Some(First(1))),
+            ("get value | take 0", Some(First(2))),
+            ("get value | first", Some(First(2))),
+            ("get -i value | first", Some(First(1))),
+            ("get value | last", Some(Last(2))),
+            ("skip 7 | get value | first", Some(First(9))),
+            ("get value | get other | reverse | take 1", Some(Last(2))),
+            ("get 2", Some(First(3))),
+            ("get -2", Some(Last(2))),
+            ("reverse | get -2", Some(First(2))),
+            ("get --optional 0.value", Some(First(1))),
+            ("get 0.value", None),
+            ("get -1.value", None),
+            ("enumerate | get -1", None),
+            ("skip 1 | get -2", None),
+            ("get $(echo field) | take 1", None),
             ("enumerate | last 1", None),
             ("enumerate | reverse | take 1", None),
             ("skip 2 | reverse | take 10", None),

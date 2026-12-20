@@ -1,0 +1,201 @@
+### sub_read_trailing_newlines
+printf 'a b\r\nc\r\n\n' >'two words'
+path='two words'
+v=$(<"$path")
+printf '%s|<%s>|<%s>\n' "$?" "$v" "$(0<two*)"
+### sub_read_context
+printf alpha >a; printf beta >b; files=(a b); i=0
+first=$(<"${files[i++]}")
+second=$(<"${name:=b}")
+printf '%s|%s|%s|%s\n' "$first" "$second" "$i" "$name"
+### sub_read_status
+printf ok >a; : >ab
+x=$(<a) y=$(<missing); printf '[%s:%s:%s]' "$?" "$x" "$y"
+y=$(<missing) x=$(<a); printf '[%s:%s:%s]' "$?" "$x" "$y"
+z=$(<a*); printf '[%s:%s]\n' "$?" "$z"
+### sub_read_not_just_redirect
+printf ok >a
+printf '[%s]' "$(<a 2>/dev/null)" "$(<a; <a)" "$(<a | cat)" "$(1<a)" "$(x=1 <a)" "$(: <a)" "$(<<<word)"
+echo
+### sub_read_quoted_and_split
+printf 'one two\nthree\n' >a
+set -- $(<a); printf '%s:' "$#"; printf '[%s]' "$@"; echo
+set -- "$(<a)"; printf '%s:' "$#"; printf '[%s]' "$@"; echo
+### sub_read_nested
+printf nested >a
+printf '[%s]' "$(<"$(printf a)")" "$(printf '%s' "$(<a)")" "`<a`" "$(< <(printf pipe))"
+echo
+### sub_read_nounset
+set -u
+v=$(<"$missing")
+echo unexpected
+### sub_read_nounset_suffix
+set -u
+v=$(<"$missing.txt")
+echo unexpected
+### sub_backtick_escape_layers
+a=`printf 'a\nb\n'`
+b="`printf '%s' a\ b`"
+printf '[%s][%s]\n' "$a" "$b"
+cat <<END
+`printf '%s' 'a\"b'`
+`printf '%s' \`printf inner\``
+END
+### sub_read_null_bytes
+printf 'a\0b\nc\0\n\0' >nul
+printf '[%s][%s]\n' "$(<nul)" "$(printf 'a\0b\nc\0\n\0')"
+### heredoc_literals_and_expansions
+v='a b'
+cat <<END
+'$v' "$v" \$v \`v\` \" \\ \t ~ {a,b} <(printf inert)
+$(printf 'a b') $((2 + 3)) ${v// /-}
+END
+### heredoc_adjacent_identical_delimiters
+cat <<EOF <<EOF
+first
+EOF
+echo second
+EOF
+echo next
+### heredoc_multiple_pipeline
+cat <<FIRST | cat <<SECOND
+left
+FIRST
+right
+SECOND
+echo done
+### heredoc_quoted_fragments
+v=expanded
+cat <<E"OF"
+$v
+EOF
+cat <<E\OF
+$v
+EOF
+cat <<$'E\x4fF'
+$v
+EOF
+cat <<'E'O'F'
+$v
+EOF
+### heredoc_literal_dollar_delimiter
+set -u
+v=expanded
+cat <<$missing
+$v
+$missing
+### heredoc_header_continuations
+cat <<END \
+    | cat
+payload
+END
+printf '%s\n' 'next'
+### heredoc_logical_lines
+cat <<END
+one\
+END
+two\\
+EN\
+D
+cat <<'END'
+three\
+END
+### heredoc_numbered_inputs
+cat 3<<LEFT 4<<RIGHT <&3
+left
+LEFT
+right
+RIGHT
+cat 5<<<"two words" <&5
+### heredoc_nounset_in_order
+set -u
+cat <<END
+${x:=value} $x
+END
+cat <<END
+$unset_name
+END
+echo "status=$?"
+### heredoc_function_quoting
+f() { cat <<E"OF"
+$not_expanded
+EOF
+}
+type f
+f
+### sub_read_closed_stdio
+exec 3>&1 0<&- 1>&-
+text=$(printf words)
+printf '%s' "$text" >&3
+### sub_nested_case
+v=x
+printf '[%s]\n' "$(case "$v" in y|x) case "$v" in x) printf nested;; esac;; esac)"
+printf '[%s]\n' "$(case x in (x) printf yes;;& x) printf again;; esac)"
+### sub_case_array_and_process
+a=($(case x in x) printf yep;; esac) other)
+printf '[%s]' "${a[@]}"
+cat <(case x in x) printf ok;; esac)
+echo
+### sub_case_function_body
+v=$(f() { case "$1" in a) echo a;; *) echo b;; esac; }; f a; f b)
+echo "$v"
+### sub_nested_quoted_heredoc
+v=$(cat <<E"ND"
+"$(unterminated
+literal ) $s
+END
+)
+echo "$v"
+### sub_nested_ordered_heredocs
+v=$(cat <<A <<A
+first (
+A
+second )
+A
+)
+echo "$v"
+### sub_case_in_heredoc
+cat <<END
+$(case x in x) echo ok;; esac)
+END
+### sub_nested_heredoc_in_case
+v=$(case x in x) cat <<-END
+	literal )
+	END
+;; esac)
+echo "$v"
+### sub_arithmetic_shift_and_heredoc
+v=$(n=2; ((n<<=1)); echo "$n"; cat <<END
+word )
+END
+)
+echo "$v"
+### procsub_nested_functions
+read_inner() { cat "$1"; }
+read_outer() { read_inner <(printf 'inner\n'); cat "$1"; }
+read_outer <(printf 'outer\n')
+### procsub_assignment_endpoint_lifetime
+path=<(printf temporary); cat "$path" 2>/dev/null || echo closed
+### procsub_pid_status
+: <(exit 7)
+pid=$!
+wait "$pid"; echo "status=$?"
+wait "$pid"; echo "again=$?"
+### procsub_output_wait
+printf hello > >(cat >out; exit 9) && wait "$!"
+echo "status=$?"
+cat out
+### procsub_wait_all
+printf first > >(cat >first)
+printf second > >(cat >second)
+wait
+cat first second
+### procsub_explicit_redirects
+exec 3< <(printf numbered)
+cat <&3
+exec 3<&-
+exec {dst}> >(cat >output)
+printf named >&"$dst"
+exec {dst}>&-
+wait
+cat output

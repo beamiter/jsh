@@ -158,6 +158,16 @@ impl Job {
             .collect()
     }
 
+    /// An actual interrupt, including one in a nonfinal pipeline member.
+    /// A program that simply exited with status 130 did not receive SIGINT.
+    pub(crate) fn interrupted(&self) -> bool {
+        matches!(self.status, JobStatus::Done(_))
+            && self
+                .processes
+                .iter()
+                .any(|(_, status)| matches!(status, ProcessStatus::Signaled(Signal::SIGINT)))
+    }
+
     fn finished_without_signals(&self) -> bool {
         matches!(self.status, JobStatus::Done(_))
             && self

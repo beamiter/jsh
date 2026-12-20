@@ -1,0 +1,69 @@
+Verified 23000 CLI runs with seed 92173
+Verified 16500 group means and 350 mixed averages and medians
+Verified 2048 exact mixed sums and means in grouped and adjacent summaries
+  7704 KiB peak RSS   from-ndjson --strict data.jsonl | summarize --by grp count sum n | sort-by -r sum_n | take 3 | to-json
+  7516 KiB peak RSS   from-ndjson --strict data.jsonl | math sum n
+  7608 KiB peak RSS   from-ndjson --strict data.jsonl | where n -gt 366666 | get n | math sum
+  7388 KiB peak RSS   from-ndjson --strict data.jsonl | count
+ 15780 KiB peak RSS   from-ndjson --strict data.jsonl | sort-by -r n | get n | to-ndjson
+  7804 KiB peak RSS   from-ndjson --strict data.jsonl | sort-by -r n | first 5 | to-json
+  7496 KiB peak RSS   from-ndjson --strict data.jsonl | where grp == g9 | math sum n
+  7420 KiB peak RSS   from-ndjson --strict data.jsonl | where grp == g9 | summarize --by grp count sum n | to-json
+  7180 KiB peak RSS   from-ndjson --strict data.jsonl | last 1099999 | count
+ 23612 KiB peak RSS   from-ndjson --strict data.jsonl | last 825000 | math sum n
+ 23708 KiB peak RSS   from-ndjson --strict data.jsonl | drop 825000 | math sum n
+  7588 KiB peak RSS   from-ndjson --strict | math sum n
+  7988 KiB peak RSS   from-json --stream data.json | summarize --by grp count sum n | sort-by -r sum_n | take 3 | to-json
+  7232 KiB peak RSS   from-json --stream data.json | math sum n
+  7512 KiB peak RSS   from-json --stream data.json | where n -gt 366666 | get n | math sum
+  7184 KiB peak RSS   from-json --stream data.json | count
+ 15852 KiB peak RSS   from-json --stream data.json | sort-by -r n | get n | to-ndjson
+  7996 KiB peak RSS   from-json --stream data.json | sort-by -r n | first 5 | to-json
+  7832 KiB peak RSS   from-json --stream data.json | where grp == g9 | math sum n
+  7640 KiB peak RSS   from-json --stream data.json | where grp == g9 | summarize --by grp count sum n | to-json
+  7432 KiB peak RSS   from-json --stream data.json | last 1099999 | count
+ 23264 KiB peak RSS   from-json --stream data.json | last 825000 | math sum n
+ 23524 KiB peak RSS   from-json --stream data.json | drop 825000 | math sum n
+  7312 KiB peak RSS   from-json --stream | math sum n
+  7532 KiB peak RSS   from-csv data.csv | summarize --by grp count sum n | sort-by -r sum_n | take 3 | to-json
+  7100 KiB peak RSS   from-csv data.csv | math sum n
+  7328 KiB peak RSS   from-csv data.csv | where n -gt 366666 | get n | math sum
+  7176 KiB peak RSS   from-csv data.csv | count
+ 15404 KiB peak RSS   from-csv data.csv | sort-by -r n | get n | to-ndjson
+  7564 KiB peak RSS   from-csv data.csv | sort-by -r n | first 5 | to-json
+  7604 KiB peak RSS   from-csv data.csv | where grp == g9 | math sum n
+  7772 KiB peak RSS   from-csv data.csv | where grp == g9 | summarize --by grp count sum n | to-json
+  7220 KiB peak RSS   from-csv data.csv | last 1099999 | count
+ 23236 KiB peak RSS   from-csv data.csv | last 825000 | math sum n
+ 23064 KiB peak RSS   from-csv data.csv | drop 825000 | math sum n
+  7392 KiB peak RSS   from-csv | math sum n
+ 24584 KiB peak RSS   from-ndjson --strict data.jsonl | last 1048577 | summarize p0 n median n p95 n | to-json
+ 26900 KiB peak RSS   from-json compact.json | math sum n
+ 27052 KiB peak RSS   from-json compact.json | count
+ 27096 KiB peak RSS   from-json compact.json | where k == 9 | math sum n
+ 27356 KiB peak RSS   from-json compact.json | where k == 9 | get n | math sum
+ 27180 KiB peak RSS   from-json compact.json | get n | math sum
+ 27380 KiB peak RSS   from-json compact.json | where n == 1099999 | get nn | count
+ 27568 KiB peak RSS   from-json compact.json | where k == 9 | summarize --by k count sum n | to-json
+ 27232 KiB peak RSS   from-json compact.json | where n -ge 0 | get n | math sum
+ 26976 KiB peak RSS   from-json compact.json | where n -ge 0 | get n | count
+ 26952 KiB peak RSS   from-json compact.json | last 1099999 | length
+ 26996 KiB peak RSS   from-json compact.json | last 825000 | math sum n
+ 26912 KiB peak RSS   from-json compact.json | drop 825000 | math sum n
+ 27324 KiB peak RSS   from-json compact.json | last | get n
+ 27168 KiB peak RSS   from-json compact.json | take 1 | get n
+ 36068 KiB peak RSS   from-json compact.json | sort-by -r n | get n | to-ndjson
+ 26744 KiB peak RSS   from-json compact.json | sort-by -r n | first 5 | to-json
+ 27156 KiB peak RSS   from-json compact.json | summarize --by k first n last n count | to-json
+ 44656 KiB peak RSS   from-json compact.json | summarize --by k p99 n p50 n median n p90 n p95 n | to-json
+  7228 KiB peak RSS   lines data.jsonl | count
+  7564 KiB peak RSS   from-csv data.csv | summarize --runs --by n | count
+  7604 KiB peak RSS   from-ndjson --strict data.jsonl | join-by grp weights.csv | math sum weight
+  7968 KiB peak RSS   from-csv data.csv | sort-by n | reverse | select n | take 5 | to-json
+  7804 KiB peak RSS   from-csv data.csv | save rows.jsonl
+  8480 KiB peak RSS   from-ndjson --strict data.jsonl | to-csv >rows.csv
+  7800 KiB peak RSS   ulimit -f 131072 || exit 98; from-csv data.csv | save rows.jsonl
+  8324 KiB peak RSS   ulimit -f 131072 || exit 98; from-ndjson --strict data.jsonl | to-csv >rows.csv
+  8348 KiB peak RSS   from-json --stream data.json | save final.json
+  7572 KiB peak RSS   from-json --stream final.json | math sum n
+Verified 1100000 rows per format under 96 MiB and a 1048577-row rank window under 64 MiB

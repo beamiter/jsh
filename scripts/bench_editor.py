@@ -22,6 +22,14 @@ from pathlib import Path
 READY = b"\x1b[?2004h"
 SUBMIT = b"\x1b[?2004l"
 ENV = dict(PATH="/usr/bin:/bin", TERM="xterm-256color", NO_COLOR="1", LC_ALL="C.UTF-8")
+# Each unit contains a known number of editing graphemes. In particular,
+# modifiers, combining marks and halfwidth kana can span several code points.
+CASES = {
+    "ascii": ("a", 1, 1200),
+    "mixed": ("a雪", 2, 600),
+    "graphemes": ("a雪👍🏽e\u0301ﾊﾟ", 5, 240),
+    "scrolled": ("a雪", 2, 3200),
+}
 
 
 def tty_child() -> None:
@@ -29,10 +37,11 @@ def tty_child() -> None:
     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
 
-def exchange(fd: int, data: bytes = b"", marker: bytes = READY) -> bytes:
+def exchange(fd: int, data: bytes = b"", marker: bytes = READY) -> tuple[bytes, int | None]:
     """Drain redraws while sending the keys, including on partial writes."""
     deadline = time.monotonic() + 15
     out = bytearray()
+    submitted = None
     while data or marker:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -44,39 +53,48 @@ def exchange(fd: int, data: bytes = b"", marker: bytes = READY) -> bytes:
             chunk = os.read(fd, 65536)
             if not chunk or len(out) + len(chunk) > 16 * 1024 * 1024:
                 raise RuntimeError("PTY closed or exceeded 16 MiB before the prompt")
-            start = max(0, len(out) - len(marker) + 1)
+            start = max(0, len(out) - max(len(marker), len(SUBMIT)) + 1)
             out.extend(chunk)
+            if submitted is None and out.find(SUBMIT, start) >= 0:
+                submitted = time.monotonic_ns()
             if not data and out.find(marker, start) >= 0:
                 break
-    return bytes(out)
+    return bytes(out), submitted
 
 
-def measure(binary: Path, keys: bytes, expected: bytes) -> tuple[float, int]:
+def measure(
+    binary: Path, keys: bytes, expected: bytes, env: dict[str, str],
+    menu_candidates: int = 0,
+) -> tuple[float, float, int]:
     with tempfile.TemporaryDirectory() as home, contextlib.ExitStack() as stack:
+        # Prepare the directory outside the measured interval. Equal-length
+        # names leave exactly the typed common prefix on the first Tab.
+        for index in range(menu_candidates):
+            Path(home, f"demo_{index:03d}").touch()
         master, slave = pty.openpty()
         stack.callback(os.close, master)
         with os.fdopen(slave, "rb", buffering=0) as tty:
             fcntl.ioctl(tty, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 80, 0, 0))
             child = subprocess.Popen(
-                [binary, "--norc"], env=dict(ENV, HOME=home), cwd=home,
+                [binary, "--norc"], env=dict(env, HOME=home), cwd=home,
                 preexec_fn=tty_child, stdin=tty, stdout=tty, stderr=tty,
             )
         try:
             os.set_blocking(master, False)
             exchange(master)
             start = time.monotonic_ns()
-            output = exchange(master, keys)
+            output, submitted = exchange(master, keys)
             elapsed = (time.monotonic_ns() - start) / 1e6
             # The title also echoes the submitted command. Check the literal
             # printf output between the command start and success markers.
             result = output.partition(SUBMIT)[2].partition(b"\x1b]133;C")[2]
             result = result.partition(b"\x07")[2].partition(b"\x1b]133;D;0;")
-            if not result[1] or result[0] != expected:
+            if submitted is None or not result[1] or result[0] != expected:
                 raise RuntimeError(f"{binary} returned unexpected output {result[0][:100]!r}")
             exchange(master, b"\x04", b"")
             if child.wait(timeout=3):
                 raise RuntimeError(f"{binary} exited with status {child.returncode}")
-            return round(elapsed, 3), len(output)
+            return round(elapsed, 3), round((submitted - start) / 1e6, 3), len(output)
         finally:
             if child.poll() is None:
                 child.kill()
@@ -88,43 +106,79 @@ def main() -> None:
     parser.add_argument("--baseline", required=True, type=Path)
     parser.add_argument("--candidate", required=True, type=Path)
     parser.add_argument("--samples", type=int, default=10)
+    parser.add_argument(
+        "--case", action="append", choices=(*CASES, "completion"),
+        help="repeat to select workloads (default: all four cursor-editing cases)",
+    )
+    parser.add_argument(
+        "--enter", choices=["legacy", "cr", "crlf"], default="legacy",
+        help=(
+            "legacy sends CR with the default 20 ms wait for an optional LF. "
+            "cr declares CR-only input. crlf declares and sends CR followed by LF."
+        ),
+    )
     parser.add_argument("--output", type=Path, help="write JSON here instead of stdout")
     args = parser.parse_args()
     if args.samples < 1:
         parser.error("--samples must be positive")
     binaries = {"baseline": args.baseline.resolve(), "candidate": args.candidate.resolve()}
+    env = dict(ENV)
+    if args.enter != "legacy":
+        env["JSH_TERMINAL_ENTER"] = args.enter
+    enter = b"\r\n" if args.enter == "crlf" else b"\r"
     cases = {}
     report = {
         "system": f"{platform.system()} {platform.machine()}",
         "method": (
             "Alternate fresh 80x32 PTYs. Measure from bracketed paste to the next prompt, "
-            "including 600 Ctrl-B, 100 Right, insertion of X, and submission to printf. "
+            "including submission to printf. Cursor edits send 600 Ctrl-B, 100 Right and X. "
+            "The optional completion case opens a 1000-file menu, advances 200 times "
+            "with Tab and accepts demo_200 with Enter. "
+            "The separate submit metric ends at the bracketed-paste disable marker, "
+            "before the command, journal writes and next prompt. "
             "Check the full output line and command status after every run."
         ),
+        "enter": args.enter,
+        "enter_bytes_hex": enter.hex(),
         "warmups_per_binary": 1,
         "samples_per_binary": args.samples,
         "binary_sha256": {k: hashlib.sha256(p.read_bytes()).hexdigest() for k, p in binaries.items()},
         "cases": cases,
     }
-    for name, text in [("ascii", "a" * 1200), ("mixed", "a雪" * 600)]:
-        keys = (
-            b"\x1b[200~printf '%s\\n' " + text.encode() + b"\x1b[201~"
-            + b"\x02" * 600 + b"\x1b[C" * 100 + b"X\r"
-        )
-        expected = (text[:-500] + "X" + text[-500:] + "\r\n").encode()
+    for name in args.case or CASES:
+        if name == "completion":
+            keys = b"\x1b[200~printf '%s\\n' demo_\x1b[201~" + b"\t" * 201 + enter * 2
+            expected = b"demo_200\r\n"
+            workload = {"menu_candidates": 1000, "selection_steps": 200}
+        else:
+            unit, graphemes, repeat = CASES[name]
+            text = unit * repeat
+            keys = (
+                b"\x1b[200~printf '%s\\n' " + text.encode() + b"\x1b[201~"
+                + b"\x02" * 600 + b"\x1b[C" * 100 + b"X" + enter
+            )
+            trailing, partial = divmod(500, graphemes)
+            assert not partial and trailing <= repeat
+            expected = (unit * (repeat - trailing) + "X" + unit * trailing + "\r\n").encode()
+            workload = {"input_graphemes": repeat * graphemes}
         runs = {key: [] for key in binaries}
         for run in range(args.samples + 1):
             for key in reversed(binaries) if run % 2 else binaries:
-                sample = measure(binaries[key], keys, expected)
+                sample = measure(binaries[key], keys, expected, env, workload.get("menu_candidates", 0))
                 if run:
                     runs[key].append(sample)
-        cases[name] = {"output_sha256": hashlib.sha256(expected).hexdigest()}
+        cases[name] = {
+            **workload,
+            "output_sha256": hashlib.sha256(expected).hexdigest(),
+        }
         for key, samples in runs.items():
-            times, sizes = zip(*samples, strict=True)
+            times, submit_times, sizes = zip(*samples, strict=True)
             cases[name][key] = {
                 "median_ms": round(statistics.median(times), 3),
+                "median_submit_ms": round(statistics.median(submit_times), 3),
                 "median_pty_bytes": statistics.median(sizes),
                 "ms": times,
+                "submit_ms": submit_times,
                 "pty_bytes": sizes,
             }
     data = json.dumps(report, indent=2) + "\n"

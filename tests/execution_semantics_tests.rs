@@ -969,6 +969,203 @@ fn hup_interrupts_script_blocked_opening_fifo() {
 
 #[cfg(unix)]
 #[test]
+fn nested_substitutions_before_here_documents_parse_promptly() {
+    // Encountering the redirect after a recursive scan used to revisit the
+    // entire prefix, doubling work at each level.
+    let mut nested = String::from("word");
+    for level in 0..64 {
+        nested = match level % 3 {
+            0 => format!("$(echo {nested} <<<input)"),
+            1 => format!("$(echo \"{nested}\" <<END\nliteral )\nEND\n)"),
+            _ => format!("$(echo {nested} case item)"),
+        };
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_jsh"))
+        .args(["--norc", "-n", "-c", &nested])
+        .spawn()
+        .unwrap();
+    assert!(wait_promptly(&mut child).success());
+}
+
+#[cfg(unix)]
+#[test]
+fn term_interrupts_file_and_nested_command_substitutions() {
+    use nix::sys::signal::{kill, Signal};
+    use nix::sys::stat::Mode;
+    use nix::unistd::{mkfifo, Pid};
+
+    let dir = tempfile::tempdir().unwrap();
+    mkfifo(&dir.path().join("input"), Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+    // Cover a blocked FIFO open, a blocked read, a wait after early EOF
+    // on stdout, and two shells waiting on nested substitutions.
+    for script in [
+        "echo ready >&2; result=$(<input); echo NEVER",
+        "echo ready >&2; result=$(</dev/stdin); echo NEVER",
+        "result=$(exec 1>&-; echo ready >&2; read value); echo NEVER",
+        "result=$(inner=$(echo ready >&2; read value)); echo NEVER",
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_jsh"))
+            .args(["--norc", "-c", script])
+            .current_dir(dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = [0; 6];
+        child
+            .stderr
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut line)
+            .unwrap();
+        assert_eq!(&line, b"ready\n", "{script}");
+        std::thread::sleep(Duration::from_millis(40));
+        kill(Pid::from_raw(child.id() as i32), Signal::SIGTERM).unwrap();
+        assert_eq!(wait_promptly(&mut child).code(), Some(143), "{script}");
+        let output = child.wait_with_output().unwrap();
+        assert!(output.stdout.is_empty(), "{script}: {output:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn process_substitution_closes_before_wait_and_retains_exit_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_jsh"))
+        .args([
+            "--norc",
+            "-c",
+            r#"printf first > >(cat >first; exit 7) && wait "$!"
+               echo status=$?
+               printf second > >(cat >second; exit 9)
+               pid=$!
+               wait
+               cat first second
+               wait "$pid"; echo ":$?"
+               : <(exit 5)
+               pid=$!
+               sleep 0.02
+               wait "$pid"; echo status=$?
+            "#,
+        ])
+        .current_dir(dir.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert!(wait_promptly(&mut child).success());
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.stdout, b"status=7\nfirstsecond:9\nstatus=5\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn process_substitutions_return_their_descriptors_also_on_failure() {
+    // Keep the limit lower than the number of iterations. A stale endpoint
+    // from either the failed or successful command exhausts it quickly.
+    let output = run_c(
+        r#"
+            ulimit -n 16 || exit 4
+            for ((i=0;i<32;i++)); do
+                read -r word < <(echo "$i") || exit 5
+                [[ $word == "$i" ]] || exit 6
+                : <(:) 2>/dev/null < /definitely-missing-jsh-procsub/input && exit 7
+            done
+            wait
+            printf '%s' "$i"
+        "#,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"32");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn nested_pipelines_keep_their_callers_process_substitution_endpoints() {
+    let output = run_c(
+        r#"
+            inner() { cat "$1"; }
+            outer() { inner <(echo nested); cat <(cat "$1"); }
+            outer <(echo outer)
+            path=<(printf temporary)
+            cat "$path" 2>/dev/null || echo closed
+            exec 3< <(printf numbered)
+            cat <&3
+            exec 3<&-
+            exec {fd}< <(printf named)
+            cat <&"$fd"
+            exec {fd}<&-
+        "#,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"nested\nouter\nclosed\nnumberednamed");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn temporary_redirects_do_not_leak_a_shadowed_process_substitution() {
+    // Both exec operations change a temporary redirect, not the pipe saved
+    // by the surrounding brace group. Its reader still needs EOF at return.
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_jsh"))
+        .args([
+            "--norc",
+            "-c",
+            r#"write_to_pipe() {
+                   fd=${1##*/}
+                   eval "{ exec $fd</dev/null; } $fd</dev/null"
+                   eval "{ exec 3<&$fd-; } $fd</dev/null"
+                   exec 3<&-
+                   eval "{ cat <(echo nested); } $fd>&-"
+                   echo restored >"$1"
+               }
+               write_to_pipe >(cat >out)
+               wait
+               cat out
+               path=>(cat >/dev/null)
+               wait
+               echo closed
+            "#,
+        ])
+        .current_dir(dir.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert!(wait_promptly(&mut child).success());
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.stdout, b"nested\nrestored\nclosed\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_process_substitution_descriptor_can_be_moved_closed_or_replaced() {
+    let output = run_c(
+        r#"
+            move_input() { fd=${1##*/}; exec 3<&"$fd"-; }
+            close_input() { fd=${1##*/}; exec {fd}<&-; }
+            replace_input() { fd=${1##*/}; eval "exec $fd< /dev/null"; }
+            move_input <(echo moved)
+            cat <&3
+            exec 3<&-
+            close_input <(:)
+            replace_input <(:)
+            cat <&"$fd" && echo retained
+            exec {fd}<&-
+        "#,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"moved\nretained\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+#[cfg(unix)]
+#[test]
 fn signal_during_exit_trap_overrides_final_status() {
     use nix::sys::signal::{kill, Signal};
     use nix::unistd::Pid;

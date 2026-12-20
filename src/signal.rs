@@ -363,6 +363,73 @@ pub fn install_noninteractive_signals() {
     install_handlers(SaFlags::empty());
 }
 
+/// An interactive shell normally restarts interrupted reads. A substitution
+/// can block opening a FIFO, reading its pipe, or waiting after EOF, and has
+/// no foreground group of its own to wake it. Temporarily make just the
+/// shell's cancellation handlers interrupt those calls. Keep user traps,
+/// ignored signals and any other dispositions untouched.
+#[must_use]
+pub(crate) struct SubstitutionSignals([Option<(i32, Disposition)>; 3]);
+
+pub(crate) fn interruptible_substitution() -> SubstitutionSignals {
+    interruptible_handlers([
+        (libc::SIGINT, sigint_handler as *const ()),
+        (libc::SIGHUP, sighup_handler as *const ()),
+        (libc::SIGTERM, sigterm_handler as *const ()),
+    ])
+}
+
+/// A caught cancellation signal may interrupt a redirect's open(2).
+/// Restore the trap's usual restart policy before reading the file.
+pub(crate) fn interruptible_open_traps() -> SubstitutionSignals {
+    let trap = trap_handler as *const ();
+    interruptible_handlers([
+        (libc::SIGINT, trap),
+        (libc::SIGHUP, trap),
+        (libc::SIGTERM, trap),
+    ])
+}
+
+impl SubstitutionSignals {
+    pub(crate) fn trap_pending(&self) -> bool {
+        self.0
+            .iter()
+            .flatten()
+            .any(|(number, _)| TRAP_PENDING[*number as usize].load(Ordering::SeqCst))
+    }
+}
+
+fn interruptible_handlers(handlers: [(i32, *const ()); 3]) -> SubstitutionSignals {
+    SubstitutionSignals(handlers.map(|(number, handler)| {
+        // SAFETY: query the existing action, change only its restart flag
+        // and retain the original mask, handler and platform-specific flags.
+        unsafe {
+            let mut action: Disposition = std::mem::zeroed();
+            if libc::sigaction(number, std::ptr::null(), &mut action) != 0
+                || action.sa_sigaction != handler as libc::sighandler_t
+                || action.sa_flags & libc::SA_RESTART == 0
+            {
+                return None;
+            }
+            let previous = action;
+            action.sa_flags &= !libc::SA_RESTART;
+            (libc::sigaction(number, &action, std::ptr::null_mut()) == 0)
+                .then_some((number, previous))
+        }
+    }))
+}
+
+impl Drop for SubstitutionSignals {
+    fn drop(&mut self) {
+        for (number, previous) in self.0.iter().flatten() {
+            // SAFETY: restore the exact disposition returned by sigaction.
+            unsafe {
+                libc::sigaction(*number, previous, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
 fn install_handlers(interrupt_flags: SaFlags) {
     unsafe {
         let sa_ignore = SigAction::new(SigHandler::SigIgn, SaFlags::SA_RESTART, SigSet::empty());

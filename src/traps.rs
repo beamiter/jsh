@@ -190,6 +190,8 @@ pub(crate) struct NestedProgram {
 /// Trap bookkeeping that is not part of the persisted trap table.
 #[derive(Default)]
 pub struct TrapRuntime {
+    /// Only the current pipeline's inversion guards its foreground SIGINT.
+    pub(crate) pipeline_negated: bool,
     /// Dispositions that `trap` replaced, so `trap - SIG` restores exactly
     /// what the shell had (its own INT/TERM handlers, SIG_IGN for PIPE...).
     saved_dispositions: HashMap<i32, signal::Disposition>,
@@ -504,7 +506,11 @@ pub fn run_err_trap(state: &mut ShellState) {
         return;
     };
     state.trap_runtime.in_err_trap = true;
+    // The trap can run a pipeline of its own. Its caller still sees
+    // the statuses from the command that triggered it.
+    let saved = state.pipestatus.clone();
     run_trap_action(&action, state);
+    state.set_pipeline_statuses(&saved);
     state.trap_runtime.in_err_trap = false;
 }
 

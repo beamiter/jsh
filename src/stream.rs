@@ -36,15 +36,65 @@ impl RecordReader {
         } else {
             u64::MAX
         };
+        Self::from_fd(
+            fd,
+            read_ahead,
+            max_record_bytes,
+            offset >= 0,
+            input_remaining,
+        )
+    }
+
+    fn from_fd(
+        fd: RawFd,
+        read_ahead: bool,
+        max_record_bytes: usize,
+        seekable: bool,
+        input_remaining: u64,
+    ) -> Self {
         Self {
             fd,
             buffer: Vec::new(),
             start: 0,
-            seekable: offset >= 0,
+            seekable,
             read_ahead,
             max_record_bytes,
             input_remaining,
         }
+    }
+
+    /// A single shell read can use the same rewind guard as mapfile.
+    /// Leave devices, pipes and virtual files without a known size on
+    /// the exact-byte path. The builtin produces no stdout while reading.
+    pub(crate) fn for_read(fd: std::os::fd::BorrowedFd<'_>) -> Option<Self> {
+        use nix::unistd::{lseek, Whence};
+        use std::os::fd::AsRawFd;
+        let stat = nix::sys::stat::fstat(fd).ok()?;
+        if stat.st_mode & libc::S_IFMT != libc::S_IFREG || stat.st_size <= 0 {
+            return None;
+        }
+        lseek(fd, 0, Whence::SeekCur).ok()?;
+        Some(Self::from_fd(
+            fd.as_raw_fd(),
+            false,
+            usize::MAX,
+            true,
+            u64::MAX,
+        ))
+    }
+
+    /// Most calls to read consume only a short line. Start with a small
+    /// block and use larger reads if the current record spans blocks.
+    pub(crate) fn next_byte(&mut self) -> Result<Option<u8>, RecordReadError> {
+        if self.buffer().is_empty() {
+            let size = if self.buffer.is_empty() { 256 } else { 4096 };
+            if !self.fill(size)? {
+                return Ok(None);
+            }
+        }
+        let byte = self.buffer[self.start];
+        self.start += 1;
+        Ok(Some(byte))
     }
 
     fn fill(&mut self, max_bytes: usize) -> Result<bool, RecordReadError> {
@@ -83,6 +133,17 @@ impl RecordReader {
                 return Err(RecordReadError::Io(error));
             }
         }
+    }
+
+    /// Inspect unread bytes without refilling. A decoder which can
+    /// recognize its own record boundary may consume it in one pass.
+    pub(crate) fn buffer(&self) -> &[u8] {
+        &self.buffer[self.start..]
+    }
+
+    pub(crate) fn consume(&mut self, n: usize) {
+        debug_assert!(n <= self.buffer().len());
+        self.start += n;
     }
 
     /// A record includes its delimiter when present.
@@ -188,12 +249,12 @@ impl BufRead for BoundedFdReader {
                 reader.max_record_bytes
             )));
         }
-        let bytes = &reader.buffer[reader.start..];
+        let bytes = reader.buffer();
         Ok(&bytes[..bytes.len().min(self.remaining)])
     }
 
     fn consume(&mut self, n: usize) {
-        self.reader.start += n;
+        self.reader.consume(n);
         self.remaining -= n;
     }
 }

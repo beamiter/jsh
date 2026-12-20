@@ -1,5 +1,63 @@
 # Engineering handoff
 
+## 2026-12-20 — value plans, substitutions and terminal input
+
+- `src/executor/value_plan.rs` prepares only predictable builtin arguments.
+  Keep expansion and validation at the original stage. A complete document
+  may retry the NDJSON decoder before publishing any result. A lazy source
+  can leave unread bytes for the next command. Check both file and pipe
+  inputs, including the status of each stage after a source error.
+- A strict streamed `get` needs the keys and selected value from the first
+  matching record. CSV headers can supply those keys. JSON readers can
+  reject an earlier record once its predicate and framing both validate.
+  Only a missing first field needs a peek at another row. An explicit null
+  is present. A failed or interrupted peek cannot establish a singleton.
+- A bounded numeric window counts rows before ignoring missing or
+  nonnumeric values. Exact percentiles share one sample buffer per field
+  and group. Compute the existing median before partitioning for other
+  ranks to preserve its representation on equal numbers of different types.
+- Global summaries that need one numeric accumulator can reuse the same
+  reader and window as `math`. Finish them with their full summary plan
+  to retain output names, order, empty-group nulls and overflow diagnostics.
+  Compact decimals require an exactly representable significand and scale.
+  Keep negative zero and defer longer decimals and exponents to serde.
+- Keep integer totals in i128. Mixed finite totals use the smallest
+  binary64 subnormal as their unit. A wider sum needs 35 signed limbs of
+  63 bits each. Clamp precision only after accounting for the divisor.
+  Run the exact-ratio and cancellation checks with `--precision`.
+- The compact JSON scanners must validate ignored fields, duplicates and
+  the outer delimiter before committing a row. A bounded sort may retain
+  up to 16 MiB of encoded candidates and decoded rows outside that budget.
+  Keep the original position as the final ordering key for stable ties.
+- Scope process substitution descriptors to the pipeline. Retain the
+  status after a background reap so `wait` can still collect it. Distinguish
+  an actual interrupt from a command that deliberately exits with 130.
+- Prepare command prefixes before redirects, then apply them for the
+  actual command. Export earlier assignments when a later expansion might
+  start a child. Without a command, the assignments persist and take
+  effect before redirects. Keep a named descriptor owned until variable
+  assignment succeeds so a rejected writer cannot block `wait`.
+- A group or loop leaves its last executed pipeline in `PIPESTATUS`.
+  Distinguish a redirect failure on the group from one in its body.
+  Only the latter reaches the group's final `!` inversion.
+- A lone `!` exempts its own result. It propagates suppression to the
+  body if `-e` was active at entry. Track the current inversion separately
+  for the foreground interrupt path, which runs before status inversion.
+- A file-backed `read` can prefetch in the main shell. Drop its rewind
+  guard before assigning to a target that might run more shell code.
+  Subshells, background jobs and `lastpipe` can share a file offset.
+  Check their combined byte counts instead of assuming record atomicity.
+- Evaluate `[[ ]]` from the original words. Only unquoted operators are
+  syntax, and skipped tests must never expand operands. Check `set -u`
+  at each read so earlier assignments and regex captures are visible.
+  Run `ERR` for `[[ ]]` and `(( ))` while redirects and the previous
+  `PIPESTATUS` are still active. A failed expansion can publish 1 while
+  the enclosing `-c` invocation exits with 127.
+- Exercise editing in a short PTY as well as a large one. The benchmark
+  checks the submitted command's output and records the time to submission
+  and the time to the next prompt separately. See the [measurements and
+  reproduction commands](docs/PERFORMANCE_2026-12-20.md).
+
 ## 2026-12-19 — slice counts, grouped summaries and interactive edits
 
 - A bare `count` or `length` after a predictable slice can consume a row

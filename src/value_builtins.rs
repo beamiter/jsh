@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 mod aggregate;
 pub(crate) use aggregate::{
-    math_reduces, summary_expects_field, summary_fields, summary_streams, JsonReduction,
-    StreamProjection,
+    math_reduces, summary_expects_field, summary_fields, summary_streams, ColumnData, GetColumn,
+    JsonReduction, SliceReduction,
 };
 mod csv_output;
 mod join;
@@ -29,11 +29,11 @@ pub(crate) use parallel::{par_each, parallel_options};
 mod readers;
 mod text;
 mod writers;
-pub(crate) use order::{sort, SortLimit};
+pub(crate) use order::{sort, SortLimit, SortPlan, SortSource};
 use order::{vb_sort, vb_sort_by};
 pub(crate) use readers::{
     document_bytes, ignores_input_with_args, projected_stream, reader_args, stream_from_stdin,
-    streams_stdin, RowProjection,
+    streams_stdin, ReadReduction, ReaderArgs, ReduceRows, RowProjection, StreamRows,
 };
 use readers::{read_document, vb_from_csv, vb_from_json, vb_from_ndjson, vb_lines};
 use text::{vb_fill, vb_format, vb_parse, vb_split, vb_str};
@@ -326,22 +326,45 @@ fn vb_where(
 
 pub(crate) struct FieldComparison {
     field: String,
-    op: String,
+    op: FieldOp,
     rhs: String,
-    rhs_number: Option<NumericValue>,
+}
+
+/// Parse the operator and its constant once, before pulling any rows.
+enum FieldOp {
+    Equal { negate: bool, integer: Option<i64> },
+    Contains,
+    Order(Relation, Option<NumericValue>),
+}
+
+enum Relation {
+    Greater,
+    GreaterEqual,
+    Less,
+    LessEqual,
 }
 
 impl FieldComparison {
     fn new(field: &str, op: &str, rhs: &str) -> Option<Self> {
-        matches!(
-            op,
-            "==" | "=" | "!=" | ">" | "-gt" | ">=" | "-ge" | "<" | "-lt" | "<=" | "-le" | "=~"
-        )
-        .then(|| Self {
+        let order = |relation| FieldOp::Order(relation, NumericValue::parse(rhs));
+        let op = match op {
+            "==" | "=" | "!=" => FieldOp::Equal {
+                negate: op == "!=",
+                // Equality compares display text. An integer can only
+                // match its canonical spelling, never "+1", "01" or "-0".
+                integer: rhs.parse::<i64>().ok().filter(|n| n.to_string() == rhs),
+            },
+            "=~" => FieldOp::Contains,
+            ">" | "-gt" => order(Relation::Greater),
+            ">=" | "-ge" => order(Relation::GreaterEqual),
+            "<" | "-lt" => order(Relation::Less),
+            "<=" | "-le" => order(Relation::LessEqual),
+            _ => return None,
+        };
+        Some(Self {
             field: field.into(),
-            op: op.into(),
+            op,
             rhs: rhs.into(),
-            rhs_number: NumericValue::parse(rhs),
         })
     }
 
@@ -351,18 +374,9 @@ impl FieldComparison {
             .is_some_and(|cell| self.matches_cell(cell))
     }
 
-    // A matching row always contains the field. A subsequent get of the
-    // exact same field therefore cannot produce a missing-path error.
-    pub(crate) fn for_projection(
-        args: &[String],
-        get: &[String],
-        state: &ShellState,
-    ) -> Option<Self> {
+    pub(crate) fn from_args(args: &[String], state: &ShellState) -> Option<Self> {
         let [field, op, rhs] = args else { return None };
-        let (path, _) = get_arguments(get)?;
-        if !matches!(parse_cell_path(path).as_slice(), [PathSeg::Field(name)] if name == field)
-            || lookup_closure(Some(field), state).is_some()
-        {
+        if lookup_closure(Some(field), state).is_some() {
             return None;
         }
         Self::new(field, op, rhs)
@@ -372,21 +386,33 @@ impl FieldComparison {
         use std::borrow::Cow;
         let text = || match field {
             Value::String(text) => Cow::Borrowed(text.as_str()),
+            Value::Null => Cow::Borrowed(""),
+            Value::Bool(true) => Cow::Borrowed("true"),
+            Value::Bool(false) => Cow::Borrowed("false"),
             other => Cow::Owned(other.to_display_string()),
         };
-        let order = || match (field.as_number(), self.rhs_number) {
-            (Some(left), Some(right)) => left.compare(right),
-            _ => Some(text().as_ref().cmp(self.rhs.as_str())),
-        };
-        match self.op.as_str() {
-            "==" | "=" => text().as_ref() == self.rhs,
-            "!=" => text().as_ref() != self.rhs,
-            ">" | "-gt" => order().is_some_and(std::cmp::Ordering::is_gt),
-            ">=" | "-ge" => order().is_some_and(std::cmp::Ordering::is_ge),
-            "<" | "-lt" => order().is_some_and(std::cmp::Ordering::is_lt),
-            "<=" | "-le" => order().is_some_and(std::cmp::Ordering::is_le),
-            "=~" => text().contains(self.rhs.as_str()),
-            _ => false,
+        match &self.op {
+            FieldOp::Equal { negate, integer } => {
+                let equal = match field {
+                    Value::Int(n) => integer.as_ref() == Some(n),
+                    _ => text().as_ref() == self.rhs,
+                };
+                equal != *negate
+            }
+            FieldOp::Contains => text().contains(self.rhs.as_str()),
+            FieldOp::Order(relation, rhs) => {
+                let order = match rhs.and_then(|right| field.as_number().map(|left| (left, right)))
+                {
+                    Some((left, right)) => left.compare(right),
+                    None => Some(text().as_ref().cmp(self.rhs.as_str())),
+                };
+                order.is_some_and(|cmp| match relation {
+                    Relation::Greater => cmp.is_gt(),
+                    Relation::GreaterEqual => cmp.is_ge(),
+                    Relation::Less => cmp.is_lt(),
+                    Relation::LessEqual => cmp.is_le(),
+                })
+            }
         }
     }
 }
@@ -476,13 +502,8 @@ pub(crate) struct RowTransform(RowOperation);
 
 impl RowTransform {
     pub(crate) fn field_comparison(args: &[String], state: &ShellState) -> Option<Self> {
-        if lookup_closure(args.first(), state).is_some() {
-            return None;
-        }
-        let [field, op, rhs] = args else {
-            return None;
-        };
-        FieldComparison::new(field, op, rhs).map(|comparison| Self(RowOperation::Field(comparison)))
+        FieldComparison::from_args(args, state)
+            .map(|comparison| Self(RowOperation::Field(comparison)))
     }
 
     pub(crate) fn closure(
@@ -874,47 +895,6 @@ pub(crate) fn row_count(args: &[String]) -> Option<usize> {
         [] => Some(1),
         [count] => count.parse::<usize>().ok(),
         _ => None,
-    }
-}
-
-/// A slice consumed only by a count never needs to retain its rows. A
-/// prefix still stops reading at its limit, even on a fallible input.
-#[derive(Clone, Copy)]
-pub(crate) enum CountedSlice {
-    Prefix(usize),
-    Tail(usize),
-    Remove(usize),
-}
-
-impl CountedSlice {
-    pub(crate) fn new(name: &str, args: &[String]) -> Option<Self> {
-        Some(match name {
-            "take" | "first" => Self::Prefix(row_count(args)?),
-            "last" => Self::Tail(row_count(args)?),
-            "skip" | "drop" => Self::Remove(row_count(args)?),
-            _ => return None,
-        })
-    }
-
-    fn len(self, total: usize) -> usize {
-        match self {
-            Self::Prefix(n) | Self::Tail(n) => total.min(n),
-            Self::Remove(n) => total.saturating_sub(n),
-        }
-    }
-
-    pub(crate) fn document(self, bytes: &mut [u8]) -> Option<usize> {
-        crate::value::json_count(bytes).map(|total| self.len(total))
-    }
-
-    pub(crate) fn stream(self, input: PipelineData) -> Result<usize, i32> {
-        let rows = input.into_prefix_iter()?;
-        let count = match self {
-            Self::Prefix(n) => rows.take(n).count(),
-            _ => self.len(rows.count()),
-        };
-        crate::pipeline_data::check_stream_completion()?;
-        Ok(count)
     }
 }
 
@@ -1664,7 +1644,12 @@ fn vb_get(
     };
     let path = parse_cell_path(path_str);
     if let PipelineData::Stream(values) = input {
-        return Ok(stream_get(values, path, path_str.to_owned(), ignore));
+        let mode = if ignore {
+            GetMode::Optional
+        } else {
+            GetMode::Strict
+        };
+        return Ok(stream_get(values, path, path_str.to_owned(), mode));
     }
     let vs = input.into_values()?;
     // A leading index addresses the pipeline itself. Otherwise a single
@@ -1715,11 +1700,33 @@ fn missing_path(rows: &[Value], path: &[PathSeg], path_str: &str) -> String {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GetMode {
+    Strict,
+    Optional,
+    /// One original record followed by already-projected cells.
+    FirstRecord,
+}
+
+/// Check the first row at the get stage so that any error belongs to get.
+pub(crate) fn projected_get(input: PipelineData, args: &[String]) -> Result<PipelineData, i32> {
+    let PipelineData::Stream(values) = input else {
+        unreachable!("projected reader returns a stream")
+    };
+    let (name, _) = get_arguments(args).ok_or(1)?;
+    Ok(stream_get(
+        values,
+        parse_cell_path(name),
+        name.to_owned(),
+        GetMode::FirstRecord,
+    ))
+}
+
 fn stream_get(
     mut values: ValueStream,
     path: Vec<PathSeg>,
     name: String,
-    ignore: bool,
+    mode: GetMode,
 ) -> PipelineData {
     if let Some(PathSeg::Index(i)) = path.first() {
         let index = *i;
@@ -1744,7 +1751,7 @@ fn stream_get(
             {
                 return Some(value.clone());
             }
-            if ignore {
+            if mode == GetMode::Optional {
                 return Some(Value::Null);
             }
             crate::pipeline_data::record_stream_failure(missing_path(row.as_slice(), &path, &name));
@@ -1761,10 +1768,16 @@ fn stream_get(
         std::iter::from_fn(move || {
             let row = rows.next()?;
             let initial = std::mem::take(&mut first);
+            if mode == GetMode::FirstRecord && !initial {
+                return Some(row);
+            }
             if let Some(cell) = resolve_cell_path(&row, &path) {
                 return Some(cell.clone());
             }
-            if initial && !ignore && rows.peek().is_none() {
+            if initial && mode != GetMode::Optional && rows.peek().is_none() {
+                // Cancellation or a failed lookahead cannot establish that
+                // the row is a singleton. Preserve the source's outcome.
+                crate::pipeline_data::check_stream_completion().ok()?;
                 crate::pipeline_data::record_stream_failure(missing_path(
                     std::slice::from_ref(&row),
                     &path,
@@ -1924,11 +1937,13 @@ fn vb_wrap(
             return Err(1);
         }
     };
-    input.map_values(move |value| {
-        let mut record = IndexMap::new();
-        record.insert(col.clone(), value);
-        Value::Record(record)
-    })
+    input.map_values(move |value| wrap_value(&col, value))
+}
+
+fn wrap_value(column: &str, value: Value) -> Value {
+    let mut record = IndexMap::new();
+    record.insert(column.to_owned(), value);
+    Value::Record(record)
 }
 
 fn vb_flatten(

@@ -4,6 +4,13 @@ use super::{plain, project_rows, Decode, FieldName, JsonValueInput, NumberProjec
 use serde::de::{MapAccess, SeqAccess, Visitor};
 use std::fmt;
 
+/// A validated compact object can be retained as bytes alongside its key.
+/// After an escape or a nested value, continue with ordinary decoded rows.
+pub(crate) enum JsonRow<'a> {
+    Compact(&'a [u8], Option<Value>),
+    Decoded(Value),
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct JsonColumn<'a>(pub(crate) &'a str);
 
@@ -13,24 +20,23 @@ impl JsonColumn<'_> {
         Some((sample.map(plain::Cell::value), used))
     }
 
-    pub(crate) fn fold<T>(
-        self,
-        bytes: &mut [u8],
-        mut result: T,
-        mut add: impl FnMut(&mut T, Value),
-    ) -> Option<T> {
+    pub(crate) fn rows(self, bytes: &mut [u8], mut visit: impl FnMut(JsonRow<'_>)) -> bool {
+        let parsed = plain::array(bytes, Some(self.0), |row, key| {
+            visit(JsonRow::Compact(row, key.map(plain::Cell::value)));
+        });
+        super::complete_array(bytes, parsed, |suffix| {
+            super::visit_json_array(suffix, |row| visit(JsonRow::Decoded(row)))
+        })
+    }
+
+    pub(crate) fn cells(self, bytes: &mut [u8], visit: impl FnMut(Option<Value>)) -> bool {
         project_rows(
             bytes,
             self,
             Some(self.0),
             |cell| cell.map(plain::Cell::value),
-            |cell| {
-                if let Some(value) = cell {
-                    add(&mut result, value);
-                }
-            },
+            visit,
         )
-        .then_some(result)
     }
 }
 

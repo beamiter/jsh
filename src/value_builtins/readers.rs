@@ -1,6 +1,7 @@
 //! File operands and byte input share the same parsers. Streaming file
 //! sources own a private descriptor, independent of the shell's stdin.
-use super::aggregate::StreamProjection;
+use super::aggregate::{ColumnProjection, StreamProjection};
+use super::order::RecordOrder;
 use super::{PipelineData, ShellState, Value, ValueStream, MAX_OPEN_FILE_BYTES};
 use crate::executor::PrivateFd;
 use crate::pipeline_data::record_stream_failure;
@@ -75,11 +76,7 @@ pub(crate) fn stream_from_stdin(
         };
         return Ok(lines_from_stdin(format, read_ahead));
     }
-    let reader = crate::stream::BoundedFdReader::new(
-        0,
-        read_ahead,
-        crate::pipeline_data::MAX_VALUE_PIPE_INPUT_BYTES,
-    );
+    let reader = stdin_reader(read_ahead);
     match name {
         "from-json" => Ok(super::json_array::rows(reader)),
         "from-csv" => Ok(csv_rows(reader, None)),
@@ -91,60 +88,88 @@ pub(crate) fn stream_from_stdin(
 /// emits only matching cells. Some(Null) is a real value in either case.
 pub(crate) enum RowProjection {
     Reduce(StreamProjection),
+    Columns(Box<ColumnProjection>),
     Filter(Box<super::FieldComparison>),
 }
 
 impl RowProjection {
-    pub(super) fn decode_prefix(&self, bytes: &[u8]) -> Option<(Option<Value>, usize)> {
-        use serde::Deserializer;
+    pub(crate) fn needs_record(&self) -> bool {
+        matches!(self, Self::Columns(plan) if plan.needs_record())
+    }
+
+    fn initial(&mut self) -> Option<&mut ColumnProjection> {
         match self {
-            Self::Reduce(plan) => plan.decode_prefix(bytes).map(|(v, n)| (Some(v), n)),
+            Self::Columns(plan) if plan.needs_record() => Some(plan),
+            _ => None,
+        }
+    }
+
+    /// The compact scanner validates the entire ASCII object but
+    /// leaves the delimiter check to the caller. A rejected row still
+    /// consumes its input and contributes to later error locations.
+    #[inline]
+    pub(super) fn compact_prefix(&self, bytes: &[u8]) -> Option<(Option<Value>, usize)> {
+        match self {
+            Self::Reduce(plan) => plan.compact_prefix(bytes).map(|(v, n)| (Some(v), n)),
+            Self::Columns(plan) => plan.compact_prefix(bytes),
+            Self::Filter(test) => crate::value::JsonColumn(&test.field)
+                .plain_object(bytes)
+                .map(|(cell, used)| (cell.filter(|v| test.matches_cell(v)), used)),
+        }
+    }
+
+    pub(super) fn decode_prefix(&self, bytes: &[u8]) -> Option<(Option<Value>, usize)> {
+        let mut parser = serde_json::Deserializer::from_slice(bytes);
+        let value = self.decode(&mut parser).ok()?;
+        Some((value, parser.into_iter::<()>().byte_offset()))
+    }
+
+    fn decode<'de, D: serde::Deserializer<'de>>(
+        &self,
+        parser: D,
+    ) -> Result<Option<Value>, D::Error> {
+        match self {
+            Self::Reduce(plan) => plan.decode(parser).map(Some),
+            Self::Columns(plan) => Ok(plan
+                .json()
+                .decode(parser)?
+                .and_then(|mut row| plan.select(&mut row))),
             Self::Filter(test) => {
-                let column = crate::value::JsonColumn(&test.field);
-                if let Some((cell, used)) = column.plain_object(bytes) {
-                    return Some((cell.filter(|v| test.matches_cell(v)), used));
-                }
-                let mut parser = serde_json::Deserializer::from_slice(bytes);
-                let cell = parser.deserialize_any(column).ok()?;
-                Some((
-                    cell.filter(|v| test.matches_cell(v)),
-                    parser.into_iter::<()>().byte_offset(),
-                ))
+                let cell = parser.deserialize_any(crate::value::JsonColumn(&test.field))?;
+                Ok(cell.filter(|v| test.matches_cell(v)))
             }
         }
     }
 
-    /// A complete compact object is already validated ASCII, including
-    /// ignored fields. None requests normal decoding, while Some(None)
-    /// means a valid record did not pass its filter.
+    /// The compact decoder validates all ASCII fields, including ignored
+    /// ones. None requests a full decode. Some(None) rejects the row.
+    #[inline]
     fn compact_line(&self, bytes: &[u8]) -> Option<Option<Value>> {
         match self {
-            Self::Reduce(plan) => plan.compact_line(bytes).map(Some),
+            // The numeric path has already inspected the read buffer.
+            Self::Reduce(_) => None,
+            Self::Columns(plan) => {
+                let (cell, used) = plan.compact_prefix(bytes)?;
+                (used == bytes.len()).then_some(cell)
+            }
             Self::Filter(test) => {
-                let column = crate::value::JsonColumn(&test.field);
-                let (cell, used) = column.plain_object(bytes)?;
+                let (cell, used) = crate::value::JsonColumn(&test.field).plain_object(bytes)?;
                 (used == bytes.len()).then(|| cell.filter(|v| test.matches_cell(v)))
             }
         }
     }
 
     fn decode_line(&self, line: &str) -> serde_json::Result<Option<Value>> {
-        use serde::Deserializer;
-        match self {
-            Self::Reduce(plan) => plan.decode_line(line).map(Some),
-            Self::Filter(test) => {
-                let column = crate::value::JsonColumn(&test.field);
-                let mut parser = serde_json::Deserializer::from_str(line);
-                let cell = parser.deserialize_any(column)?;
-                parser.end()?;
-                Ok(cell.filter(|v| test.matches_cell(v)))
-            }
-        }
+        let mut parser = serde_json::Deserializer::from_str(line);
+        let value = self.decode(&mut parser)?;
+        parser.end()?;
+        Ok(value)
     }
 
     pub(super) fn project(&self, value: &Value) -> Option<Value> {
         match self {
             Self::Reduce(plan) => Some(plan.project(value)),
+            Self::Columns(plan) => plan.project(value),
             Self::Filter(test) => value
                 .get(&test.field)
                 .filter(|v| test.matches_cell(v))
@@ -153,37 +178,83 @@ impl RowProjection {
     }
 }
 
-/// Called only for a file operand or a direct consumer that drains stdin.
-/// Keep the same readers, caps, interrupt points and source diagnostics as
-/// the ordinary row pipeline.
-pub(crate) fn projected_stream(
+/// Select the reader once. A lazy prefix consumes a boxed row stream,
+/// while a full reduction can drain the concrete iterator in a single call.
+pub(crate) trait ReadTarget {
+    type Output;
+    fn accept(self, rows: impl Iterator<Item = Value> + Send + 'static) -> Self::Output;
+}
+
+pub(crate) struct StreamRows;
+
+impl ReadTarget for StreamRows {
+    type Output = PipelineData;
+    fn accept(self, rows: impl Iterator<Item = Value> + Send + 'static) -> PipelineData {
+        PipelineData::Stream(Box::new(rows))
+    }
+}
+
+pub(crate) struct ReduceRows {
+    pub(crate) stage: usize,
+    pub(crate) reducer: super::JsonReduction,
+}
+
+pub(crate) type ReadReduction = Box<dyn FnOnce() -> Result<super::JsonReduction, i32>>;
+
+impl ReadTarget for ReduceRows {
+    type Output = ReadReduction;
+    fn accept(self, rows: impl Iterator<Item = Value> + Send + 'static) -> ReadReduction {
+        // Open the source in its own stage and defer all reads until the
+        // reducer validates its arguments. The reader checks interrupts
+        // between records, even when a predicate rejects a long sequence.
+        Box::new(move || {
+            self.reducer
+                .read(rows)
+                .inspect_err(|_| crate::pipeline_data::attribute_stream_failure(self.stage))
+        })
+    }
+}
+
+/// Keep the same readers, read-ahead policy, caps, interrupt points and
+/// source diagnostics as the ordinary row pipeline.
+pub(crate) fn projected_stream<T: ReadTarget>(
     name: &str,
     options: &ReaderArgs<'_>,
     projection: RowProjection,
-) -> Result<PipelineData, i32> {
+    read_ahead: bool,
+    target: T,
+) -> Result<T::Output, i32> {
     if name == "from-ndjson" {
-        let format = LineFormat::Json {
+        let parser = LineParser::new(LineFormat::Json {
             strict: options.strict,
             projection: Some(projection),
-        };
-        return match options.path {
-            Some(path) => file_lines("from-ndjson", path, format),
-            None => Ok(lines_from_stdin(format, true)),
-        };
+        });
+        return Ok(match options.path {
+            Some(path) => target.accept(line_rows(parser, file_source("from-ndjson", path)?)),
+            None => target.accept(line_rows(parser, stdin_source(read_ahead))),
+        });
     }
-    let stdin = || {
-        crate::stream::BoundedFdReader::new(
-            0,
-            true,
-            crate::pipeline_data::MAX_VALUE_PIPE_INPUT_BYTES,
-        )
-    };
+    let columns = Some(projection);
     Ok(match (name, options.path) {
-        ("from-csv", Some(path)) => csv_rows(file_reader(name, path)?, Some(projection)),
-        ("from-csv", None) => csv_rows(stdin(), Some(projection)),
-        (_, Some(path)) => super::json_array::projected_rows(file_reader(name, path)?, projection),
-        (_, None) => super::json_array::projected_rows(stdin(), projection),
+        ("from-csv", Some(path)) => target.accept(csv_members(file_reader(name, path)?, columns)),
+        ("from-csv", None) => target.accept(csv_members(stdin_reader(read_ahead), columns)),
+        (_, Some(path)) => target.accept(super::json_array::members(
+            file_reader(name, path)?,
+            columns,
+        )),
+        (_, None) => target.accept(super::json_array::members(
+            stdin_reader(read_ahead),
+            columns,
+        )),
     })
+}
+
+fn stdin_reader(read_ahead: bool) -> crate::stream::BoundedFdReader {
+    crate::stream::BoundedFdReader::new(
+        0,
+        read_ahead,
+        crate::pipeline_data::MAX_VALUE_PIPE_INPUT_BYTES,
+    )
 }
 
 pub(super) fn read_document(name: &str, path: &str) -> Result<Vec<u8>, i32> {
@@ -317,17 +388,82 @@ pub(super) fn vb_lines(
     }
 }
 
-fn file_lines(name: &'static str, path: &str, format: LineFormat) -> Result<PipelineData, i32> {
-    let mut reader = file_reader(name, path)?;
+pub(super) fn sorted_stream(
+    name: &str,
+    options: &ReaderArgs<'_>,
+    read_ahead: bool,
+    order: RecordOrder,
+) -> Result<PipelineData, i32> {
+    if name == "from-ndjson" {
+        let format = LineFormat::Ordered {
+            strict: options.strict,
+            order: Box::new(order),
+        };
+        return match options.path {
+            Some(path) => file_lines("from-ndjson", path, format),
+            None => Ok(lines_from_stdin(format, read_ahead)),
+        };
+    }
+    Ok(match (name, options.path) {
+        ("from-csv", Some(path)) => sorted_csv(file_reader(name, path)?, order),
+        ("from-csv", None) => sorted_csv(stdin_reader(read_ahead), order),
+        (_, Some(path)) => super::json_array::ordered_rows(file_reader(name, path)?, order),
+        (_, None) => super::json_array::ordered_rows(stdin_reader(read_ahead), order),
+    })
+}
+
+fn line_stream(
+    format: LineFormat,
+    mut next: impl FnMut(&mut LineParser) -> Option<Value> + Send + 'static,
+) -> PipelineData {
     let mut parser = LineParser::new(format);
+    if matches!(parser.format, LineFormat::Ordered { .. }) {
+        // The sort is a barrier. Its first pull validates all input using
+        // the same line framing, limits and failure tracking as normal rows.
+        let rows = std::iter::once_with(move || {
+            let row = next(&mut parser);
+            debug_assert!(row.is_none());
+            let LineFormat::Ordered { order, .. } = parser.format else {
+                unreachable!()
+            };
+            if crate::pipeline_data::check_stream_completion().is_err() {
+                return Box::new(std::iter::empty()) as ValueStream;
+            }
+            order.finish_json()
+        });
+        return PipelineData::Stream(Box::new(rows.flatten()));
+    }
+    PipelineData::Stream(Box::new(line_rows(parser, next)))
+}
+
+fn line_rows(
+    mut parser: LineParser,
+    mut next: impl FnMut(&mut LineParser) -> Option<Value>,
+) -> impl Iterator<Item = Value> {
+    std::iter::from_fn(move || next(&mut parser)).fuse()
+}
+
+fn file_lines(name: &'static str, path: &str, format: LineFormat) -> Result<PipelineData, i32> {
+    Ok(line_stream(format, file_source(name, path)?))
+}
+
+fn file_source(
+    name: &'static str,
+    path: &str,
+) -> Result<impl FnMut(&mut LineParser) -> Option<Value> + Send + 'static, i32> {
+    let mut reader = file_reader(name, path)?;
     let mut line = Vec::new();
-    let records = std::iter::from_fn(move || {
+    Ok(move |parser: &mut LineParser| {
         while !parser.finished && crate::signal::pending_status().is_none() {
             // Parse complete buffered lines in place. A refill, a split
             // line or a final line without LF still uses bounded read_until.
             let bytes = reader.buffer();
-            if let Some(end) = memchr::memchr(b'\n', &bytes[..bytes.len().min(MAX_OPEN_FILE_BYTES)])
-            {
+            let bytes = &bytes[..bytes.len().min(MAX_OPEN_FILE_BYTES)];
+            if let Some((value, len)) = parser.buffered_number(bytes) {
+                reader.consume(len);
+                return Some(value);
+            }
+            if let Some(end) = memchr::memchr(b'\n', bytes) {
                 let value = parser.parse_line(&bytes[..end]);
                 reader.consume(end + 1);
                 if value.is_some() {
@@ -357,19 +493,28 @@ fn file_lines(name: &'static str, path: &str, format: LineFormat) -> Result<Pipe
             }
         }
         None
-    });
-    Ok(PipelineData::Stream(Box::new(records.fuse())))
+    })
 }
 
 fn lines_from_stdin(format: LineFormat, read_ahead: bool) -> PipelineData {
+    line_stream(format, stdin_source(read_ahead))
+}
+
+fn stdin_source(read_ahead: bool) -> impl FnMut(&mut LineParser) -> Option<Value> {
     use crate::pipeline_data::{record_stream_failure, MAX_VALUE_PIPE_INPUT_BYTES};
     use crate::stream::{RecordReadError, RecordReader};
 
-    let mut parser = LineParser::new(format);
     let mut reader = RecordReader::new(0, read_ahead, MAX_VALUE_PIPE_INPUT_BYTES);
     let mut remaining = MAX_VALUE_PIPE_INPUT_BYTES;
-    let records = std::iter::from_fn(move || {
-        while !parser.finished {
+    move |parser: &mut LineParser| {
+        while !parser.finished && crate::signal::pending_status().is_none() {
+            let bytes = reader.buffer();
+            if let Some((value, len)) = parser.buffered_number(&bytes[..bytes.len().min(remaining)])
+            {
+                reader.consume(len);
+                remaining -= len;
+                return Some(value);
+            }
             let line = match reader.next_record_bounded(b'\n', remaining) {
                 Ok(Some(line)) => line,
                 Ok(None) | Err(RecordReadError::Signal(_)) => return None,
@@ -392,8 +537,7 @@ fn lines_from_stdin(format: LineFormat, read_ahead: bool) -> PipelineData {
             }
         }
         None
-    });
-    PipelineData::Stream(Box::new(records.fuse()))
+    }
 }
 
 /// Parse an owned byte buffer, or refill it with one typed value at a time.
@@ -410,6 +554,10 @@ enum LineFormat {
     Json {
         strict: bool,
         projection: Option<RowProjection>,
+    },
+    Ordered {
+        strict: bool,
+        order: Box<RecordOrder>,
     },
 }
 
@@ -428,8 +576,15 @@ impl LineParser {
         }
     }
 
+    fn strict(&self) -> bool {
+        matches!(
+            self.format,
+            LineFormat::Json { strict: true, .. } | LineFormat::Ordered { strict: true, .. }
+        )
+    }
+
     fn fail(&mut self, column: usize, detail: impl std::fmt::Display) {
-        if matches!(self.format, LineFormat::Json { strict: true, .. }) {
+        if self.strict() {
             self.finished = true;
             crate::pipeline_data::record_stream_failure(format!(
                 "from-ndjson: line {}, column {column}: {detail}",
@@ -438,9 +593,32 @@ impl LineParser {
         }
     }
 
+    /// The compact scanner recognizes an entire object, including
+    /// ignored fields. If the following LF or CRLF is buffered, use it
+    /// directly instead of searching for a line ending in a second pass.
+    #[inline]
+    fn buffered_number(&mut self, bytes: &[u8]) -> Option<(Value, usize)> {
+        let LineFormat::Json {
+            projection: Some(RowProjection::Reduce(plan)),
+            ..
+        } = &self.format
+        else {
+            return None;
+        };
+        let (value, used) = plan.compact_prefix(bytes)?;
+        let len = match &bytes[used..] {
+            [b'\n', ..] => used + 1,
+            [b'\r', b'\n', ..] => used + 2,
+            _ => return None,
+        };
+        self.line_number += 1;
+        Some((value, len))
+    }
+
+    #[inline]
     fn parse_line(&mut self, bytes: &[u8]) -> Option<Value> {
         self.line_number += 1;
-        let LineFormat::Json { projection, .. } = &self.format else {
+        if matches!(self.format, LineFormat::Text) {
             // Match the existing byte-to-text bridge, including empty lines,
             // literal CRs, and replacement characters for invalid UTF-8.
             let text = match std::str::from_utf8(bytes) {
@@ -448,13 +626,34 @@ impl LineParser {
                 Err(_) => String::from_utf8_lossy(bytes).into_owned(),
             };
             return Some(Value::String(text));
-        };
-        let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
-        if let Some(plan) = projection {
-            if let Some(value) = plan.compact_line(bytes) {
-                return value;
-            }
         }
+        let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+        match &mut self.format {
+            LineFormat::Json {
+                projection: Some(plan),
+                ..
+            } => {
+                if let Some(value) = plan.compact_line(bytes) {
+                    return value;
+                }
+            }
+            LineFormat::Ordered { order, .. } => {
+                // A sort folds many buffered records in one iterator pull.
+                // Keep it interruptible between records as well as on refill.
+                if crate::signal::pending_status().is_some() {
+                    self.finished = true;
+                    return None;
+                }
+                if order.compact_line(bytes) {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        self.decode_json(bytes)
+    }
+
+    fn decode_json(&mut self, bytes: &[u8]) -> Option<Value> {
         let line = match std::str::from_utf8(bytes) {
             Ok(line) => line,
             Err(error) => {
@@ -465,13 +664,22 @@ impl LineParser {
         if line.trim_start().is_empty() {
             return None;
         }
-        let value = match projection {
-            Some(plan) => plan.decode_line(line),
-            None => serde_json::from_str(line).map(|JsonValueInput(value)| Some(value)),
+        let value = match &mut self.format {
+            LineFormat::Ordered { order, .. } => order.decode_line(line).map(|()| None),
+            LineFormat::Json {
+                projection: Some(plan),
+                ..
+            } => match plan.initial() {
+                Some(first) => {
+                    serde_json::from_str(line).map(|JsonValueInput(row)| first.first_record(row))
+                }
+                None => plan.decode_line(line),
+            },
+            _ => serde_json::from_str(line).map(|JsonValueInput(value)| Some(value)),
         };
         match value {
             Ok(value) => value,
-            Err(error) if matches!(self.format, LineFormat::Json { strict: true, .. }) => {
+            Err(error) if self.strict() => {
                 let detail = error.to_string();
                 let detail = detail
                     .rsplit_once(" at line ")
@@ -668,8 +876,199 @@ impl CsvFraming {
     }
 }
 
+/// Map header positions to the consumer's slots once. Short records
+/// supply empty strings for known columns and nulls for missing headers.
+struct CsvProjection {
+    plan: Box<ColumnProjection>,
+    positions: Vec<Option<usize>>,
+    defaults: Vec<Value>,
+    scratch: Vec<Value>,
+    has_required: bool,
+    first_headers: Option<Vec<String>>,
+}
+
+impl CsvProjection {
+    fn new(plan: Box<ColumnProjection>, header: crate::structured::CsvRecord<'_>) -> Self {
+        let positions: Vec<_> = header
+            .fields
+            .iter()
+            .map(|field| plan.fields.get_index_of(field.as_ref()))
+            .collect();
+        let has_required = plan.required().is_none_or(|i| positions.contains(&Some(i)));
+        let mut defaults = vec![Value::Null; plan.fields.len()];
+        for &i in positions.iter().flatten() {
+            if !plan.fields[i] {
+                defaults[i] = Value::String(String::new());
+            }
+        }
+        let first_headers = plan.needs_record().then(|| csv_headers(header));
+        Self {
+            plan,
+            positions,
+            defaults,
+            scratch: Vec::new(),
+            has_required,
+            first_headers,
+        }
+    }
+
+    fn parse(
+        &mut self,
+        schema: &mut crate::structured::CsvSchema,
+        text: &str,
+    ) -> io::Result<Option<Value>> {
+        // A scalar output or a rejected group leaves the row allocation
+        // available for the next record. Reset short rows to header defaults.
+        self.scratch.clone_from(&self.defaults);
+        let (blank, rest) = schema.visit_record(text, |index, cell| {
+            if let Some(&Some(i)) = self.positions.get(index) {
+                self.scratch[i] = if self.plan.fields[i] {
+                    csv_number(&cell).unwrap_or(Value::Null)
+                } else {
+                    csv_cell(cell)
+                };
+            }
+        })?;
+        debug_assert!(rest.is_empty());
+        if blank || !self.has_required {
+            return Ok(None);
+        }
+        if self.first_headers.is_some() {
+            if !self.plan.accepts(&self.scratch) {
+                return Ok(None);
+            }
+            // Strict get uses the selected cell and the header names for
+            // suggestions. Only the first matching row needs those names.
+            let headers = self.first_headers.take().unwrap();
+            let row = headers
+                .into_iter()
+                .zip(&self.positions)
+                .map(|(key, slot)| {
+                    let cell = slot.map_or(Value::Null, |i| {
+                        std::mem::replace(&mut self.scratch[i], Value::Null)
+                    });
+                    (key, cell)
+                })
+                .collect();
+            return Ok(self.plan.first_record(Value::Record(row)));
+        }
+        Ok(self.plan.select(&mut self.scratch))
+    }
+}
+
+/// All CSV consumers share record boundaries, error reporting and the
+/// decision to leave unread input for the next command.
+struct CsvInput<R> {
+    reader: R,
+    framing: CsvFraming,
+    buf: Vec<u8>,
+}
+
+impl<R: BufRead> CsvInput<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            reader,
+            framing: CsvFraming::default(),
+            buf: Vec::new(),
+        }
+    }
+
+    fn next_with(
+        &mut self,
+        mut parse: impl FnMut(&[u8], bool) -> io::Result<Option<Value>>,
+    ) -> Option<Value> {
+        loop {
+            match self
+                .framing
+                .read(&mut self.reader, &mut self.buf, &mut parse)
+            {
+                Ok(Some(Some(value))) => return Some(value),
+                Ok(Some(None)) => continue,
+                Ok(None) => return None,
+                Err(error) => {
+                    if error.kind() != io::ErrorKind::Interrupted
+                        || crate::signal::pending_status().is_none()
+                    {
+                        record_stream_failure(format!("from-csv: {error}"));
+                    }
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+fn csv_text(bytes: &[u8], header: bool) -> io::Result<&str> {
+    let text = std::str::from_utf8(bytes).map_err(|error| {
+        io::Error::other(format!(
+            "invalid UTF-8 at byte {} of record",
+            error.valid_up_to() + 1
+        ))
+    })?;
+    Ok(if header {
+        text.strip_prefix('\u{feff}').unwrap_or(text)
+    } else {
+        text
+    })
+}
+
+fn csv_headers(header: crate::structured::CsvRecord<'_>) -> Vec<String> {
+    header
+        .fields
+        .into_iter()
+        .map(|name| name.into_owned())
+        .collect()
+}
+
+/// Sort only after validating every record. Keep the header and schema
+/// for decoding retained rows with the same rules as normal CSV input.
+fn sorted_csv(reader: impl BufRead + Send + 'static, mut order: RecordOrder) -> PipelineData {
+    let rows = std::iter::once_with(move || {
+        let mut schema = crate::structured::CsvSchema::default();
+        let mut headers = None;
+        let mut column = None;
+        CsvInput::new(reader).next_with(|bytes, has_quotes| {
+            let text = csv_text(bytes, headers.is_none())?;
+            if text.is_empty() {
+                return Ok(None);
+            }
+            let Some(names) = &headers else {
+                let (header, _) = schema.parse(text)?;
+                column = header.fields.iter().position(|name| name == order.field());
+                headers = Some(csv_headers(header));
+                return Ok(None);
+            };
+            if order.needs_record(bytes.len()) {
+                let (row, _) = schema.parse(text)?;
+                if !row.blank {
+                    order.push_row(csv_value(names, row));
+                }
+            } else {
+                let (blank, cell) = schema.project_record(text, column, has_quotes)?;
+                if !blank {
+                    // A short row has an empty cell. An absent header has
+                    // no key, which has a different position in sort-by.
+                    let key = column.map(|_| csv_cell(cell.unwrap_or_default()));
+                    order.push(key, bytes);
+                }
+            }
+            Ok(None)
+        });
+        if crate::pipeline_data::check_stream_completion().is_err() {
+            return Box::new(std::iter::empty()) as ValueStream;
+        }
+        let headers = headers.unwrap_or_default();
+        order.finish_with(move |bytes| {
+            let (row, _) = schema.parse(csv_text(bytes, false)?)?;
+            Ok::<_, io::Error>(csv_value(&headers, row))
+        })
+    });
+    PipelineData::Stream(Box::new(rows.flatten()))
+}
+
 enum CsvColumns {
     Records(Vec<String>),
+    Columns(CsvProjection),
     // A count, a missing field or a scalar fold over records needs no
     // numeric cell. Emit null once per nonblank row in all three cases.
     Projected(Option<usize>),
@@ -677,12 +1076,18 @@ enum CsvColumns {
 }
 
 fn csv_rows(
-    mut reader: impl BufRead + Send + 'static,
+    reader: impl BufRead + Send + 'static,
     projection: Option<RowProjection>,
 ) -> PipelineData {
+    PipelineData::Stream(Box::new(csv_members(reader, projection)))
+}
+
+fn csv_members(
+    reader: impl BufRead,
+    projection: Option<RowProjection>,
+) -> impl Iterator<Item = Value> {
     let mut schema = crate::structured::CsvSchema::default();
-    let mut buf = Vec::new();
-    let mut framing = CsvFraming::default();
+    let mut input = CsvInput::new(reader);
     let mut columns = None;
     let mut projection = projection;
     let mut parse = move |bytes: &[u8], has_quotes: bool| -> io::Result<Option<Value>> {
@@ -691,32 +1096,19 @@ fn csv_rows(
                 return Ok(nonblank.then_some(Value::Null));
             }
         }
-        let text = std::str::from_utf8(bytes).map_err(|error| {
-            io::Error::other(format!(
-                "invalid UTF-8 at byte {} of record",
-                error.valid_up_to() + 1
-            ))
-        })?;
-        let text = if columns.is_none() {
-            text.strip_prefix('\u{feff}').unwrap_or(text)
-        } else {
-            text
-        };
+        let text = csv_text(bytes, columns.is_none())?;
         if text.is_empty() {
             return Ok(None);
         }
-        match &columns {
+        match &mut columns {
             None => {
                 let (header, rest) = schema.parse(text)?;
                 debug_assert!(rest.is_empty());
                 columns = Some(match projection.take() {
-                    None => CsvColumns::Records(
-                        header
-                            .fields
-                            .into_iter()
-                            .map(|name| name.into_owned())
-                            .collect(),
-                    ),
+                    None => CsvColumns::Records(csv_headers(header)),
+                    Some(RowProjection::Columns(plan)) => {
+                        CsvColumns::Columns(CsvProjection::new(plan, header))
+                    }
                     Some(RowProjection::Filter(test)) => CsvColumns::Filtered(
                         header.fields.iter().position(|field| field == &test.field),
                         test,
@@ -727,6 +1119,7 @@ fn csv_rows(
                     Some(_) => CsvColumns::Projected(None),
                 });
             }
+            Some(CsvColumns::Columns(fields)) => return fields.parse(&mut schema, text),
             Some(CsvColumns::Records(headers)) => {
                 let (row, rest) = schema.parse(text)?;
                 debug_assert!(rest.is_empty());
@@ -755,24 +1148,47 @@ fn csv_rows(
         }
         Ok(None)
     };
-    let rows = std::iter::from_fn(move || loop {
-        match framing.read(&mut reader, &mut buf, &mut parse) {
-            Ok(Some(Some(value))) => return Some(value),
-            Ok(Some(None)) => continue,
-            Ok(None) => return None,
-            Err(error) => {
-                record_stream_failure(format!("from-csv: {error}"));
-                return None;
-            }
-        }
-    });
-    PipelineData::Stream(Box::new(rows.fuse()))
+    std::iter::from_fn(move || input.next_with(&mut parse)).fuse()
 }
 
 #[cfg(test)]
-mod csv_framing_tests {
-    use super::CsvFraming;
+mod reader_tests {
+    use super::{CsvFraming, LineFormat, LineParser, RowProjection, StreamProjection, Value};
     use std::io::{self, BufReader, Read};
+
+    #[test]
+    fn line_projection_requires_the_whole_record() {
+        let mut parser = LineParser::new(LineFormat::Json {
+            strict: true,
+            projection: Some(RowProjection::Reduce(StreamProjection::Field("n".into()))),
+        });
+        for input in [r#"{"n":4}{}"#, r#"{"n":4},"#, r#"{"n":4,"x":1e999}"#] {
+            let expected = serde_json::from_str::<serde_json::Value>(input).unwrap_err();
+            assert!(parser
+                .buffered_number(format!("{input}\n").as_bytes())
+                .is_none());
+            let LineFormat::Json {
+                projection: Some(plan),
+                ..
+            } = &parser.format
+            else {
+                unreachable!()
+            };
+            let actual = plan.decode_line(input).unwrap_err();
+            assert_eq!(actual.to_string(), expected.to_string(), "{input}");
+        }
+        let bytes = b"{\"n\":4}\r\n{\"n\":2}\ntail";
+        for end in 0..9 {
+            assert!(parser.buffered_number(&bytes[..end]).is_none());
+        }
+        assert_eq!(parser.line_number, 0);
+        assert_eq!(parser.buffered_number(bytes), Some((Value::Int(4), 9)));
+        assert_eq!(
+            parser.buffered_number(&bytes[9..]),
+            Some((Value::Int(2), 8))
+        );
+        assert_eq!(parser.line_number, 2);
+    }
 
     #[test]
     fn csv_frames_match_at_every_split_and_leave_the_next_record_unread() {

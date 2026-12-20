@@ -243,19 +243,78 @@ def wide_csv_export(directory: Path, n: int) -> Case:
     return Case("from-ndjson --strict metrics.jsonl | to-csv", expected.hexdigest())
 
 
-def shuffled_records(directory: Path, n: int) -> Case:
+def shuffled_records(directory: Path, n: int, fmt: str = "ndjson") -> Case:
     """Sort a shuffled permutation so natural runs cannot dominate the comparison."""
     scores = list(range(n))
     random.Random(83022).shuffle(scores)
     expected = hashlib.sha256()
-    with (directory / "scores.jsonl").open("wb") as stream:
+    reader, path = {
+        "ndjson": ("from-ndjson --strict", "scores.jsonl"),
+        "json": ("from-json", "scores.json"),
+        "csv": ("from-csv", "scores.csv"),
+    }[fmt]
+    with (directory / path).open("wb") as stream:
+        if fmt == "json":
+            stream.write(b"[")
+        elif fmt == "csv":
+            stream.write(b"score\n")
         for i, score in enumerate(scores):
-            stream.write(b'{"score":%d}\n' % score)
+            if fmt == "json" and i:
+                stream.write(b",")
+            stream.write((b"%d\n" if fmt == "csv" else b'{"score":%d}\n') % score)
             expected.update(f"{i}\n".encode())
+        if fmt == "json":
+            stream.write(b"]\n")
     return Case(
-        "from-ndjson --strict scores.jsonl | sort-by score | get score | to-ndjson",
+        f"{reader} {path} | sort-by score | get score | to-ndjson",
         expected.hexdigest(),
     )
+
+
+def order_statistics(n: int, ranks: list[int]) -> Case:
+    """The shuffled scores are a permutation of zero through n - 1."""
+    median = n // 2 if n % 2 else (n - 1) / 2
+    expected = {"median_score": median}
+    fields = ["median score"]
+    for rank in ranks:
+        expected[f"p{rank}_score"] = max(0, (n * rank + 99) // 100 - 1)
+        fields.append(f"p{rank} score")
+    return Case(
+        "from-json scores.json | summarize " + " ".join(fields) + " | to-json",
+        pretty([expected]),
+    )
+
+
+def floating_totals(directory: Path, n: int) -> dict[str, Case]:
+    """Binary fractions give the old and new builds identical expected output."""
+    with (
+        (directory / "fractions.jsonl").open("wb") as stream,
+        (directory / "fractions.csv").open("wb") as table,
+        (directory / "mixed.jsonl").open("wb") as mixed,
+    ):
+        table.write(b"n\n")
+        for i in range(n):
+            stream.write(b'{"n":%d.25}\n' % i)
+            table.write(b"%d.25\n" % i)
+            mixed.write((b'{"n":%d.5}\n' if i % 2 else b'{"n":%d}\n') % i)
+
+    def quarters(value: int) -> str:
+        whole, fraction = divmod(value, 4)
+        suffix = ("", ".25", ".5", ".75")[fraction]
+        return digest(f"{whole}{suffix}\n".encode())
+
+    total = 2 * n * (n - 1)
+    return {
+        "ndjson_float_sum": Case(
+            "from-ndjson --strict | math sum n", quarters(total + n), "fractions.jsonl"
+        ),
+        "ndjson_mixed_sum": Case(
+            "from-ndjson --strict | math sum n", quarters(total + 2 * (n // 2)), "mixed.jsonl"
+        ),
+        "csv_float_mean": Case(
+            "from-csv | math avg n", quarters(2 * n - 1), "fractions.csv"
+        ),
+    }
 
 
 def wide_json_array(directory: Path, n: int) -> Case:
@@ -303,12 +362,72 @@ def grouped_summary(directory: Path, n: int, *, as_array: bool = False) -> Case:
     )
 
 
+def filtered_metrics(directory: Path, n: int) -> dict[str, Case]:
+    """A selective query and a grouped query with unrelated columns."""
+    with (
+        (directory / "requests.json").open("wb") as array,
+        (directory / "requests.jsonl").open("wb") as lines,
+        (directory / "requests.csv").open("wb") as table,
+    ):
+        array.write(b"[")
+        table.write(b"service,status,ms,region\n")
+        for i in range(n):
+            values = i % 16, 503 if i % 5 == 0 else 200, i, i % 3
+            row = b'{"service":"s%d","status":%d,"ms":%d,"region":"r%d"}' % values
+            array.write((b"," if i else b"") + row)
+            lines.write(row + b"\n")
+            table.write(b"s%d,%d,%d,r%d\n" % values)
+        array.write(b"]\n")
+
+    selected = range(0, n, 5)
+    groups = {}
+    for i in selected:
+        key = f"s{i % 16}"
+        group = groups.setdefault(key, {"service": key, "count": 0, "sum_ms": 0, "max_ms": 0})
+        group["count"] += 1
+        group["sum_ms"] += i
+        group["max_ms"] = i
+    queries = {}
+    for label, reader, source in (
+        ("json", "from-json", "requests.json"),
+        ("json_stream", "from-json --stream", "requests.json"),
+        ("ndjson", "from-ndjson --strict", "requests.jsonl"),
+        ("csv", "from-csv", "requests.csv"),
+    ):
+        prefix = f"{reader} | where status -ge 500"
+        queries[f"{label}_cross_sum"] = Case(
+            f"{prefix} | math sum ms", number(sum(selected)), source
+        )
+        queries[f"{label}_get_sum"] = Case(
+            f"{prefix} | get ms | math sum", number(sum(selected)), source
+        )
+        # A strict get might need the original keys for a singleton.
+        # Locate the last row without allocating all preceding records.
+        queries[f"{label}_late_get_sum"] = Case(
+            f"{reader} | where ms -ge {n - 1} | get status | math sum",
+            number(503 if (n - 1) % 5 == 0 else 200),
+            source,
+        )
+        queries[f"{label}_optional_get_sum"] = Case(
+            f"{prefix} | get --optional ms | math sum", number(sum(selected)), source
+        )
+        queries[f"{label}_filtered_groups"] = Case(
+            f"{prefix} | summarize --by service count sum ms max ms | to-json",
+            pretty(list(groups.values())), source,
+        )
+    return queries
+
+
 def references(cases: dict[str, Case], n: int) -> dict[str, list[str]]:
     """Local reference invocations with exactly the same expected output bytes."""
     return {
         **{
             name: ["bash", "--noprofile", "--norc", "-c", cases[name].command]
-            for name in ("startup", "arithmetic_loop", "function_loop", "function_dispatch")
+            for name in (
+                "startup", "arithmetic_loop", "function_loop", "function_dispatch",
+                "assignment_loop", "prefix_loop", "prefix_read", "read_wide", "array_presence",
+            )
+            if name in cases
         },
         "ndjson_filtered_sum": [
             "jq",
@@ -548,10 +667,51 @@ def main() -> None:
         work = Path(root)
         workloads = fixtures(work, args.rows)
         if args.baseline:
+            if args.case and {"ndjson_float_sum", "ndjson_mixed_sum", "csv_float_mean"}.intersection(
+                args.case
+            ):
+                workloads.update(floating_totals(work, args.rows))
+            if args.case and any(
+                name.endswith(("_cross_sum", "_get_sum", "_filtered_groups")) for name in args.case
+            ):
+                workloads.update(filtered_metrics(work, args.rows))
             if args.case and "assignment_loop" in args.case:
                 workloads["assignment_loop"] = Case(
                     'set -u; for ((i=1; i<=50000; i++)); do output="item:$i"; done; echo "$output"',
                     digest(b"item:50000\n"),
+                )
+            if args.case and "prefix_loop" in args.case:
+                workloads["prefix_loop"] = Case(
+                    'unset p q; for ((i=1;i<=20000;i++)); do p=one q=two :; done; '
+                    'echo "$i:${p-unset}:${q-unset}"',
+                    digest(b"20001:unset:unset\n"),
+                )
+            if args.case and "array_presence" in args.case:
+                # Check both hits and gaps, including the actual matched indices.
+                workloads["array_presence"] = Case(
+                    'a=(); for ((i=0;i<2048;i+=2)); do a[i]=x; done; '
+                    'for ((i=0;i<2048;i++)); do if [[ -v a[i] ]]; then echo "$i"; fi; done',
+                    digest(b"".join(b"%d\n" % i for i in range(0, 2048, 2))),
+                )
+            if args.case and "prefix_read" in args.case:
+                (work / "fields.txt").write_bytes(b"alpha,bravo\n" * 20000)
+                workloads["prefix_read"] = Case(
+                    'for ((i=1;i<=20000;i++)); do IFS=, read -r p q; done; echo "$i:$p:$q"',
+                    digest(b"20001:alpha:bravo\n"),
+                    "fields.txt",
+                )
+            if args.case and "read_wide" in args.case:
+                # Include whitespace, a backslash and a different row number
+                # on each line. Check all the bytes read and written.
+                path = work / "records.txt"
+                with path.open("wb") as stream:
+                    for i in range(1024):
+                        stream.write(b"  %04d\t" % i + b"ab\\c" * 253 + b"    \n")
+                workloads["read_wide"] = Case(
+                    'for ((i=0;i<1024;i++)); do IFS= read -r line || exit 1; '
+                    r"""printf '%s\n' "$line"; done""",
+                    file_digest(path),
+                    path.name,
                 )
             if args.case and {"csv_wide_sum", "csv_wide_count"}.intersection(args.case):
                 count = min(args.rows, 30_000)
@@ -582,8 +742,36 @@ def main() -> None:
                 workloads["json_late_fallback"] = Case(
                     "from-json | math sum n", number(args.rows * (args.rows - 1) // 2), path.name
                 )
+            # Keep compact CRLF rows and rows needing the general decoder
+            # separate. They exercise different framing and validation paths.
+            for name, template in (
+                ("ndjson_crlf_sum", b'{"n":%d,"v":true,"tag":"text"}\r\n'),
+                ("ndjson_escaped_sum", b'{"n":%d,"v":true,"tag":"a\\nb"}\n'),
+            ):
+                if args.case and name in args.case:
+                    path = work / (name + ".jsonl")
+                    with path.open("wb") as stream:
+                        for i in range(args.rows):
+                            stream.write(template % i)
+                    workloads[name] = Case(
+                        "from-ndjson --strict | math sum n",
+                        number(args.rows * (args.rows - 1) // 2),
+                        path.name,
+                    )
             if args.case and "sort_shuffled_records" in args.case:
                 workloads["sort_shuffled_records"] = shuffled_records(work, args.rows)
+            if args.case and "csv_sort_shuffled_records" in args.case:
+                workloads["csv_sort_shuffled_records"] = shuffled_records(work, args.rows, "csv")
+            if args.case and {
+                "json_sort_shuffled_records", "json_stream_sort_shuffled_records",
+                "json_median", "json_percentiles", "json_all_percentiles",
+            }.intersection(args.case):
+                shuffled = shuffled_records(work, args.rows, "json")
+                workloads["json_sort_shuffled_records"] = shuffled
+                workloads["json_stream_sort_shuffled_records"] = Case(
+                    shuffled.command.replace("from-json ", "from-json --stream "), shuffled.expected
+                )
+                workloads["json_median"] = order_statistics(args.rows, [])
             if args.case and "ndjson_to_wide_csv" in args.case:
                 workloads["ndjson_to_wide_csv"] = wide_csv_export(work, args.rows)
             # Check the cost of last N when almost all rows survive.
@@ -591,13 +779,34 @@ def main() -> None:
                 workloads["json_document_large_tail"] = Case(
                     f"from-json | last {args.rows - 1} | count", number(args.rows - 1), "events.json"
                 )
-            if args.case and "json_tail_sum" in args.case:
-                # Same tail, but its contents must actually be retained and read.
-                workloads["json_tail_sum"] = Case(
-                    f"from-json | last {args.rows - 1} | math sum n",
-                    number(args.rows * (args.rows - 1) // 2),
-                    "events.json",
-                )
+            # Keep the original tail benchmark and add the equivalent
+            # streaming queries. Dropping the first row (zero) leaves the sum
+            # unchanged, so also exercise a smaller, nontrivial window.
+            for label, reader, path in (
+                ("json", "from-json", "events.json"),
+                ("json_stream", "from-json --stream", "events.json"),
+                ("ndjson", "from-ndjson --strict", "events.ndjson"),
+                ("csv", "from-csv", "events.csv"),
+            ):
+                if label != "ndjson" and args.case and f"{label}_top_five" in args.case:
+                    # In CSV the field "true" is a string.
+                    expected = workloads["ndjson_top_five"].expected
+                    if label == "csv":
+                        expected = pretty([
+                            {"n": i, "v": "true", "tag": "text"}
+                            for i in range(args.rows - 1, args.rows - 6, -1)
+                        ])
+                    workloads[f"{label}_top_five"] = Case(
+                        f"{reader} | sort-by -r n | take 5 | to-json", expected, path
+                    )
+                for suffix, k in [("tail_sum", args.rows - 1), ("window_sum", args.rows // 3)]:
+                    name = f"{label}_{suffix}"
+                    if args.case and name in args.case:
+                        workloads[name] = Case(
+                            f"{reader} | last {k} | math sum n",
+                            number(k * (2 * args.rows - k - 1) // 2),
+                            path,
+                        )
             if args.case and "sort_numeric_records" in args.case:
                 # Hash every sorted key so a count alone cannot mask wrong ordering.
                 ordered = sorted(i * 48271 % 2147483647 for i in range(1, args.rows + 1))
@@ -623,6 +832,13 @@ def main() -> None:
             if args.case and "json_grouped_summary" in args.case:
                 workloads["json_grouped_summary"] = grouped_summary(work, args.rows, as_array=True)
         existing = set(workloads) if args.baseline else set()
+        # Older binaries do not implement percentiles. Use json_median as a
+        # paired control on the same permutation and check the new ranks only
+        # on the candidate, even when both cases appear in the same report.
+        if args.baseline and args.case and "json_percentiles" in args.case:
+            workloads["json_percentiles"] = order_statistics(args.rows, [50, 90, 95, 99])
+        if args.baseline and args.case and "json_all_percentiles" in args.case:
+            workloads["json_all_percentiles"] = order_statistics(args.rows, list(range(101)))
         if args.references or args.nushell or (args.case and "grouped_summary" in args.case):
             workloads["grouped_summary"] = grouped_summary(work, args.rows)
             if args.baseline and args.case and "grouped_summary" in args.case:

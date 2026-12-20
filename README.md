@@ -19,7 +19,8 @@ local workflows, and optional AI-assisted command generation.
 - Typed values, `let` bindings, closures, typed `def` functions, and reusable
   modules through `use`.
 - Streaming text, CSV, NDJSON and JSON arrays, indexed file joins, grouped
-  summaries, stable top-k queries and ordered parallel mapping with `par-each`.
+  summaries with exact percentiles, stable top-k queries and ordered parallel
+  mapping with `par-each`.
 - Interactive Emacs/Vi editing, fuzzy history search, Git-aware prompts,
   completions for common developer tools, bookmarks, directory frecency, and
   parameterized workflows.
@@ -217,21 +218,31 @@ command has predictable arguments and is one of the following.
   Even `take 0` validates the entire input in document mode. Small tails
   can use a counting pass over the buffered input to avoid constructing
   earlier records. Large tails use a single pass with a rolling buffer.
+- `get FIELD` can extract a single column and feed a numeric reduction
+  directly. A strict `get` on a single record still reports a missing key
+  and suggests a similar name when one is available.
+- `sort-by FIELD` can retain just the sort column for `get FIELD`, or a
+  window of candidate records for a bounded result such as `take 5`.
 - `summarize` without `--runs` decodes just the columns needed for keys
   and measures. Multiple operations on the same field share a single
   lookup. Keys, `first` and `last` keep the original values.
 - `count`, `length` and direct `math` reductions can skip constructing
   records. For example, `from-json events.json | math sum n` reads the
   numeric value of `n` and validates every other field. The last occurrence
-  of a duplicate key wins. Only `math median` keeps all numeric samples.
+  of a duplicate key wins. Median and percentiles retain numeric samples.
 
 A failed parse still tries the ordinary NDJSON fallback. Use
 `from-json --stream` to read a larger file or stop at an early prefix.
 
 With an immediately following `count`, `length` or numeric `math` reduction,
 `from-json --stream`, `from-ndjson` and `from-csv` can extract just the
-requested number as each record arrives. CSV readers find the column
-once in the header. Unselected fields are still validated.
+requested number as each record arrives. Grouped summaries and field
+predicates can use different columns in the same pass. CSV readers find
+the columns once in the header. Unselected fields are still validated.
+For a strict `get`, the first matching record can supply a spelling
+suggestion. If it lacks the requested field, `get` looks for another
+match to distinguish a singleton error from a null in a table. Use
+`get --optional FIELD` to return null without that extra read.
 For example, both of these queries consume the entire file.
 
 ```sh
@@ -246,8 +257,13 @@ For a direct `take`, `first`, `last`, `skip` or `drop` followed by a bare
 `count` or `length`, Jsh can compute the result without storing the selected
 rows. For example, `from-csv sales.csv | last 1000000 | count` validates
 the entire file and returns at most 1000000. A streaming `take` or `first`
-still stops at its limit. If you need the actual tail records, `last`
-still needs space for those rows.
+still stops at its limit.
+
+With a numeric reduction after a slice, missing and nonnumeric cells still
+occupy positions in the window. A streaming `last N` or `drop N` can retain
+up to N projected cells in place of full records. On a buffered JSON array,
+large tail requests can count and revisit the bytes to locate that window.
+Returning the tail records themselves still requires space for those rows.
 
 `to-ndjson` writes one compact JSON value per line. A final in-process
 stage can publish rows to a pipe or terminal as they arrive. A later error
@@ -307,21 +323,31 @@ whole-document reader. Downstream `take` can stop between duplicate matches.
 
 `summarize` accepts repeated `--by FIELD` keys and any combination of `count`,
 `first FIELD`, `last FIELD`, `sum FIELD`, `avg FIELD`, `min FIELD`, `max FIELD`,
-`median FIELD`, `product FIELD`, `variance FIELD` and `stddev FIELD`.
+`median FIELD`, `p0 FIELD` through `p100 FIELD`, `product FIELD`,
+`variance FIELD` and `stddev FIELD`.
 With no measures it counts rows.
 Output names are `count` and `OP_FIELD`. Groups appear in first-seen order
 and retain typed keys.
 A missing group key shares the null bucket. Numeric measures skip missing
 or nonnumeric values and yield null when they have no numeric samples.
 Variance and standard deviation use the population convention.
-Memory grows with the number of groups and measures. Exact median keeps
-each numeric sample in its group. With `--runs` only the current group's
-samples are retained. An integer product outside the signed 64-bit range
-reports an error.
+Memory grows with the number of groups and measures. An integer product
+outside the signed 64-bit range reports an error.
+
+For an exact percentile, use `math p95 ms` or include `p95 ms` in a
+summary. For N numeric values in ascending order, `pK` selects the value
+at one-based rank `max(1, ceil(K × N / 100))`. With two observations of
+20 and 40 ms, `p50` returns 20, `median` returns 30 and `p95` returns 40.
+The standalone `math` commands fail when there are no numeric samples.
+Within each group, all percentiles and the median for a field share one
+buffer of numeric samples. `--runs` releases that buffer at the end of each
+contiguous group.
 
 ```sh
 from-ndjson --strict examples/pipelines/requests.jsonl \
-  | summarize --by service median ms max ms | to-table
+  | summarize --by service count p50 ms median ms p95 ms p99 ms | to-table
+from-ndjson --strict examples/pipelines/requests.jsonl \
+  | where status -ge 500 | math p95 ms
 echo '[{"sku":"A","factor":2},{"sku":"A","factor":3}]' \
   | from-json | summarize --by sku product factor | to-table
 ```
@@ -370,14 +396,20 @@ preserving existing values including `false` and zero.
 `count`, `length`, `reduce`, and the simple `math` aggregates consume streams
 without retaining every input row. `last N` retains only the final N rows.
 `math variance` and `math stddev` update running moments in constant space.
-`math median` retains the projected numeric samples and selects the middle
-value or pair. A global `sort` or `sort-by` followed by `take N`, `first N`
+`math median` and `math p0` through `math p100` retain the projected numeric
+samples. A global `sort` or `sort-by` followed by `take N`, `first N`
 or `last N` can keep just the requested rows when N is known safely in
 advance. `skip M | take N` can bound this to M + N. The optimizer can look
 through column projections and reversal, so `sort-by score | reverse |
 select name score | take 5` retains at most five rows in the sort. Reversal
 also reverses ties. Use `sort-by -r score` to keep ties in source order.
-Sorting still reads the whole source, including for `take 0`.
+Sorting still reads the whole source, including for `take 0`. A single-key
+`sort-by score | get score` can store just the keys, using eight bytes per
+integer before vector capacity and output costs. With NDJSON, CSV and
+buffered or streaming JSON arrays, bounded sorts can delay decoding full
+records until a row survives the window. The sort retains at most 16 MiB
+of encoded candidates. Larger candidates can be kept as decoded values, so
+total memory still depends on the window size and record contents.
 
 Field predicates (`where field op value`), `chunks N`, and
 `window N [--stride S]` also preserve streams. Chunk and window iterators retain
@@ -388,7 +420,13 @@ complete groups. Sizes and strides must be positive integers.
 `is-empty` needs at most two input items to preserve its singleton-empty rules.
 
 Integer `math sum` uses an exact i128 accumulator and requires the final result
-to fit in i64. Floating-point inputs switch to compensated summation.
+to fit in i64. For finite inputs, `sum` and `avg` in both `math` and
+`summarize` accumulate the decoded binary values exactly and round once
+at the end. For example, `[1e50, 1, 1e100, -1e50, -1e100]` sums to 1 in
+any order. Decimal fractions such as `0.1` are already rounded to binary64
+when parsed. A sum whose terms span too many bits for the inline
+accumulator uses an extra 560 bytes per active total.
+
 `math min`/`max`, relational predicates, and sorting compare integers and floats
 without first rounding the integer to f64. By default (ascending),
 `sort`/`sort-by` order nulls first,
@@ -561,10 +599,24 @@ expression. `[` requires its final `]`; `test` treats `]` as ordinary data.
 Both, like `[[ ]]`, accept `-v NAME` (also `NAME[SUBSCRIPT]`), `-o OPTION`, the
 file tests `-a -b -c -d -e -f -g -G -h -k -L -N -O -p -r -s -S -t -u -w -x`
 and `-nt`/`-ot`/`-ef`. Inside `[[ ]]`, a quoted right operand of `==`/`!=` is
-matched literally (`[[ $x == "a*" ]]`), quoted parts of an `=~` operand are
-literal text inside the regex, `&&`/`||` short-circuit, and the operands of
-`-eq`, `-lt` and the other integer comparisons are arithmetic expressions
-(`[[ 1+1 -eq 2 ]]`, and `010` is octal); `test` reads them as decimal integers.
+matched literally (`[[ $x == "a*" ]]`). Quoted parts of an `=~` operand are
+literal text inside the regex. The operands of `-eq`, `-lt` and the other
+integer comparisons are arithmetic expressions (`[[ 1+1 -eq 2 ]]`, and
+`010` is octal). `test` reads them as decimal integers.
+
+Inside `[[ ]]`, `&&` and `||` skip expansion of unselected tests. With
+`set -u`, `[[ ! -v path || -f "$path" ]]` is safe when `path` is unset.
+A selected test sees earlier side effects. For example,
+`[[ $id =~ ^job-([0-9]+)$ && ${BASH_REMATCH[1]} -gt 0 ]]` can use the
+capture immediately. A malformed regex returns status 2. `set -x` prints
+only the tests that actually ran.
+
+`-v` checks an element without collecting all the keys. For an indexed
+array, `[[ -v a[i+1] ]]` evaluates the index, including any side effects.
+An unset index variable under `set -u` is an error. For an associative
+array, `0+1`, `@` and `*` are literal keys. Use `[[ -v map[$key] ]]`
+to check a key stored in a variable.
+
 Parameter default and alternate words are evaluated only when selected, so
 `${value:-$(command)}` does not run `command` when `value` is nonempty.
 String lengths (`${#value}`) and substring offsets (`${value:1:2}`) count
@@ -617,8 +669,11 @@ backslash quotes the next character and a backslash-newline joins lines. With no
 names, `REPLY` gets the line untrimmed. At end of input `read` returns `1` but
 still assigns what it read. `-p` prompts only when the input is a terminal. One
 `read` collects at most 256 MiB, and `mapfile`/`readarray` likewise stores at
-most 256 MiB per call; input is read only up to what each call consumes, so
-the next reader of a pipe or file continues where it stopped.
+most 256 MiB per call. For sequential reads of a seekable regular file,
+`read` can read blocks and rewind unused bytes before assigning variables.
+Pipes, timed reads and character counts use exact reads. The next reader
+continues where the previous call stopped. When multiple processes use a
+shared file offset, synchronize them if each needs a complete record.
 
 Patterns in `case`, `[[ ]]`, parameter expansion and file paths support
 named classes such as `[[:digit:]]` and `[[:alpha:]]`. For example,
@@ -627,13 +682,42 @@ named classes such as `[[:digit:]]` and `[[:alpha:]]`. For example,
 Class membership uses Unicode properties with ASCII digit and hexadecimal
 classes. Results can differ from Bash under locale-specific collation.
 
-An assignment-only command takes the status of its last command substitution,
-as in Bash: `out=$(false)` returns `1`. That status also reaches `ERR` traps and
-`set -e`, so a failed substitution cannot be mistaken for a successful setup
-step. Inside the substitution, `exit` and an explicitly enabled `set -e` stop
-the remaining commands before their output or status can replace the failure.
-The parent shell's `errexit` and `ERR` trap are reset there by default, matching
-Bash; `shopt -s inherit_errexit` and `set -E` opt into inheriting them.
+A prefix such as `A=one B=$A printenv B` expands left to right and exports
+the values for that command. Its arguments and redirect targets see the
+caller's variables. Without a command, assignments persist and redirect
+targets see the new values. For example, `log=build.txt >"$log"` sets
+`log` and creates or truncates `build.txt`.
+
+An assignment-only command takes the status of its last command substitution.
+For example, `out=$(false)` returns `1`. That status reaches `ERR` traps
+and `set -e`. Inside the substitution, `exit` and an explicitly enabled
+`set -e` stop the remaining commands before their output or status can
+replace the failure. The parent shell's `errexit` and `ERR` trap are reset
+there by default. Use `shopt -s inherit_errexit` and `set -E` to inherit them.
+
+For a single input redirection, `text=$(<"$path")` reads the file without
+forking. The filename expands in the calling shell. Command substitution
+removes trailing line feeds and warns when it discards a NUL byte. Quote
+the result to preserve whitespace. Here-documents inside substitutions
+can have quoted delimiters and multiple bodies. A closing parenthesis in a
+body does not end the surrounding substitution. The lexer allows up to
+128 nested command substitutions.
+
+Process substitution with `<(command)` or `>(command)` supplies a temporary
+path for the current pipeline. Save `$!` immediately to keep the PID of the
+last substitution started by the current shell. Use `wait "$producer"` to
+collect its status. To keep the endpoint across commands, open it on a
+descriptor with `exec` and close it explicitly when done. Close all writers
+to `>(command)` before waiting so its reader can see end of file.
+
+```sh
+exec {fd}< <(printf '%s\n' first second)
+producer=$!
+read -r line <&"$fd"
+printf '%s\n' "$line"
+exec {fd}<&-
+wait "$producer"
+```
 
 `trap` installs real signal handlers. A trapped signal's action runs between
 commands, after a foreground command finishes, or when it interrupts `wait`
@@ -1245,6 +1329,18 @@ Paste a single-line query or type to filter, then press Enter to edit the
 selected command. Esc cancels the search. Backspace removes a full grapheme
 in search, completion and workflow input.
 
+Long drafts scroll around the cursor, leaving room for completions when
+possible. Backspace can restore candidates filtered out in the current
+menu without rerunning the completer. The selected candidate is marked
+even with `NO_COLOR` when the terminal is wide enough.
+
+If a signal interrupts an unfinished bracketed paste, the editor discards
+input already queued by the terminal, including any pending keystrokes.
+Bytes that arrive later are treated as new input. A default Ctrl-C during
+a foreground command cancels the rest of that interactive line. A program
+that returns exit status 130 normally still follows ordinary shell control
+flow.
+
 In Emacs and Vi insert modes, Ctrl-B moves left one grapheme and Ctrl-H
 acts as Backspace. Alt-B and Alt-F move by word, with a slash as a word
 boundary. At the end of the input, Alt-F accepts the next word of a visible
@@ -1413,7 +1509,9 @@ cargo bench --bench bench_streaming
 ```
 
 The streaming benchmark compares individual operations on identical generated
-inputs. The [startup and pipeline report](docs/PERFORMANCE_STARTUP_2026-12-19.md)
+inputs. The [query and editing report](docs/PERFORMANCE_2026-12-20.md) includes
+filtered summaries, large windows, stable sorting and long terminal edits.
+The [startup and pipeline report](docs/PERFORMANCE_STARTUP_2026-12-19.md)
 covers median and tail latency, script parsing, loops, grouped summaries and
 narrow and wide CSV records. See also the [previous comparisons with Bash, jq
 and Nushell](docs/PERFORMANCE_FOLLOWUP_2026-12-19.md),
@@ -1427,6 +1525,12 @@ python3 scripts/bench_value_pipelines.py --baseline /path/to/old/jsh \
 python3 scripts/bench_editor.py --baseline /path/to/old/jsh \
   --candidate target/release/jsh --samples 10 --output edits.json
 ```
+
+For a narrower comparison, pass `--case json_window_sum --case ndjson_get_sum`
+to the value benchmark. For the editor, `--case scrolled --case completion`
+exercises a command longer than the screen and a menu with 1,000 candidates.
+Use `--enter cr` or `--enter crlf` for a known terminal convention. The default
+keeps the editor's wait for a possible LF after CR.
 
 Add `--references` to include local Bash and jq commands. Add
 `--startup-samples 120` to time short invocations without GNU time.
@@ -1457,20 +1561,21 @@ To check a single build against Python's JSON, CSV and statistics libraries, run
 python3 scripts/check_value_pipelines.py --jsh target/release/jsh
 ```
 
-The release build job runs the default 3,500 checks with a fixed seed
-and adds `--precision` to compare integer means with exact fractions
-and test mixed integer and floating-point values that nearly cancel.
+The release build job runs the default 5,750 checks with a fixed seed
+and adds `--precision` to compare integer means and mixed sums and means
+with exact fractions, including cancellation and subnormal values.
 On Linux, `--large` also checks 1.1 million rows in each of three formats
-under a 96 MiB address space limit. Allow 1 GiB of temporary disk space.
+under a 96 MiB address space limit and a 1,048,577-row percentile window
+under 64 MiB. Allow 1 GiB of temporary disk space.
 Both scripts accept `GNU_TIME` as the path to a local GNU time executable.
 
 ## Current compatibility boundaries
 
-jsh's Bash compatibility is measured against Bash 5.2 with a corpus of 1,197
+jsh's Bash compatibility is measured against Bash 5.2 with a corpus of 1,269
 small scripts (`tests/data/bash_probes/`) covering arithmetic, builtins,
-variables and parameter expansion, execution and traps, error recovery, and
-coreutils-style commands. The comparison checks stdout and exit status.
-1,194 scripts must match. Two deliberate syntax differences and one
+variables, substitution, redirection, execution and traps, error recovery,
+and coreutils-style commands. The comparison checks stdout and exit status.
+1,266 scripts must match. Two deliberate syntax differences and one
 timing-dependent `SECONDS` probe are documented in
 [known_differences.txt](tests/data/bash_probes/known_differences.txt).
 Indexed arrays interpret `010` as octal 8. Associative arrays use the
@@ -1516,8 +1621,8 @@ Known differences and limits:
 - Structured pipeline commands are jsh extensions and are not portable to Bash.
   Closure forms of `where` and `each` stream lazily when their input is a
   stream and the body is a pure expression; shell-command bodies and
-  materialized input run eagerly, row by row. `math median` compares integers
-  exactly. Fractional results, variance and standard deviation use floating
+  materialized input run eagerly, row by row. Median and percentile operations
+  compare integers exactly. Fractional results, variance and standard deviation use floating
   point. The integer forms of `sum` and `product` report overflow.
 - YAML conversion uses serde-saphyr with bounded parsing and optional
   include/property expansion disabled. YAML round trips preserve field order,

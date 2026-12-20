@@ -1,9 +1,11 @@
 //! Decode JSON straight into the pipeline's representation. This keeps
 //! array elements and object fields in one tree throughout an import.
 mod column;
+mod fields;
 mod plain;
 use super::{NumericValue, Value};
-pub(crate) use column::JsonColumn;
+pub(crate) use column::{JsonColumn, JsonRow};
+pub(crate) use fields::JsonFields;
 use indexmap::IndexMap;
 use serde::de::{Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use std::fmt;
@@ -66,143 +68,6 @@ impl<'de, V: Visitor<'de>> DeserializeSeed<'de> for Decode<V> {
 
 pub(crate) fn visit_json_array(bytes: &[u8], visit: impl FnMut(Value)) -> bool {
     visit_rows(bytes, JsonVisitor, visit)
-}
-
-/// Visit only the columns requested by a summary. The map fixes their slot
-/// order and marks columns that are only used as numbers. Reuse the same
-/// slots across rows and wait for the end of each object before publishing
-/// it, since a duplicate key replaces even a previously valid number.
-pub(crate) fn visit_json_fields(
-    bytes: &mut [u8],
-    numeric_only: &IndexMap<String, bool>,
-    mut visit: impl FnMut(&[Value]),
-) -> bool {
-    const SMALL_COLUMNS: usize = 4;
-    struct Rows<'a, F>(&'a IndexMap<String, bool>, F);
-    struct Row<'a>(&'a IndexMap<String, bool>, &'a mut [Value]);
-    struct Column<'a>(&'a IndexMap<String, bool>);
-
-    impl<'de> Visitor<'de> for Column<'_> {
-        type Value = Option<usize>;
-
-        fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-            out.write_str("a JSON field name")
-        }
-
-        fn visit_str<E>(self, name: &str) -> Result<Self::Value, E> {
-            // Small projections often have just one key and one measure.
-            Ok(if self.0.len() <= SMALL_COLUMNS {
-                self.0.keys().position(|key| key == name)
-            } else {
-                self.0.get_index_of(name)
-            })
-        }
-    }
-
-    impl<'de> Visitor<'de> for Row<'_> {
-        type Value = ();
-
-        fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-            out.write_str("a JSON value")
-        }
-
-        // A nonrecord has no fields, but still contributes a row to count.
-        fn visit_unit<E>(self) -> Result<(), E> {
-            Ok(())
-        }
-        fn visit_bool<E>(self, _: bool) -> Result<(), E> {
-            Ok(())
-        }
-        fn visit_i64<E>(self, _: i64) -> Result<(), E> {
-            Ok(())
-        }
-        fn visit_u64<E>(self, _: u64) -> Result<(), E> {
-            Ok(())
-        }
-        fn visit_f64<E>(self, _: f64) -> Result<(), E> {
-            Ok(())
-        }
-        fn visit_str<E>(self, _: &str) -> Result<(), E> {
-            Ok(())
-        }
-
-        fn visit_seq<S: SeqAccess<'de>>(self, seq: S) -> Result<(), S::Error> {
-            NumberProjection::Skip.visit_seq(seq).map(|_| ())
-        }
-
-        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
-            while let Some(slot) = map.next_key_seed(Decode(Column(self.0)))? {
-                let Some(i) = slot else {
-                    map.next_value_seed(Decode(NumberProjection::Skip))?;
-                    continue;
-                };
-                self.1[i] = if self.0[i] {
-                    numeric_cell(map.next_value_seed(Decode(NumberProjection::Scalar))?)
-                } else {
-                    map.next_value::<JsonValueInput>()?.0
-                };
-            }
-            Ok(())
-        }
-    }
-
-    impl<'de, F: FnMut(&[Value])> Visitor<'de> for Rows<'_, F> {
-        type Value = ();
-
-        fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-            out.write_str("a JSON array")
-        }
-
-        fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
-            let Self(fields, mut visit) = self;
-            let mut row = vec![Value::Null; fields.len()];
-            while seq
-                .next_element_seed(Decode(Row(fields, &mut row)))?
-                .is_some()
-            {
-                visit(&row);
-                row.fill(Value::Null);
-            }
-            Ok(())
-        }
-    }
-
-    fn numeric_cell(sample: Option<NumericValue>) -> Value {
-        match sample {
-            Some(NumericValue::Int(n)) => Value::Int(n),
-            Some(NumericValue::Float(n)) => Value::Float(n),
-            None => Value::Null,
-        }
-    }
-
-    // For small summaries, stage borrowed cells by slot. Only convert the
-    // last occurrence of a key, and reuse string storage between rows.
-    if numeric_only.len() > SMALL_COLUMNS {
-        return visit_array(bytes, Rows(numeric_only, visit));
-    }
-    let mut row = vec![Value::Null; numeric_only.len()];
-    let parsed = plain::array_fields(
-        bytes,
-        [const { None }; SMALL_COLUMNS],
-        |pending, key, cell| {
-            if let Some(i) = numeric_only.keys().position(|name| name.as_bytes() == key) {
-                pending[i] = Some(cell);
-            }
-        },
-        |pending, _| {
-            for (i, slot) in row.iter_mut().enumerate() {
-                match pending[i].take() {
-                    None => *slot = Value::Null,
-                    Some(cell) if numeric_only[i] => *slot = numeric_cell(cell.number()),
-                    Some(cell) => cell.write_value(slot),
-                }
-            }
-            visit(&row);
-        },
-    );
-    complete_array(bytes, parsed, |suffix| {
-        visit_array(suffix, Rows(numeric_only, visit))
-    })
 }
 
 /// In document mode a prefix must still validate the rest of the array.
@@ -301,7 +166,12 @@ impl NumberProjection<'_> {
     }
 
     pub(crate) fn plain_object(self, bytes: &[u8]) -> Option<(Option<NumericValue>, usize)> {
-        let (sample, used) = plain::object(bytes, self.field())?;
+        // A count and a scalar fold over records need a validated row
+        // boundary only. No field names or integer values need retaining.
+        let Self::Field(name) = self else {
+            return plain::scan_object(bytes, |_, _| {}).map(|used| (None, used));
+        };
+        let (sample, used) = plain::object(bytes, Some(name))?;
         Some((sample.and_then(plain::Cell::number), used))
     }
 
@@ -536,7 +406,7 @@ mod tests {
 
     #[test]
     fn compact_projection_matches_serde_on_single_byte_mutations() {
-        let sample = br#"[{"x":"ab","n":-23,"y":true},{"n":false,"n":"3.5"},{"n":4,"n":null}]"#;
+        let sample = br#"[{"x":"ab","n":-23,"y":true},{"n":false,"n":"3.5"},{"n":4,"n":null},{"n":-0.125,"v":17.02}]"#;
         let projection = NumberProjection::Field("n");
         let check = |bytes: &[u8]| {
             let mut fast = Vec::new();
@@ -574,7 +444,8 @@ mod tests {
         for row in [
             r#"{"n":-0}"#,
             r#"{"n":01}"#,
-            r#"{"n":0.5}"#,
+            r#"{"n":0.5e2}"#,
+            r#"{"n":0.0000000000000005}"#,
             r#"{"n":9999999999999999999}"#,
             r#"{"n":1,"x":1e999}"#,
             r#"{"n":1,"x":"λ"}"#,
@@ -608,7 +479,11 @@ mod tests {
                     .collect();
                 let mut bytes = input.to_vec();
                 let mut actual = Vec::new();
-                let accepted = visit_json_fields(&mut bytes, &fields, |row| {
+                let accepted = JsonFields {
+                    columns: &fields,
+                    required: None,
+                }
+                .array(&mut bytes, |row| {
                     actual.push(row.to_vec());
                 });
                 assert_eq!(bytes, input);
@@ -641,6 +516,7 @@ mod tests {
         };
         let rows = [
             r#"{"service":"a","n":1,"amount":"3","v":"01"}"#,
+            r#"{"service":0.5,"n":-0.25,"amount":42.0,"v":-0.0}"#,
             r#"{"service":"longer","n":-10,"n":null,"amount":true}"#,
             r#"{"v":"s","n":"4.5","service":"b","service":"c"}"#,
             r#"{"amount":-4,"extra":false}"#,

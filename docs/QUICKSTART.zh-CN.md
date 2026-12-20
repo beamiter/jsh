@@ -40,13 +40,30 @@ from-ndjson --strict examples/pipelines/requests.jsonl | where status -ge 500 | 
 
 `first` 和 `last` 按输入顺序选取字段。数据若未按时间排序，请先用时间列排序。首尾记录缺少字段时结果为 `null`，不会继续找下一个非空值。只想合并相邻的同名服务时，可用 `summarize --runs --by service count`。本例按相邻片段得到五组，按全部记录汇总得到三组。
 
-## 计算分组中位数与乘积
+## 计算分组百分位数、中位数与乘积
 
-按服务查看耗时中位数和最大值。示例中 `api` 的两次耗时为 20 和 40 毫秒，中位数是 30 毫秒。
+按服务查看请求耗时分布。同一列可以同时计算多个百分位数和中位数。
 
 ```sh
 from-ndjson --strict examples/pipelines/requests.jsonl \
-  | summarize --by service median ms max ms | to-table
+  | summarize --by service count p50 ms median ms p95 ms p99 ms | to-table
+```
+
+```text
+service  count  p50_ms  median_ms  p95_ms  p99_ms
+-------  -----  ------  ---------  ------  ------
+api      2      20      30         40      40
+search   2      15      25         35      35
+web      2      8       8          8       8
+```
+
+`p0` 到 `p100` 采用最近秩法。将 N 个数由小到大排序，`pK` 取第 `max(1, ceil(K × N / 100))` 个数。K 为 0 到 100 的整数，`ceil` 表示向上取整。示例中 `api` 的两次耗时为 20 和 40 毫秒，`p50` 取 20，`median` 取两个中间值的平均数 30，`p95` 取 40。
+
+如果只关心 HTTP 状态码至少为 500 的请求，可以在筛选后直接计算耗时的第 95 百分位数。示例结果为 40 毫秒。
+
+```sh
+from-ndjson --strict examples/pipelines/requests.jsonl \
+  | where status -ge 500 | math p95 ms
 ```
 
 连续应用两个倍数时，用 `product` 算总倍数。下面的 `product_factor` 为 6。
@@ -56,7 +73,13 @@ echo '[{"sku":"A","factor":2},{"sku":"A","factor":3}]' \
   | from-json | summarize --by sku product factor | to-table
 ```
 
-分组计算会跳过缺失或无法转成数字的值。没有数值样本时结果为 `null`。精确中位数需要保留组内所有数值，`--runs` 只需保留当前连续组的样本。整数乘积超出 64 位有符号整数范围时会报错。
+数值计算会跳过缺失或无法转成数字的值。组内某字段没有有效数值时，该字段的百分位数、中位数和乘积为 `null`。单独运行 `math p95` 没有数值样本时会报错。每组同一字段的精确百分位数与中位数共用一份数值样本，内存占用随样本量增长。`--runs` 只需保留当前连续组的样本。整数乘积超出 64 位有符号整数范围时会报错。
+
+对有限数值，`sum` 和 `avg` 会精确累加读入的二进制数，只在输出结果时舍入。下面的大数相消后仍能保留中间的 1。像 `0.1` 这样的小数在读入浮点数时就已有表示误差。
+
+```sh
+echo '[1e50, 1, 1e100, -1e50, -1e100]' | from-json | math sum
+```
 
 ## 按输入格式选择读取方式
 
@@ -86,13 +109,25 @@ from-ndjson --strict examples/pipelines/requests.jsonl | last 1000000 | count
 
 若换成 `take 3 | count`，流式读取会在第三条记录后停止，后面的内容没有校验。切片计数和交互编辑的实测见[性能报告](PERFORMANCE_2026-12-19.md)。
 
+也可以先取最后三条请求再求和。下面的结果是 31 毫秒。缺少耗时字段的记录也会占用一个位置，计算时才跳过它。流式输入只需为这个窗口保留对应列的值。
+
+```sh
+from-ndjson --strict examples/pipelines/requests.jsonl | last 3 | math sum ms
+```
+
+按耗时从高到低取前两条时，`sort-by` 仍会检查整个文件。同样耗时的记录按原顺序排列。只想看排好序的耗时列，可用 `sort-by -r ms | get ms`。
+
+```sh
+from-ndjson --strict examples/pipelines/requests.jsonl | sort-by -r ms | take 2 | to-table
+```
+
 如果只关心一个字段，可以在筛选后直接取出该列。下面的命令统计耗时超过 20 毫秒的请求，它们共耗时 75 毫秒。
 
 ```sh
 from-ndjson --strict examples/pipelines/requests.jsonl | where ms -gt 20 | get ms | math sum
 ```
 
-在这种写法中，Jsh 可以边读取边累加，同时检查其他字段是否合法。缺少 `ms` 的记录不会通过筛选。JSON、NDJSON、CSV 和 Shell 函数的测量结果见[后续性能报告](PERFORMANCE_FOLLOWUP_2026-12-19.md)。
+在这种写法中，Jsh 可以边读取边累加，同时检查其他字段是否合法。缺少 `ms` 的记录不会通过筛选。更多示例与内存测量见[查询和编辑性能报告](PERFORMANCE_2026-12-20.md)。
 
 要比较两个 Linux 构建的启动耗时，在仓库根目录运行以下命令。把 `/path/to/old/jsh` 换成旧版路径。
 
@@ -103,6 +138,47 @@ python3 scripts/bench_startup.py --binary old /path/to/old/jsh \
 ```
 
 每个版本都会启动独立进程。脚本同时记录带超时轮询和阻塞等待两种结果，便于判断 Python 等待子进程退出的方式对 P95 的影响。详见[启动延迟与性能复测](PERFORMANCE_STARTUP_2026-12-19.md)。
+
+## 读取文件与进程输出
+
+用 `text=$(<"$path")` 可以直接读取文本文件。命令替换会移除末尾的换行符，使用变量时加上双引号可以保留中间的空格和换行。
+
+```sh
+path=examples/pipelines/requests.jsonl
+text=$(<"$path")
+printf '%s\n' "$text" | from-ndjson --strict | count
+```
+
+要逐行处理文件，可将输入重定向给整个循环。`IFS=` 保留行首和行尾的空白，`-r` 保留反斜杠。`|| [[ -n $line ]]` 让最后一行即使缺少换行符也能被处理。这个例子输出 `6`。
+
+```sh
+count=0
+while IFS= read -r line || [[ -n $line ]]; do
+  ((count+=1))
+done < examples/pipelines/requests.jsonl
+printf '%s\n' "$count"
+```
+
+使用 `set -u` 时，可以先用 `-v` 判断变量是否存在。下面的测试会在变量未设置时跳过右侧的文件检查。
+
+```sh
+if [[ -v path && -f "$path" ]]; then
+  printf '找到文件 %s\n' "$path"
+fi
+```
+
+进程替换 `<(命令)` 产生的临时路径只在当前管道内有效。如果需要分几条命令读取，先用 `exec` 打开文件描述符。下面的例子打印 `first`，然后关闭描述符并等待生产者退出。
+
+```sh
+exec {fd}< <(printf '%s\n' first second)
+producer=$!
+read -r line <&"$fd"
+printf '%s\n' "$line"
+exec {fd}<&-
+wait "$producer"
+```
+
+`$!` 记录当前 shell 最近启动的后台进程或进程替换的 PID，请及时保存。使用 `>(命令)` 时先关闭所有写端，再等待接收数据的进程退出。
 
 ## 补全嵌套字段
 
@@ -122,7 +198,8 @@ echo '{"items":[{"sku":"A7"}]}' | from-json | get items | flatten | select sku |
 - 在 Emacs 或 Vi 插入模式下，Ctrl-U、Ctrl-K 分别剪切到行首、行尾。Ctrl-W 剪切前一个词，Alt-D 向后剪切。按 Ctrl-Y 可以在下一条命令中粘贴，连续剪切的内容会保持原顺序。
 - 用 Ctrl-_ 撤销，Alt-_ 重做。Vi 普通模式使用 `u` 和 Ctrl-R。连续输入算一步。浏览历史会保留草稿的编辑记录，新提示符会清空记录。每个方向最多保存 128 步、1 MiB 文本，超大草稿可能无法恢复。
 - 用 Alt-B、Alt-F 按词移动。光标在输入末尾且有建议时，Alt-F 接受建议中的下一个词。
-- 在支持括号粘贴的终端中，Windows 换行会转为可编辑的多行文本。检查内容后再按 Enter。
+- 输入内容超过一屏时，编辑器会跟随光标滚动。有足够空间时，补全菜单会为当前输入留出位置。在菜单中按退格键删除筛选字符，可以重新看到先前被过滤掉的候选项。
+- 在支持括号粘贴的终端中，Windows 换行会转为可编辑的多行文本。检查内容后再按 Enter。如果粘贴尚未结束就收到中断信号，编辑器会丢弃终端队列中已有的输入，包括已排队的按键。之后才到达的字节会作为新输入处理。
 - 连续按上下方向键经过短行时，编辑器会记住原来的显示列。搜索历史时，Emacs 和 Vi 插入模式按 Ctrl-R，Vi 普通模式按 `/`。按 Esc 取消搜索。
 - 在 Jsh 输入 `range 1..100 | par-each -t 4 {|n| $n * 2 + 1} | math sum`，结果为 `10200`。`-t 4` 设定线程上限，简单算术可以直接逐行计算。
-- 用 `help summarize` 或 `help where` 查看帮助。输入 `exit` 退出。
+- 用 `help math`、`help summarize` 或 `help where` 查看帮助。输入 `exit` 退出。

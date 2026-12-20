@@ -80,15 +80,26 @@ impl TerminalInput {
             let remaining = deadline.saturating_duration_since(Instant::now());
             remaining.as_micros().div_ceil(1000) as i32
         });
-        for _ in 0..1024 {
+        let mut bytes = [0; PASTE_END.len()];
+        let mut remaining = 1024;
+        while remaining != 0 {
+            let limit = self.decoder.read_limit().min(remaining);
             let input = match self.pushback.take() {
-                Some(byte) => BytePoll::Byte(byte),
-                None => poll_byte(wait_ms)?,
+                Some(byte) => {
+                    bytes[0] = byte;
+                    ReadPoll::Bytes(1)
+                }
+                None => poll_input(wait_ms, &mut bytes[..limit])?,
             };
             wait_ms = 0;
             match input {
-                BytePoll::Byte(byte) => {
-                    let event = self.feed(byte);
+                ReadPoll::Bytes(n) => {
+                    remaining -= n;
+                    let mut event = None;
+                    for &byte in &bytes[..n] {
+                        debug_assert!(event.is_none(), "read beyond a complete event");
+                        event = self.feed(byte);
+                    }
                     if self.decoder.ambiguous_escape() {
                         self.escape_deadline = Some(Instant::now() + ESCAPE_WAIT);
                     } else {
@@ -98,8 +109,8 @@ impl TerminalInput {
                         return Ok(InputPoll::Event(event));
                     }
                 }
-                BytePoll::Hangup => return Ok(InputPoll::Hangup),
-                BytePoll::Idle => {
+                ReadPoll::Hangup => return Ok(InputPoll::Hangup),
+                ReadPoll::Idle => {
                     if self
                         .escape_deadline
                         .is_some_and(|time| time <= Instant::now())
@@ -121,60 +132,70 @@ impl TerminalInput {
     /// has already been consumed by this compatibility probe, so retain it for
     /// the next prompt. Known Enter framing skips the probe.
     pub(super) fn swallow_enter_tail(&mut self, wait: bool) {
-        if let Ok(BytePoll::Byte(byte)) = poll_byte(if wait { 20 } else { 0 }) {
-            if byte != b'\n' {
-                self.pushback = Some(byte);
+        let mut byte = [0];
+        if let Ok(ReadPoll::Bytes(1)) = poll_input(if wait { 20 } else { 0 }, &mut byte) {
+            if byte[0] != b'\n' {
+                self.pushback = Some(byte[0]);
             }
         }
     }
 
-    pub(super) fn reset(&mut self) {
+    pub(super) fn interrupt(&mut self) -> io::Result<()> {
+        // In raw mode an external SIGINT does not flush typeahead. If the
+        // paste opener was already consumed, a queued CR in the remainder
+        // would become Enter at the next prompt. Cancel that pending input
+        // only for an interrupted paste, never when handing off a command.
+        if self.decoder.paste.is_some() {
+            use nix::sys::termios::{tcflush, FlushArg};
+            tcflush(io::stdin(), FlushArg::TCIFLUSH)?;
+        }
         self.decoder.reset();
         self.escape_deadline = None;
         self.pushback = None;
         if let EnterFraming::CrLf(pending) = &mut self.enter_framing {
             *pending = None;
         }
+        Ok(())
     }
 }
 
-enum BytePoll {
-    Byte(u8),
+enum ReadPoll {
+    Bytes(usize),
     Idle,
     Hangup,
 }
 
-fn poll_byte(timeout_ms: i32) -> io::Result<BytePoll> {
+fn poll_input(timeout_ms: i32, bytes: &mut [u8]) -> io::Result<ReadPoll> {
     let mut input = libc::pollfd {
         fd: libc::STDIN_FILENO,
         events: libc::POLLIN,
         revents: 0,
     };
-    // SAFETY: input is a live pollfd and byte below is writable for one byte.
+    // SAFETY: input is a live pollfd, writable for one descriptor.
     match unsafe { libc::poll(&mut input, 1, timeout_ms) } {
-        0 => return Ok(BytePoll::Idle),
+        0 => return Ok(ReadPoll::Idle),
         -1 => return poll_error(),
         _ => {}
     }
     if input.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
-        return Ok(BytePoll::Hangup);
+        return Ok(ReadPoll::Hangup);
     }
     if input.revents & libc::POLLIN == 0 {
-        return Ok(BytePoll::Idle);
+        return Ok(ReadPoll::Idle);
     }
-    let mut byte = 0u8;
-    match unsafe { libc::read(input.fd, (&mut byte as *mut u8).cast(), 1) } {
-        1 => Ok(BytePoll::Byte(byte)),
-        0 => Ok(BytePoll::Hangup),
+    // SAFETY: bytes is a writable slice, and read cannot exceed its length.
+    match unsafe { libc::read(input.fd, bytes.as_mut_ptr().cast(), bytes.len()) } {
+        n if n > 0 => Ok(ReadPoll::Bytes(n as usize)),
+        0 => Ok(ReadPoll::Hangup),
         _ => poll_error(),
     }
 }
 
-fn poll_error() -> io::Result<BytePoll> {
+fn poll_error() -> io::Result<ReadPoll> {
     let error = io::Error::last_os_error();
     match error.kind() {
-        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => Ok(BytePoll::Idle),
-        _ if error.raw_os_error() == Some(libc::EIO) => Ok(BytePoll::Hangup),
+        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => Ok(ReadPoll::Idle),
+        _ if error.raw_os_error() == Some(libc::EIO) => Ok(ReadPoll::Hangup),
         _ => Err(error),
     }
 }
@@ -186,6 +207,21 @@ struct Decoder {
 }
 
 impl Decoder {
+    // Outside a paste even a single byte can submit a command. Inside one,
+    // only the end marker can finish an event. Read at most the bytes still
+    // needed for its earliest possible completion, even across short reads.
+    fn read_limit(&self) -> usize {
+        let Some(paste) = &self.paste else {
+            return 1;
+        };
+        for prefix in (1..PASTE_END.len()).rev() {
+            if paste.ends_with(&PASTE_END[..prefix]) {
+                return PASTE_END.len() - prefix;
+            }
+        }
+        PASTE_END.len()
+    }
+
     fn reset(&mut self) {
         self.sequence.clear();
         self.paste = None;
@@ -495,7 +531,7 @@ mod tests {
             Some(InputEvent::Key(KeyCode::Enter.into()))
         );
         assert_eq!(input.feed(b'\r'), None);
-        input.reset();
+        input.interrupt().unwrap();
         assert_eq!(
             input.feed(b'\n'),
             Some(InputEvent::Key(KeyEvent::new(
@@ -536,6 +572,34 @@ mod tests {
                 InputEvent::Key(KeyCode::Left.into())
             ]
         );
+    }
+
+    #[test]
+    fn paste_reads_end_exactly_at_the_marker_even_after_a_short_read() {
+        for padding in 0..PASTE_END.len() {
+            let text = format!("雪\x1b[201x\x1b[2🦀{}\r\n", "a".repeat(padding));
+            let input = format!("\x1b[200~{text}\x1b[201~\rnext\n");
+            for max_read in 1..=PASTE_END.len() {
+                let mut decoder = Decoder::default();
+                let mut rest = input.as_bytes();
+                loop {
+                    let n = decoder.read_limit().min(max_read);
+                    let (chunk, tail) = rest.split_at(n);
+                    rest = tail;
+                    let mut event = None;
+                    for &byte in chunk {
+                        assert!(event.is_none());
+                        event = decoder.feed(byte);
+                    }
+                    if let Some(event) = event {
+                        assert_eq!(event, InputEvent::Paste(text.clone()));
+                        assert_eq!(rest, b"\rnext\n");
+                        assert_eq!(decoder.read_limit(), 1);
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -368,6 +368,9 @@ pub struct ShellState {
     /// Function scopes, and the temporary scopes of `NAME=value cmd` prefix
     /// assignments, innermost last.
     pub local_vars_stack: Vec<crate::variables::VarScope>,
+    /// While expanding a command's prefix, earlier bindings are visible
+    /// to later values. Redirect targets still use the caller's scope.
+    pub(crate) expanding_prefix: Option<crate::variables::PendingPrefix>,
     /// State behind the dynamic special variables (`RANDOM`, `SECONDS`, ...).
     pub dynamic: crate::variables::DynamicVars,
     /// An assignment was refused (readonly variable, malformed `-i` value,
@@ -443,6 +446,10 @@ pub struct ShellState {
     pub last_failure_exempt: bool,
     // PIDs of process-substitution children awaiting non-blocking reaping.
     pub procsub_pids: Vec<i32>,
+    /// Endpoints backing /dev/fd paths through execution of their pipeline.
+    /// Nested pipelines own a suffix. A permanent user redirect can take
+    /// over a slot, so keep its position until the original scope ends.
+    pub(crate) procsub_fds: Vec<Option<std::os::fd::OwnedFd>>,
     /// State private to individual builtins (getopts position, `enable -n`,
     /// the `hash` table, the shell start time for `printf %(...)T`).
     pub builtin_state: crate::builtins::BuiltinState,
@@ -521,6 +528,8 @@ pub struct ShellState {
     /// Set by `expand::expand_command_sub` when it reaps the child; consumed by
     /// `executor::execute_simple`.
     pub last_command_sub_status: Option<i32>,
+    /// Command and process substitutions repeat the first character of PS4.
+    pub(crate) substitution_depth: usize,
     /// Command text a builtin (the agent's insert-only review path) asks the
     /// editor to prefill into the next prompt. Review-only: taking this never
     /// executes anything.
@@ -586,6 +595,7 @@ impl ShellState {
         let mut state = ShellState {
             globals,
             local_vars_stack: Vec::new(),
+            expanding_prefix: None,
             dynamic: crate::variables::DynamicVars::for_pid(shell_pid),
             assignment_failed: false,
             shell_pid,
@@ -623,6 +633,7 @@ impl ShellState {
             errexit_status: None,
             last_failure_exempt: false,
             procsub_pids: Vec::new(),
+            procsub_fds: Vec::new(),
             builtin_state: Default::default(),
             jobs: JobTable::new(),
             hooks: ShellHooks::default(),
@@ -657,6 +668,7 @@ impl ShellState {
             user_signatures: HashMap::new(),
             user_typed_fns: HashMap::new(),
             last_command_sub_status: None,
+            substitution_depth: 0,
             pending_editor_insert: None,
             call_stack: crate::callstack::CallStack::default(),
             trap_runtime: crate::traps::TrapRuntime::default(),
@@ -721,6 +733,9 @@ impl ShellState {
     /// depends on `kind` and `set -e`; see [`AbortKind`].
     pub fn abort_program(&mut self, kind: AbortKind) {
         self.abort_current_program = true;
+        // A failed expansion or assignment publishes a failed command,
+        // even when the enclosing -c invocation exits with status 127.
+        self.set_pipeline_statuses(&[1]);
         let fatal = match kind {
             AbortKind::Fatal | AbortKind::Unbound => true,
             AbortKind::Line | AbortKind::AssignmentExpansion => self.shell_opts.errexit,
@@ -945,10 +960,14 @@ impl ShellState {
             return;
         }
         self.procsub_pids.retain(|&pid| {
-            matches!(
-                waitpid(Pid::from_raw(pid), Some(WaitPidFlag::WNOHANG)),
-                Ok(WaitStatus::StillAlive)
-            )
+            match waitpid(Pid::from_raw(pid), Some(WaitPidFlag::WNOHANG)) {
+                Ok(WaitStatus::StillAlive) | Err(nix::errno::Errno::EINTR) => true,
+                Ok(status) => {
+                    crate::builtins::remember_procsub_status(&mut self.builtin_state, status);
+                    false
+                }
+                Err(_) => false,
+            }
         });
     }
 }

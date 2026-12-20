@@ -10,6 +10,7 @@ mod ranking;
 mod syntax;
 mod tables;
 
+pub(crate) use ranking::matches_subsequence;
 pub use ranking::{common_prefix, filter_completions, fuzzy_match_score, match_positions};
 use ranking::{fuzzy_match_score_lowered, lowered, promote_accepted, rank_prefix_then_fuzzy};
 use std::collections::HashMap;

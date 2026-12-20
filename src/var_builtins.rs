@@ -6,7 +6,7 @@
 //! `name=value`, `name+=value`, `name[sub]=value` or a compound assignment
 //! `name=(...)`. A compound assignment the parser saw unquoted arrives as its
 //! source text together with its index (see `SimpleCommand::compound_args`)
-//! and is expanded here before binding the elements. A quoted operand
+//! and is bound while expanding the command words. A quoted operand
 //! (`declare -a 'xs=(1 2)'`) is only treated as compound for an array.
 
 use std::borrow::Cow;
@@ -53,11 +53,13 @@ struct DeclOptions {
     /// `local -I` / `declare -I`: a new local inherits the shadowed
     /// variable's value and attributes.
     inherit: bool,
+    /// The builtin will see the name again after word expansion.
+    preparing_compound: bool,
 }
 
 /// Run `declare`, `typeset`, `local`, `export` or `readonly` with already
-/// expanded `args`. `compound` lists the indices of `args` that are unexpanded
-/// compound assignments written as such in the source.
+/// expanded `args`. `compound` identifies syntactic compound operands,
+/// including names already bound while expanding the command words.
 pub fn run_declaration(
     name: &str,
     args: &[String],
@@ -103,8 +105,8 @@ fn usage_error(kind: DeclKind, option: &str) -> i32 {
 }
 
 /// Parse leading options; returns the options and the index of the first
-/// operand, or the exit status of a usage error.
-fn parse_options(kind: DeclKind, args: &[String]) -> Result<(DeclOptions, usize), i32> {
+/// operand, or the invalid option for the builtin to diagnose.
+fn parse_options(kind: DeclKind, args: &[String]) -> Result<(DeclOptions, usize), String> {
     let mut opts = DeclOptions::default();
     let allowed = match kind {
         DeclKind::Declare | DeclKind::Local => "aAfFgiIlnrtuxcp",
@@ -134,7 +136,7 @@ fn parse_options(kind: DeclKind, args: &[String]) -> Result<(DeclOptions, usize)
         let mut case_on = 0;
         for letter in letters.chars() {
             if !allowed.contains(letter) {
-                return Err(usage_error(kind, &format!("{}{}", &arg[..1], letter)));
+                return Err(format!("{}{}", &arg[..1], letter));
             }
             match (kind, letter) {
                 (_, 'p') => opts.print = turn_on,
@@ -184,10 +186,41 @@ fn parse_options(kind: DeclKind, args: &[String]) -> Result<(DeclOptions, usize)
     Ok((opts, i))
 }
 
+/// In `declare -a a=(one) b="$a"` Bash binds `a` while expanding that
+/// word. The builtin receives its name and applies the remaining attributes
+/// only after redirections succeed.
+pub(crate) fn expand_compound_argument(
+    expanded: &[String],
+    raw: &str,
+    state: &mut ShellState,
+) -> String {
+    let kind = match expanded[0].as_str() {
+        "declare" | "typeset" => DeclKind::Declare,
+        "local" => DeclKind::Local,
+        "export" => DeclKind::Export,
+        "readonly" => DeclKind::Readonly,
+        _ => unreachable!("compound argument of a declaration builtin"),
+    };
+    let (mut opts, _) = parse_options(kind, &expanded[1..]).unwrap_or_default();
+    opts.preparing_compound = true;
+    let deferred = VarAttrs::READONLY
+        .union(VarAttrs::EXPORT)
+        .union(VarAttrs::TRACE)
+        .union(VarAttrs::NAMEREF);
+    opts.on.remove(deferred);
+    opts.off
+        .remove(deferred.union(VarAttrs::ARRAY).union(VarAttrs::ASSOC));
+    // An ordinary refusal (e.g. a readonly outer variable) does not stop
+    // later words. The builtin will still see this name and report failure.
+    // True expansion errors remain in state for the word loop to stop on.
+    let _ = declare_one(kind, &opts, raw, true, state);
+    split_operand(raw).name.to_string()
+}
+
 fn declaration(kind: DeclKind, args: &[String], compound: &[usize], state: &mut ShellState) -> i32 {
     let (opts, first) = match parse_options(kind, args) {
         Ok(parsed) => parsed,
-        Err(status) => return status,
+        Err(option) => return usage_error(kind, &option),
     };
     let operands = &args[first..];
 
@@ -594,7 +627,8 @@ fn declare_one(
 
     // Syntactic compound operands are expanded before a declaration installs
     // a local or changes the target's attributes.
-    let expanded_elements = if is_compound {
+    // A bare name here has already been bound during word expansion.
+    let expanded_elements = if is_compound && operand.value.is_some() {
         let Some(parsed) = crate::parser::parse::split_compound_assignment(text) else {
             return fail(kind, format!("{name}: bad compound assignment"));
         };
@@ -652,6 +686,10 @@ fn declare_one(
             state.raise_expansion_error(message, AbortKind::Arithmetic);
             return Err(());
         }
+        if opts.preparing_compound {
+            // A local type conflict is diagnosed once, by the builtin.
+            return Err(());
+        }
         return fail(kind, message);
     }
 
@@ -665,7 +703,9 @@ fn declare_one(
         return fail(kind, format!("{name}: readonly variable"));
     }
 
-    if opts.off.intersects(VarAttrs::ARRAY.union(VarAttrs::ASSOC)) && current.is_array() {
+    if (opts.off.contains(VarAttrs::ARRAY) && current.is_indexed())
+        || (opts.off.contains(VarAttrs::ASSOC) && current.is_assoc())
+    {
         return fail(
             kind,
             format!("{name}: cannot destroy array variables in this way"),
@@ -674,6 +714,12 @@ fn declare_one(
 
     // A nameref names a variable: validate the reference.
     if opts.on.contains(VarAttrs::NAMEREF) {
+        if current.is_array() {
+            return fail(
+                kind,
+                format!("{name}: reference variable cannot be an array"),
+            );
+        }
         if let Some(target) = operand.value {
             let valid = is_valid_identifier(target) || split_subscripted(target).is_some();
             if !valid {

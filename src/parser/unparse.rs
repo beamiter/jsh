@@ -190,6 +190,9 @@ impl Printer {
         }
         if pipeline.negated {
             self.out.push_str("! ");
+        } else if pipeline.timed.is_none() && pipeline.commands.is_empty() {
+            // Keep a bare even pair reparsable in a function body.
+            self.out.push_str("! !");
         }
         for (index, command) in pipeline.commands.iter().enumerate() {
             if index > 0 {
@@ -549,10 +552,7 @@ impl Printer {
                 let Some(here_doc) = &redirect.here_doc else {
                     return;
                 };
-                let delimiter = here_doc
-                    .delimiter
-                    .trim_matches(|c| c == '\\' || c == '\'' || c == '"')
-                    .to_string();
+                let (delimiter, _) = super::parse::here_doc_delimiter(&here_doc.delimiter);
                 let header = if here_doc.expand_vars {
                     delimiter.clone()
                 } else {
@@ -1118,6 +1118,7 @@ mod tests {
     /// keeps no source text, so `\`pwd\`` becomes `$(pwd)` and `$'\n'` a
     /// single-quoted newline) but which must still round-trip.
     const EXTRA_CORPUS: &[&str] = &[
+        "f() { ! !; ! time -p -- ! true; ! ! ! false; }",
         "f() { echo `pwd` $'ansi\\n' $'tab\\there'; }",
         "f() { echo \"$file.txt\" ${file}.txt $x$y ${x}_y \"${x}_y\" $x-y; }",
         "f() { echo \\* \\? \\[ a\\ b \\# \\~ '#' x#y \\$HOME \\\\; }",
@@ -1132,6 +1133,9 @@ mod tests {
         "f() { exec 2>&-; exec 5>file 6<in; echo x >| clobber; echo y &>> both; }",
         "f() { cmd1 &! cmd2 & cmd3; }",
         "f() { { cat; } <<EOF\nbody $x\nEOF\n}",
+        "f() { cat 3<<E\"OF\" 4<<E\\OF <&3\nfirst $x\nEOF\nsecond $x\nEOF\n}",
+        "f() { cat <<$'E\\x4fF'\n$(literal)\nEOF\n}",
+        "f() { echo \"$(case x in x) printf ok;; esac)\"; }",
         "f() { echo a\nb() { echo nested; }\nc; }",
         "function g { echo kw; }",
         "f() { while :; do case $1 in -a) shift;; --) break;; *) return 1;; esac; done; }",
@@ -1221,10 +1225,8 @@ mod tests {
                     }
                     if let Some(here_doc) = &mut redirect.here_doc {
                         if redirect.kind == RedirectKind::HereDoc {
-                            here_doc.delimiter = here_doc
-                                .delimiter
-                                .trim_matches(|c| c == '\\' || c == '\'' || c == '"')
-                                .to_string();
+                            here_doc.delimiter =
+                                crate::parser::parse::here_doc_delimiter(&here_doc.delimiter).0;
                             redirect.target = vec![WordPart::Literal(here_doc.delimiter.clone())];
                         }
                     }

@@ -307,12 +307,13 @@ pub(super) fn expand_param(
         },
     };
 
+    if state.expansion_error.is_some() {
+        return ParamResult::Unset;
+    }
     if state.shell_opts.nounset && matches!(base, Base::Unset) && !is_default_operator(spec.op) {
-        // `set -u`: the plain `$name`/`${name}` forms are checked before the
-        // command runs; everything else that reaches an unset parameter is
-        // checked here (`${a[3]}`, `${#x}`, `${x#pat}`, `${!ref}`).
-        let simple = spec.form == Form::Plain && spec.subscript.is_none() && spec.op.is_empty();
-        if !simple && !state.let_vars.contains_key(spec.name) {
+        // Plain parameters go through simple_value. Check array subscripts,
+        // lengths and other operators here, after resolving the base.
+        if !state.let_vars.contains_key(spec.name) {
             let what = match spec.subscript {
                 Some(sub) => format!("{}[{}]", spec.name, sub),
                 None if spec.name.as_bytes()[0].is_ascii_digit() => format!("${}", spec.name),
@@ -540,6 +541,9 @@ fn apply_operator(
                 }
                 let message =
                     expand_word_to_string(&crate::parser::parse_word_parts(operand), state);
+                if state.expansion_error.is_some() {
+                    return ParamResult::Unset;
+                }
                 let what = match spec.subscript {
                     Some(sub) => format!("{}[{}]", spec.name, sub),
                     None => spec.name.to_string(),
@@ -576,7 +580,9 @@ fn apply_operator(
                 .into_result()
         }
         b'/' => {
-            let replace = Replacement::parse(&op[1..], state);
+            let Some(replace) = Replacement::parse(&op[1..], state) else {
+                return ParamResult::Unset;
+            };
             let options = match_options(state, true);
             base.map(|value| replace.apply(value, options))
                 .into_result()
@@ -622,9 +628,7 @@ fn assign_default(spec: &Spec<'_>, operand: &str, state: &mut ShellState) -> Par
             }
             state.assign_element_value(spec.name, subscript, &key, &value)
         }
-        None => state
-            .try_assign_scalar(spec.name, &value, false)
-            .map(|()| state.get_var(spec.name).unwrap_or(&value).to_string()),
+        None => state.assign_expansion_scalar(spec.name, &value, str::to_owned),
     };
     match assigned {
         Ok(stored) => ParamResult::Scalar(stored),
@@ -755,7 +759,7 @@ enum Anchor {
 }
 
 impl Replacement {
-    fn parse(spec: &str, state: &mut ShellState) -> Replacement {
+    fn parse(spec: &str, state: &mut ShellState) -> Option<Replacement> {
         let (global, spec) = match spec.strip_prefix('/') {
             Some(rest) => (true, rest),
             None => (false, spec),
@@ -773,13 +777,16 @@ impl Replacement {
         };
         let (pattern, replacement) = replacement_words(spec);
         let pattern = expand_pattern_word(&pattern, state);
+        if state.expansion_error.is_some() {
+            return None;
+        }
         let pieces = replacement_pieces(&replacement, state);
-        Replacement {
+        state.expansion_error.is_none().then_some(Replacement {
             pattern,
             pieces,
             global,
             anchor,
-        }
+        })
     }
 
     fn render(&self, matched: &str) -> String {
@@ -952,6 +959,9 @@ fn replacement_words(spec: &str) -> (Word, Word) {
 /// characters in quoted text. An unquoted variable can supply either one.
 fn expand_replacement(parts: &[WordPart], state: &mut ShellState, out: &mut String) {
     for part in parts {
+        if state.expansion_error.is_some() {
+            break;
+        }
         if let WordPart::Variable(body) = part {
             // A selected default operand can itself mix quotes and active
             // markers, e.g. `${v/x/${missing:-"&"&}}`. Keep its parts until

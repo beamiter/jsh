@@ -2,7 +2,7 @@
 #![cfg(target_os = "linux")]
 
 use nix::pty::{openpty, Winsize};
-use nix::sys::signal::{killpg, Signal};
+use nix::sys::signal::{kill, killpg, Signal};
 use nix::unistd::{getpgid, tcgetpgrp, Pid};
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -27,10 +27,14 @@ impl TerminalShell {
     }
 
     fn start_with_env(environment: &[(&str, &str)]) -> Self {
+        Self::start_with_size(environment, 24, 120)
+    }
+
+    fn start_with_size(environment: &[(&str, &str)], rows: u16, cols: u16) -> Self {
         let home = tempfile::tempdir().unwrap();
         let size = Winsize {
-            ws_row: 24,
-            ws_col: 120,
+            ws_row: rows,
+            ws_col: cols,
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
@@ -91,8 +95,12 @@ impl TerminalShell {
     }
 
     fn expect(&mut self, text: &str) {
+        self.expect_within(text, Duration::from_secs(15));
+    }
+
+    fn expect_within(&mut self, text: &str, timeout: Duration) {
         let mut bytes = [0u8; 4096];
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + timeout;
         loop {
             if let Some(position) = self
                 .buffer
@@ -119,6 +127,14 @@ impl TerminalShell {
                 ),
             }
         }
+    }
+
+    fn expect_interrupted_substitution(&mut self) {
+        self.expect_within(PROMPT_READY, Duration::from_secs(3));
+        assert!(!self.home.path().join("unwanted").exists());
+        self.send("printf 'after:%s:%s\\n' \"$?\" \"$v\"\r");
+        self.expect("after:130:original\r\n");
+        self.expect(PROMPT_READY);
     }
 
     fn foreground_job(&mut self) -> Pid {
@@ -209,6 +225,97 @@ fn editor_keeps_pasted_lines_editable_and_discards_completion_previews() {
 }
 
 #[test]
+fn backspace_restores_filtered_tab_candidates_before_acceptance() {
+    let mut shell = TerminalShell::start();
+    for name in ["demo_az", "demo_bq", "demo_cw"] {
+        File::create(shell.home.path().join(name)).unwrap();
+    }
+    // Narrow to demo_az, erase the filter, then select demo_bq.
+    shell.send("echo demo_\tz\x7fq\r > chosen\r");
+    shell.expect(PROMPT_READY);
+    assert_eq!(
+        std::fs::read_to_string(shell.home.path().join("chosen")).unwrap(),
+        "demo_bq\n"
+    );
+}
+
+#[test]
+fn editor_scrolls_a_long_unicode_draft_without_losing_the_tail() {
+    let mut shell = TerminalShell::start_with_size(&[], 8, 40);
+    let unit = "a雪👍🏽e\u{301}ﾊﾟ";
+    let suffix = "' > scrolled";
+    shell.send(&format!(
+        "\x1b[200~printf '%s' '{}{suffix}\x1b[201~",
+        unit.repeat(80)
+    ));
+    shell.expect("scrolled");
+    // At Home the tail would push the caret offscreen. End reveals it again.
+    shell.send("\x01");
+    shell.expect("…");
+    shell.send("\x05");
+    shell.expect("scrolled");
+    // Each unit occupies five editing positions, even at a soft wrap.
+    shell.send(&"\x02".repeat(suffix.len() + 5));
+    shell.send("X\r");
+    shell.expect(PROMPT_READY);
+    assert_eq!(
+        std::fs::read_to_string(shell.home.path().join("scrolled")).unwrap(),
+        format!("{}X{unit}", unit.repeat(79))
+    );
+}
+
+#[test]
+fn narrow_resize_and_interrupt_leave_no_completion_in_the_next_draft() {
+    let mut shell = TerminalShell::start_with_size(&[], 8, 40);
+    for name in ["demo_中文", "demo_雪山", "demo_👍🏽"] {
+        File::create(shell.home.path().join(name)).unwrap();
+    }
+    // A keyboard interrupt must erase the visible completion rows before
+    // the next prompt can overwrite just the beginning of each one.
+    shell.send("echo demo_\t");
+    shell.expect("▸");
+    shell.send("\x03");
+    shell.expect("\x1b[J^C\r\n");
+    shell.expect(PROMPT_READY);
+
+    let prefix = "echo demo_";
+    shell.send(&format!(
+        "\x1b[200~{prefix} > unwanted # {}TAIL\x1b[201~",
+        "雪👍🏽".repeat(120)
+    ));
+    shell.expect("TAIL");
+    shell.send("\x01");
+    shell.expect("…");
+    shell.send(&"\x1b[C".repeat(prefix.len()));
+    shell.send("\t");
+    shell.expect("▸");
+
+    // SIGWINCH while a menu is open leaves room for just one candidate.
+    let size = Winsize {
+        ws_row: 3,
+        ws_col: 5,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: the live PTY master accepts a pointer to a winsize.
+    assert_eq!(
+        unsafe { nix::libc::ioctl(shell.master.as_raw_fd(), nix::libc::TIOCSWINSZ, &size) },
+        0
+    );
+    shell.expect("▸");
+    kill(shell.pid(), Signal::SIGINT).unwrap();
+    shell.expect("\x1b[J^C\r\n");
+    shell.expect(PROMPT_READY);
+    shell.send("echo fresh > chosen\r");
+    shell.expect(PROMPT_READY);
+    assert!(!shell.home.path().join("unwanted").exists());
+    assert_eq!(
+        std::fs::read_to_string(shell.home.path().join("chosen")).unwrap(),
+        "fresh\n"
+    );
+}
+
+#[test]
 fn editor_undo_redo_stays_within_the_prompt_and_preserves_cuts() {
     let mut shell = TerminalShell::start();
     // Ctrl-_ undoes the entire bracketed paste, Alt-_ restores it.
@@ -253,6 +360,141 @@ fn editor_yanks_consecutive_kills_across_prompts_and_preserves_word_order() {
         std::fs::read_to_string(shell.home.path().join("moved")).unwrap(),
         "beta alpha\n"
     );
+}
+
+#[test]
+fn pasted_commands_leave_queued_foreground_input_on_the_terminal() {
+    let mut shell = TerminalShell::start_with_env(&[("JSH_TERMINAL_ENTER", "cr")]);
+    // Exercise every possible alignment of the six-byte paste terminator.
+    for padding in 0..6 {
+        shell.send(&format!(
+            "\x1b[200~sh -c 'IFS= read -r line; printf \"received:<%s>\\n\" \"$line\"'{}\x1b[201~\r界-{padding}\n",
+            " ".repeat(padding)
+        ));
+        shell.expect(&format!("received:<界-{padding}>\r\n"));
+        shell.expect(PROMPT_READY);
+    }
+}
+
+#[test]
+fn interrupting_a_partial_paste_never_submits_its_queued_remainder() {
+    use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+
+    let mut shell = TerminalShell::start_with_env(&[("JSH_TERMINAL_ENTER", "cr")]);
+    // Let the editor consume the paste opener and more than a poll's
+    // worth of text. Then queue the rest while it cannot read from stdin.
+    shell.send(&format!("\x1b[200~{}\x1b[20", "雪👍🏽".repeat(180)));
+    std::thread::sleep(Duration::from_millis(50));
+    let pid = shell.pid();
+    kill(pid, Signal::SIGSTOP).unwrap();
+    assert_eq!(
+        waitpid(pid, Some(WaitPidFlag::WUNTRACED)).unwrap(),
+        WaitStatus::Stopped(pid, Signal::SIGSTOP)
+    );
+    shell.send("echo discarded > stale\r\x1b[201~");
+    kill(pid, Signal::SIGINT).unwrap();
+    kill(pid, Signal::SIGCONT).unwrap();
+    shell.expect("^C");
+    shell.expect(PROMPT_READY);
+    shell.send("echo recovered > fresh\r");
+    shell.expect(PROMPT_READY);
+    assert!(!shell.home.path().join("stale").exists());
+    assert_eq!(
+        std::fs::read_to_string(shell.home.path().join("fresh")).unwrap(),
+        "recovered\n"
+    );
+}
+
+fn fifo_writer(path: &std::path::Path) -> std::os::fd::OwnedFd {
+    use nix::fcntl::{open, OFlag};
+    use nix::sys::stat::Mode;
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match open(path, OFlag::O_WRONLY | OFlag::O_NONBLOCK, Mode::empty()) {
+            Ok(writer) => return writer,
+            Err(nix::errno::Errno::ENXIO) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => panic!("waiting for the shell to open the FIFO: {err}"),
+        }
+    }
+}
+
+fn interrupt_fifo_substitution(hold_writer: bool) {
+    use nix::sys::stat::Mode;
+
+    let mut shell = TerminalShell::start();
+    let fifo = shell.home.path().join("fifo");
+    nix::unistd::mkfifo(&fifo, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+    let output = shell.home.path().join("output");
+    std::fs::write(&output, "preserved").unwrap();
+    let capture = if hold_writer {
+        r#"printf '%s' "$(<fifo)" > output"#
+    } else {
+        "v=$(<fifo)"
+    };
+    shell.send(&format!(
+        "v=original; printf 'begin:%s\\n' fifo; {capture}; echo ran > unwanted\r"
+    ));
+    shell.expect("begin:fifo\r\n");
+    // Without a writer open(2) blocks. Keep a writer open without sending
+    // any bytes to exercise read(2) independently, with no EOF to wake it.
+    let _writer = hold_writer.then(|| fifo_writer(&fifo));
+    std::thread::sleep(Duration::from_millis(50));
+    shell.send("\x03");
+    shell.expect_interrupted_substitution();
+    assert_eq!(std::fs::read_to_string(output).unwrap(), "preserved");
+}
+
+#[test]
+fn ctrl_c_interrupts_a_file_substitution_blocked_opening_a_fifo() {
+    interrupt_fifo_substitution(false);
+}
+
+#[test]
+fn ctrl_c_interrupts_a_file_substitution_blocked_reading_a_fifo() {
+    interrupt_fifo_substitution(true);
+}
+
+#[test]
+fn a_trapped_interrupt_fails_the_fifo_open_but_keeps_an_open_read_alive() {
+    use nix::sys::stat::Mode;
+
+    let mut shell = TerminalShell::start();
+    let fifo = shell.home.path().join("fifo");
+    nix::unistd::mkfifo(&fifo, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+    shell.send("trap 'echo caught >> events' INT; printf 'begin:%s\\n' open; v=$(<fifo); printf 'open:%s:%s\\n' \"$?\" \"$v\"\r");
+    shell.expect("begin:open\r\n");
+    std::thread::sleep(Duration::from_millis(50));
+    shell.send("\x03");
+    shell.expect_within("open:1:\r\n", Duration::from_secs(3));
+    shell.expect(PROMPT_READY);
+
+    shell.send("v=$(<fifo); printf 'read:%s:%s\\n' \"$?\" \"$v\"\r");
+    let writer = fifo_writer(&fifo);
+    std::thread::sleep(Duration::from_millis(50));
+    shell.send("\x03");
+    std::thread::sleep(Duration::from_millis(30));
+    nix::unistd::write(&writer, b"payload\n").unwrap();
+    drop(writer);
+    shell.expect_within("read:0:payload\r\n", Duration::from_secs(3));
+    shell.expect(PROMPT_READY);
+    assert_eq!(
+        std::fs::read_to_string(shell.home.path().join("events")).unwrap(),
+        "caught\ncaught\n"
+    );
+}
+
+#[test]
+fn sigint_to_just_the_shell_cancels_an_ordinary_command_substitution() {
+    let mut shell = TerminalShell::start();
+    shell.send("v=original; v=$(sh -c 'printf \"sub:%s\\n\" ready >&2; exec sleep 10'); echo ran > unwanted\r");
+    // Only the shell gets SIGINT. It must leave the capture read and
+    // forward cancellation, well before sleep would normally finish.
+    shell.expect("sub:ready\r\n");
+    kill(shell.pid(), Signal::SIGINT).unwrap();
+    shell.expect_interrupted_substitution();
 }
 
 #[test]
@@ -477,4 +719,77 @@ fn lastpipe_restores_terminal_modes_after_an_upstream_signal() {
     let modes = |name| std::fs::read_to_string(shell.home.path().join(name)).unwrap();
     assert_eq!(modes("after-signal"), modes("original"));
     assert_ne!(modes("after-exit"), modes("original"));
+}
+
+#[test]
+fn foreground_ctrl_c_cancels_the_list_including_recovery_commands() {
+    let mut shell = TerminalShell::start();
+    for command in [
+        "sleep 10",
+        "sleep 10 | cat",
+        "cat <(yes) >/dev/null",
+        "eval 'sleep 10; echo nested > unwanted'",
+        "f() { sleep 10; echo nested > unwanted; }; f",
+    ] {
+        shell.send(&format!(
+            "\x1b[200~printf 'begin:%s\\n' job; {command} || echo recovered > unwanted; echo tail > unwanted\x1b[201~\r"
+        ));
+        shell.expect("begin:job\r\n");
+        shell.foreground_job();
+        shell.send("\x03");
+        shell.expect_within(PROMPT_READY, Duration::from_secs(3));
+        assert_eq!(tcgetpgrp(&shell.master).unwrap(), shell.pid());
+        shell.job = None;
+        assert!(!shell.home.path().join("unwanted").exists(), "{command}");
+        shell.send("printf 'interrupted:%s\\n' \"$?\"\r");
+        shell.expect("interrupted:130\r\n");
+        shell.expect(PROMPT_READY);
+    }
+}
+
+#[test]
+fn negated_sigint_only_guards_the_current_pipeline_err_trap() {
+    let mut shell = TerminalShell::start();
+    shell.send("trap 'echo \"$?\" >> errors' ERR; ! sh -c 'kill -INT $$'\r");
+    shell.expect(PROMPT_READY);
+    assert!(!shell.home.path().join("errors").exists());
+    shell.send("! { sh -c 'kill -INT $$'; }\r");
+    shell.expect(PROMPT_READY);
+    let errors = std::fs::read_to_string(shell.home.path().join("errors")).unwrap();
+    assert_eq!(errors, "130\n");
+}
+
+#[test]
+fn real_sigint_is_distinct_from_exit_130_and_respects_traps() {
+    let mut shell = TerminalShell::start();
+    shell.send("trap 'echo \"$?\" >> errors' ERR; sh -c 'kill -INT $$'; echo ran > unwanted\r");
+    shell.expect(PROMPT_READY);
+    assert!(!shell.home.path().join("unwanted").exists());
+    shell.send("sh -c 'kill -INT $$' | cat; echo ran > unwanted\r");
+    shell.expect(PROMPT_READY);
+    assert!(!shell.home.path().join("unwanted").exists());
+    shell.send("sh -c 'exit 130' || echo numeric > recovered\r");
+    shell.expect(PROMPT_READY);
+    shell.send(
+        "trap 'echo caught > caught' INT; sh -c 'kill -INT $$' || echo trapped >> recovered\r",
+    );
+    shell.expect(PROMPT_READY);
+    assert!(!shell.home.path().join("caught").exists());
+    let read = |name| std::fs::read_to_string(shell.home.path().join(name)).unwrap();
+    assert_eq!(read("errors"), "130\n");
+    assert_eq!(read("recovered"), "numeric\ntrapped\n");
+}
+
+#[test]
+fn substitution_waits_preserve_user_signal_dispositions() {
+    let mut shell = TerminalShell::start();
+    shell.send(
+        "trap 'echo caught > caught' INT; v=$(printf ok); kill -s INT $$; echo \"$v\" > result\r",
+    );
+    shell.expect(PROMPT_READY);
+    shell.send("trap '' INT; x=$(<result); kill -s INT $$; echo \"$x\" >> result\r");
+    shell.expect(PROMPT_READY);
+    let read = |name| std::fs::read_to_string(shell.home.path().join(name)).unwrap();
+    assert_eq!(read("caught"), "caught\n");
+    assert_eq!(read("result"), "ok\nok\n");
 }

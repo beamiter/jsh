@@ -1,131 +1,20 @@
 //! Numeric reducers shared by math and grouped summaries. First and last
-//! retain one selected field per group. Exact median keeps all the samples.
+//! retain one selected field per group. Exact order statistics share samples.
+mod columns;
+mod ranks;
+mod slice;
+mod total;
+pub(super) use columns::ColumnProjection;
+pub(crate) use columns::{ColumnData, GetColumn};
+use ranks::{OrderStatistic, SamplePlan};
+pub(crate) use slice::SliceReduction;
+use total::Total;
+
 use super::{NumericValue, PipelineData, RecordField, ShellState, Value, ValueKey};
 use crate::pipeline_data::{check_stream_completion, record_stream_failure};
 use crate::value::NumberProjection;
 use indexmap::IndexMap;
-use std::collections::HashSet;
-
-#[derive(Clone, Copy)]
-enum Total {
-    Integer(i128),
-    Float(FloatTotal),
-}
-
-/// Neumaier compensated summation keeps small terms across cancellation.
-/// A power-of-two scale lets a finite average survive an overflowing sum.
-#[derive(Clone, Copy)]
-struct FloatTotal {
-    sum: f64,
-    correction: f64,
-    scale: f64,
-}
-
-impl FloatTotal {
-    fn from_integer(value: i128) -> Self {
-        let sum = value as f64;
-        Self {
-            sum,
-            correction: (value - sum as i128) as f64,
-            scale: 1.0,
-        }
-    }
-
-    fn add(&mut self, value: f64) {
-        let mut term = value / self.scale;
-        let mut next = self.sum + term;
-        if next.is_infinite() && self.sum.is_finite() && term.is_finite() {
-            self.scale *= 2.0;
-            self.sum *= 0.5;
-            self.correction *= 0.5;
-            term *= 0.5;
-            next = self.sum + term;
-        }
-        if next.is_finite() {
-            self.correction += if self.sum.abs() >= term.abs() {
-                (self.sum - next) + term
-            } else {
-                (term - next) + self.sum
-            };
-        }
-        self.sum = next;
-    }
-
-    fn result(self, divisor: u64) -> f64 {
-        ((self.sum + self.correction) / divisor as f64) * self.scale
-    }
-}
-
-impl Total {
-    fn add(&mut self, value: NumericValue) {
-        *self = match (*self, value) {
-            // The product of even u64::MAX rows and an i64 fits in i128.
-            (Self::Integer(sum), NumericValue::Int(n)) => Self::Integer(sum + i128::from(n)),
-            (total, x) => {
-                let mut sum = match total {
-                    Self::Integer(n) => FloatTotal::from_integer(n),
-                    Self::Float(f) => f,
-                };
-                let rounded = x.as_f64();
-                sum.add(rounded);
-                if let NumericValue::Int(n) = x {
-                    let remainder = i128::from(n) - rounded as i128;
-                    if remainder != 0 {
-                        sum.add(remainder as f64);
-                    }
-                }
-                Self::Float(sum)
-            }
-        };
-    }
-
-    fn mean(self, n: u64) -> NumericValue {
-        match self {
-            Self::Integer(sum) => {
-                let divisor = i128::from(n);
-                let (q, r) = (sum / divisor, sum % divisor);
-                if r == 0 {
-                    NumericValue::Int(q as i64)
-                } else {
-                    NumericValue::Float(fractional_mean(sum, n))
-                }
-            }
-            Self::Float(sum) => NumericValue::Float(sum.result(n)),
-        }
-    }
-}
-
-/// Round the exact integer ratio once. Converting the quotient or sum
-/// first can round down to a tie and lose the remainder above 2^53.
-fn fractional_mean(sum: i128, count: u64) -> f64 {
-    let mut numerator = sum.unsigned_abs();
-    if numerator <= 1 << 53 && count <= 1 << 53 {
-        return sum as f64 / count as f64;
-    }
-    let mut denominator = u128::from(count);
-    // Scale to a 53-bit significand. Count fits in 64 bits and the result
-    // is bounded by the i64 inputs, so both scaled values fit in u128.
-    let mut shift = 52 + denominator.ilog2() as i32 - numerator.ilog2() as i32;
-    if shift >= 0 {
-        numerator <<= shift;
-    } else {
-        denominator <<= -shift;
-    }
-    if numerator < denominator << 52 {
-        numerator <<= 1;
-        shift += 1;
-    }
-    let significand = numerator / denominator;
-    let twice_remainder = (numerator % denominator) * 2;
-    let round_up =
-        twice_remainder > denominator || (twice_remainder == denominator && significand & 1 == 1);
-    let magnitude = (significand + u128::from(round_up)) as f64 * 2.0_f64.powi(-shift);
-    if sum < 0 {
-        -magnitude
-    } else {
-        magnitude
-    }
-}
+use std::collections::{HashMap, HashSet};
 
 /// Welford's recurrence in coordinates relative to the first sample. Subtract
 /// integral inputs *before* projecting to f64: adjacent i64 counters above
@@ -187,7 +76,7 @@ enum Fold {
     Count,
     Sum(Total),
     Average(Total),
-    Median(Vec<NumericValue>),
+    Order(OrderStatistic, Vec<NumericValue>),
     Product(Product),
     Extreme { minimum: bool, best: NumericValue },
     Spread { stddev: bool, moments: Moments },
@@ -198,7 +87,6 @@ impl Fold {
         Some(match op {
             "count" => Self::Count,
             "sum" => Self::Sum(Total::Integer(0)),
-            "median" => Self::Median(Vec::new()),
             "product" => Self::Product(Product::new()),
             "avg" | "mean" => Self::Average(Total::Integer(0)),
             "min" | "max" => Self::Extreme {
@@ -218,7 +106,7 @@ impl Fold {
                     m2: 0.0,
                 },
             },
-            _ => return None,
+            _ => Self::Order(OrderStatistic::parse(op)?, Vec::new()),
         })
     }
 }
@@ -238,7 +126,7 @@ impl Accumulator {
         self.n += 1;
         match &mut self.fold {
             Fold::Count => {}
-            Fold::Median(samples) => samples.push(value),
+            Fold::Order(_, samples) => samples.push(value),
             Fold::Product(product) => product.add(value),
             Fold::Sum(total) | Fold::Average(total) => total.add(value),
             Fold::Extreme { minimum, best } => {
@@ -258,27 +146,27 @@ impl Accumulator {
         }
     }
 
-    fn finish(self) -> Result<Value, &'static str> {
+    fn finish(&mut self) -> Result<Value, &'static str> {
         if self.n == 0 && !matches!(self.fold, Fold::Count) {
             return Ok(Value::Null);
         }
-        let number = match self.fold {
+        let number = match &mut self.fold {
             Fold::Count => NumericValue::Int(
                 i64::try_from(self.n)
                     .map_err(|_| "count: integer result is outside the i64 range")?,
             ),
             Fold::Sum(Total::Integer(sum)) => NumericValue::Int(
-                i64::try_from(sum)
+                i64::try_from(*sum)
                     .map_err(|_| "math sum: integer result is outside the i64 range")?,
             ),
-            Fold::Sum(Total::Float(sum)) => NumericValue::Float(sum.result(1)),
+            Fold::Sum(sum) => NumericValue::Float(sum.result(1)),
             Fold::Average(total) => total.mean(self.n),
-            Fold::Median(samples) => median(samples),
+            Fold::Order(statistic, samples) => statistic.select(samples),
             Fold::Product(product) => product.finish()?,
-            Fold::Extreme { best, .. } => best,
+            Fold::Extreme { best, .. } => *best,
             Fold::Spread { moments, stddev } => {
                 let variance = moments.m2 / self.n as f64;
-                NumericValue::Float(if stddev {
+                NumericValue::Float(if *stddev {
                     variance.sqrt() * moments.scale
                 } else {
                     variance * moments.scale * moments.scale
@@ -289,7 +177,7 @@ impl Accumulator {
     }
 }
 
-fn median(mut samples: Vec<NumericValue>) -> NumericValue {
+fn median(samples: &mut [NumericValue]) -> NumericValue {
     // Select the upper median in linear time. The lower median is then
     // the largest element of the left partition. Sorting all rows is wasted.
     let n = samples.len();
@@ -306,8 +194,8 @@ fn median(mut samples: Vec<NumericValue>) -> NumericValue {
         (NumericValue::Int(n), NumericValue::Float(f))
         | (NumericValue::Float(f), NumericValue::Int(n)) => {
             // Preserve low integer bits when the two middle values cancel.
-            let mut total = FloatTotal::from_integer(i128::from(n));
-            total.add(f);
+            let mut total = Total::Integer(i128::from(n));
+            total.add(NumericValue::Float(f));
             NumericValue::Float(total.result(2))
         }
     }
@@ -338,13 +226,77 @@ pub(crate) fn math_reduces(args: &[String]) -> bool {
 pub(crate) struct JsonReduction(Reduction);
 
 enum Reduction {
-    Numeric(Accumulator, Option<String>),
+    Numeric(NumericReduction),
     Groups(Box<GroupedSummary>),
     Slice {
         rows: Vec<Value>,
         limit: usize,
         tail: bool,
     },
+}
+
+/// A global summary with one numeric accumulator can read a single
+/// column like math. A whole family of ranks on one field qualifies.
+/// Keep the output plan for column order, nulls and overflow diagnostics.
+struct NumericReduction {
+    acc: Accumulator,
+    field: Option<String>,
+    summary: Option<Box<Summary>>,
+}
+
+impl NumericReduction {
+    fn new(fold: Fold, field: Option<String>) -> Self {
+        Self {
+            acc: Accumulator::new(fold),
+            field,
+            summary: None,
+        }
+    }
+
+    fn project(&mut self) -> StreamProjection {
+        if matches!(self.acc.fold, Fold::Count) {
+            StreamProjection::Count
+        } else {
+            self.field
+                .take()
+                .map_or(StreamProjection::Scalar, StreamProjection::Field)
+        }
+    }
+
+    fn finish(mut self, state: &mut ShellState) -> Result<PipelineData, i32> {
+        if let Some(plan) = self.summary {
+            let group = Group {
+                keys: Vec::new(),
+                values: vec![Measure::Numeric(self.acc)],
+            };
+            return Ok(PipelineData::Values(vec![plan.finish_group(group, state)?]));
+        }
+        if self.acc.n == 0 && !matches!(self.acc.fold, Fold::Count) {
+            return no_numbers();
+        }
+        math_result(self.acc.finish(), state)
+    }
+}
+
+impl Reduction {
+    fn summary(plan: Summary) -> Self {
+        if let (
+            [],
+            [Metric {
+                field,
+                initial: Measure::Numeric(acc),
+            }],
+        ) = (plan.by.as_slice(), plan.metrics.as_slice())
+        {
+            Self::Numeric(NumericReduction {
+                acc: acc.clone(),
+                field: field.as_ref().map(|field| field.name.clone()),
+                summary: Some(Box::new(plan)),
+            })
+        } else {
+            Self::Groups(Box::new(GroupedSummary::new(plan)))
+        }
+    }
 }
 
 /// A streaming reader owns this plan and emits exactly one scalar per
@@ -373,32 +325,17 @@ impl StreamProjection {
         }
     }
 
-    pub(super) fn decode_prefix(&self, bytes: &[u8]) -> Option<(Value, usize)> {
-        use serde::Deserializer;
-        let projection = self.visitor();
-        if let Some((number, used)) = projection.plain_object(bytes) {
-            return Some((Self::value(number), used));
-        }
-        let mut parser = serde_json::Deserializer::from_slice(bytes);
-        let number = parser.deserialize_any(projection).ok()?;
-        // The stream iterator starts at the deserializer's current offset.
-        // The array reader still needs to verify the following delimiter.
-        let offset = parser.into_iter::<()>().byte_offset();
-        Some((Self::value(number), offset))
-    }
-
-    pub(super) fn compact_line(&self, bytes: &[u8]) -> Option<Value> {
+    #[inline]
+    pub(super) fn compact_prefix(&self, bytes: &[u8]) -> Option<(Value, usize)> {
         let (number, used) = self.visitor().plain_object(bytes)?;
-        (used == bytes.len()).then(|| Self::value(number))
+        Some((Self::value(number), used))
     }
 
-    pub(super) fn decode_line(&self, line: &str) -> serde_json::Result<Value> {
-        use serde::Deserializer;
-        let projection = self.visitor();
-        let mut parser = serde_json::Deserializer::from_str(line);
-        let number = parser.deserialize_any(projection)?;
-        parser.end()?;
-        Ok(Self::value(number))
+    pub(super) fn decode<'de, D: serde::Deserializer<'de>>(
+        &self,
+        parser: D,
+    ) -> Result<Value, D::Error> {
+        parser.deserialize_any(self.visitor()).map(Self::value)
     }
 
     pub(super) fn project(&self, value: &Value) -> Value {
@@ -410,55 +347,37 @@ impl StreamProjection {
     }
 }
 
-impl super::FieldComparison {
-    /// A document must be validated before any output. When the projected
-    /// cells feed a reducer, retain its state instead of a second table.
-    pub(crate) fn document(
-        &self,
-        bytes: &mut [u8],
-        consumer: Option<JsonReduction>,
-    ) -> Option<(PipelineData, Option<JsonReduction>)> {
-        let column = crate::value::JsonColumn(&self.field);
-        if let Some(JsonReduction(Reduction::Numeric(initial, field))) = consumer {
-            let result = column.fold(bytes, initial, |acc, cell| {
-                if !self.matches_cell(&cell) {
-                    return;
-                }
-                if matches!(acc.fold, Fold::Count) {
-                    acc.n += 1;
-                } else if let Some(number) = numeric_sample(&cell, field.as_deref()) {
-                    acc.add(number);
-                }
-            })?;
-            let reduced = JsonReduction(Reduction::Numeric(result, field));
-            return Some((PipelineData::Empty, Some(reduced)));
-        }
-        let rows = column.fold(bytes, Vec::new(), |rows, cell| {
-            if self.matches_cell(&cell) {
-                rows.push(cell);
-            }
-        })?;
-        Some((PipelineData::Values(rows), None))
-    }
-}
-
 impl JsonReduction {
-    pub(crate) fn stream_projection(&self) -> Option<StreamProjection> {
-        match &self.0 {
-            Reduction::Numeric(acc, _) if matches!(acc.fold, Fold::Count) => {
-                Some(StreamProjection::Count)
-            }
-            Reduction::Numeric(_, Some(field)) => Some(StreamProjection::Field(field.clone())),
-            Reduction::Numeric(_, None) => Some(StreamProjection::Scalar),
-            _ => None,
+    /// A named fold still needs its own lookup inside each projected cell.
+    pub(crate) fn reads_cells(&self) -> bool {
+        matches!(
+            &self.0,
+            Reduction::Numeric(NumericReduction { field: None, .. })
+        )
+    }
+
+    pub(crate) fn stream_projection(
+        &mut self,
+        filter: Option<super::FieldComparison>,
+    ) -> Option<super::RowProjection> {
+        if filter.is_some() || matches!(self.0, Reduction::Groups(_)) {
+            return Some(super::RowProjection::Columns(Box::new(
+                self.columns(filter)?,
+            )));
         }
+        let Reduction::Numeric(numeric) = &mut self.0 else {
+            return None;
+        };
+        Some(super::RowProjection::Reduce(numeric.project()))
     }
 
     pub(crate) fn new(name: &str, args: &[String]) -> Option<Self> {
         let reduction = match (name, args) {
-            ("count" | "length", []) => Reduction::Numeric(Accumulator::new(Fold::Count), None),
+            ("count" | "length", []) => {
+                Reduction::Numeric(NumericReduction::new(Fold::Count, None))
+            }
             ("math", [op] | [op, _]) if op != "count" => {
-                Reduction::Numeric(Accumulator::new(Fold::new(op)?), args.get(1).cloned())
+                Reduction::Numeric(NumericReduction::new(Fold::new(op)?, args.get(1).cloned()))
             }
             ("summarize", _) => {
                 let plan = Summary::parse(args).ok()?;
@@ -467,7 +386,7 @@ impl JsonReduction {
                     // arithmetic errors in unrequested runs.
                     return None;
                 }
-                Reduction::Groups(Box::new(GroupedSummary::new(plan)))
+                Reduction::summary(plan)
             }
             ("take" | "first" | "last", _) => Reduction::Slice {
                 rows: Vec::new(),
@@ -479,13 +398,20 @@ impl JsonReduction {
         Some(Self(reduction))
     }
 
-    pub(crate) fn decode(mut self, bytes: &mut [u8]) -> Option<Self> {
+    pub(crate) fn decode(
+        mut self,
+        bytes: &mut [u8],
+        filter: Option<super::FieldComparison>,
+    ) -> Option<Self> {
+        if filter.is_some() || matches!(self.0, Reduction::Groups(_)) {
+            return self.decode_columns(bytes, filter);
+        }
         let valid = match &mut self.0 {
-            Reduction::Numeric(acc, _) if matches!(acc.fold, Fold::Count) => {
+            Reduction::Numeric(NumericReduction { acc, .. }) if matches!(acc.fold, Fold::Count) => {
                 acc.n += crate::value::json_count(bytes)? as u64;
                 true
             }
-            Reduction::Numeric(acc, field) => {
+            Reduction::Numeric(NumericReduction { acc, field, .. }) => {
                 let projection = field
                     .as_deref()
                     .map_or(NumberProjection::Scalar, NumberProjection::Field);
@@ -495,7 +421,7 @@ impl JsonReduction {
                     }
                 })
             }
-            Reduction::Groups(groups) => groups.decode(bytes),
+            Reduction::Groups(_) => unreachable!("handled by the column decoder"),
             Reduction::Slice { rows, limit, tail } => {
                 // Counting before decoding helps small tails. For large
                 // requests or short documents the extra scan can cost
@@ -518,32 +444,37 @@ impl JsonReduction {
         valid.then_some(self)
     }
 
-    pub(crate) fn finish(
-        self,
-        input: PipelineData,
-        state: &mut ShellState,
-    ) -> Result<PipelineData, i32> {
-        match self.0 {
-            Reduction::Numeric(mut acc, _) => {
-                // A document is already reduced. Streaming sources are
-                // consumed here, after normal consumer argument validation.
-                if let PipelineData::Stream(rows) = input {
-                    if matches!(acc.fold, Fold::Count) {
-                        acc.n = rows.count() as u64;
-                    } else {
-                        for row in rows {
-                            if let Some(number) = row.as_number() {
-                                acc.add(number);
-                            }
-                        }
-                    }
-                    check_stream_completion()?;
-                }
-                if acc.n == 0 && !matches!(acc.fold, Fold::Count) {
-                    return no_numbers();
-                }
-                math_result(acc.finish(), state)
+    /// Consume the source after validating the consumer arguments. Only a
+    /// read failure belongs to the source. Arithmetic errors surface in finish.
+    pub(super) fn read(mut self, rows: impl Iterator<Item = Value>) -> Result<Self, i32> {
+        match &mut self.0 {
+            Reduction::Numeric(NumericReduction { acc, .. }) if matches!(acc.fold, Fold::Count) => {
+                acc.n = rows.count() as u64;
             }
+            Reduction::Numeric(NumericReduction { acc, .. }) => {
+                for row in rows {
+                    if let Some(number) = row.as_number() {
+                        acc.add(number);
+                    }
+                }
+            }
+            Reduction::Groups(groups) => {
+                for row in rows {
+                    let Value::List(cells) = row else {
+                        unreachable!("projected group columns")
+                    };
+                    groups.add_projected(&cells);
+                }
+            }
+            Reduction::Slice { .. } => unreachable!("slices retain a row stream"),
+        }
+        check_stream_completion()?;
+        Ok(self)
+    }
+
+    pub(crate) fn finish(self, state: &mut ShellState) -> Result<PipelineData, i32> {
+        match self.0 {
+            Reduction::Numeric(numeric) => numeric.finish(state),
             Reduction::Groups(groups) => groups.finish(state),
             Reduction::Slice { rows, .. } => Ok(PipelineData::Values(rows)),
         }
@@ -568,7 +499,7 @@ pub(super) fn vb_math(
     state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
     let Some(op) = args.first().map(String::as_str) else {
-        eprintln!("Usage: math <op> [field]  (aggregations: sum|avg|min|max|stddev|variance|median|product;  per-element: abs|ceil|floor|round|sqrt|log|log2|log10)");
+        eprintln!("Usage: math <op> [field]  (aggregations: sum|avg|min|max|stddev|variance|median|p0..p100|product;  per-element: abs|ceil|floor|round|sqrt|log|log2|log10)");
         return Err(1);
     };
     if let Some(apply) = elementwise(op) {
@@ -655,10 +586,10 @@ impl Measure {
         }
     }
 
-    fn finish(self) -> Result<Value, &'static str> {
+    fn finish(&mut self) -> Result<Value, &'static str> {
         match self {
-            Self::First(value) => Ok(value.unwrap_or(Value::Null)),
-            Self::Last(value) => Ok(value),
+            Self::First(value) => Ok(value.take().unwrap_or(Value::Null)),
+            Self::Last(value) => Ok(std::mem::replace(value, Value::Null)),
             Self::Numeric(accumulator) => accumulator.finish(),
         }
     }
@@ -666,13 +597,22 @@ impl Measure {
 
 struct Metric {
     field: Option<RecordField<String>>,
-    output: String,
     initial: Measure,
+}
+
+/// Each field needs at most one sample buffer per group, even when
+/// several percentiles and a median are interleaved with other measures.
+struct SummaryOutput {
+    name: String,
+    metric: usize,
+    sampled: bool,
 }
 
 struct Summary {
     by: Vec<RecordField<String>>,
     metrics: Vec<Metric>,
+    outputs: Vec<SummaryOutput>,
+    samples: Vec<SamplePlan>,
     runs: bool,
 }
 
@@ -681,6 +621,8 @@ impl Summary {
         let mut runs = false;
         let mut by = Vec::new();
         let mut metrics = Vec::new();
+        let mut outputs = Vec::new();
+        let mut sampled = HashMap::new();
         let mut args = args.iter().map(String::as_str);
         while let Some(op) = args.next() {
             if op == "--runs" {
@@ -711,10 +653,29 @@ impl Summary {
                     format!("{op}_{field}"),
                 )
             };
-            metrics.push(Metric {
-                field,
-                output,
-                initial,
+            let (metric, from_samples) = match (&initial, &field) {
+                (
+                    Measure::Numeric(Accumulator {
+                        fold: Fold::Order(stat, _),
+                        ..
+                    }),
+                    Some(field),
+                ) => {
+                    let plan = sampled
+                        .entry(field.name.clone())
+                        .or_insert_with(|| SamplePlan::new(metrics.len()));
+                    plan.add(*stat, outputs.len());
+                    (plan.metric, true)
+                }
+                _ => (metrics.len(), false),
+            };
+            if metric == metrics.len() {
+                metrics.push(Metric { field, initial });
+            }
+            outputs.push(SummaryOutput {
+                name: output,
+                metric,
+                sampled: from_samples,
             });
         }
         if runs && by.is_empty() {
@@ -723,21 +684,31 @@ impl Summary {
         if metrics.is_empty() {
             metrics.push(Metric {
                 field: None,
-                output: "count".into(),
                 initial: Measure::Numeric(Accumulator::new(Fold::Count)),
+            });
+            outputs.push(SummaryOutput {
+                name: "count".into(),
+                metric: 0,
+                sampled: false,
             });
         }
         let mut names = HashSet::new();
         for name in by
             .iter()
             .map(|key| &key.name)
-            .chain(metrics.iter().map(|m| &m.output))
+            .chain(outputs.iter().map(|out| &out.name))
         {
             if !names.insert(name) {
                 return Err(format!("duplicate output column '{name}'"));
             }
         }
-        Ok(Self { by, metrics, runs })
+        Ok(Self {
+            by,
+            metrics,
+            outputs,
+            samples: sampled.into_values().map(SamplePlan::prepare).collect(),
+            runs,
+        })
     }
 
     fn keys<'a>(&'a self, row: &'a Value) -> impl Iterator<Item = &'a Value> + Clone {
@@ -760,41 +731,42 @@ impl Summary {
         }
     }
 
-    fn lookup<'a, 'k>(
-        &self,
-        groups: &'a mut IndexMap<Vec<ValueKey>, Group>,
-        scratch: &mut Vec<ValueKey>,
-        keys: impl Iterator<Item = &'k Value> + Clone,
-    ) -> &'a mut Group {
-        if self.by.is_empty() {
-            return &mut groups[0];
-        }
-        // Reuse string storage as well as the vector for repeated keys.
-        for (i, value) in keys.clone().enumerate() {
-            match (scratch.get_mut(i), value) {
-                (Some(ValueKey::String(slot)), Value::String(text)) => slot.clone_from(text),
-                (Some(slot), _) => *slot = ValueKey::from(value),
-                (None, _) => scratch.push(ValueKey::from(value)),
-            }
-        }
-        if let Some(index) = groups.get_index_of(scratch.as_slice()) {
-            return &mut groups[index];
-        }
-        groups
-            .entry(std::mem::take(scratch))
-            .or_insert_with(|| self.group(keys))
+    fn finish_group(&self, group: Group, state: &mut ShellState) -> Result<Value, i32> {
+        self.finish(group).map_err(|msg| {
+            eprintln!("{msg}");
+            state.set_error(msg, 1);
+            1
+        })
     }
 
-    fn finish(&self, group: Group) -> Result<Value, String> {
-        let mut record = IndexMap::with_capacity(self.by.len() + self.metrics.len());
+    fn finish(&self, mut group: Group) -> Result<Value, String> {
+        let mut record = IndexMap::with_capacity(self.by.len() + self.outputs.len());
         for (field, key) in self.by.iter().zip(group.keys) {
             record.insert(field.name.clone(), key);
         }
-        for (metric, accumulator) in self.metrics.iter().zip(group.values) {
-            let value = accumulator
-                .finish()
-                .map_err(|detail| format!("summarize: {}: {detail}", metric.output))?;
-            record.insert(metric.output.clone(), value);
+        for output in &self.outputs {
+            // Reserve sample columns in command order. A group with no
+            // numeric observations leaves its placeholders as null.
+            let value = if output.sampled {
+                Value::Null
+            } else {
+                group.values[output.metric]
+                    .finish()
+                    .map_err(|detail| format!("summarize: {}: {detail}", output.name))?
+            };
+            record.insert(output.name.clone(), value);
+        }
+        for plan in &self.samples {
+            let Measure::Numeric(Accumulator {
+                fold: Fold::Order(_, samples),
+                ..
+            }) = &mut group.values[plan.metric]
+            else {
+                unreachable!("sample plans are compiled only for order statistics")
+            };
+            plan.fill(samples, |output, result| {
+                record[self.by.len() + output] = numeric_math_result(result);
+            });
         }
         Ok(Value::Record(record))
     }
@@ -869,22 +841,23 @@ pub(crate) fn summary_fields(
         let kind = input.get(&key.name).map_or("column", String::as_str);
         fields.insert(key.name, kind.into());
     }
-    for metric in plan.metrics {
+    for output in plan.outputs {
+        let metric = &plan.metrics[output.metric];
         let field_type = metric
             .field
             .as_ref()
             .and_then(|field| input.get(&field.name))
             .map(String::as_str);
-        let kind = match metric.initial {
+        let kind = match &metric.initial {
             Measure::First(_) | Measure::Last(_) => field_type.unwrap_or("column"),
             Measure::Numeric(acc) => match acc.fold {
                 Fold::Count => "int",
                 Fold::Average(_) | Fold::Spread { .. } => "float",
-                Fold::Median(_) | Fold::Product(_) => "number",
+                Fold::Order(..) | Fold::Product(_) => "number",
                 _ => field_type.unwrap_or("number"),
             },
         };
-        fields.insert(metric.output, kind.to_owned());
+        fields.insert(output.name, kind.to_owned());
     }
     Some(fields)
 }
@@ -916,67 +889,116 @@ pub(super) fn vb_summarize(
     groups.finish(state)
 }
 
-/// The stream and document paths use the same key identity, group order
-/// and finalization. Reuse the scratch key allocation on a hit.
-struct GroupedSummary {
-    plan: Summary,
+/// A small hint table for frequently repeated scalar keys. A hit avoids both
+/// a string copy and a hash lookup. Always check the full typed key. On a
+/// collision or for a large set of groups the ordered map is authoritative.
+struct GroupIndex {
     groups: IndexMap<Vec<ValueKey>, Group>,
-    keys: Vec<ValueKey>,
+    scratch: Vec<ValueKey>,
+    hints: [u8; 256],
 }
 
-impl GroupedSummary {
-    fn new(plan: Summary) -> Self {
+impl GroupIndex {
+    fn new(plan: &Summary) -> Self {
         let mut groups = IndexMap::new();
         if plan.by.is_empty() {
             // A global summary has a row even if its input is empty.
             groups.insert(Vec::new(), plan.group(std::iter::empty()));
         }
-        let keys = Vec::with_capacity(plan.by.len());
-        Self { plan, groups, keys }
+        Self {
+            groups,
+            scratch: Vec::with_capacity(plan.by.len()),
+            hints: [0; 256],
+        }
+    }
+
+    fn lookup<'k>(
+        &mut self,
+        plan: &Summary,
+        keys: impl Iterator<Item = &'k Value> + Clone,
+    ) -> &mut Group {
+        if plan.by.is_empty() {
+            return &mut self.groups[0];
+        }
+        let mut hint = None;
+        if plan.by.len() == 1 && self.groups.len() <= self.hints.len() {
+            let key = keys.clone().next().unwrap();
+            let slot = match key {
+                Value::Int(n) => Some(*n as u8),
+                Value::String(s) => Some(
+                    s.as_bytes()
+                        .iter()
+                        .rev()
+                        .take(8)
+                        .fold(0u8, |h, b| h.wrapping_mul(31).wrapping_add(*b)),
+                ),
+                _ => None,
+            };
+            if let Some(slot) = slot {
+                let position = &mut self.hints[usize::from(slot)];
+                let index = usize::from(*position);
+                if let Some((stored, _)) = self.groups.get_index(index) {
+                    let hit = match (&stored[0], key) {
+                        (ValueKey::String(a), Value::String(b)) => a == b,
+                        (ValueKey::Int(a), Value::Int(b)) => a == b,
+                        _ => false,
+                    };
+                    if hit {
+                        return &mut self.groups[index];
+                    }
+                }
+                hint = Some(position);
+            }
+        }
+        // Reuse string storage as well as the vector for repeated keys.
+        for (i, value) in keys.clone().enumerate() {
+            match (self.scratch.get_mut(i), value) {
+                (Some(ValueKey::String(slot)), Value::String(text)) => slot.clone_from(text),
+                (Some(slot), _) => *slot = ValueKey::from(value),
+                (None, _) => self.scratch.push(ValueKey::from(value)),
+            }
+        }
+        let index = self
+            .groups
+            .get_index_of(self.scratch.as_slice())
+            .unwrap_or_else(|| {
+                self.groups
+                    .insert_full(std::mem::take(&mut self.scratch), plan.group(keys))
+                    .0
+            });
+        if let (Some(position), Ok(index)) = (hint, u8::try_from(index)) {
+            *position = index;
+        }
+        &mut self.groups[index]
+    }
+}
+
+/// The stream and document paths share key identity, order and finalization.
+struct GroupedSummary {
+    plan: Summary,
+    index: GroupIndex,
+    slots: Vec<Option<usize>>,
+}
+
+impl GroupedSummary {
+    fn new(plan: Summary) -> Self {
+        let index = GroupIndex::new(&plan);
+        Self {
+            plan,
+            index,
+            slots: Vec::new(),
+        }
     }
 
     fn add(&mut self, row: &Value) {
-        let group = self
-            .plan
-            .lookup(&mut self.groups, &mut self.keys, self.plan.keys(row));
+        let group = self.index.lookup(&self.plan, self.plan.keys(row));
         self.plan.add(group, row);
     }
 
-    fn decode(&mut self, bytes: &mut [u8]) -> bool {
-        // The grouping columns come first. All measures sharing a field
-        // use one slot, keeping its original type for keys, first and last.
-        let mut fields = IndexMap::new();
-        for key in &self.plan.by {
-            fields.insert(key.name.clone(), false);
-        }
-        let mut slots = Vec::with_capacity(self.plan.metrics.len());
-        for metric in &self.plan.metrics {
-            let slot = metric.field.as_ref().map(|field| {
-                let entry = fields.entry(field.name.clone());
-                let index = entry.index();
-                *entry.or_insert(true) &= matches!(metric.initial, Measure::Numeric(_));
-                index
-            });
-            slots.push(slot);
-        }
-        let plan = &self.plan;
-        crate::value::visit_json_fields(bytes, &fields, |row| {
-            let keys = row[..plan.by.len()].iter();
-            let group = plan.lookup(&mut self.groups, &mut self.keys, keys);
-            for (acc, slot) in group.values.iter_mut().zip(&slots) {
-                acc.add(slot.map_or(&Value::Null, |i| &row[i]));
-            }
-        })
-    }
-
     fn finish(self, state: &mut ShellState) -> Result<PipelineData, i32> {
-        let mut result = Vec::with_capacity(self.groups.len());
-        for group in self.groups.into_values() {
-            result.push(self.plan.finish(group).map_err(|msg| {
-                eprintln!("{msg}");
-                state.set_error(msg, 1);
-                1
-            })?);
+        let mut result = Vec::with_capacity(self.index.groups.len());
+        for group in self.index.groups.into_values() {
+            result.push(self.plan.finish_group(group, state)?);
         }
         Ok(PipelineData::Values(result))
     }
@@ -985,7 +1007,7 @@ impl GroupedSummary {
 /// An integer product stays exact unless a float occurs. Keep a rounded
 /// prefix in parallel in case a later float follows an i128 overflow. A
 /// subsequent integer zero always recovers the exact product.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 enum Product {
     Integer { exact: Option<i128>, rounded: f64 },
     Float(f64),
@@ -1046,6 +1068,35 @@ mod projection_tests {
     use super::*;
 
     #[test]
+    fn one_sample_vector_per_field_and_group() {
+        let args = "p99 n median m p50 n p95 m median n p0 n"
+            .split_ascii_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let summary = Summary::parse(&args).unwrap();
+        assert_eq!(summary.outputs.len(), 6);
+        assert_eq!(summary.metrics.len(), 2);
+        let mut group = summary.group(std::iter::empty());
+        for i in 0..50 {
+            let row = Value::Record(indexmap::indexmap! {
+                "n".to_owned() => Value::Int(i),
+                "m".to_owned() => Value::Int(-i),
+            });
+            summary.add(&mut group, &row);
+        }
+        for measure in group.values {
+            let Measure::Numeric(Accumulator {
+                fold: Fold::Order(_, samples),
+                ..
+            }) = measure
+            else {
+                panic!("expected an order statistic")
+            };
+            assert_eq!(samples.len(), 50);
+        }
+    }
+
+    #[test]
     fn late_fallback_never_repeats_a_numeric_prefix() {
         for input in [
             r#"[{"n":4},{"n":8},{"n":12}]"#,
@@ -1060,9 +1111,9 @@ mod projection_tests {
                 } else {
                     JsonReduction::new("math", &[op.to_owned(), "n".to_owned()])
                 };
-                let Reduction::Numeric(acc, _) = plan
+                let Reduction::Numeric(NumericReduction { mut acc, .. }) = plan
                     .unwrap()
-                    .decode(&mut input.as_bytes().to_vec())
+                    .decode(&mut input.as_bytes().to_vec(), None)
                     .unwrap()
                     .0
                 else {
@@ -1071,17 +1122,6 @@ mod projection_tests {
                 assert_eq!(acc.n, 3, "{input} {op}");
                 assert_eq!(acc.finish().unwrap(), Value::Int(expected), "{input} {op}");
             }
-        }
-    }
-
-    #[test]
-    fn line_projection_requires_the_whole_record() {
-        let plan = StreamProjection::Field("n".to_owned());
-        for input in [r#"{"n":4}{}"#, r#"{"n":4},"#, r#"{"n":4,"x":1e999}"#] {
-            let expected = serde_json::from_str::<serde_json::Value>(input).unwrap_err();
-            assert!(plan.compact_line(input.as_bytes()).is_none());
-            let actual = plan.decode_line(input).unwrap_err();
-            assert_eq!(actual.to_string(), expected.to_string(), "{input}");
         }
     }
 }

@@ -1,12 +1,13 @@
 //! Recognize the subset of compact JSON records used in common log files.
 //! Validate every byte of the object, including ignored fields. Escapes,
-//! nesting and other numbers use the normal serde parser.
+//! nesting, exponents and long numbers use the normal serde parser.
 use super::{NumericValue, Value};
 
 pub(super) enum Cell<'a> {
     Null,
     Bool(bool),
     Int(i64),
+    Float(f64),
     Text(&'a [u8]),
 }
 
@@ -16,6 +17,7 @@ impl Cell<'_> {
             Self::Null => None,
             Self::Bool(b) => Some(NumericValue::Int(i64::from(b))),
             Self::Int(n) => Some(NumericValue::Int(n)),
+            Self::Float(n) => Some(NumericValue::Float(n)),
             Self::Text(text) => NumericValue::parse(std::str::from_utf8(text).ok()?),
         }
     }
@@ -35,6 +37,7 @@ impl Cell<'_> {
             Self::Null => Value::Null,
             Self::Bool(b) => Value::Bool(b),
             Self::Int(n) => Value::Int(n),
+            Self::Float(n) => Value::Float(n),
             Self::Text(text) => {
                 Value::String(std::str::from_utf8(text).expect("ASCII string").to_owned())
             }
@@ -57,7 +60,10 @@ pub(super) fn object<'a>(
     Some((sample, used))
 }
 
-fn scan_object<'a>(bytes: &'a [u8], mut field: impl FnMut(&'a [u8], Cell<'a>)) -> Option<usize> {
+pub(super) fn scan_object<'a>(
+    bytes: &'a [u8],
+    mut field: impl FnMut(&'a [u8], Cell<'a>),
+) -> Option<usize> {
     let mut rest = bytes.strip_prefix(b"{")?;
     loop {
         let (key, tail) = plain_string(rest)?;
@@ -82,8 +88,15 @@ fn scan_object<'a>(bytes: &'a [u8], mut field: impl FnMut(&'a [u8], Cell<'a>)) -
             }
             b'-' | b'0'..=b'9' => {
                 let (number, tail) = plain_integer(rest)?;
-                rest = tail;
-                Cell::Int(number)
+                if let [b'.', fraction @ ..] = tail {
+                    let (value, tail) = decimal(number.unsigned_abs(), fraction)?;
+                    let negative = rest[0] == b'-';
+                    rest = tail;
+                    Cell::Float(if negative { -value } else { value })
+                } else {
+                    rest = tail;
+                    Cell::Int(number)
+                }
             }
             _ => return None,
         };
@@ -160,6 +173,7 @@ pub(super) fn array_fields<'a, R>(
 const SHORT_STRING_BYTES: usize = 12;
 
 /// Accept unescaped ASCII only. Stop at quotes, escapes and control bytes.
+#[inline(always)]
 fn plain_string(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     let text = bytes.strip_prefix(b"\"")?;
     // Short keys and values usually end in the first few bytes.
@@ -196,8 +210,8 @@ fn long_string(text: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((&text[..SHORT_STRING_BYTES + end], &tail[end + 1..]))
 }
 
-/// Eighteen digits fit in i64. Delegate longer integers, floats and -0 to
-/// serde_json. A leading zero is complete and must be followed by a delimiter.
+/// Eighteen digits fit in i64. Delegate longer integers and bare -0 to
+/// serde_json. A leading zero needs a delimiter or a decimal point.
 /// Inline this loop so projections that discard numbers can drop the
 /// accumulation and streamed records avoid a call per integer.
 #[inline(always)]
@@ -208,7 +222,7 @@ fn plain_integer(bytes: &[u8]) -> Option<(i64, &[u8])> {
     let negative = *bytes.first()? == b'-';
     let digits = &bytes[usize::from(negative)..];
     if !matches!(digits.first(), Some(b'1'..=b'9')) {
-        return None;
+        return digits.starts_with(b"0.").then(|| (0, &digits[1..]));
     }
     let mut value = 0i64;
     for (i, &byte) in digits.iter().enumerate() {
@@ -221,4 +235,73 @@ fn plain_integer(bytes: &[u8]) -> Option<(i64, &[u8])> {
         value = value * 10 + i64::from(byte - b'0');
     }
     None
+}
+
+/// Keep both integers exactly representable in binary64. A single division
+/// then agrees with the normal decoder, including halfway cases. Use the
+/// full parser when the significand or the scale needs more than 15 digits.
+#[inline(never)]
+fn decimal(mut value: u64, fraction: &[u8]) -> Option<(f64, &[u8])> {
+    let mut scale = 1u64;
+    for (i, &byte) in fraction.iter().enumerate() {
+        if !byte.is_ascii_digit() {
+            return (i != 0).then(|| (value as f64 / scale as f64, &fraction[i..]));
+        }
+        if i == 15 || value >= 100_000_000_000_000 {
+            return None;
+        }
+        value = value * 10 + u64::from(byte - b'0');
+        scale *= 10;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_decimals_match_the_full_decoder_bit_for_bit() {
+        for token in [
+            "0.0",
+            "-0.0",
+            "-0.25",
+            "0.000000000000001",
+            "0.999999999999999",
+            "123456789.123456",
+            "-99999999999999.9",
+            "0.1",
+            "1.00",
+        ] {
+            let input = format!(r#"{{"k":{token},"k":{token}}}"#);
+            let Some((Some(Cell::Float(number)), used)) = object(input.as_bytes(), Some("k"))
+            else {
+                panic!("expected a compact decimal in {input}");
+            };
+            assert_eq!(used, input.len());
+            let expected: f64 = serde_json::from_str(token).unwrap();
+            assert_eq!(number.to_bits(), expected.to_bits(), "{token}");
+        }
+    }
+
+    #[test]
+    fn ambiguous_and_invalid_decimals_defer_to_the_full_decoder_even_when_ignored() {
+        for token in [
+            "0.0000000000000001",
+            "99999999999999.99",
+            "123456789012345678.1",
+            "1.25e2",
+            "-0",
+            "00.1",
+            "-00.0",
+            "1.",
+            "-0.",
+            ".1",
+            "1.2.3",
+            "0.1e999",
+        ] {
+            let input = format!(r#"{{"key":1,"ignore":{token}}}"#);
+            assert!(object(input.as_bytes(), Some("key")).is_none(), "{input}");
+        }
+    }
 }

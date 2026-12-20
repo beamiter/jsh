@@ -558,6 +558,14 @@ impl CallArray {
     }
 }
 
+/// A prefix on the scope stack is visible to later assignments. A
+/// redirect temporarily removes it from lookup, but a write during
+/// expansion still updates a binding with the same name.
+pub(crate) enum PendingPrefix {
+    Visible(usize),
+    Hidden(VarScope),
+}
+
 /// One function's (or one command's temporary) variables.
 #[derive(Debug, Clone, Default)]
 pub struct VarScope {
@@ -1137,17 +1145,19 @@ impl ShellState {
             .collect()
     }
 
+    fn sync_exported_scalar(name: &str, value: &str) {
+        if std::env::var_os(name).as_deref() != Some(std::ffi::OsStr::new(value)) {
+            set_env_checked(name, value);
+            note_env_name(name);
+        }
+    }
+
     /// Bring the process environment entry for `name` in line with the
     /// shell's exported view of it. External commands inherit the process
     /// environment through `execvp`, so it has to be exact.
     pub(crate) fn sync_env(&self, name: &str) {
         match self.exported_value(name) {
-            Some(value) => {
-                if std::env::var_os(name).as_deref() != Some(std::ffi::OsStr::new(value)) {
-                    set_env_checked(name, value);
-                    note_env_name(name);
-                }
-            }
+            Some(value) => Self::sync_exported_scalar(name, value),
             None => {
                 // Every assignment to an unexported variable lands here, and
                 // getenv locks and scans the whole environment: skip it for
@@ -1567,7 +1577,7 @@ impl ShellState {
         self.report_assignment_result(result)
     }
 
-    fn eval_assignment_index(&mut self, subscript: &str) -> AssignmentResult<i64> {
+    pub(crate) fn eval_assignment_index(&mut self, subscript: &str) -> AssignmentResult<i64> {
         if let Some(n) = constant_index(subscript) {
             return Ok(n);
         }
@@ -1593,6 +1603,26 @@ impl ShellState {
             |_| (),
         );
         self.report_assignment_result(result).is_some()
+    }
+
+    /// Arithmetic has already resolved the subscript. A refused write
+    /// stops the expression before evaluating any subsequent operands.
+    pub(crate) fn assign_arithmetic(
+        &mut self,
+        name: &str,
+        key: Option<&str>,
+        value: &str,
+    ) -> AssignmentResult<()> {
+        match key.or_else(|| self.is_array(name).then_some("0")) {
+            Some(key) => self.assign_element_with(
+                name,
+                key,
+                value,
+                ElementAssignment::Ordinary { append: false },
+                |_| (),
+            ),
+            None => self.assign_expansion_scalar(name, value, |_| ()),
+        }
     }
 
     /// Assign an element from shell syntax and pass failures to the caller.
@@ -2412,51 +2442,179 @@ impl ShellState {
         });
     }
 
-    /// Bind `name=value` in the innermost (temporary) scope, exported, as a
-    /// prefix assignment does for the command it precedes. A readonly
-    /// variable is refused and reported.
-    pub fn set_temp_var(&mut self, name: &str, value: &str) -> bool {
-        let slot = self.slot_of(name);
-        if !self.check_writable(slot, name) {
-            return false;
+    pub(crate) fn collect_prefix(
+        &mut self,
+        export_early: bool,
+        expand: impl FnOnce(&mut Self),
+    ) -> VarScope {
+        let index = self.local_vars_stack.len();
+        let outer = self.expanding_prefix.replace(PendingPrefix::Visible(index));
+        self.push_temp_scope();
+        expand(self);
+        let scope = if export_early {
+            self.detach_scope()
+        } else {
+            self.local_vars_stack.pop()
         }
-        let attrs = slot
-            .and_then(|s| self.var_at(s, name))
-            .map(|v| v.attrs)
-            .unwrap_or_default();
-        let Some(stored) = self.transform_value(attrs, value, None) else {
+        .expect("pending prefix scope");
+        self.expanding_prefix = outer;
+        scope
+    }
+
+    /// Resolve a prefix before expanding its value. A readonly name skips
+    /// that assignment, including any substitutions in its right-hand side.
+    pub(crate) fn prefix_target<'a>(&mut self, name: &'a str) -> Option<Cow<'a, str>> {
+        let mut target = Cow::Borrowed(name);
+        let Some(var) = self.find_variable(name) else {
+            return Some(target);
+        };
+        if var.attrs.contains(VarAttrs::NAMEREF) {
+            let resolved = self.assignment_target(name)?;
+            if resolved.subscript.is_none() {
+                target = Cow::Owned(resolved.name);
+            }
+        } else if !var.attrs.contains(VarAttrs::READONLY) {
+            return Some(target);
+        }
+        self.check_writable(self.slot_of(&target), &target)
+            .then_some(target)
+    }
+
+    /// Bind a command's prefix variable as an exported scalar.
+    pub fn set_temp_var(&mut self, name: &str, value: &str) -> bool {
+        let Some(target) = self.prefix_target(name) else {
             return false;
         };
-        let Some(scope) = self.local_vars_stack.last_mut() else {
-            self.store_scalar_at(Slot::Global, name, stored);
-            return true;
-        };
-        let mut attrs = attrs;
-        attrs.remove(
-            VarAttrs::ARRAY
-                .union(VarAttrs::ASSOC)
-                .union(VarAttrs::NAMEREF),
-        );
-        attrs.insert(VarAttrs::EXPORT);
-        scope.vars.insert(
-            name.to_string(),
-            Variable {
-                value: VarValue::Scalar(stored),
-                attrs,
-            },
-        );
-        self.sync_env(name);
+        self.bind_prefix(&target, value.to_owned(), false, true);
         true
     }
 
-    /// Pop the current local variable scope (for function exit), restoring
-    /// the environment entries its exported variables had shadowed.
+    /// The caller has checked that the prefix target is writable. An
+    /// append uses the old variable's arithmetic and case attributes, but
+    /// the temporary binding itself is always a plain exported string.
+    pub(crate) fn bind_prefix(
+        &mut self,
+        name: &str,
+        mut value: String,
+        append: bool,
+        export_early: bool,
+    ) {
+        if append {
+            let attrs = self
+                .find_variable(name)
+                .map(|v| v.attrs)
+                .unwrap_or_default();
+            let old = self.get_var(name).unwrap_or_default().to_owned();
+            value = match self.transform_assignment_value(attrs, &value, Some(&old)) {
+                Ok(value) => value,
+                Err((message, kind)) => {
+                    self.raise_expansion_error(message, kind);
+                    return;
+                }
+            };
+        }
+        let Some(scope) = self.local_vars_stack.last_mut() else {
+            self.store_scalar_at(Slot::Global, name, value);
+            return;
+        };
+        scope
+            .vars
+            .insert(name.to_string(), Variable::exported(value));
+        if export_early {
+            self.sync_env(name);
+        }
+    }
+
+    /// Remove a scope and restore the environment entries it shadowed.
+    fn detach_scope(&mut self) -> Option<VarScope> {
+        let scope = self.local_vars_stack.pop()?;
+        for name in scope.vars.keys() {
+            self.sync_env(name);
+        }
+        Some(scope)
+    }
+
     pub fn pop_local_scope(&mut self) {
-        if let Some(scope) = self.local_vars_stack.pop() {
-            for name in scope.vars.keys() {
-                self.sync_env(name);
+        self.detach_scope();
+    }
+
+    fn restore_prefix(&mut self, scope: VarScope) {
+        debug_assert!(scope.temporary);
+        self.local_vars_stack.push(scope);
+        // The top scope already supplies the exported scalar. Avoid
+        // looking up the same binding again in the scope chain.
+        for (name, var) in &self.local_vars_stack.last().unwrap().vars {
+            match &var.value {
+                VarValue::Scalar(value) if var.attrs.contains(VarAttrs::EXPORT) => {
+                    Self::sync_exported_scalar(name, value);
+                }
+                _ => self.sync_env(name),
             }
         }
+    }
+
+    /// A redirect in a prefix substitution uses the surrounding shell,
+    /// even when the substitution itself can see earlier prefix assignments.
+    /// An intervening function scope establishes a new command context.
+    pub(crate) fn without_pending_prefix<R>(&mut self, run: impl FnOnce(&mut Self) -> R) -> R {
+        let Some(PendingPrefix::Visible(index)) = self.expanding_prefix else {
+            return run(self);
+        };
+        if self.local_vars_stack.len() != index + 1 {
+            return run(self);
+        }
+        let scope = self.detach_scope().expect("pending prefix scope");
+        self.expanding_prefix = Some(PendingPrefix::Hidden(scope));
+        let result = run(self);
+        let Some(PendingPrefix::Hidden(scope)) =
+            self.expanding_prefix.replace(PendingPrefix::Visible(index))
+        else {
+            unreachable!("nested prefixes restore the enclosing scope")
+        };
+        self.restore_prefix(scope);
+        result
+    }
+
+    /// An assignment made *by* an expansion writes to the caller. If a
+    /// preceding prefix bound the same name, also update its raw text.
+    /// The expansion yields the caller's attribute-processed value.
+    pub(crate) fn assign_expansion_scalar<T>(
+        &mut self,
+        name: &str,
+        value: &str,
+        result: impl FnOnce(&str) -> T,
+    ) -> AssignmentResult<T> {
+        let write = |state: &mut Self| {
+            state.try_assign_scalar(name, value, false)?;
+            if let Some(PendingPrefix::Hidden(scope)) = &mut state.expanding_prefix {
+                if let Some(var) = scope.vars.get_mut(name) {
+                    var.value = VarValue::Scalar(value.to_owned());
+                }
+            }
+            Ok(result(state.get_var(name).unwrap_or(value)))
+        };
+        if let Some(PendingPrefix::Visible(index)) = self.expanding_prefix {
+            if self.local_vars_stack[index].vars.contains_key(name) {
+                return self.without_pending_prefix(write);
+            }
+        }
+        write(self)
+    }
+
+    /// Reinstall the expanded prefix only for the command itself. Its
+    /// redirects have already seen the caller's variables and environment.
+    pub(crate) fn with_prefix<R>(
+        &mut self,
+        scope: Option<VarScope>,
+        run: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let Some(scope) = scope else {
+            return run(self);
+        };
+        self.restore_prefix(scope);
+        let result = run(self);
+        self.pop_local_scope();
+        result
     }
 
     /// Bind a plain scalar declaration after the caller established that

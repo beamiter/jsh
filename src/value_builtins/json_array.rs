@@ -3,8 +3,8 @@
 //! Validate complete elements before publishing them. Numeric projections
 //! recognize a subset of flat ASCII records and defer all other forms to
 //! serde_json. Keep framing state across reads to avoid rescanning split rows.
-use super::{readers::RowProjection, PipelineData, Value, MAX_OPEN_FILE_BYTES};
-use crate::pipeline_data::record_stream_failure;
+use super::{order::RecordOrder, readers::RowProjection, PipelineData, Value, MAX_OPEN_FILE_BYTES};
+use crate::pipeline_data::{record_stream_failure, ValueStream};
 use crate::value::JsonValueInput;
 use std::io::{self, BufRead};
 
@@ -13,35 +13,46 @@ use std::io::{self, BufRead};
 pub(super) const BUFFER_BYTES: usize = 64 * 1024;
 
 pub(super) fn rows(reader: impl BufRead + Send + 'static) -> PipelineData {
-    array_rows(reader, None)
+    PipelineData::Stream(Box::new(members(reader, None)))
 }
 
-pub(super) fn projected_rows(
-    reader: impl BufRead + Send + 'static,
-    projection: RowProjection,
-) -> PipelineData {
-    array_rows(reader, Some(projection))
-}
-
-fn array_rows(
-    reader: impl BufRead + Send + 'static,
+pub(super) fn members(
+    reader: impl BufRead,
     projection: Option<RowProjection>,
-) -> PipelineData {
+) -> impl Iterator<Item = Value> {
     let mut array = ArrayReader::new(reader);
     array.projection = projection;
-    let members = std::iter::from_fn(move || match array.read_member() {
+    std::iter::from_fn(move || match array.read_member() {
         Ok(value) => value,
         Err(error) => {
-            if crate::signal::pending_status().is_none() {
-                record_stream_failure(format!(
-                    "from-json: array element {}: {error}",
-                    array.element.max(1)
-                ));
-            }
+            array.report(error);
             None
         }
+    })
+    .fuse()
+}
+
+pub(super) fn ordered_rows(
+    reader: impl BufRead + Send + 'static,
+    mut order: RecordOrder,
+) -> PipelineData {
+    let rows = std::iter::once_with(move || {
+        let mut array = ArrayReader::new(reader);
+        loop {
+            let member = array.read_or_retain(|window| {
+                order.compact_member(window, |used| delimiter(window, used))
+            });
+            match member {
+                Ok(Some(row)) => order.push_row(row),
+                Ok(None) => return order.finish_json(),
+                Err(error) => {
+                    array.report(error);
+                    return Box::new(std::iter::empty()) as ValueStream;
+                }
+            }
+        }
     });
-    PipelineData::Stream(Box::new(members.fuse()))
+    PipelineData::Stream(Box::new(rows.flatten()))
 }
 
 /// Field completion can inspect a bounded sample with the same framing
@@ -69,6 +80,11 @@ fn whitespace(bytes: &[u8]) -> usize {
         .count()
 }
 
+fn delimiter(bytes: &[u8], used: usize) -> Option<usize> {
+    let end = used + whitespace(&bytes[used..]);
+    matches!(bytes.get(end), Some(b',' | b']')).then_some(end)
+}
+
 /// Most rows fit in the current buffer. Let the decoder find their end while
 /// decoding them, avoiding a separate framing scan. A successful parse
 /// alone is insufficient: "12" at a buffer boundary might start "123".
@@ -85,8 +101,7 @@ fn buffered_member(
         let JsonValueInput(value) = parser.next()?.ok()?;
         (Some(value), parser.byte_offset())
     };
-    let end = offset + whitespace(&bytes[offset..]);
-    matches!(bytes.get(end), Some(b',' | b']')).then_some((value, end))
+    Some((value, delimiter(bytes, offset)?))
 }
 
 impl<R: BufRead> ArrayReader<R> {
@@ -100,7 +115,45 @@ impl<R: BufRead> ArrayReader<R> {
         }
     }
 
+    fn report(&self, error: io::Error) {
+        if crate::signal::pending_status().is_none() {
+            record_stream_failure(format!(
+                "from-json: array element {}: {error}",
+                self.element.max(1)
+            ));
+        }
+    }
+
     fn read_member(&mut self) -> io::Result<Option<Value>> {
+        // Validate and commit a complete member before switching a strict
+        // get to its column projection. A split delimiter may require a retry.
+        if let Some(RowProjection::Columns(mut plan)) = self
+            .projection
+            .take_if(|projection| projection.needs_record())
+        {
+            while let Some(row) =
+                self.read_or_retain(|window| delimiter(window, plan.rejected_prefix(window)?))?
+            {
+                if let Some(first) = plan.first_record(row) {
+                    self.projection = Some(RowProjection::Columns(plan));
+                    return Ok(Some(first));
+                }
+            }
+            return Ok(None);
+        }
+        self.next_member()
+    }
+
+    fn next_member(&mut self) -> io::Result<Option<Value>> {
+        self.read_or_retain(|_| None)
+    }
+
+    /// An ordered reader can retain a validated slice without building a
+    /// row. Ordinary projections and unprojected reads never retain bytes.
+    fn read_or_retain(
+        &mut self,
+        mut retain: impl FnMut(&[u8]) -> Option<usize>,
+    ) -> io::Result<Option<Value>> {
         let mut opening = self.element == 0;
         if !self.closed {
             self.element += 1;
@@ -157,6 +210,31 @@ impl<R: BufRead> ArrayReader<R> {
                 _ => {}
             }
             let window = &member[..member.len().min(BUFFER_BYTES).min(MAX_OPEN_FILE_BYTES + 1)];
+            // On compact objects the scanner finds the member end as
+            // it validates the fields. A split delimiter still needs framing.
+            if let Some(projection) = &self.projection {
+                if let Some((value, used)) = projection.compact_prefix(window) {
+                    let end = used + whitespace(&window[used..]);
+                    if let Some(delimiter @ (b',' | b']')) = window.get(end) {
+                        self.closed = *delimiter == b']';
+                        self.reader.consume(spaces + end + 1);
+                        if value.is_some() {
+                            return Ok(value);
+                        }
+                        if !self.closed {
+                            self.element += 1;
+                        }
+                        continue;
+                    }
+                }
+            } else if let Some(end) = retain(window) {
+                self.closed = window[end] == b']';
+                self.reader.consume(spaces + end + 1);
+                if !self.closed {
+                    self.element += 1;
+                }
+                continue;
+            }
             let cell = if let Some((value, end)) = buffered_member(window, self.projection.as_ref())
             {
                 self.closed = member[end] == b']';
@@ -317,6 +395,20 @@ mod tests {
     }
 
     #[test]
+    fn rejected_compact_rows_count_towards_split_diagnostics() {
+        let input = br#"[{"n":0},{"n":3,"n":1},{"n":2}  ,{"n":0},{"n":4}{}]"#;
+        for size in 1..=input.len() {
+            let mut reader = ArrayReader::new(BufReader::with_capacity(size, input.as_slice()));
+            let filter = crate::value_builtins::FieldComparison::new("n", "-gt", "1").unwrap();
+            reader.projection = Some(RowProjection::Filter(Box::new(filter)));
+            assert_eq!(reader.read_member().unwrap(), Some(Value::Int(2)));
+            assert_eq!(reader.element, 3);
+            assert!(reader.read_member().is_err(), "chunk size {size}");
+            assert_eq!(reader.element, 5);
+        }
+    }
+
+    #[test]
     fn split_projections_match_complete_records_and_diagnostics() {
         for input in [
             r#"[{"n":2,"n":-13},{"n":0,"s":"λ"} ,{"n":true},{"n":"4.5"}]"#,
@@ -329,7 +421,7 @@ mod tests {
                 let mut plain = ArrayReader::new(input.as_bytes());
                 let mut fast = ArrayReader::new(BufReader::with_capacity(size, input.as_bytes()));
                 fast.projection = Some(RowProjection::Reduce(
-                    crate::value_builtins::StreamProjection::Field("n".to_owned()),
+                    crate::value_builtins::aggregate::StreamProjection::Field("n".to_owned()),
                 ));
                 loop {
                     let expected = plain

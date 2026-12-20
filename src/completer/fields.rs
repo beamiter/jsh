@@ -116,6 +116,10 @@ fn summary_operations(prefix: &str) -> Option<Vec<Completion>> {
         ("sum", "Sum a numeric column"),
         ("avg", "Average a numeric column"),
         ("median", "Median of a numeric column"),
+        ("p50", "50th percentile by nearest rank"),
+        ("p90", "90th percentile by nearest rank"),
+        ("p95", "95th percentile by nearest rank"),
+        ("p99", "99th percentile by nearest rank"),
         ("product", "Multiply values in a numeric column"),
         ("min", "Minimum"),
         ("max", "Maximum"),
@@ -1119,6 +1123,18 @@ mod tests {
         let targets =
             complete_pipe_targets("cat file | from-ndjson | where {|x| $x.ok} | su", "su");
         assert_eq!(targets.first().unwrap().text, "summarize");
+    }
+
+    #[test]
+    fn percentile_operations_complete_fields_and_projected_output_names() {
+        let mut state = ShellState::new(false);
+        for command in ["summarize", "math"] {
+            let start = format!("range 1..4 | wrap ms | {command}");
+            assert!(candidates(&format!("{start} p9"), &mut state).contains(&"p95".into()));
+            assert_eq!(candidates(&format!("{start} p73 m"), &mut state), ["ms"]);
+        }
+        let query = "range 1..4 | wrap ms | summarize p95 ms median ms p99 ms | get p99_";
+        assert_eq!(candidates(query, &mut state), ["p99_ms"]);
     }
 
     #[test]

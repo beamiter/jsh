@@ -135,28 +135,36 @@ pub(super) fn promote_accepted(completions: Vec<Completion>, cmd: &str) -> Vec<C
 /// nothing to highlight, and text the pattern does not match at all yields
 /// no offsets rather than a partial run.
 pub fn match_positions(text: &str, pattern: &str) -> Vec<usize> {
-    if pattern.is_empty() {
-        return Vec::new();
+    let mut positions = Vec::new();
+    if walk_matches(text, pattern, |offset| positions.push(offset)) {
+        positions
+    } else {
+        Vec::new()
     }
+}
+
+/// Filter the menu without allocating highlight positions for offscreen
+/// candidates. An empty query restores all candidates from the original Tab.
+pub(crate) fn matches_subsequence(text: &str, pattern: &str) -> bool {
+    walk_matches(text, pattern, |_| {})
+}
+
+fn walk_matches(text: &str, pattern: &str, mut matched: impl FnMut(usize)) -> bool {
     // Offsets must index the original text, and lowercasing can change a
     // character's length, so the walk stays on the original and folds case
     // one character at a time.
     let fold = |ch: char| ch.to_lowercase().next().unwrap_or(ch);
     let mut pattern_chars = pattern.chars().map(fold).peekable();
-    let mut positions = Vec::new();
     for (offset, ch) in text.char_indices() {
         let Some(&wanted) = pattern_chars.peek() else {
             break;
         };
         if fold(ch) == wanted {
             pattern_chars.next();
-            positions.push(offset);
+            matched(offset);
         }
     }
-    if pattern_chars.peek().is_some() {
-        return Vec::new();
-    }
-    positions
+    pattern_chars.peek().is_none()
 }
 
 /// Prefix matches in their source order when any exist; otherwise

@@ -51,11 +51,12 @@ fn out_of_range_positions_do_not_wrap_to_the_script_name() {
 }
 
 #[test]
-fn nounset_checks_command_words_before_scalar_and_array_values() {
+fn nounset_checks_command_words_then_assignments_from_left_to_right() {
     for (words, name) in [
         (r#"a="$first" echo "$second""#, "second"),
         (r#"a=("$first" "$second")"#, "first"),
-        (r#"a=("$first") b="$second""#, "second"),
+        (r#"a=("$first") b="$second""#, "first"),
+        (r#"a="$first" b=("$second")"#, "first"),
     ] {
         let output = shell(&format!("set -u; {words}")).output().unwrap();
         assert_eq!(output.status.code(), Some(127));
@@ -65,6 +66,10 @@ fn nounset_checks_command_words_before_scalar_and_array_values() {
             format!("jsh: {name}: unbound variable\n")
         );
     }
+    check(
+        r#"set -u; a=(first) b="${a[0]}" c=("$b"); echo "$b ${c[0]}""#,
+        "first first\n",
+    );
 }
 
 #[test]
