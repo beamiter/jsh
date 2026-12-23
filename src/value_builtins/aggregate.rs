@@ -151,10 +151,7 @@ impl Accumulator {
             return Ok(Value::Null);
         }
         let number = match &mut self.fold {
-            Fold::Count => NumericValue::Int(
-                i64::try_from(self.n)
-                    .map_err(|_| "count: integer result is outside the i64 range")?,
-            ),
+            Fold::Count => return count_result(self.n),
             Fold::Sum(Total::Integer(sum)) => NumericValue::Int(
                 i64::try_from(*sum)
                     .map_err(|_| "math sum: integer result is outside the i64 range")?,
@@ -228,6 +225,7 @@ pub(crate) struct JsonReduction(Reduction);
 enum Reduction {
     Numeric(NumericReduction),
     Groups(Box<GroupedSummary>),
+    Histogram(String, Box<super::Histogram>),
     Slice {
         rows: Vec<Value>,
         limit: usize,
@@ -360,7 +358,7 @@ impl JsonReduction {
         &mut self,
         filter: Option<super::FieldComparison>,
     ) -> Option<super::RowProjection> {
-        if filter.is_some() || matches!(self.0, Reduction::Groups(_)) {
+        if filter.is_some() || matches!(self.0, Reduction::Groups(_) | Reduction::Histogram(..)) {
             return Some(super::RowProjection::Columns(Box::new(
                 self.columns(filter)?,
             )));
@@ -379,6 +377,7 @@ impl JsonReduction {
             ("math", [op] | [op, _]) if op != "count" => {
                 Reduction::Numeric(NumericReduction::new(Fold::new(op)?, args.get(1).cloned()))
             }
+            ("histogram", [field]) => Reduction::Histogram(field.clone(), Box::default()),
             ("summarize", _) => {
                 let plan = Summary::parse(args).ok()?;
                 if plan.runs {
@@ -403,7 +402,7 @@ impl JsonReduction {
         bytes: &mut [u8],
         filter: Option<super::FieldComparison>,
     ) -> Option<Self> {
-        if filter.is_some() || matches!(self.0, Reduction::Groups(_)) {
+        if filter.is_some() || matches!(self.0, Reduction::Groups(_) | Reduction::Histogram(..)) {
             return self.decode_columns(bytes, filter);
         }
         let valid = match &mut self.0 {
@@ -421,7 +420,9 @@ impl JsonReduction {
                     }
                 })
             }
-            Reduction::Groups(_) => unreachable!("handled by the column decoder"),
+            Reduction::Groups(_) | Reduction::Histogram(..) => {
+                unreachable!("handled by the column decoder")
+            }
             Reduction::Slice { rows, limit, tail } => {
                 // Counting before decoding helps small tails. For large
                 // requests or short documents the extra scan can cost
@@ -458,6 +459,11 @@ impl JsonReduction {
                     }
                 }
             }
+            Reduction::Histogram(_, histogram) => {
+                for cell in rows {
+                    histogram.add(std::borrow::Cow::Owned(cell));
+                }
+            }
             Reduction::Groups(groups) => {
                 for row in rows {
                     let Value::List(cells) = row else {
@@ -476,6 +482,7 @@ impl JsonReduction {
         match self.0 {
             Reduction::Numeric(numeric) => numeric.finish(state),
             Reduction::Groups(groups) => groups.finish(state),
+            Reduction::Histogram(_, histogram) => Ok(histogram.finish()),
             Reduction::Slice { rows, .. } => Ok(PipelineData::Values(rows)),
         }
     }
@@ -559,11 +566,15 @@ enum Measure {
     Numeric(Accumulator),
     First(Option<Value>),
     Last(Value),
+    NonNull(u64),
+    Distinct(HashSet<ValueKey>),
 }
 
 impl Measure {
     fn new(op: &str) -> Option<Self> {
         Some(match op {
+            "count-nonnull" => Self::NonNull(0),
+            "count-distinct" => Self::Distinct(HashSet::new()),
             "first" => Self::First(None),
             "last" => Self::Last(Value::Null),
             _ => Self::Numeric(Accumulator::new(Fold::new(op)?)),
@@ -576,6 +587,12 @@ impl Measure {
                 slot.get_or_insert_with(|| selected.clone());
             }
             Self::Last(slot) => slot.clone_from(selected),
+            Self::NonNull(n) => *n += u64::from(!matches!(selected, Value::Null)),
+            Self::Distinct(keys) => {
+                if !matches!(selected, Value::Null) {
+                    keys.insert(ValueKey::from(selected));
+                }
+            }
             Self::Numeric(accumulator) => {
                 if matches!(accumulator.fold, Fold::Count) {
                     accumulator.n += 1;
@@ -590,9 +607,17 @@ impl Measure {
         match self {
             Self::First(value) => Ok(value.take().unwrap_or(Value::Null)),
             Self::Last(value) => Ok(std::mem::replace(value, Value::Null)),
+            Self::NonNull(n) => count_result(*n),
+            Self::Distinct(keys) => count_result(keys.len() as u64),
             Self::Numeric(accumulator) => accumulator.finish(),
         }
     }
+}
+
+fn count_result(n: u64) -> Result<Value, &'static str> {
+    i64::try_from(n)
+        .map(Value::Int)
+        .map_err(|_| "count: integer result is outside the i64 range")
 }
 
 struct Metric {
@@ -850,6 +875,7 @@ pub(crate) fn summary_fields(
             .map(String::as_str);
         let kind = match &metric.initial {
             Measure::First(_) | Measure::Last(_) => field_type.unwrap_or("column"),
+            Measure::NonNull(_) | Measure::Distinct(_) => "int",
             Measure::Numeric(acc) => match acc.fold {
                 Fold::Count => "int",
                 Fold::Average(_) | Fold::Spread { .. } => "float",

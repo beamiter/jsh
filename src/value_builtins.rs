@@ -779,6 +779,7 @@ fn vb_group_by(
 // A lazy consumer may drop an emitted closure before the next row is
 // generated. Keep its allocation alive so a new closure cannot reuse its
 // address and accidentally compare equal to the old one.
+#[derive(Clone)]
 struct ClosureKey(Arc<ClosureData>);
 
 impl PartialEq for ClosureKey {
@@ -797,7 +798,7 @@ impl std::hash::Hash for ClosureKey {
 
 /// Hashable identity for grouping values without confusing their display text.
 /// Keep type tags and collection boundaries, including record field order.
-#[derive(Hash, PartialEq, Eq)]
+#[derive(Clone, Hash, PartialEq, Eq)]
 enum ValueKey {
     Null,
     Bool(bool),
@@ -3623,37 +3624,62 @@ fn vb_histogram(
     args: &[String],
     _state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
-    let mut total = 0usize;
-    let mut buckets: IndexMap<ValueKey, (Value, usize)> = IndexMap::new();
-    for v in input.into_value_iter()? {
-        let key_val = match (args.first(), v) {
-            (None, v) => v,
-            (Some(f), Value::Record(mut record)) => record.swap_remove(f).unwrap_or(Value::Null),
+    let mut histogram = Histogram::default();
+    for row in input.into_value_iter()? {
+        let cell = match (args.first(), row) {
+            (None, value) => value,
+            (Some(field), Value::Record(mut record)) => {
+                record.swap_remove(field).unwrap_or(Value::Null)
+            }
             _ => Value::Null,
         };
-        let key = ValueKey::from(&key_val);
-        buckets.entry(key).or_insert((key_val, 0)).1 += 1;
-        total += 1;
+        histogram.add(std::borrow::Cow::Owned(cell));
     }
     crate::pipeline_data::check_stream_completion()?;
-    let mut rows: Vec<(Value, usize)> = buckets.into_iter().map(|(_, v)| v).collect();
-    rows.sort_by_key(|row| std::cmp::Reverse(row.1));
-    let max = rows.iter().map(|r| r.1).max().unwrap_or(1).max(1);
-    let out: Vec<Value> = rows
-        .into_iter()
-        .map(|(val, count)| {
-            let freq = count as f64 / total as f64;
-            let bar_len = ((count as f64 / max as f64) * 30.0).round() as usize;
-            let bar: String = std::iter::repeat_n('*', bar_len).collect();
-            let mut rec: IndexMap<String, Value> = IndexMap::new();
-            rec.insert("value".to_string(), val);
-            rec.insert("count".to_string(), Value::Int(count as i64));
-            rec.insert("freq".to_string(), Value::Float(freq));
-            rec.insert("bar".to_string(), Value::String(bar));
-            Value::Record(rec)
-        })
-        .collect();
-    Ok(PipelineData::Values(out))
+    Ok(histogram.finish())
+}
+
+/// Keep the first representative (including the sign of floating zero) and
+/// break frequency ties by insertion order, regardless of the input reader.
+#[derive(Default)]
+struct Histogram {
+    buckets: IndexMap<ValueKey, (Value, usize)>,
+    total: usize,
+}
+
+impl Histogram {
+    fn add(&mut self, cell: std::borrow::Cow<'_, Value>) {
+        let key = ValueKey::from(cell.as_ref());
+        self.buckets
+            .entry(key)
+            .or_insert_with(|| (cell.into_owned(), 0))
+            .1 += 1;
+        self.total += 1;
+    }
+
+    fn finish(self) -> PipelineData {
+        let Self { buckets, total } = self;
+        // Drop the identity keys before allocating output records. A stable
+        // sort on the counts preserves first-seen order without reindexing.
+        let mut rows: Vec<_> = buckets.into_values().collect();
+        rows.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        let max = rows.first().map_or(1, |(_, count)| *count);
+        let out = rows
+            .into_iter()
+            .map(|(val, count)| {
+                let freq = count as f64 / total as f64;
+                let bar_len = ((count as f64 / max as f64) * 30.0).round() as usize;
+                let bar: String = std::iter::repeat_n('*', bar_len).collect();
+                let mut rec: IndexMap<String, Value> = IndexMap::new();
+                rec.insert("value".to_string(), val);
+                rec.insert("count".to_string(), Value::Int(count as i64));
+                rec.insert("freq".to_string(), Value::Float(freq));
+                rec.insert("bar".to_string(), Value::String(bar));
+                Value::Record(rec)
+            })
+            .collect();
+        PipelineData::Values(out)
+    }
 }
 
 /// Find the nearest nonempty name for a did-you-mean hint.

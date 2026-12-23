@@ -542,7 +542,7 @@ const SIGS: &[Signature] = &[
         input: Type::Table,
         output: Type::Table,
         params: &[p_rest("aggregates", Type::String)],
-        desc: "Summarize in one pass. Repeat --by FIELD to group, then count or first/last/sum/avg/min/max/median/p0..p100/product/variance/stddev FIELD. Nearest-rank percentiles and median share numeric samples per field and group. First and last preserve input order and use null for missing fields. Defaults to count. With --runs, summarize consecutive equal keys separately. Try summarize --by service count avg ms p95 ms.",
+        desc: "Summarize in one pass. Repeat --by FIELD to group, then count or count-nonnull/count-distinct/first/last/sum/avg/min/max/median/p0..p100/product/variance/stddev FIELD. Field counts skip missing and null values. Distinct counts preserve types. Nearest-rank percentiles and median share numeric samples per field and group. First and last preserve input order and use null for missing fields. Defaults to count. With --runs, summarize consecutive equal keys separately. Try summarize --by service count avg ms p95 ms.",
     },
     Signature {
         name: "math",

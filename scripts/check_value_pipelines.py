@@ -8,6 +8,7 @@ GNU time and require about 1 GiB of temporary disk space. All input is local.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import csv
 from fractions import Fraction
 import hashlib
@@ -175,8 +176,17 @@ def randomized(exe: Path, work: Path, trials: int, seed: int) -> None:
             assert decode(f"{matches} | get id | math p95", source) == [percentile(ids, 95)]
             assert decode(f"{matches} | get --optional id", source) == ids
             assert int(run(f"{matches} | count", source)) == len(ids)
+            counts = Counter(filtered)
+            largest = max(counts.values())
+            histogram = decode(f"{matches} | histogram n", source)
+            assert histogram == [
+                {"value": value, "count": count, "freq": count / len(filtered),
+                 "bar": "*" * int(count / largest * 30 + 0.5)}
+                for value, count in counts.most_common()
+            ], (trial, reader, histogram)
             summary = decode(
-                f"{matches} | summarize count sum id first id last id p99 id median id p50 id",
+                f"{matches} | summarize count sum id first id last id p99 id median id p50 id "
+                "count-distinct n count-nonnull n",
                 source,
             )
             assert summary == [
@@ -184,6 +194,7 @@ def randomized(exe: Path, work: Path, trials: int, seed: int) -> None:
                     "count": len(ids), "sum_id": sum(ids), "first_id": ids[0], "last_id": ids[-1],
                     "p99_id": percentile(ids, 99), "median_id": statistics.median(ids),
                     "p50_id": percentile(ids, 50),
+                    "count-distinct_n": len(counts), "count-nonnull_n": len(filtered),
                 }
             ]
             assert decode(f"{reader} | sort-by -r n | get n", source) == sorted(scores, reverse=True)
@@ -509,6 +520,8 @@ def large(exe: Path, work: Path) -> None:
         filtered = f"{reader} {path} | where n -gt {threshold} | get n | math sum"
         assert int(check(filtered)) == (n * (n - 1) - threshold * (threshold + 1)) // 2
         assert int(check(f"{reader} {path} | count")) == n
+        buckets = check(f"{reader} {path} | histogram grp | select value count | to-json")
+        assert json.loads(buckets) == [{"value": f"g{i}", "count": n // 10} for i in range(10)]
         column = check(f"{reader} {path} | sort-by -r n | get n | to-ndjson")
         assert hashlib.sha256(column).digest() == descending.digest()
         top = check(f"{reader} {path} | sort-by -r n | first 5 | to-json")
@@ -539,6 +552,10 @@ def large(exe: Path, work: Path) -> None:
     # records would exceed the address space limit before the reducer runs.
     assert int(check("from-json compact.json | math sum n")) == n * (n - 1) // 2
     assert int(check("from-json compact.json | count")) == n
+    counts = check("from-json compact.json | summarize count-distinct k count-nonnull k | to-json")
+    assert json.loads(counts) == [{"count-distinct_k": 10, "count-nonnull_k": n}]
+    buckets = check("from-json compact.json | where n -ge 0 | histogram k | get count | to-json")
+    assert json.loads(buckets) == [n // 10] * 10
     selected = "from-json compact.json | where k == 9"
     assert int(check(selected + " | math sum n")) == expected[0]["sum_n"]
     assert int(check(selected + " | get n | math sum")) == expected[0]["sum_n"]

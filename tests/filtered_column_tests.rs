@@ -139,6 +139,15 @@ fn streaming_errors_follow_emitted_rows_but_document_errors_precede_output() {
         ),
     ] {
         check(source, data, stages, "2\n4\nstatus 1 1 1 1 1\n", error);
+        for stage in ["histogram n", "summarize count-distinct n"] {
+            check(
+                source,
+                data,
+                &format!("where n -gt 1 | {stage} | to-ndjson"),
+                "status 1 1 1 1 1\n",
+                error,
+            );
+        }
         check(
             source,
             data,
@@ -555,6 +564,107 @@ fn projected_groups_validate_entire_rows_and_restore_boundaries_on_fallback() {
         "[{\"k\":1,\"n\":900}]\n{\"k\":1,\"n\":2}\n",
         "where k == 1 | math sum n",
         "2\nstatus 0 0 0 0\n",
+        "",
+    );
+}
+
+#[test]
+fn histogram_projections_preserve_ties_nulls_and_whole_typed_cells() {
+    let rows = r#"{"n":"1","p":1}
+{"n":null,"p":1}
+{"n":1,"p":0}
+{"n":1,"\u006e":"1","p":1}
+{"p":1}
+{"n":[1],"p":1}
+{"n":{"k":2},"p":1}
+{"n":1.0,"p":0}
+{"n":1,"p":0}"#;
+    check_json(
+        rows,
+        "where p -gt 0 | histogram n | select value count | to-ndjson",
+        concat!(
+            "{\"value\":\"1\",\"count\":2}\n",
+            "{\"value\":null,\"count\":2}\n",
+            "{\"value\":[1],\"count\":1}\n",
+            "{\"value\":{\"k\":2},\"count\":1}\n",
+            "status 0 0 0 0 0 0\n",
+        ),
+    );
+    check_json(
+        rows,
+        "histogram n | get value | to-ndjson",
+        "\"1\"\nnull\n1\n[1]\n{\"k\":2}\n1.0\nstatus 0 0 0 0 0\n",
+    );
+    check_json(
+        r#"{"n":-0.0}
+{"n":0.0}
+{"n":1}
+{"n":1}"#,
+        "where n -ge 0 | histogram n | to-ndjson",
+        concat!(
+            "{\"value\":-0.0,\"count\":2,\"freq\":0.5,\"bar\":\"******************************\"}\n",
+            "{\"value\":1,\"count\":2,\"freq\":0.5,\"bar\":\"******************************\"}\n",
+            "status 0 0 0 0 0\n",
+        ),
+    );
+}
+
+#[test]
+fn field_counts_preserve_typed_identity_and_skip_only_null_and_missing() {
+    let rows = r#"{"n":null}
+{}
+{"n":"1"}
+{"n":1}
+{"n":1.0}
+{"n":true}
+{"n":""}
+{"n":-0.0}
+{"n":0.0}
+{"n":[1]}
+{"n":[1]}
+{"n":{"a":1,"b":2}}
+{"n":{"b":2,"a":1}}"#;
+    check_json(
+        rows,
+        "summarize count count-nonnull n count-distinct n | to-ndjson",
+        "{\"count\":13,\"count-nonnull_n\":11,\"count-distinct_n\":9}\nstatus 0 0 0 0\n",
+    );
+    check_json(
+        "",
+        "summarize count-distinct n count-nonnull n | to-ndjson",
+        "{\"count-distinct_n\":0,\"count-nonnull_n\":0}\nstatus 0 0 0 0\n",
+    );
+    let records = r#"{"k":"a","n":1}
+{"k":"a","n":1}
+{"k":"b","n":null}
+{"k":"a","n":"1"}"#;
+    check_json(
+        records,
+        "summarize --by k count-distinct n sum n | to-ndjson",
+        concat!(
+            "{\"k\":\"a\",\"count-distinct_n\":2,\"sum_n\":3}\n",
+            "{\"k\":\"b\",\"count-distinct_n\":0,\"sum_n\":null}\n",
+            "status 0 0 0 0\n",
+        ),
+    );
+    check_json(
+        records,
+        "summarize --runs --by k count-distinct n | get count-distinct_n | to-ndjson",
+        "1\n0\n1\nstatus 0 0 0 0 0\n",
+    );
+    let csv = "k,n\na,\na\na,y\nb,x\n";
+    check(
+        "from-csv",
+        csv,
+        "where k == a | summarize count-nonnull n count-distinct n | to-ndjson",
+        "{\"count-nonnull_n\":3,\"count-distinct_n\":2}\nstatus 0 0 0 0 0\n",
+        "",
+    );
+    check(
+        "from-csv",
+        csv,
+        "where k == a | histogram n | get value | to-ndjson",
+        "\"\"\n\"y\"\nstatus 0 0 0 0 0 0\n",
         "",
     );
 }

@@ -300,6 +300,10 @@ impl JsonReduction {
     pub(super) fn columns(&mut self, filter: Option<FieldComparison>) -> Option<ColumnProjection> {
         let (mut fields, output) = match &mut self.0 {
             Reduction::Groups(groups) => (groups.columns(), Output::Group),
+            Reduction::Histogram(field, _) => (
+                indexmap::indexmap! { field.clone() => false },
+                Output::Cell(Some(0)),
+            ),
             Reduction::Numeric(NumericReduction { field, .. }) => {
                 let mut fields = IndexMap::new();
                 let slot = field
@@ -330,6 +334,13 @@ impl JsonReduction {
         let layout = self.columns(filter)?;
         let fields = layout.json();
         let valid = match (&mut self.0, &layout.output) {
+            (Reduction::Histogram(_, histogram), Output::Cell(Some(slot))) => {
+                fields.array(bytes, |row| {
+                    if layout.accepts(row) {
+                        histogram.add(std::borrow::Cow::Borrowed(&row[*slot]));
+                    }
+                })
+            }
             (Reduction::Groups(groups), Output::Group) => fields.array(bytes, |row| {
                 if layout.accepts(row) {
                     groups.add_projected(row);

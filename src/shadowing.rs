@@ -582,7 +582,7 @@ pub(crate) fn filtered_reduction(
     if literal_head(filter)? != "where"
         || !matches!(
             literal_head(consumer)?,
-            "math" | "count" | "length" | "summarize"
+            "math" | "count" | "length" | "summarize" | "histogram"
         )
     {
         return None;
@@ -639,7 +639,7 @@ pub(crate) fn json_reduction(
     let name = literal_head(simple)?;
     if !matches!(
         name,
-        "math" | "count" | "length" | "summarize" | "take" | "first" | "last"
+        "math" | "count" | "length" | "summarize" | "histogram" | "take" | "first" | "last"
     ) {
         return None;
     }

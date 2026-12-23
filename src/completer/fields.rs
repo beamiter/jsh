@@ -111,6 +111,8 @@ fn summary_operations(prefix: &str) -> Option<Vec<Completion>> {
         ("--by", "Group by a column"),
         ("--runs", "Summarize consecutive equal keys"),
         ("count", "Count rows"),
+        ("count-nonnull", "Count non-null values"),
+        ("count-distinct", "Count distinct non-null values by type"),
         ("first", "First value in each group"),
         ("last", "Last value in each group"),
         ("sum", "Sum a numeric column"),
@@ -897,15 +899,15 @@ mod tests {
     }
 
     #[test]
-    fn summary_first_and_last_complete_inputs_and_project_output_names() {
+    fn summary_measures_complete_inputs_and_project_output_names() {
         let mut state = ShellState::new(false);
         let start = "range 1..3 | wrap k | insert foo 1 | summarize --by k";
-        for op in ["first", "last"] {
+        for op in ["first", "last", "count-nonnull", "count-distinct"] {
             assert!(candidates(&format!("{start} "), &mut state).contains(&op.into()));
             assert_eq!(candidates(&format!("{start} {op} fo"), &mut state), ["foo"]);
+            let line = format!("{start} {op} foo | select {op}_");
+            assert_eq!(candidates(&line, &mut state), [format!("{op}_foo")]);
         }
-        let line = format!("{start} first foo last foo | select last_");
-        assert_eq!(candidates(&line, &mut state), ["last_foo"]);
     }
 
     #[test]
