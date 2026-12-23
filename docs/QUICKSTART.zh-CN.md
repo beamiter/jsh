@@ -149,10 +149,22 @@ from-ndjson --strict examples/pipelines/requests.jsonl | where ms -gt 20 | get m
 ```sh
 python3 scripts/bench_startup.py --binary old /path/to/old/jsh \
   --binary new target/release/jsh --samples 1000 --case simple \
-  --case short_script --output startup.json
+  --case literal_printf --case short_script --output startup.json
 ```
 
 每个版本都会启动独立进程。脚本同时记录带超时轮询和阻塞等待两种结果，便于判断 Python 等待子进程退出的方式对 P95 的影响。详见[启动延迟与性能复测](PERFORMANCE_STARTUP_2026-12-19.md)。
+
+## 启动时启用 Bash 常用选项
+
+下面的命令在系统终端运行，预编译包用户可将 `jsh` 换成 `./jsh`。输出为 `READY`。
+
+```sh
+jsh -euo pipefail -c 'printf "%s\n" "$1" | tr a-z A-Z' task ready
+```
+
+`-e` 让未处理的命令失败时停止执行，`-u` 检查未设置的变量，`-o pipefail` 让管道能反映前面阶段的失败。选项可以组合，也可以用 `+u`、`+o pipefail` 逐项关闭。例子里的 `task` 是 `$0`，`ready` 是 `$1`。
+
+把选项写在 `-c` 或 `-s` 前面，或与它们合并为 `-euc`、`-eus`。从标准输入运行脚本时，`jsh -eus -- -x` 会把 `-x` 当作第一个位置参数。只想检查语法可用 `jsh -n script.jsh`，脚本名不含斜杠时会先查当前目录，再查 `PATH`。
 
 ## 读取文件与进程输出
 
@@ -223,6 +235,9 @@ echo '{"items":[{"sku":"A7"}]}' | from-json | get items | flatten | select sku |
 - 试试 `~/`、`~+/`、`~-/`，分别补全主目录、当前目录、上一个目录。补全 `$DIR/` 时，路径含空格或通配符会自动为变量加引号。
 - 在 Emacs 或 Vi 插入模式下，Ctrl-U、Ctrl-K 分别剪切到行首、行尾。Ctrl-W 剪切前一个词，Alt-D 向后剪切。按 Ctrl-Y 可以在下一条命令中粘贴，连续剪切的内容会保持原顺序。
 - 用 Ctrl-_ 撤销，Alt-_ 重做。Vi 普通模式使用 `u` 和 Ctrl-R。连续输入算一步。浏览历史会保留草稿的编辑记录，新提示符会清空记录。每个方向最多保存 128 步、1 MiB 文本，超大草稿可能无法恢复。
+- Ctrl-P 和 Ctrl-N 浏览历史命令。按 Alt-. 插入上一条命令的最后一个词，连按可改用更早的记录。比如上一条命令是 `echo 'a b'`，插入时会保留引号。也可以输入 `!^` 和 `!$` 引用上一条命令的第一个参数和最后一个词。
+- Ctrl-T 交换同一行里的相邻字符，组合字符和表情会一起移动。Ctrl-F 向右移动一个字符。如果已启用 AI 且上一条命令失败，Ctrl-F 仍会请求修复建议。
+- 终端开启括号粘贴时，超过 64 MiB 或含无效 UTF-8 的粘贴会整段丢弃，正在编辑的草稿会保留。
 - 用 Alt-B、Alt-F 按词移动。光标在输入末尾且有建议时，Alt-F 接受建议中的下一个词。
 - 输入内容超过一屏时，编辑器会跟随光标滚动。有足够空间时，补全菜单会为当前输入留出位置。在菜单中按退格键删除筛选字符，可以重新看到先前被过滤掉的候选项。
 - 在支持括号粘贴的终端中，Windows 换行会转为可编辑的多行文本。检查内容后再按 Enter。如果粘贴尚未结束就收到中断信号，编辑器会丢弃终端队列中已有的输入，包括已排队的按键。之后才到达的字节会作为新输入处理。

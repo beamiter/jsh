@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### 2026-12-23 — startup, compact queries and array loading
+
+- Apply Bash-style shell options such as `-euo pipefail` on startup and
+  reflect command and stdin modes in `$-`. Resolve scripts consistently
+  for syntax checking. Avoid initializing a full shell for constant
+  output and status builtins in a single command string.
+- Reuse short, validated JSON key spellings across records. Validate
+  each object and test the final predicate value before converting
+  projected output cells. Check NDJSON record boundaries in the same pass.
+- Bulk-load empty, ordinary indexed arrays and avoid per-byte expansion
+  masks for standalone quoted lists. Preserve callbacks, sparse writes
+  and partial input on errors. Match Bash on signed zero and numeric
+  whitespace in `mapfile` and on leading whitespace in `test`.
+- Add Ctrl-P, Ctrl-N, Ctrl-T and Alt-. to the editor. Preserve quoting
+  in `!^` and `!$`. Reject oversized and invalid UTF-8 bracketed pastes
+  without replacing the draft.
+- Add a 10,716-case array comparison, extend the Bash gate to 36 cases
+  and measure child CPU time alongside wall time.
+
 ### 2026-12-23 — field counts, history search and shell input
 
 - Add `summarize count-nonnull FIELD` and `count-distinct FIELD`, with

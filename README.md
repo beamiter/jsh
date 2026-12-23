@@ -549,6 +549,12 @@ Important options:
 - `-c, --command COMMAND` executes a command string. As in Bash, the following
   `NAME` becomes `$0`, and later values become `$1`, `$2`, and so on.
 - `-s, --stdin` reads a program from standard input.
+- `-a`, `-e`, `-f`, `-u`, `-x`, `-C`, `-E` and `-T` set the corresponding
+  shell options before the first command. Use `+` to turn an option off.
+  The named forms include `-o pipefail` and `+o pipefail`. Put options
+  before the input selector or in the same cluster, as in `-euc` or
+  `-eus`. Jsh treats words following `-s` as positional arguments after
+  an optional `--`. The word after `-c` is the command string.
 - `-n, --noexec, --check` parses input without executing it.
 - `-i, --interactive` requires an interactive terminal editor and cannot be
   combined with syntax-check mode or an explicit command, script, or stdin.
@@ -567,9 +573,19 @@ Long options that take one value also accept `=` syntax, including
 `--command=...`, `--rcfile=...`, and `--session=...`. Repeating `--rcfile` or
 `--session` is an error rather than silently replacing the earlier value.
 
-Startup and session options are accepted for command-line consistency but take
-effect only when jsh starts its interactive editor; they do not alter `-c`,
-script, stdin, or syntax-check execution.
+The startup-file options `--norc`, `--rcfile` and the session ID only affect
+interactive editing. Use the following invocation to stop a script on
+an unhandled failure, including a failure before the last pipeline stage.
+
+```sh
+jsh -euo pipefail -c 'printf "%s\n" "$1" | tr a-z A-Z' task ready
+```
+
+A single `-c` invocation of `echo`, ordinary `printf`, `:`, `true` or `false`
+with constant arguments can skip environment import. Jsh first parses the
+entire program. Expansions, redirects, assignments, shell options and
+supervised Workspace commands use normal dispatch. Syntax checks of a
+bare script name use the same current-directory and PATH search as execution.
 
 CLI errors and syntax errors exit with status `2`. Command-not-found and
 missing-script failures use `127`; commands or scripts that cannot be
@@ -1360,6 +1376,18 @@ possible. Backspace can restore candidates filtered out in the current
 menu without rerunning the completer. The selected candidate is marked
 even with `NO_COLOR` when the terminal is wide enough.
 
+Use Ctrl-P and Ctrl-N to browse history, or to move between search results.
+Alt-. inserts the previous command's last word with its original quoting.
+Repeat it to replace just that word with one from an older command. In the
+interactive command line, `!^` and `!$` recall the previous first argument
+and last word. For example, after `printf '%s\n' 'a b'`, typing `echo !$`
+preserves `'a b'` as a single argument.
+
+Ctrl-T swaps adjacent graphemes on one line. Ctrl-F moves forward one
+grapheme unless AI correction is available for a failed command.
+
+Bracketed pastes larger than 64 MiB or containing invalid UTF-8 are
+discarded through the end marker. The draft remains editable.
 If a signal interrupts an unfinished bracketed paste, the editor discards
 input already queued by the terminal, including any pending keystrokes.
 Bytes that arrive later are treated as new input. A default Ctrl-C during
@@ -1610,8 +1638,11 @@ Indexed arrays interpret `010` as octal 8. Associative arrays use the
 literal key `010`. The separate list expansion check compares 34,752 cases
 including nested defaults, empty arrays and custom field separators.
 The `read` comparison checks 52,200 combinations of input, field
-separators and destinations per input mode. A separate 30-case Linux
-gate checks Bash 5.2 stdout, stderr, status and selected output files with
+separators and destinations per input mode. The `mapfile` comparison
+includes 10,716 cases covering delimiters, numeric options, destination
+arrays and callbacks. Another 768 cases check startup flags, positional
+arguments and xtrace for command, script and stdin input. A separate
+36-case Linux gate checks stdout, stderr, status and selected files with
 no exceptions. Run the comparisons with
 
 ```sh
@@ -1619,6 +1650,8 @@ cargo test --test bash_differential_tests -- --ignored
 python3 scripts/check_list_splitting.py --jsh target/debug/jsh
 python3 scripts/check_read_fields.py --jsh target/debug/jsh
 python3 scripts/check_read_fields.py --jsh target/debug/jsh --pipe
+python3 scripts/check_mapfile.py --jsh target/debug/jsh
+python3 scripts/check_startup_options.py --jsh target/debug/jsh
 python3 scripts/bash_compat_gate.py --jsh target/debug/jsh
 ```
 

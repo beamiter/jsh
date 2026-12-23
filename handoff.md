@@ -1,5 +1,26 @@
 # Engineering handoff
 
+## 2026-12-23 — launch, arrays and compact queries
+
+- Preserve full program parsing and redirection, glob and substitution
+  side effects when extending the standalone builtin path. Test the
+  command beside an ordinary `:; COMMAND` invocation and with `SHLVL=999`.
+  Run `scripts/check_startup_options.py` for all supported short flag
+  combinations in command, stdin and script modes.
+- A projected JSON row can reuse a key spelling only after comparing
+  every byte, including its closing quote. Cache positions never replace
+  validation. Duplicate keys use the final value. Test rejected rows,
+  invalid tails and CRLF boundaries before changing the scanner.
+- Bulk array loading needs an empty plain indexed target, no callback
+  and no per-element transformations. The incremental route handles
+  existing elements, special variables and callback side effects.
+  Run `scripts/check_mapfile.py` and `scripts/check_list_splitting.py`.
+- Keep invalid bracketed pastes in discard mode through the end marker.
+  A Ctrl-C follows the separate terminal input flush path.
+- The benchmark scripts report user plus system CPU time and wall time.
+  Compare `mapfile_load` with `mapfile_lines` to separate loading costs
+  from array expansion and printing.
+
 ## 2026-12-23 — field counts, histograms and input
 
 - Project histogram values and field counts as original typed cells. A
