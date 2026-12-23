@@ -435,6 +435,8 @@ pub struct ShellState {
     pub assignment_failure_fatal: bool,
     /// The shell is running a `-c` command string.
     pub command_string: bool,
+    /// The main input is standard input (the s in Bash's $-).
+    pub stdin_input: bool,
     /// Nesting depth for contexts where Bash ignores `errexit` (the tested
     /// operands of `&&`, `||`, `!`, and shell-condition command lists).
     pub errexit_suppression_depth: usize,
@@ -629,6 +631,7 @@ impl ShellState {
             job_pgid: None,
             assignment_failure_fatal: false,
             command_string: false,
+            stdin_input: interactive,
             errexit_suppression_depth: 0,
             errexit_status: None,
             last_failure_exempt: false,
@@ -779,6 +782,9 @@ impl ShellState {
     /// so the letters jsh does not model simply never appear.
     pub fn option_flags(&self) -> String {
         let mut flags = String::new();
+        if crate::builtins::shell_option_enabled(self, "allexport") {
+            flags.push('a');
+        }
         if self.shell_opts.errexit {
             flags.push('e');
         }
@@ -793,12 +799,23 @@ impl ShellState {
         if self.shell_opts.nounset {
             flags.push('u');
         }
+        if self.shell_opts.xtrace {
+            flags.push('x');
+        }
         flags.push('B');
         if self.shell_opts.noclobber {
             flags.push('C');
         }
-        if self.shell_opts.xtrace {
-            flags.push('x');
+        if crate::builtins::shell_option_enabled(self, "errtrace") {
+            flags.push('E');
+        }
+        if crate::builtins::shell_option_enabled(self, "functrace") {
+            flags.push('T');
+        }
+        if self.command_string {
+            flags.push('c');
+        } else if self.stdin_input {
+            flags.push('s');
         }
         flags
     }

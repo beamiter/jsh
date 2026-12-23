@@ -1147,6 +1147,22 @@ fn builtin_unset(args: &[String], state: &mut ShellState) -> i32 {
     crate::var_builtins::unset(args, state)
 }
 
+/// A freshly invoked shell can run these builtins without an environment
+/// snapshot. The caller has already ruled out expansion and redirections.
+/// Keep printf options (notably -v) in the ordinary stateful dispatcher.
+pub(crate) fn standalone_builtin(name: &str, args: &[String]) -> Option<i32> {
+    match name {
+        "true" | ":" => Some(0),
+        "false" => Some(1),
+        "echo" => Some(builtin_echo(args)),
+        "printf" if args.first().is_some_and(|f| !f.starts_with('-')) => Some(printf_stdout(
+            args,
+            printf_context(std::time::SystemTime::now()),
+        )),
+        _ => None,
+    }
+}
+
 fn builtin_echo(args: &[String]) -> i32 {
     use std::io::Write;
     let mut newline = true;
@@ -2971,7 +2987,12 @@ fn parse_test_binary(args: &[&str], idx: usize) -> (TestResult, usize) {
 /// blanks around an optionally signed decimal number that fits in 64 bits.
 /// `010` is ten here; only `[[ ]]` evaluates operands arithmetically.
 fn test_integer(text: &str) -> Option<i64> {
-    text.trim_matches([' ', '\t']).parse::<i64>().ok()
+    // strtoimax skips leading C whitespace. After the digits Bash only
+    // skips horizontal blanks. A trailing newline is still an error.
+    text.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c'])
+        .trim_end_matches([' ', '\t'])
+        .parse::<i64>()
+        .ok()
 }
 
 fn compare_integers(op: &str, a: i64, b: i64) -> bool {
@@ -3230,7 +3251,7 @@ pub(crate) const SET_OPTIONS: &[(&str, Option<char>)] = &[
 
 const SET_USAGE: &str = "set: usage: set [-abefhkmnptuvxBCEHPT] [-o option-name] [--] [arg ...]";
 
-fn set_option_name_for_flag(c: char) -> Option<&'static str> {
+pub(crate) fn set_option_name_for_flag(c: char) -> Option<&'static str> {
     SET_OPTIONS
         .iter()
         .find(|(_, flag)| *flag == Some(c))
@@ -3242,7 +3263,7 @@ fn set_option_is_known(name: &str) -> bool {
 }
 
 /// Apply one `set -o NAME` / `set +o NAME`.
-fn apply_shell_option(state: &mut ShellState, name: &str, enable: bool) {
+pub(crate) fn apply_shell_option(state: &mut ShellState, name: &str, enable: bool) {
     match name {
         "errexit" => state.shell_opts.errexit = enable,
         "nounset" => state.shell_opts.nounset = enable,
@@ -3499,7 +3520,6 @@ fn assign_target(target: &str, value: &str, state: &mut ShellState) -> bool {
 }
 
 fn builtin_printf(args: &[String], state: &mut ShellState) -> i32 {
-    use std::io::Write;
     let mut target: Option<String> = None;
     let mut args = args;
     while let Some(option) = args.first() {
@@ -3538,16 +3558,9 @@ fn builtin_printf(args: &[String], state: &mut ShellState) -> i32 {
         eprintln!("jsh: printf: usage: printf [-v var] format [arguments]");
         return 2;
     };
-    let context = crate::printf::Context {
-        shell_start: state
-            .builtin_state
-            .start_time
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_secs() as i64),
-    };
-    let report = |message| eprintln!("jsh: printf: {message}");
-
+    let context = printf_context(state.builtin_state.start_time);
     if let Some(name) = target {
+        let report = |message| eprintln!("jsh: printf: {message}");
         let mut buffer = BoundedBuffer {
             bytes: Vec::new(),
             limit: MAX_PRINTF_VAR_BYTES,
@@ -3565,9 +3578,23 @@ fn builtin_printf(args: &[String], state: &mut ShellState) -> i32 {
         };
     }
 
+    printf_stdout(args, context)
+}
+
+fn printf_context(start: std::time::SystemTime) -> crate::printf::Context {
+    crate::printf::Context {
+        shell_start: start
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs() as i64),
+    }
+}
+
+fn printf_stdout(args: &[String], context: crate::printf::Context) -> i32 {
+    use std::io::Write;
+    let report = |message| eprintln!("jsh: printf: {message}");
     let stdout = std::io::stdout();
     let mut output = std::io::BufWriter::new(stdout.lock());
-    let result = crate::printf::write_printf(&mut output, format, &args[1..], context, report);
+    let result = crate::printf::write_printf(&mut output, &args[0], &args[1..], context, report);
     // Preserve output before a bad conversion and report write failures without
     // a print!/stdout panic (including a closed downstream pipe).
     let flushed = output.flush();

@@ -28,6 +28,8 @@ pub struct Invocation {
     pub input: Input,
     /// Parse input without executing it (`-n`).
     pub noexec: bool,
+    /// Ordered -e, +u, -o pipefail, etc. Applied before reading user code.
+    pub shell_options: StartupOptions,
     /// Explicitly request an interactive editor.
     pub interactive: bool,
     /// Do not load an interactive startup file.
@@ -70,6 +72,71 @@ impl std::fmt::Display for CliError {
 
 impl std::error::Error for CliError {}
 
+/// Only accept flags with implemented semantics. In particular, accepting
+/// an unsupported mode merely because `set` can remember it would mislead
+/// scripts that rely on that mode at startup.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StartupOptions(Vec<(&'static str, bool)>);
+
+impl StartupOptions {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn apply(&self, state: &mut crate::environment::ShellState) {
+        for &(name, enabled) in &self.0 {
+            crate::builtins::apply_shell_option(state, name, enabled);
+        }
+    }
+
+    fn parse_flags(
+        &mut self,
+        args: &[OsString],
+        index: &mut usize,
+        option: &str,
+        noexec: &mut bool,
+    ) -> Result<Option<&'static str>, CliError> {
+        let enable = option.starts_with('-');
+        let mut input = None;
+        for flag in option[1..].chars() {
+            if enable && matches!(flag, 'c' | 's') && input.is_none() {
+                input = Some(if flag == 'c' { "-c" } else { "-s" });
+                continue;
+            }
+            if enable && flag == 'n' {
+                *noexec = true;
+                continue;
+            }
+            let name = if flag == 'o' {
+                *index += 1;
+                let name = args
+                    .get(*index)
+                    .and_then(|arg| arg.to_str())
+                    .ok_or_else(|| CliError::new("option '-o/+o' requires an option name"))?;
+                crate::builtins::SET_OPTIONS
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(n, _)| *n)
+                    .ok_or_else(|| CliError::new(format!("unknown shell option '{name}'")))?
+            } else {
+                crate::builtins::set_option_name_for_flag(flag)
+                    .ok_or_else(|| CliError::new(format!("unknown option '{option}'")))?
+            };
+            match name {
+                "allexport" | "errexit" | "errtrace" | "functrace" | "noclobber" | "noglob"
+                | "nounset" | "xtrace" | "pipefail" => self.0.push((name, enable)),
+                "noexec" if enable => *noexec = true,
+                _ => {
+                    return Err(CliError::new(format!(
+                        "unsupported startup option '{name}'"
+                    )))
+                }
+            }
+        }
+        Ok(input)
+    }
+}
+
 pub const HELP: &str = concat!(
     "jsh — a modern Bash-inspired shell with structured data pipelines\n\n",
     "Usage:\n",
@@ -82,6 +149,8 @@ pub const HELP: &str = concat!(
     "  -c, --command COMMAND  Execute COMMAND; NAME becomes $0\n",
     "  -s, --stdin            Read commands from standard input\n",
     "  -n, --noexec, --check  Parse input without executing it\n",
+    "  -aefuxCET              Set shell options, e.g. -euc COMMAND\n",
+    "  -o NAME, +o NAME       Enable or disable a shell option, e.g. -o pipefail\n",
     "  -i, --interactive      Require an editor (incompatible with --check/input)\n\n",
     "Startup (interactive shells only):\n",
     "      --norc             Do not load a startup file\n",
@@ -203,7 +272,9 @@ fn run_with_workspace(
     workspace: Option<&crate::execution::WorkspaceExecution>,
 ) -> i32 {
     if workspace.is_some()
-        && (invocation.noexec || !matches!(&invocation.input, Input::Command { .. }))
+        && (invocation.noexec
+            || !invocation.shell_options.is_empty()
+            || !matches!(&invocation.input, Input::Command { .. }))
     {
         eprintln!("jsh: Workspace execution requires an executing -c command");
         return 74;
@@ -212,6 +283,7 @@ fn run_with_workspace(
         return check_input(invocation.input);
     }
 
+    let options = &invocation.shell_options;
     match invocation.input {
         Input::Command {
             command,
@@ -219,16 +291,16 @@ fn run_with_workspace(
             args,
         } => match workspace {
             Some(binding) => crate::shell::run_workspace_command(&command, arg0, args, binding),
-            None => crate::shell::run_command_owned(&command, arg0, args),
+            None => crate::shell::run_cli_command(&command, arg0, args, options),
         },
-        Input::Script { path, args } => crate::shell::run_script_owned(&path, args),
-        Input::Stdin { args } => crate::shell::run_stdin_owned("jsh".to_owned(), args),
+        Input::Script { path, args } => crate::shell::run_script_owned(&path, args, options),
+        Input::Stdin { args } => crate::shell::run_stdin_owned("jsh".to_owned(), args, options),
         Input::Auto if std::io::stdin().is_terminal() => run_interactive(invocation),
         Input::Auto if invocation.interactive => {
             eprintln!("jsh: option '-i/--interactive' requires a terminal");
             2
         }
-        Input::Auto => crate::shell::run_stdin("jsh", &[]),
+        Input::Auto => crate::shell::run_stdin_owned("jsh".to_owned(), Vec::new(), options),
     }
 }
 
@@ -241,6 +313,7 @@ fn run_interactive(invocation: Invocation) -> i32 {
     if let Some(session_id) = invocation.session_id {
         shell.restore_session(&session_id);
     }
+    invocation.shell_options.apply(&mut shell.state);
     shell.run()
 }
 
@@ -248,7 +321,7 @@ fn check_input(input: Input) -> i32 {
     let (source, label) = match input {
         Input::Command { command, .. } => (command, None),
         Input::Script { path, .. } => match crate::io_guard::read_regular_text_following(
-            &path,
+            &crate::shell::resolve_script_path(&path),
             crate::shell::MAX_PROGRAM_BYTES,
         ) {
             Ok(content) => (content, Some(path.display().to_string())),
@@ -328,12 +401,35 @@ fn parse_args(args: Vec<OsString>) -> Result<ParseResult, CliError> {
     let mut session_id = None;
     let mut index = 1usize;
     let mut options = true;
+    let mut shell_options = StartupOptions::default();
 
     while index < args.len() {
         let raw = &args[index];
         let text = raw.to_str();
 
         if options {
+            // Normalize clustered flags before choosing the input. Stop at
+            // the command, script or stdin marker. All remaining words belong
+            // to that input, including ones beginning with a minus sign.
+            let text = match text {
+                Some(option)
+                    if option.len() > 1
+                        && ((option.starts_with('-')
+                            && !option.starts_with("--")
+                            && !matches!(option, "-h" | "-V" | "-i" | "-n" | "-c" | "-s"))
+                            || (option.starts_with('+')
+                                && option[1..].chars().all(|c| "aefuxCETo".contains(c)))) =>
+                {
+                    match shell_options.parse_flags(&args, &mut index, option, &mut noexec)? {
+                        Some(mode) => Some(mode),
+                        None => {
+                            index += 1;
+                            continue;
+                        }
+                    }
+                }
+                _ => text,
+            };
             match text {
                 Some("--") => {
                     options = false;
@@ -396,7 +492,7 @@ fn parse_args(args: Vec<OsString>) -> Result<ParseResult, CliError> {
                             "option '--rcfile' may only be specified once",
                         ));
                     }
-                    let value = option.trim_start_matches("--rcfile=");
+                    let value = &option["--rcfile=".len()..];
                     if value.is_empty() {
                         return Err(CliError::new("option '--rcfile' requires a file"));
                     }
@@ -410,7 +506,7 @@ fn parse_args(args: Vec<OsString>) -> Result<ParseResult, CliError> {
                             "option '--session' may only be specified once",
                         ));
                     }
-                    let value = option.trim_start_matches("--session=");
+                    let value = &option["--session=".len()..];
                     if !valid_session_id(value) {
                         return Err(CliError::new(
                             "session ID must be 1-128 ASCII letters, digits, '-' or '_'",
@@ -423,9 +519,7 @@ fn parse_args(args: Vec<OsString>) -> Result<ParseResult, CliError> {
                 Some(option)
                     if matches!(option, "-c" | "--command") || option.starts_with("--command=") =>
                 {
-                    let inline_command = option
-                        .starts_with("--command=")
-                        .then(|| option.trim_start_matches("--command=").to_owned());
+                    let inline_command = option.strip_prefix("--command=").map(str::to_owned);
                     let mut argv = args.into_iter();
                     let program = argv.next().unwrap_or_default();
                     let mut trailing = argv.skip(index).map(utf8_arg);
@@ -454,6 +548,7 @@ fn parse_args(args: Vec<OsString>) -> Result<ParseResult, CliError> {
                         no_config,
                         rcfile,
                         session_id,
+                        shell_options,
                     );
                 }
                 Some("-s" | "--stdin") => {
@@ -470,6 +565,7 @@ fn parse_args(args: Vec<OsString>) -> Result<ParseResult, CliError> {
                         no_config,
                         rcfile,
                         session_id,
+                        shell_options,
                     );
                 }
                 Some("-") => {
@@ -482,6 +578,7 @@ fn parse_args(args: Vec<OsString>) -> Result<ParseResult, CliError> {
                         no_config,
                         rcfile,
                         session_id,
+                        shell_options,
                     );
                 }
                 Some(option) if option.starts_with('-') => {
@@ -501,6 +598,7 @@ fn parse_args(args: Vec<OsString>) -> Result<ParseResult, CliError> {
                 no_config,
                 rcfile,
                 session_id,
+                shell_options,
             );
         }
 
@@ -514,6 +612,7 @@ fn parse_args(args: Vec<OsString>) -> Result<ParseResult, CliError> {
             no_config,
             rcfile,
             session_id,
+            shell_options,
         );
     }
 
@@ -528,6 +627,7 @@ fn parse_args(args: Vec<OsString>) -> Result<ParseResult, CliError> {
         no_config,
         rcfile,
         session_id,
+        shell_options,
     )
 }
 
@@ -538,6 +638,7 @@ fn finish(
     no_config: bool,
     rcfile: Option<PathBuf>,
     session_id: Option<String>,
+    shell_options: StartupOptions,
 ) -> Result<ParseResult, CliError> {
     if no_config && rcfile.is_some() {
         return Err(CliError::new("options '--norc' and '--rcfile' conflict"));
@@ -559,6 +660,7 @@ fn finish(
         no_config,
         rcfile,
         session_id,
+        shell_options,
     }))
 }
 

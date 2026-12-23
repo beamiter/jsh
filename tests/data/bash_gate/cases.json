@@ -166,5 +166,35 @@
     "files": [
       "rows"
     ]
+  },
+  {
+    "name": "legal_number_whitespace",
+    "script": "for value in $'\\n+5' $'\\v5' $'\\f5' $'\\r5 ' $'5\\t' $'5\\n' $'\\n '; do test \"$value\" -eq 5 2>/dev/null; echo \"$?\"; done",
+    "files": []
+  },
+  {
+    "name": "tracked_option_letters",
+    "script": "set -aET; for flag in a E T; do case $- in *\"$flag\"*) echo \"$flag\";; esac; done; set +aET; case $- in *[aET]*) echo leaked;; *) echo restored;; esac",
+    "files": []
+  },
+  {
+    "name": "mapfile_signed_zero",
+    "script": "mapfile -n -0 -s '+0' -O -0 -t lines <<< $'first\\nsecond'; printf '<%s>\\n' \"${lines[@]}\"",
+    "files": []
+  },
+  {
+    "name": "mapfile_quoted_elements",
+    "script": "IFS=,; mapfile -t a <<< $'first value\\n\\n*\\nlast\\\\'; printf '<%s>\\n' \"${a[@]}\"; unset 'a[1]'; printf '%s\\n' \"${!a[@]}\" \"${a[@]}\"",
+    "files": []
+  },
+  {
+    "name": "literal_printf",
+    "script": "printf '%s:%04d\\n' 'first item' 7 '' -13",
+    "files": []
+  },
+  {
+    "name": "literal_echo",
+    "script": "echo -ne 'hello\\t' 'a b' '' '\\x41\\n'",
+    "files": []
   }
 ]

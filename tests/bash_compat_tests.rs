@@ -410,7 +410,8 @@ fn anchored_replacements_are_unaffected() {
 #[test]
 fn dollar_dash_reports_the_enabled_options() {
     let (out, _, _) = run(r#"echo "[$-]"; set -e; echo "[$-]"; set +e; set -x; echo "[$-]""#);
-    assert_eq!(out, "[hB]\n[ehB]\n[hBx]\n");
+    // Bash puts x before B and retains c for the entire command string.
+    assert_eq!(out, "[hBc]\n[ehBc]\n[hxBc]\n");
 }
 
 #[test]

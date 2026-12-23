@@ -189,6 +189,45 @@ fn exec_error_info(_cmd_name: &str) -> (&'static str, i32) {
     }
 }
 
+/// One foreground builtin with constant arguments needs no mutable shell
+/// state in a fresh process. Inspect only the parser's AST. In particular,
+/// even an argument ignored by the builtin can have expansion side effects.
+pub(crate) fn try_standalone(commands: &[CompleteCommand]) -> Option<i32> {
+    let [command] = commands else { return None };
+    let pipeline = &command.list.first;
+    let [Command::Simple(simple)] = pipeline.commands.as_slice() else {
+        return None;
+    };
+    if command.background
+        || command.disown
+        || !command.list.rest.is_empty()
+        || pipeline.timed.is_some()
+        || pipeline.negated
+        || !simple.redirects.is_empty()
+        || !simple.assignments.is_empty()
+    {
+        return None;
+    }
+    let (head, words) = simple.words.split_first()?;
+    let [WordPart::Literal(name)] = head.as_slice() else {
+        return None;
+    };
+    if !matches!(name.as_str(), "echo" | "printf" | ":" | "true" | "false") {
+        return None;
+    }
+    let mut args = Vec::with_capacity(words.len());
+    for word in words {
+        let mut arg = String::new();
+        append_literal_text(word, &mut arg)?;
+        args.push(arg);
+    }
+    if let Some(code) = signal::take_pending_status() {
+        return Some(code);
+    }
+    let status = builtins::standalone_builtin(name, &args)?;
+    Some(signal::take_pending_status().unwrap_or(status))
+}
+
 pub fn execute_program(commands: &[CompleteCommand], state: &mut ShellState) -> i32 {
     state.program_depth += 1;
     let status = execute_program_body(commands, state);
@@ -4055,11 +4094,11 @@ fn redirect_targets(redir: &Redirect) -> Vec<RawFd> {
     }
 }
 
-fn append_literal_redirect_text(parts: &[WordPart], text: &mut String) -> Option<()> {
+fn append_literal_text(parts: &[WordPart], text: &mut String) -> Option<()> {
     for part in parts {
         match part {
             WordPart::Literal(part) | WordPart::SingleQuoted(part) => text.push_str(part),
-            WordPart::DoubleQuoted(parts) => append_literal_redirect_text(parts, text)?,
+            WordPart::DoubleQuoted(parts) => append_literal_text(parts, text)?,
             WordPart::Escaped(ch) => text.push(*ch),
             _ => return None,
         }
@@ -4077,7 +4116,7 @@ fn preview_redirect_target(redir: &Redirect, state: Option<&ShellState>) -> Opti
         };
     }
     let mut text = String::new();
-    append_literal_redirect_text(&redir.target, &mut text)?;
+    append_literal_text(&redir.target, &mut text)?;
     Some(text)
 }
 

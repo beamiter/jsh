@@ -579,3 +579,226 @@ fn non_utf8_process_environment_is_inherited_without_breaking_startup() {
     assert!(lines.contains(&b"JSH_TEST_RAW=a\xffb".as_slice()));
     assert!(lines.contains(&b"JSH_TEST_NAME_\xfe=value".as_slice()));
 }
+
+#[test]
+fn startup_flags_apply_before_command_script_or_stdin_without_consuming_positionals() {
+    let out = run(&[
+        "-euo",
+        "pipefail",
+        "-c",
+        r#"printf '<%s>\n' "$0" "$@"; false | true; echo unreachable"#,
+        "task",
+        "-u",
+        "--",
+        "second arg",
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(out.stdout, b"<task>\n<-u>\n<-->\n<second arg>\n");
+    assert!(out.stderr.is_empty(), "{out:?}");
+
+    let out = run(&[
+        "-o",
+        "nounset",
+        "-ec",
+        "printf '%s' \"$missing\"; echo unreachable",
+    ]);
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(text(&out.stderr).contains("missing"), "{out:?}");
+    let out = run(&[
+        "-eu",
+        "+u",
+        "-o",
+        "pipefail",
+        "+o",
+        "pipefail",
+        "-c",
+        r#"false | true; printf 'ok%s' "$missing""#,
+    ]);
+    assert_eq!(out.stdout, b"ok", "{out:?}");
+    assert!(out.status.success() && out.stderr.is_empty());
+
+    let out = run_stdin(
+        &["-seu", "--", "-e"],
+        "printf '%s\\n' \"$1\"; false; echo unreachable\n",
+    );
+    assert_eq!(out.stdout, b"-e\n");
+    assert_eq!(out.status.code(), Some(1));
+    let out = run_stdin(&["-e"], "false; echo unreachable\n");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("-script"),
+        "printf '%s\\n' \"$1\"; false; echo unreachable",
+    )
+    .unwrap();
+    let out = jsh()
+        .current_dir(dir.path())
+        .args(["-e", "--", "-script", "-x"])
+        .output()
+        .unwrap();
+    assert_eq!(out.stdout, b"-x\n", "{out:?}");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn startup_flags_preserve_syntax_checks_and_cannot_alter_workspace_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        vec!["-e", "-o", "bogus", "-c", "echo bad > marker"],
+        vec!["-eou", "-c", "echo bad > marker"],
+        vec!["-o"],
+        vec!["-n", "-ec"],
+        vec!["-n", "+o", "noexec", "-c", "echo bad > marker"],
+        vec!["-ec", "if true"],
+    ] {
+        let out = jsh().current_dir(dir.path()).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(!out.stderr.is_empty());
+    }
+    for args in [
+        vec!["-nexc", "echo bad > marker"],
+        vec!["-o", "noexec", "-ec", "echo bad > marker"],
+    ] {
+        let out = jsh().current_dir(dir.path()).args(args).output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    }
+    let out = workspace_command(dir.path())
+        .args(["-ec", "echo bad > marker"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(74));
+    assert!(!dir.path().join("marker").exists());
+    assert!(!dir.path().join("validation.jsonl").exists());
+}
+
+#[test]
+fn inline_builtins_agree_with_regular_dispatch_including_failures() {
+    for script in [
+        ":",
+        "true extra",
+        "false",
+        "echo -ne 'hi\\t' 中",
+        "echo '' \"a b\" c\\ d",
+        "printf '%s=%d\\n' first 1 second 2",
+        "printf '%d' invalid",
+        "printf 'before%Z'",
+        "printf -v result '%s' ok",
+        "printf -- '-%s' abc",
+        "printf '%s' \"$1\"",
+        "! false",
+        "echo before && false",
+        "printf '%s' {one,two}",
+        "echo \"$SHLVL\"",
+    ] {
+        let command = |code: &str| {
+            jsh()
+                .args(["--norc", "-c", code, "name", "a b"])
+                .env("SHLVL", "2")
+                .output()
+                .unwrap()
+        };
+        let standalone = command(script);
+        let regular = command(&format!(":; {script}"));
+        assert_eq!(standalone, regular, "{script}");
+    }
+    let out = jsh()
+        .env("SHLVL", "999")
+        .args(["-c", "true"])
+        .output()
+        .unwrap();
+    assert!(
+        text(&out.stderr).contains("shell level (1000) too high"),
+        "{out:?}"
+    );
+    let out = run(&["-xc", "echo traced"]);
+    assert_eq!(out.stdout, b"traced\n");
+    assert!(text(&out.stderr).contains("echo traced"), "{out:?}");
+}
+
+#[test]
+fn inline_builtins_preserve_substitutions_redirections_and_late_syntax_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let command = |code: &str| {
+        jsh()
+            .current_dir(dir.path())
+            .args(["-c", code])
+            .output()
+            .unwrap()
+    };
+    let out = command(r#"true "$(echo expanded > marker)""#);
+    assert!(out.status.success());
+    assert_eq!(
+        std::fs::read(dir.path().join("marker")).unwrap(),
+        b"expanded\n"
+    );
+    let out = command("echo redirected > marker");
+    assert!(out.stdout.is_empty() && out.status.success());
+    assert_eq!(
+        std::fs::read(dir.path().join("marker")).unwrap(),
+        b"redirected\n"
+    );
+    let out = command("echo never; if");
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.status.code(), Some(2));
+    let out = command("echo m*");
+    assert_eq!(out.stdout, b"marker\n");
+}
+
+#[test]
+fn syntax_checks_find_the_same_script_on_path_without_executing_it() {
+    let scripts = tempfile::tempdir().unwrap();
+    let working = tempfile::tempdir().unwrap();
+    let path = scripts.path().join("task");
+    let check = || {
+        jsh()
+            .current_dir(working.path())
+            .env("PATH", scripts.path())
+            .args(["-en", "task"])
+            .output()
+            .unwrap()
+    };
+    std::fs::write(&path, "echo never > marker").unwrap();
+    assert!(check().status.success());
+    assert!(!working.path().join("marker").exists());
+    std::fs::write(&path, "if true").unwrap();
+    assert_eq!(check().status.code(), Some(2));
+    std::fs::write(working.path().join("task"), ":").unwrap();
+    assert!(check().status.success());
+}
+
+#[test]
+fn startup_options_control_globs_clobbering_and_export() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("item"), "untouched").unwrap();
+    let out = jsh()
+        .current_dir(dir.path())
+        .args([
+            "-afCETc",
+            r#"printf '%s\n' i*; JSH_EXAMPLE=exported; printenv JSH_EXAMPLE; echo replaced > item"#,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.stdout, b"i*\nexported\n", "{out:?}");
+    assert!(!out.status.success());
+    assert_eq!(
+        std::fs::read(dir.path().join("item")).unwrap(),
+        b"untouched"
+    );
+}
+
+#[test]
+fn option_letters_distinguish_invocation_modes_and_survive_set() {
+    let command = run(&["-aefuxCETc", r#"echo "$-"; set +x; echo "$-""#]);
+    assert_eq!(command.stdout, b"aefhuxBCETc\naefhuBCETc\n");
+    let stdin = run_stdin(&["-eus"], "echo \"$-\"\n");
+    assert_eq!(stdin.stdout, b"ehuBs\n");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("options");
+    std::fs::write(&path, "echo \"$-\"").unwrap();
+    let script = jsh().arg("-eu").arg(path).output().unwrap();
+    assert_eq!(script.stdout, b"ehuB\n");
+}
