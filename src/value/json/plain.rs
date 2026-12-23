@@ -72,7 +72,9 @@ pub(super) fn scan_object<'a>(
         rest = tail.strip_prefix(b":")?;
         // Accept the single space emitted by common JSON encoders. Never
         // cross LF here, since this buffer may span several NDJSON rows.
-        rest = rest.strip_prefix(b" ").unwrap_or(rest);
+        if *rest.first()? == b' ' {
+            rest = &rest[1..];
+        }
         let value = match *rest.first()? {
             b'"' => {
                 let (text, tail) = plain_string(&rest[1..])?;
@@ -106,9 +108,13 @@ pub(super) fn scan_object<'a>(
             _ => return None,
         };
         field(key, value);
-        match rest {
-            [b',', b'"', tail @ ..] | [b',', b' ', b'"', tail @ ..] => rest = tail,
-            [b'}', tail @ ..] => return Some(bytes.len() - tail.len()),
+        match rest.split_first()? {
+            (b',', tail) => {
+                rest = tail
+                    .strip_prefix(b"\"")
+                    .or_else(|| tail.strip_prefix(b" \""))?
+            }
+            (b'}', tail) => return Some(bytes.len() - tail.len()),
             _ => return None,
         }
     }
@@ -177,16 +183,28 @@ pub(super) fn array_fields<'a, R>(
 
 const SHORT_STRING_BYTES: usize = 12;
 
-/// Keep the common short ASCII case in line. Longer or non-ASCII strings
-/// can use a block scan before validating UTF-8.
+/// One lookup per byte for the common short ASCII names and values.
+/// Stop at quotes, escapes, controls or the start of a UTF-8 sequence.
+/// DEL is permitted in JSON.
+const STRING_STOP: [bool; 256] = {
+    let mut flags = [true; 256];
+    let mut i = 32;
+    while i < 128 {
+        flags[i] = i == b'"' as usize || i == b'\\' as usize;
+        i += 1;
+    }
+    flags
+};
+
 #[inline(always)]
 fn plain_string(text: &[u8]) -> Option<(&[u8], &[u8])> {
-    // Short keys and values usually end in the first few bytes.
     for (i, &byte) in text.iter().take(SHORT_STRING_BYTES).enumerate() {
-        match byte {
-            b'"' => return Some((&text[..i], &text[i + 1..])),
-            b'\\' | 0..=31 | 128.. => return long_string(text, i),
-            _ => {}
+        if STRING_STOP[byte as usize] {
+            return if byte == b'"' {
+                Some((&text[..i], &text[i + 1..]))
+            } else {
+                long_string(text, i)
+            };
         }
     }
     long_string(text, SHORT_STRING_BYTES)
