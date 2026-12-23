@@ -514,16 +514,23 @@ impl Editor {
                         }
                         self.repaint(state)?;
                     }
-                    InputEvent::Paste(text) => {
+                    InputEvent::Paste(result) => {
                         self.cancel_ai_for_user_input();
                         self.ai_error = None;
                         self.ai_explanation = None;
-                        if self.workflow_mode.is_some() {
-                            self.handle_workflow_paste(&text, state);
-                        } else if let Some(search) = &mut self.search_mode {
-                            search.paste(&text, history);
-                        } else {
-                            self.paste_command(text);
+                        match result {
+                            Err(reason) => {
+                                self.ai_error = Some(format!("Paste rejected: {reason}"))
+                            }
+                            Ok(text) => {
+                                if self.workflow_mode.is_some() {
+                                    self.handle_workflow_paste(&text, state);
+                                } else if let Some(search) = &mut self.search_mode {
+                                    search.paste(&text, history);
+                                } else {
+                                    self.paste_command(text);
+                                }
+                            }
                         }
                         self.update_suggestion(history, state);
                         self.repaint(state)?;

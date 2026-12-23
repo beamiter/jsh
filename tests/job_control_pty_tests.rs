@@ -422,6 +422,21 @@ fn editor_yanks_consecutive_kills_across_prompts_and_preserves_word_order() {
 }
 
 #[test]
+fn a_malformed_paste_keeps_the_draft_and_cannot_submit_a_command() {
+    let mut shell = TerminalShell::start_with_env(&[("JSH_TERMINAL_ENTER", "cr")]);
+    shell.send("echo 雪");
+    shell.send_bytes(b"\x1b[200~\xff\recho rejected > unwanted\r\x1b[201~");
+    shell.expect("Paste rejected: invalid UTF-8");
+    shell.send(" tail > retained\r");
+    shell.expect(PROMPT_READY);
+    assert!(!shell.home.path().join("unwanted").exists());
+    assert_eq!(
+        std::fs::read_to_string(shell.home.path().join("retained")).unwrap(),
+        "雪 tail\n"
+    );
+}
+
+#[test]
 fn pasted_commands_leave_queued_foreground_input_on_the_terminal() {
     let mut shell = TerminalShell::start_with_env(&[("JSH_TERMINAL_ENTER", "cr")]);
     // Exercise every possible alignment of the six-byte paste terminator.

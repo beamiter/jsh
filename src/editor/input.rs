@@ -15,7 +15,7 @@ pub(super) enum InputEvent {
     Key(KeyEvent),
     /// A raw CR (possibly Alt-prefixed) could be the first byte of CRLF.
     CarriageReturn(KeyEvent),
-    Paste(String),
+    Paste(Result<String, &'static str>),
 }
 
 pub(super) enum InputPoll {
@@ -200,10 +200,56 @@ fn poll_error() -> io::Result<ReadPoll> {
     }
 }
 
+/// Hold a possible end marker separately. A rejected paste still consumes
+/// input up to its own terminator, so its CRs cannot become editor keys.
+struct Paste {
+    bytes: Option<Vec<u8>>,
+    limit: usize,
+    matched: usize,
+}
+
+impl Paste {
+    fn new(limit: usize) -> Self {
+        Self {
+            bytes: Some(Vec::new()),
+            limit,
+            matched: 0,
+        }
+    }
+
+    fn feed(&mut self, byte: u8) -> bool {
+        if byte == PASTE_END[self.matched] {
+            self.matched += 1;
+            return self.matched == PASTE_END.len();
+        }
+
+        // The marker contains ESC only at byte zero. On mismatch the
+        // entire prefix is text, and only another ESC can restart it.
+        if let Some(bytes) = &mut self.bytes {
+            let extra = self.matched + usize::from(byte != ESC);
+            if extra > self.limit - bytes.len() {
+                self.bytes = None;
+            } else {
+                bytes.extend_from_slice(&PASTE_END[..self.matched]);
+                if byte != ESC {
+                    bytes.push(byte);
+                }
+            }
+        }
+        self.matched = usize::from(byte == ESC);
+        false
+    }
+
+    fn finish(self) -> Result<String, &'static str> {
+        let bytes = self.bytes.ok_or("paste exceeds program size limit")?;
+        String::from_utf8(bytes).map_err(|_| "invalid UTF-8")
+    }
+}
+
 #[derive(Default)]
 struct Decoder {
     sequence: Vec<u8>,
-    paste: Option<Vec<u8>>,
+    paste: Option<Paste>,
 }
 
 impl Decoder {
@@ -214,12 +260,7 @@ impl Decoder {
         let Some(paste) = &self.paste else {
             return 1;
         };
-        for prefix in (1..PASTE_END.len()).rev() {
-            if paste.ends_with(&PASTE_END[..prefix]) {
-                return PASTE_END.len() - prefix;
-            }
-        }
-        PASTE_END.len()
+        PASTE_END.len() - paste.matched
     }
 
     fn reset(&mut self) {
@@ -243,14 +284,9 @@ impl Decoder {
 
     fn feed(&mut self, byte: u8) -> Option<InputEvent> {
         if let Some(paste) = &mut self.paste {
-            paste.push(byte);
-            if paste.ends_with(PASTE_END) {
-                paste.truncate(paste.len() - PASTE_END.len());
-                let text = String::from_utf8(self.paste.take().unwrap())
-                    .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
-                return Some(InputEvent::Paste(text));
-            }
-            return None;
+            return paste
+                .feed(byte)
+                .then(|| InputEvent::Paste(self.paste.take().unwrap().finish()));
         }
 
         if byte == ESC && self.sequence == [ESC] {
@@ -278,7 +314,7 @@ impl Decoder {
             [ESC, b'[', b'M', ..] => None,
             [ESC, b'[' | b'O', ..] if (0x40..=0x7e).contains(&byte) => {
                 if self.sequence == b"\x1b[200~" {
-                    self.paste = Some(Vec::new());
+                    self.paste = Some(Paste::new(crate::shell::MAX_PROGRAM_BYTES));
                 }
                 escape_key(&self.sequence[2..])
             }
@@ -592,7 +628,7 @@ mod tests {
                         event = decoder.feed(byte);
                     }
                     if let Some(event) = event {
-                        assert_eq!(event, InputEvent::Paste(text.clone()));
+                        assert_eq!(event, InputEvent::Paste(Ok(text.clone())));
                         assert_eq!(rest, b"\rnext\n");
                         assert_eq!(decoder.read_limit(), 1);
                         break;
@@ -603,11 +639,60 @@ mod tests {
     }
 
     #[test]
+    fn paste_limits_exclude_the_marker_and_discard_oversize_input_through_its_end() {
+        let content = "雪\x1b[201x\x1b\x1b[\r";
+        for limit in 0..=content.len() {
+            let mut decoder = Decoder {
+                paste: Some(Paste::new(limit)),
+                ..Decoder::default()
+            };
+            for byte in content.bytes() {
+                assert_eq!(decoder.feed(byte), None);
+            }
+            if limit < content.len() {
+                assert!(decoder.paste.as_ref().unwrap().bytes.is_none());
+                for &byte in b"\recho discarded\r\x1b[20\x1b" {
+                    assert_eq!(decoder.feed(byte), None);
+                }
+            }
+            let mut rest = b"\x1b[201~\rnext\n".as_slice();
+            let event = loop {
+                let (chunk, tail) = rest.split_at(decoder.read_limit());
+                rest = tail;
+                if let Some(event) = chunk.iter().find_map(|b| decoder.feed(*b)) {
+                    break event;
+                }
+            };
+            if limit == content.len() {
+                assert_eq!(event, InputEvent::Paste(Ok(content.into())));
+            } else {
+                assert_eq!(
+                    event,
+                    InputEvent::Paste(Err("paste exceeds program size limit"))
+                );
+            }
+            assert_eq!(rest, b"\rnext\n");
+            assert_eq!(decoder.read_limit(), 1);
+        }
+    }
+
+    #[test]
+    fn malformed_paste_is_not_rewritten_or_partially_inserted() {
+        assert_eq!(
+            decode(b"\x1b[200~before\xff\rafter\x1b[201~x"),
+            [
+                InputEvent::Paste(Err("invalid UTF-8")),
+                InputEvent::Key(KeyCode::Char('x').into())
+            ]
+        );
+    }
+
+    #[test]
     fn paste_and_ignored_terminal_reports_do_not_generate_keys() {
         assert_eq!(
             decode("\x1b[M !!\x1b[<0;3;3M\x1b[200~é\n\x1b[20X🦀\x1b[201~\r".as_bytes()),
             [
-                InputEvent::Paste("é\n\x1b[20X🦀".to_string()),
+                InputEvent::Paste(Ok("é\n\x1b[20X🦀".to_string())),
                 InputEvent::CarriageReturn(KeyCode::Enter.into()),
             ]
         );
