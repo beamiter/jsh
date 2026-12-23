@@ -22,7 +22,7 @@ pub fn expand_word(word: &Word, state: &mut ShellState) -> Vec<String> {
 
 fn expand_word_into(word: &Word, state: &mut ShellState, out: &mut Vec<String>) {
     // A protected scalar is already one argument, including when empty.
-    // Lists and parameter operators still need FieldBuilder's field boundaries.
+    // A standalone quoted @ list also has known argument boundaries.
     match word.as_slice() {
         [WordPart::Literal(text)] if !state.shell_opts.extglob || !text.contains('(') => {
             if !text.is_empty() {
@@ -50,6 +50,25 @@ fn expand_word_into(word: &Word, state: &mut ShellState, out: &mut Vec<String>) 
         {
             out.push(expand_word_to_string(parts, state));
             return;
+        }
+        [WordPart::DoubleQuoted(parts)] => {
+            // Quoted elements keep empty strings and literal glob characters.
+            // Skip the per-byte masks and the additional list of subscripts.
+            // Prefixes, suffixes and parameter operators still use FieldBuilder.
+            if let [WordPart::Variable(body)] = parts.as_slice() {
+                if body == "@" {
+                    out.extend_from_slice(&state.positional_params);
+                    return;
+                }
+                if let Some(name) = body.strip_suffix("[@]").filter(|n| is_valid_identifier(n)) {
+                    if let Some(VarValue::Indexed(array)) =
+                        state.resolved_variable(name).map(|var| &var.value)
+                    {
+                        out.extend(array.values().cloned());
+                        return;
+                    }
+                }
+            }
         }
         [WordPart::Variable(name)] if param::is_simple_parameter(name) => {
             let Some(value) = simple_value(name, state) else {

@@ -148,3 +148,37 @@ fn read_stops_assignments_at_first_invalid_or_readonly_target() {
         assert!(!output.stderr.is_empty());
     }
 }
+
+#[test]
+fn mapfile_bulk_and_incremental_reads_replace_malformed_text_after_trimming() {
+    let input = b"a\xff\n\xf0\x9f\x92\0ignored\n\nlast\xc3";
+    for options in ["", "-C : -c 2"] {
+        let script = format!(r#"mapfile -t {options} a && printf '<%s>' "${{a[@]}}""#);
+        let result = run_with_input(&script, input);
+        assert_eq!(result.status.code(), Some(0), "{:?}", result.stderr);
+        assert_eq!(result.stdout, "<a�><�><><last�>".as_bytes());
+    }
+}
+
+#[test]
+fn mapfile_keeps_complete_records_before_an_input_error() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    // Leave the writer open. After these bytes, the next nonblocking read
+    // fails with EAGAIN rather than reaching the end of a partial record.
+    let (input, mut writer) = UnixStream::pair().unwrap();
+    input.set_nonblocking(true).unwrap();
+    writer.write_all(b"one\ntwo\nunfinished").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_jsh"))
+        .args([
+            "--norc",
+            "-c",
+            r#"mapfile -t items; printf '%s\n' "$?" "${items[@]}""#,
+        ])
+        .stdin(OwnedFd::from(input))
+        .output()
+        .unwrap();
+    assert_eq!(output.stdout, b"1\none\ntwo\n");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("mapfile: read error"));
+}

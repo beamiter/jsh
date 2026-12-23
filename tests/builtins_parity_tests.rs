@@ -1135,3 +1135,82 @@ fn mapfile_origin_nuls_and_destination_attributes_match_bash() {
         ),
     ]);
 }
+
+#[test]
+fn mapfile_bulk_reads_keep_boundaries_and_sparse_indices() {
+    check(&[
+        (
+            r#"
+                IFS=:
+                printf 'ignore\n\n中 文\n*\nx:y\nend' >f
+                declare -n dst=rows
+                { mapfile -t -s 1 -n 4 dst; read -r last; } <f
+                set -- "${dst[@]}" "${rows[@]}"
+                printf '%s %s\n' "$#" "$last"
+                printf '<%s>' "$@"
+            "#,
+            "8 end\n<><中 文><*><x:y><><中 文><*><x:y>",
+            0,
+        ),
+        (
+            r#"printf 'one\ntwo\nthree' >f; mapfile -t -O4294967295 rows <f; printf '%s\n' "${!rows[*]}" "${rows[@]}""#,
+            "0 1 4294967295\ntwo\nthree\none\n",
+            0,
+        ),
+        (
+            r#"a=(x y z); mapfile -n2 -t -O0 a <<< $'a\nb'; printf '<%s>' "${a[@]}""#,
+            "<a><b><z>",
+            0,
+        ),
+        (
+            r#"mapfile -td '' a < <(printf 'x\0\0y\nz\0after'); printf '%s\n' "${#a[@]}"; printf '<%s>' "${a[@]}""#,
+            "4\n<x><><y\nz><after>",
+            0,
+        ),
+    ]);
+}
+
+#[test]
+fn mapfile_accepts_signed_zero_but_rejects_trailing_line_breaks() {
+    check(&[
+        (
+            r#"a=(old older); mapfile -t -O-00 -n-0 -s-000 a <<< $'x\ny'; printf '%s %s\n' "$?" "${a[*]}""#,
+            "0 x y\n",
+            0,
+        ),
+        (
+            r#"
+                printf 'first\nsecond\n' >f
+                {
+                    mapfile -n $'1\n' a 2>/dev/null; echo $?
+                    mapfile -u $'0\r' a 2>/dev/null; echo $?
+                    mapfile -t -n $'\n+1\t' a; printf '%s:%s\n' "$?" "${a[*]}"
+                    read -r line; echo "$line"
+                } <f
+            "#,
+            "1\n1\n0:first\nsecond\n",
+            0,
+        ),
+    ]);
+}
+
+#[test]
+fn quoted_at_preserves_sparse_and_empty_lists() {
+    check(&[
+        (
+            r#"shopt -s failglob; a=([2]='*' [7]='' [11]='[?]' [13]='a b'); set -- "${a[@]}"; printf '%s\n' "$#"; printf '<%s>' "$@""#,
+            "4\n<*><><[?]><a b>",
+            0,
+        ),
+        (
+            r#"set -u; a=(); set -- one "${a[@]}" two; printf '%s %s\n' "$#" "$*"; set --; set -- "$@" "${a[@]}"; echo "$#""#,
+            "2 one two\n0\n",
+            0,
+        ),
+        (
+            r#"a=('A' 'B' 'C'); printf '%s\n' "$@" "z${a[@]}b" "${a[@]:1}" "${a[@]/A/ab}""#,
+            "zA\nB\nCb\nB\nC\nab\nB\nC\n",
+            0,
+        ),
+    ]);
+}

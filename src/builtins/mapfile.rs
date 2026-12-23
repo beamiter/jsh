@@ -19,13 +19,20 @@ const DEFAULT_CALLBACK_QUANTUM: usize = 5000;
 
 const USAGE: &str = "mapfile: usage: mapfile [-d delim] [-n count] [-O origin] [-s count] [-t] [-u fd] [-C callback] [-c quantum] [array]";
 
-// Bash stores the origin, counts and callback quantum as unsigned int.
+// Bash reads a signed decimal first (so -0 is legal), then checks the
+// unsigned int range. Only spaces and tabs may follow the number.
 fn parse_count(value: &str) -> Option<u32> {
-    value.trim().parse::<u32>().ok()
+    value
+        .trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r'])
+        .trim_end_matches([' ', '\t'])
+        .parse::<i64>()
+        .ok()?
+        .try_into()
+        .ok()
 }
 
-fn read_record(reader: &mut RecordReader, delimiter: u8) -> Result<Option<Vec<u8>>, i32> {
-    match reader.next_record(delimiter) {
+fn read_record(reader: &mut RecordReader, delimiter: u8) -> Result<Option<&[u8]>, i32> {
+    match reader.next_record_slice(delimiter) {
         Ok(record) => Ok(record),
         Err(RecordReadError::Signal(status)) => Err(status),
         // The initial fd is validated separately. Bash treats a descriptor
@@ -108,8 +115,8 @@ pub(super) fn builtin_mapfile(name: &str, args: &[String], state: &mut ShellStat
                         return 1;
                     }
                 },
-                'u' => match value.trim().parse::<RawFd>() {
-                    Ok(number) if number >= 0 => fd = number,
+                'u' => match parse_count(&value).and_then(|n| RawFd::try_from(n).ok()) {
+                    Some(number) => fd = number,
                     _ => {
                         eprintln!("jsh: {name}: {value}: invalid file descriptor specification");
                         return 1;
@@ -150,52 +157,68 @@ pub(super) fn builtin_mapfile(name: &str, args: &[String], state: &mut ShellStat
     } else if !state.is_array(&array) {
         state.append_array(&array, Vec::new());
     }
-    let mut next_index = origin.unwrap_or(0);
+    let origin = origin.unwrap_or(0);
     let read_ahead = callback.is_none() && max_records.is_none();
     let mut reader = RecordReader::new(fd, read_ahead, MAX_MAPFILE_BYTES);
-    let mut status = 0;
     for _ in 0..skip {
         match read_record(&mut reader, delimiter) {
             Ok(Some(_)) => {}
-            Ok(None) => break,
-            Err(code) => {
-                status = code;
-                break;
-            }
+            Ok(None) => return 0,
+            Err(code) => return code,
         }
     }
+    let mut status = 0;
     let mut stored = 0usize;
     let mut stored_bytes = 0usize;
-    while status == 0 && max_records.is_none_or(|max| stored < max) {
-        let mut record = match read_record(&mut reader, delimiter) {
+    // The same reader drives bulk and incremental assignment. On an error
+    // keep the records already consumed, including on the bulk path.
+    let mut next_line = |reader: &mut RecordReader| {
+        if max_records.is_some_and(|max| stored >= max) {
+            return None;
+        }
+        let mut record = match read_record(reader, delimiter) {
             Ok(Some(record)) => record,
-            Ok(None) => break,
+            Ok(None) => return None,
             Err(code) => {
                 status = code;
-                break;
+                return None;
             }
         };
-        // A NUL terminates the shell string even without -t. The reader
-        // has already consumed through the requested record delimiter.
-        if let Some(end) = memchr::memchr(0, &record) {
-            record.truncate(end);
-            record.shrink_to_fit();
-        } else if trim && record.last() == Some(&delimiter) {
-            record.pop();
-        }
-        let line = String::from_utf8(record)
-            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
         if stored >= MAX_MAPFILE_RECORDS {
             eprintln!("jsh: {name}: input exceeds {MAX_MAPFILE_RECORDS} records");
-            return 1;
+            status = 1;
+            return None;
         }
+        // A NUL terminates the shell string even without -t. Trim before
+        // copying so an empty record requires no allocation.
+        if let Some(end) = memchr::memchr(0, record) {
+            record = &record[..end];
+        } else if trim && record.last() == Some(&delimiter) {
+            record = &record[..record.len() - 1];
+        }
+        // Validate the common case in blocks. The lossy decoder is needed
+        // only for malformed input, whose replacements can change the size.
+        let line = std::str::from_utf8(record)
+            .map(std::borrow::Cow::Borrowed)
+            .unwrap_or_else(|_| String::from_utf8_lossy(record));
         stored_bytes += line.len();
         if stored_bytes > MAX_MAPFILE_BYTES {
             eprintln!("jsh: {name}: input exceeds {MAX_MAPFILE_BYTES} bytes");
             status = 1;
-            break;
+            return None;
         }
+        let index = origin.wrapping_add(stored as u32);
         stored += 1;
+        Some((index, stored, line.into_owned()))
+    };
+    if callback.is_none() {
+        let records = std::iter::from_fn(|| next_line(&mut reader))
+            .map(|(index, _, line)| (i64::from(index), line));
+        if state.try_load_records(&array, records) {
+            return status;
+        }
+    }
+    while let Some((next_index, stored, line)) = next_line(&mut reader) {
         // The callback sees the index about to be assigned and the line,
         // before the assignment, exactly as bash evaluates it.
         if let Some(callback) = &callback {
@@ -217,7 +240,6 @@ pub(super) fn builtin_mapfile(name: &str, args: &[String], state: &mut ShellStat
         if !state.assign_record(&array, next_index, line) {
             return 1;
         }
-        next_index = next_index.wrapping_add(1);
     }
     status
 }

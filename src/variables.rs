@@ -1786,27 +1786,49 @@ impl ShellState {
         }
     }
 
-    /// `mapfile` already has the numeric index and owns the line. Recheck
-    /// the target on each write because a callback can change its attributes.
-    pub(crate) fn assign_record(&mut self, name: &str, index: u32, value: String) -> bool {
-        if !self.allexport() && name != "OPTIND" && !self.dynamic.is_active(name) {
-            let variable = self
-                .local_vars_stack
-                .iter_mut()
-                .rev()
-                .find_map(|scope| scope.vars.get_mut(name))
-                .or_else(|| self.globals.get_mut(name));
-            if let Some(Variable {
+    /// A plain indexed variable needs no assignment-time transformations.
+    /// Recheck after every callback, which can change the target's attributes.
+    fn plain_record_array(&mut self, name: &str) -> Option<&mut IndexedArray> {
+        if self.allexport() || name == "OPTIND" || self.dynamic.is_active(name) {
+            return None;
+        }
+        let variable = self
+            .local_vars_stack
+            .iter_mut()
+            .rev()
+            .find_map(|scope| scope.vars.get_mut(name))
+            .or_else(|| self.globals.get_mut(name));
+        match variable {
+            Some(Variable {
                 attrs: VarAttrs::ARRAY,
                 value: VarValue::Indexed(array),
-            }) = variable
-            {
-                array.set(i64::from(index), value);
-                if may_be_in_env(name) {
-                    self.sync_env(name);
-                }
-                return true;
+            }) => Some(array),
+            _ => None,
+        }
+    }
+
+    /// Without callbacks, mapfile can bulk-build a fresh tree in index
+    /// order. Do not start reading if assignment needs the ordinary path.
+    pub(crate) fn try_load_records(
+        &mut self,
+        name: &str,
+        records: impl Iterator<Item = (i64, String)>,
+    ) -> bool {
+        let Some(array) = self.plain_record_array(name).filter(|a| a.is_empty()) else {
+            return false;
+        };
+        array.0 = records.collect();
+        self.sync_env(name);
+        true
+    }
+
+    pub(crate) fn assign_record(&mut self, name: &str, index: u32, value: String) -> bool {
+        if let Some(array) = self.plain_record_array(name) {
+            array.set(i64::from(index), value);
+            if may_be_in_env(name) {
+                self.sync_env(name);
             }
+            return true;
         }
         self.assign_element(name, &index.to_string(), &value, false)
     }

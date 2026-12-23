@@ -159,8 +159,17 @@ impl RecordReader {
         &mut self,
         delimiter: u8,
     ) -> Result<Option<Vec<u8>>, RecordReadError> {
-        self.read_record(delimiter, self.max_record_bytes, false)
+        self.next_record_slice(delimiter)
             .map(|record| record.map(<[u8]>::to_vec))
+    }
+
+    /// As in `next_record`, the limit excludes the delimiter. Borrow the
+    /// record when the caller will discard it or only copy part of it.
+    pub(crate) fn next_record_slice(
+        &mut self,
+        delimiter: u8,
+    ) -> Result<Option<&[u8]>, RecordReadError> {
+        self.read_record(delimiter, self.max_record_bytes, false)
     }
 
     /// Read a record within a remaining input budget that includes delimiters.
