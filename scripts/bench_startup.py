@@ -19,12 +19,14 @@ from pathlib import Path
 
 from bench_value_pipelines import direct_startup, environment, file_digest
 
-CASES = ("simple", "short_script", "arguments", "check_file", "run_file")
+CASES = ("simple", "literal_printf", "short_script", "arguments", "check_file", "run_file")
 
 
 def invocation(case: str, directory: Path) -> list[str]:
     if case == "simple":
         return ["-c", "true"]
+    if case == "literal_printf":
+        return ["-c", r"""printf '%s=%02d\n' 'first item' 7 second 23"""]
     if case == "short_script":
         return ["-c", 'n=21; ((n *= 2)); test "$n" -eq 42']
     if case == "arguments":
@@ -80,10 +82,13 @@ def main() -> None:
             argv = invocation(case, Path(tmp))
             commands = {k: ([str(v), "--norc", *argv], None) for k, v in binaries.items()}
             cases[case] = {}
+            expected = b"first item=07\nsecond=23\n" if case == "literal_printf" else b""
             for method, timeout in [("timed", 10), ("blocking", None)]:
                 signal.alarm(30 + args.samples * len(commands))
                 try:
-                    result = direct_startup(Path(tmp), commands, args.samples, timeout=timeout)
+                    result = direct_startup(
+                        Path(tmp), commands, args.samples, timeout=timeout, expected_stdout=expected
+                    )
                 finally:
                     signal.alarm(0)
                 cases[case][method] = result

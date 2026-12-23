@@ -14,6 +14,7 @@ import json
 import os
 import platform
 import random
+import resource
 import shutil
 import statistics
 import subprocess
@@ -474,7 +475,7 @@ def references(cases: dict[str, Case], n: int) -> dict[str, list[str]]:
             for name in (
                 "startup", "arithmetic_loop", "function_loop", "function_dispatch",
                 "assignment_loop", "prefix_loop", "prefix_read", "read_wide", "array_presence",
-                "mapfile_lines",
+                "mapfile_lines", "mapfile_load",
             )
             if name in cases
         },
@@ -569,20 +570,29 @@ def rotated_order(labels: list[str], run: int) -> list[str]:
     return labels[shift:] + labels[:shift]
 
 
+def child_cpu_ms() -> float:
+    """CPU consumed by waited children, including any timer and descendants."""
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return (usage.ru_utime + usage.ru_stime) * 1000
+
+
 def direct_startup(
     directory: Path,
     commands: dict[str, tuple[list[str], str | None]],
     samples: int,
     *,
     timeout: float | None = 10,
+    expected_stdout: bytes = b"",
 ) -> dict[str, object]:
     """Time fresh processes without the fixed overhead of GNU time."""
     env = environment(directory)
     warmups = 6
     timings: dict[str, list[float]] = {label: [] for label in commands}
+    cpu: dict[str, list[float]] = {label: [] for label in commands}
     for run in range(-warmups, samples):
         for label in rotated_order(list(commands), run):
             command, _ = commands[label]
+            before = child_cpu_ms()
             start = time.perf_counter_ns()
             proc = subprocess.run(
                 command,
@@ -593,18 +603,21 @@ def direct_startup(
                 timeout=timeout,
             )
             elapsed = (time.perf_counter_ns() - start) / 1e6
-            if proc.returncode or proc.stdout or proc.stderr:
+            if proc.returncode or proc.stdout != expected_stdout or proc.stderr:
                 raise RuntimeError(f"unexpected startup result for {command!r}: {proc!r}")
             if run >= 0:
                 timings[label].append(round(elapsed, 4))
+                cpu[label].append(round(child_cpu_ms() - before, 3))
     return {
-        "method": "Alternate fresh startup commands directly. Include Python process launch and wait. Nearest-rank p95.",
+        "method": "Alternate fresh launches. Wall time includes Python launch and wait. CPU time is child user + system. Nearest-rank p95.",
         "subprocess_timeout_seconds": timeout,
         "warmups_per_binary": warmups,
         "samples_per_binary": samples,
         "results": {
             label: {
                 "median_ms": round(statistics.median(values), 4),
+                "median_cpu_ms": round(statistics.median(cpu[label]), 4),
+                "cpu_ms": cpu[label],
                 "p95_ms": sorted(values)[(95 * samples - 1) // 100],
                 "p99_ms": sorted(values)[(99 * samples - 1) // 100],
                 "ms": values,
@@ -616,7 +629,7 @@ def direct_startup(
 
 def measure(
     directory: Path, command: list[str], source: str | None, case: Case
-) -> tuple[float, int]:
+) -> tuple[float, int, float]:
     input_path = directory / source if source else Path(os.devnull)
     output = directory / "stdout"
     saved = directory / case.saved if case.saved else None
@@ -626,6 +639,7 @@ def measure(
     args = [GNU_TIME, "-f", "%M", "-o", str(stats), *command]
     env = environment(directory)
     with input_path.open("rb") as stdin, output.open("wb") as stdout:
+        before = child_cpu_ms()
         start = time.perf_counter_ns()
         process = subprocess.run(
             args,
@@ -637,6 +651,7 @@ def measure(
             timeout=120,
         )
         elapsed = (time.perf_counter_ns() - start) / 1e6
+        cpu = child_cpu_ms() - before
     if process.returncode or process.stderr:
         raise RuntimeError(f"{command!r} exited {process.returncode} with {process.stderr[:500]!r}")
     if saved and output.stat().st_size:
@@ -648,13 +663,16 @@ def measure(
             raise RuntimeError(
                 f"incorrect result for {command!r}, got {sample.read(150)!r} ({actual})"
             )
-    return round(elapsed, 3), int(stats.read_text().strip())
+    return round(elapsed, 3), int(stats.read_text().strip()), round(cpu, 3)
 
 
-def summarize(samples: list[tuple[float, int]]) -> dict[str, object]:
-    durations, rss = zip(*samples, strict=True)
+def summarize(samples: list[tuple[float, int, float]]) -> dict[str, object]:
+    durations, rss, cpu = zip(*samples, strict=True)
     return {
         "median_ms": round(statistics.median(durations), 3),
+        "p95_ms": sorted(durations)[(95 * len(durations) - 1) // 100],
+        "median_cpu_ms": round(statistics.median(cpu), 3),
+        "cpu_ms": cpu,
         "median_peak_rss_kib": statistics.median(rss),
         "ms": durations,
         "peak_rss_kib": rss,
@@ -711,7 +729,8 @@ def main() -> None:
         "baseline_ref": args.baseline_ref if args.baseline else None,
         "system": f"{platform.system()} {platform.machine()}",
         "cpu_affinity_count": len(os.sched_getaffinity(0)),
-        "method": "Alternate fresh processes. Wall time includes GNU time. Peak RSS uses %M. Verify SHA-256 after every run.",
+        "cpu_affinity": sorted(os.sched_getaffinity(0)),
+        "method": "Alternate fresh processes. Wall and child CPU times include GNU time. Peak RSS uses %M. Verify SHA-256 after every run.",
         "binary_sha256": {label: file_digest(path) for label, path in binaries.items()},
         "rows": args.rows,
         "warmups_per_binary": args.warmups,
@@ -751,7 +770,7 @@ def main() -> None:
                     'for ((i=0;i<2048;i++)); do if [[ -v a[i] ]]; then echo "$i"; fi; done',
                     digest(b"".join(b"%d\n" % i for i in range(0, 2048, 2))),
                 )
-            if args.case and "mapfile_lines" in args.case:
+            if args.case and {"mapfile_lines", "mapfile_load"}.intersection(args.case):
                 # Verify every stored element, including whitespace and backslashes.
                 path = work / "mapfile.txt"
                 with path.open("wb") as stream:
@@ -760,6 +779,12 @@ def main() -> None:
                 workloads["mapfile_lines"] = Case(
                     r'''mapfile -t rows || exit 1; printf '%s\n' "${rows[@]}"''',
                     file_digest(path),
+                    path.name,
+                )
+                # Isolate array construction from expanding and printing all rows.
+                workloads["mapfile_load"] = Case(
+                    r'''mapfile -t rows || exit 1; printf '%s\n' "${#rows[@]}" "${rows[0]}" "${rows[-1]}"''',
+                    digest(b"%d\n  0\tline\\value  \n  %d\tline\\value  \n" % (args.rows, args.rows - 1)),
                     path.name,
                 )
             if args.case and "prefix_read" in args.case:
