@@ -128,6 +128,51 @@ pub struct History {
     position: usize,
 }
 
+pub(crate) type HistoryMatch = (String, Vec<usize>, u64, Option<String>);
+
+/// Lives only while the editor has the search panel open and the history ring
+/// cannot change. Keep every matching position, including those outside the
+/// visible top 20. A low-ranked command can win after another keystroke.
+#[derive(Default)]
+pub(crate) struct HistorySearch {
+    query: Vec<char>,
+    candidates: Vec<usize>,
+}
+
+impl HistorySearch {
+    pub(crate) fn refresh(&mut self, history: &History, query: &str) -> Vec<HistoryMatch> {
+        let lower: Vec<char> = query.to_lowercase().chars().collect();
+        if lower.is_empty() {
+            self.query.clear();
+            self.candidates.clear();
+            let mut seen = std::collections::HashSet::new();
+            return history
+                .iter()
+                .rev()
+                .filter(|entry| seen.insert(&entry.command))
+                .take(MAX_FUZZY_RESULTS)
+                .map(|entry| {
+                    (
+                        entry.command.clone(),
+                        Vec::new(),
+                        entry.timestamp,
+                        entry.cwd.clone(),
+                    )
+                })
+                .collect();
+        }
+
+        // A subsequence miss stays a miss on extension. Compare the actual
+        // lowercase forms because an appended letter can change a final ς.
+        if self.query.is_empty() || !lower.starts_with(&self.query) {
+            self.candidates.clear();
+            self.candidates.extend((0..history.len()).rev());
+        }
+        self.query = lower;
+        history.fuzzy_results(&self.query, Some(&mut self.candidates))
+    }
+}
+
 impl History {
     pub fn new(max_size: usize) -> Self {
         // The pre-rename ~/.rsh_history has to be in place before the first
@@ -561,11 +606,19 @@ impl History {
             return Vec::new();
         }
         let query_lower: Vec<char> = query.to_lowercase().chars().collect();
-        let mut results: Vec<(i32, &HistoryEntry)> = Vec::with_capacity(MAX_FUZZY_RESULTS);
+        self.fuzzy_results(&query_lower, None)
+    }
 
-        for entry in self.iter().rev() {
-            let Some(score) = fuzzy_match_score(&query_lower, &entry.command, |_| {}) else {
-                continue;
+    fn fuzzy_results(
+        &self,
+        query: &[char],
+        candidates: Option<&mut Vec<usize>>,
+    ) -> Vec<HistoryMatch> {
+        let mut results: Vec<(i32, &HistoryEntry)> = Vec::with_capacity(MAX_FUZZY_RESULTS);
+        let mut consider = |index: usize| {
+            let entry = &self.entries[index].entry;
+            let Some(score) = fuzzy_match_score(query, &entry.command, |_| {}) else {
+                return false;
             };
             // Keep newer entries first within each score. An older duplicate
             // of an evicted match cannot get past the same or higher cutoff.
@@ -575,12 +628,20 @@ impl History {
                     .iter()
                     .any(|(_, kept)| kept.command == entry.command)
             {
-                continue;
+                return true;
             }
             if results.len() == MAX_FUZZY_RESULTS {
                 results.pop();
             }
             results.insert(position, (score, entry));
+            true
+        };
+        if let Some(rows) = candidates {
+            rows.retain(|&index| consider(index));
+        } else {
+            for index in (0..self.len()).rev() {
+                consider(index);
+            }
         }
 
         results
@@ -588,7 +649,7 @@ impl History {
             .map(|(_, entry)| {
                 (
                     entry.command.clone(),
-                    fuzzy_match_indices(&query_lower, &entry.command),
+                    fuzzy_match_indices(query, &entry.command),
                     entry.timestamp,
                     entry.cwd.clone(),
                 )
@@ -1313,6 +1374,57 @@ mod tests {
         assert_eq!(results[0].3.as_deref(), Some("/project/current"));
         for (result, index) in results[1..].iter().zip((2..=20).rev()) {
             assert_eq!(result.0, format!("echo c-a-r-g-o t-e-s-t {index:02}"));
+        }
+    }
+
+    #[test]
+    fn history_search_starts_with_distinct_recent_commands_and_latest_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut history = load_test_history(&dir.path().join("history"), 32);
+        for index in 0..25 {
+            history.add(&format!("echo {index}"));
+        }
+        history.add_with_cwd("echo 23", Some("/current"));
+        let mut panel = HistorySearch::default();
+        let recent = panel.refresh(&history, "");
+        assert_eq!(recent.len(), MAX_FUZZY_RESULTS);
+        assert_eq!(recent[0].0, "echo 23");
+        assert!(recent[0].1.is_empty());
+        assert_eq!(recent[0].3.as_deref(), Some("/current"));
+        assert_eq!(recent[1].0, "echo 24");
+        assert_eq!(recent[2].0, "echo 22");
+        assert_eq!(recent.last().unwrap().0, "echo 5");
+        assert!(panel.refresh(&history, "zzz").is_empty());
+        assert_eq!(panel.refresh(&history, ""), recent);
+        // Empty searches outside the panel still match nothing.
+        assert!(history.search_fuzzy_rich("").is_empty());
+    }
+
+    #[test]
+    fn history_search_narrows_all_matches_and_recovers_on_erase_or_unicode_case_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut history = load_test_history(&dir.path().join("history"), 32);
+        history.add("ΟΣΑ");
+        history.add("ΟΣ");
+        history.add("İX");
+        history.add("echo zebra");
+        for index in 0..25 {
+            history.add(&format!("e{index}"));
+        }
+        let mut panel = HistorySearch::default();
+        for query in ["e", "ez", "eZb", "ezbz", "e", "Ο", "ΟΣ", "ΟΣΑ", "İ", "İx"] {
+            let matches = panel.refresh(&history, query);
+            assert_eq!(matches, history.search_fuzzy_rich(query), "{query:?}");
+            if query == "e" {
+                assert_eq!(matches.len(), MAX_FUZZY_RESULTS);
+                assert_eq!(panel.candidates.len(), 26);
+                assert!(matches.iter().all(|m| m.0 != "echo zebra"));
+            } else if query == "ez" {
+                assert_eq!(panel.candidates.len(), 1);
+                assert_eq!(matches[0].0, "echo zebra");
+            } else if query == "ΟΣΑ" {
+                assert_eq!(matches[0].0, "ΟΣΑ");
+            }
         }
     }
 

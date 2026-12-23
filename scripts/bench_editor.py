@@ -64,13 +64,20 @@ def exchange(fd: int, data: bytes = b"", marker: bytes = READY) -> tuple[bytes, 
 
 def measure(
     binary: Path, keys: bytes, expected: bytes, env: dict[str, str],
-    menu_candidates: int = 0,
+    menu_candidates: int = 0, history_entries: int = 0,
 ) -> tuple[float, float, int]:
     with tempfile.TemporaryDirectory() as home, contextlib.ExitStack() as stack:
         # Prepare the directory outside the measured interval. Equal-length
         # names leave exactly the typed common prefix on the first Tab.
         for index in range(menu_candidates):
             Path(home, f"demo_{index:03d}").touch()
+        if history_entries:
+            # Every fixture is a harmless printf, including false matches.
+            prefixes = ("git switch task-", "npm test -- case-", "cargo clippy -p api-",
+                        "cargo test 集成-", "make target-")
+            with Path(home, ".jsh_history").open("w", encoding="utf-8") as history:
+                for i in range(history_entries):
+                    history.write(f"printf '%s\\n' '{prefixes[i % len(prefixes)]}{i:04}'\n")
         master, slave = pty.openpty()
         stack.callback(os.close, master)
         with os.fdopen(slave, "rb", buffering=0) as tty:
@@ -107,7 +114,7 @@ def main() -> None:
     parser.add_argument("--candidate", required=True, type=Path)
     parser.add_argument("--samples", type=int, default=10)
     parser.add_argument(
-        "--case", action="append", choices=(*CASES, "completion"),
+        "--case", action="append", choices=(*CASES, "completion", "history"),
         help="repeat to select workloads (default: all four cursor-editing cases)",
     )
     parser.add_argument(
@@ -130,10 +137,12 @@ def main() -> None:
     report = {
         "system": f"{platform.system()} {platform.machine()}",
         "method": (
-            "Alternate fresh 80x32 PTYs. Measure from bracketed paste to the next prompt, "
+            "Alternate fresh 80x32 PTYs. Measure from the first key or paste to the next prompt, "
             "including submission to printf. Cursor edits send 600 Ctrl-B, 100 Right and X. "
             "The optional completion case opens a 1000-file menu, advances 200 times "
             "with Tab and accepts demo_200 with Enter. "
+            "The optional history case opens Ctrl-R on 10000 entries, types clippy8412 "
+            "and accepts the fuzzy match for cargo clippy -p api-8412. "
             "The separate submit metric ends at the bracketed-paste disable marker, "
             "before the command, journal writes and next prompt. "
             "Check the full output line and command status after every run."
@@ -146,7 +155,11 @@ def main() -> None:
         "cases": cases,
     }
     for name in args.case or CASES:
-        if name == "completion":
+        if name == "history":
+            keys = b"\x12clippy8412" + enter * 2
+            expected = b"cargo clippy -p api-8412\r\n"
+            workload = {"history_entries": 10000}
+        elif name == "completion":
             keys = b"\x1b[200~printf '%s\\n' demo_\x1b[201~" + b"\t" * 201 + enter * 2
             expected = b"demo_200\r\n"
             workload = {"menu_candidates": 1000, "selection_steps": 200}
@@ -164,7 +177,10 @@ def main() -> None:
         runs = {key: [] for key in binaries}
         for run in range(args.samples + 1):
             for key in reversed(binaries) if run % 2 else binaries:
-                sample = measure(binaries[key], keys, expected, env, workload.get("menu_candidates", 0))
+                sample = measure(
+                    binaries[key], keys, expected, env,
+                    workload.get("menu_candidates", 0), workload.get("history_entries", 0),
+                )
                 if run:
                     runs[key].append(sample)
         cases[name] = {

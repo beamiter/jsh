@@ -240,6 +240,25 @@ fn backspace_restores_filtered_tab_candidates_before_acceptance() {
 }
 
 #[test]
+fn history_search_recall_pages_recent_results_and_waits_for_a_second_enter() {
+    let mut shell = TerminalShell::start_with_size(&[("JSH_TERMINAL_ENTER", "cr")], 6, 36);
+    for text in ["old", "雪", "new", "old"] {
+        shell.send(&format!("echo {text}\r"));
+        shell.expect(PROMPT_READY);
+    }
+    shell.send("\x12");
+    shell.expect("[1/3]");
+    shell.send("\x1b[6~");
+    shell.expect("[3/3]");
+    shell.send("\r > chosen\r");
+    shell.expect(PROMPT_READY);
+    assert_eq!(
+        std::fs::read_to_string(shell.home.path().join("chosen")).unwrap(),
+        "雪\n"
+    );
+}
+
+#[test]
 fn editor_scrolls_a_long_unicode_draft_without_losing_the_tail() {
     let mut shell = TerminalShell::start_with_size(&[], 8, 40);
     let unit = "a雪👍🏽e\u{301}ﾊﾟ";

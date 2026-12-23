@@ -6,7 +6,7 @@ use crate::ai::{
 use crate::completer::{self, common_prefix, Completion};
 use crate::environment::ShellState;
 use crate::highlighter;
-use crate::history::History;
+use crate::history::{History, HistoryMatch, HistorySearch};
 use crate::prompt;
 use crate::signal::{SIGHUP_RECEIVED, SIGINT_RECEIVED, SIGWINCH_RECEIVED};
 use crate::suggest;
@@ -245,13 +245,30 @@ struct CompletionMenu {
 #[derive(Default)]
 struct SearchMode {
     query: String,
-    rich_results: Vec<(String, Vec<usize>, u64, Option<String>)>,
+    filter: HistorySearch,
+    rich_results: Vec<HistoryMatch>,
     selected: usize,
 }
 
 impl SearchMode {
+    fn open(history: &History) -> Self {
+        let mut panel = Self::default();
+        panel.refresh(history);
+        panel
+    }
+
+    fn page_size(width: u16, height: u16) -> usize {
+        // Leave one row for the query. A candidate needs its marker,
+        // a potentially wide character, and a possible ellipsis.
+        if height < 2 || width < 5 {
+            0
+        } else {
+            usize::from(height / 3).clamp(1, 8)
+        }
+    }
+
     fn refresh(&mut self, history: &History) {
-        self.rich_results = history.search_fuzzy_rich(&self.query);
+        self.rich_results = self.filter.refresh(history, &self.query);
         self.selected = 0;
     }
 
@@ -894,7 +911,7 @@ impl Editor {
                 self.yank();
             }
             (KeyCode::Char('r'), KeyModifiers::CONTROL) => {
-                self.search_mode = Some(SearchMode::default());
+                self.search_mode = Some(SearchMode::open(history));
             }
             (KeyCode::Char('f'), KeyModifiers::CONTROL) => {
                 // AI fix: suggest corrected command based on last error
@@ -1210,7 +1227,7 @@ impl Editor {
 
             // Search
             (KeyCode::Char('/'), KeyModifiers::NONE) => {
-                self.search_mode = Some(SearchMode::default());
+                self.search_mode = Some(SearchMode::open(history));
             }
 
             // Enter submits in normal mode
@@ -1323,9 +1340,15 @@ impl Editor {
     fn handle_search_key(&mut self, key: KeyEvent, history: &History) -> io::Result<KeyAction> {
         let search = self.search_mode.as_mut().unwrap();
         let count = search.rich_results.len();
+        let page = SearchMode::page_size(self.terminal_width, self.terminal_height);
         match (key.code, key.modifiers) {
             (KeyCode::Enter, _) => {
-                if let Some((result, _, _, _)) = search.rich_results.get(search.selected) {
+                // A resize can hide all results. Never accept an invisible row.
+                if let Some((result, _, _, _)) = search
+                    .rich_results
+                    .get(search.selected)
+                    .filter(|_| page > 0)
+                {
                     self.buffer.clone_from(result);
                     self.cursor = self.buffer.len();
                     if self.vi_mode == ViMode::Normal {
@@ -1340,14 +1363,21 @@ impl Editor {
             (KeyCode::Down, _) | (KeyCode::Char('n'), KeyModifiers::CONTROL) => {
                 search.selected = (search.selected + 1).min(count.saturating_sub(1));
             }
+            (KeyCode::Home, _) => search.selected = 0,
+            (KeyCode::End, _) => search.selected = count.saturating_sub(1),
+            (KeyCode::PageUp, _) => search.selected = search.selected.saturating_sub(page),
+            (KeyCode::PageDown, _) => {
+                search.selected = (search.selected + page).min(count.saturating_sub(1));
+            }
             (KeyCode::Char('r'), KeyModifiers::CONTROL) => {
                 if count > 0 {
                     search.selected = (search.selected + 1) % count;
                 }
             }
             (KeyCode::Backspace, _) => {
-                pop_grapheme(&mut search.query);
-                search.refresh(history);
+                if pop_grapheme(&mut search.query) {
+                    search.refresh(history);
+                }
             }
             (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
                 if !crate::terminal_text::is_terminal_ambiguous(c) {
@@ -2198,7 +2228,6 @@ impl Editor {
         let mut cursor_col: u16 = 0;
 
         if let Some(ref search) = self.search_mode {
-            use crate::history::History;
             let count = search.rich_results.len();
             let sel = if count > 0 { search.selected + 1 } else { 0 };
 
@@ -2221,15 +2250,14 @@ impl Editor {
                 out.queue(Print("❯ "))?;
                 available -= 2;
             }
-            let (query_display, query_width) = history_panel_text(&search.query, available);
+            let (query_display, query_width) = history_query_tail(&search.query, available);
             out.queue(Print(query_display))?;
             cursor_col = (tw.saturating_sub(1) - available + query_width) as u16;
             cursor_row = 0;
-            out.queue(Print("\r\n"))?;
-            rendered_lines += 1;
 
-            // Results panel (up to 8 entries)
-            let max_show = (self.terminal_height as usize / 3).clamp(1, 8);
+            // Start each row explicitly, without scrolling the query off a
+            // short terminal by printing a final blank line.
+            let max_show = SearchMode::page_size(self.terminal_width, self.terminal_height);
             let offset = centered_scroll_offset(search.selected, count, max_show);
             for (i, (cmd, indices, ts, cwd)) in search
                 .rich_results
@@ -2238,6 +2266,8 @@ impl Editor {
                 .skip(offset)
                 .take(max_show)
             {
+                out.queue(Print("\r\n"))?;
+                rendered_lines += 1;
                 let is_sel = i == search.selected;
 
                 // Selection marker
@@ -2318,17 +2348,14 @@ impl Editor {
                     }
                     out.queue(ResetColor)?;
                 }
-
-                out.queue(Print("\r\n"))?;
-                rendered_lines += 1;
             }
 
-            if count > max_show && tw >= 16 {
+            if count > max_show && tw >= 16 && rendered_lines + 1 < self.terminal_height {
+                out.queue(Print("\r\n"))?;
+                rendered_lines += 1;
                 out.queue(SetAttribute(Attribute::Dim))?;
                 out.queue(Print(format!("  ... +{} more", count - max_show)))?;
                 out.queue(ResetColor)?;
-                out.queue(Print("\r\n"))?;
-                rendered_lines += 1;
             }
         } else {
             // Render prompt (cached — only recomputed at read_line entry).
@@ -3328,20 +3355,49 @@ fn pop_grapheme(text: &mut String) -> bool {
     true
 }
 
+/// Search only edits the end of the query. Keep the latest input and
+/// caret together, even when the entire query no longer fits on one row.
+fn history_query_tail(query: &str, max_width: usize) -> (String, usize) {
+    if max_width == 0 {
+        return (String::new(), 0);
+    }
+    let mut start = query.len();
+    let mut width = 0;
+    for (offset, cluster) in query.grapheme_indices(true).rev() {
+        let size = grapheme_width(cluster);
+        if width + size + usize::from(offset > 0) > max_width {
+            break;
+        }
+        width += size;
+        start = offset;
+    }
+    // Keyboard and paste paths accept only safe inline text.
+    if start == 0 {
+        (query.to_owned(), width)
+    } else {
+        (format!("…{}", &query[start..]), width + 1)
+    }
+}
+
 /// Keep graphemes together when truncating and highlighting. The fuzzy
 /// search returns source scalar indices, even when a control character
 /// expands to a visible escape in the panel.
 fn history_panel_fragments(
     value: &str,
-    matched_indices: &[usize],
+    mut matched_indices: &[usize],
     max_width: usize,
 ) -> (Vec<(String, bool)>, usize) {
-    let mut fragments = Vec::new();
+    use std::borrow::Cow;
+    let mut fragments: Vec<(String, bool)> = Vec::new();
     let mut width = 0;
     let mut index = 0;
 
     for (offset, cluster) in value.grapheme_indices(true) {
-        let fragment = crate::terminal_text::escape_inline(cluster, usize::MAX);
+        let fragment = if crate::terminal_text::is_safe_inline(cluster) {
+            Cow::Borrowed(cluster)
+        } else {
+            Cow::Owned(crate::terminal_text::escape_inline(cluster, usize::MAX))
+        };
         let fragment_width = display_width_raw(&fragment);
         let reserve = usize::from(offset + cluster.len() < value.len());
         if width + fragment_width + reserve > max_width {
@@ -3352,10 +3408,19 @@ fn history_panel_fragments(
             break;
         }
         width += fragment_width;
-        let next = index + cluster.chars().count();
-        let matched = matched_indices.iter().any(|i| (index..next).contains(i));
-        fragments.push((fragment, matched));
-        index = next;
+        // Matches arrive in source order. Consume each once and paint
+        // adjacent hits in a single run, including whole combining clusters.
+        index += cluster.chars().count();
+        let mut matched = false;
+        while matched_indices.first().is_some_and(|&i| i < index) {
+            matched = true;
+            matched_indices = &matched_indices[1..];
+        }
+        if let Some((run, _)) = fragments.last_mut().filter(|(_, hit)| *hit == matched) {
+            run.push_str(&fragment);
+        } else {
+            fragments.push((fragment.into_owned(), matched));
+        }
     }
     (fragments, width)
 }
@@ -4559,6 +4624,88 @@ mod tests {
         }
         assert_eq!(editor.buffer, "🇨🇳");
         assert_eq!(editor.cursor, 0);
+    }
+
+    #[test]
+    fn history_search_pages_recent_commands_and_accepts_one_undoable_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut history = History::new_for_test(32, dir.path().join("history"));
+        for i in 0..25 {
+            history.add(&format!("echo {i}"));
+        }
+        let mut state = ShellState::new(false);
+        let mut editor = Editor::new();
+        editor.terminal_height = 12;
+        editor.terminal_width = 40;
+        editor.buffer = "草稿".into();
+        editor.cursor = "草".len();
+        let search = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+        editor.handle_key(search, &mut state, &mut history).unwrap();
+        for (key, expected) in [
+            (KeyCode::PageDown, 4),
+            (KeyCode::End, 19),
+            (KeyCode::PageDown, 19),
+            (KeyCode::PageUp, 15),
+            (KeyCode::Home, 0),
+            (KeyCode::PageUp, 0),
+            (KeyCode::Char('z'), 0),
+            (KeyCode::End, 0),
+            (KeyCode::Backspace, 0),
+            (KeyCode::PageDown, 4),
+        ] {
+            editor
+                .handle_key(key.into(), &mut state, &mut history)
+                .unwrap();
+            assert_eq!(editor.search_mode.as_ref().unwrap().selected, expected);
+            assert_eq!(editor.buffer, "草稿");
+        }
+        let action = editor
+            .handle_key(KeyCode::Enter.into(), &mut state, &mut history)
+            .unwrap();
+        assert!(matches!(action, KeyAction::Continue));
+        assert_eq!(editor.buffer, "echo 20");
+        editor.restore_edit(false, false);
+        assert_eq!(editor.buffer, "草稿");
+        assert_eq!(editor.cursor, "草".len());
+    }
+
+    #[test]
+    fn history_search_short_terminals_keep_the_query_and_decline_hidden_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut history = History::new_for_test(10, dir.path().join("history"));
+        history.add("echo 👍🏽");
+        history.add("echo 雪");
+        let mut state = ShellState::new(false);
+        for (cols, rows, visible) in [(40, 1, false), (4, 8, false), (5, 2, true), (40, 2, true)] {
+            let mut editor = Editor::new();
+            editor.buffer = "draft".into();
+            editor.terminal_width = cols;
+            editor.terminal_height = rows;
+            editor.search_mode = Some(SearchMode::open(&history));
+            let mut bytes = Vec::new();
+            editor
+                .repaint_with_options(&mut state, false, false, &mut bytes)
+                .unwrap();
+            let painted = String::from_utf8(bytes).unwrap();
+            assert_eq!(painted.contains("▸ "), visible);
+            assert!(editor.last_rendered_lines < rows);
+            editor
+                .handle_search_key(KeyCode::Enter.into(), &history)
+                .unwrap();
+            assert_eq!(editor.buffer, if visible { "echo 雪" } else { "draft" });
+        }
+    }
+
+    #[test]
+    fn history_search_shows_the_query_tail_without_splitting_graphemes() {
+        assert_eq!(history_query_tail("cargo", 5), ("cargo".into(), 5));
+        assert_eq!(history_query_tail("cargo", 4), ("…rgo".into(), 4));
+        assert_eq!(
+            history_query_tail("雪👍🏽e\u{301}", 4),
+            ("…👍🏽e\u{301}".into(), 4)
+        );
+        assert_eq!(history_query_tail("雪👍🏽", 1), ("…".into(), 1));
+        assert_eq!(history_query_tail("雪", 0), (String::new(), 0));
     }
 
     #[test]
@@ -5929,6 +6076,20 @@ mod tests {
         let output = "x".repeat(MAX_AI_EXECUTION_OUTPUT_BYTES);
 
         assert_eq!(bounded_ai_execution_output(output.clone()), output);
+    }
+
+    #[test]
+    fn history_panel_groups_adjacent_highlights_across_escaped_clusters() {
+        let (fragments, width) = history_panel_fragments("ab雪e\u{301}\ncd", &[2, 3, 4, 5], 20);
+        assert_eq!(width, 9);
+        assert_eq!(
+            fragments,
+            [
+                ("ab".into(), false),
+                ("雪e\u{301}\\n".into(), true),
+                ("cd".into(), false)
+            ]
+        );
     }
 
     #[test]
