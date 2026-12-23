@@ -40,6 +40,21 @@ from-ndjson --strict examples/pipelines/requests.jsonl | where status -ge 500 | 
 
 `first` 和 `last` 按输入顺序选取字段。数据若未按时间排序，请先用时间列排序。首尾记录缺少字段时结果为 `null`，不会继续找下一个非空值。只想合并相邻的同名服务时，可用 `summarize --runs --by service count`。本例按相邻片段得到五组，按全部记录汇总得到三组。
 
+## 统计字段覆盖率和不同取值数
+
+```sh
+from-ndjson --strict examples/pipelines/requests.jsonl \
+  | summarize --by service count count-nonnull ms count-distinct status | to-table
+```
+
+`count` 统计请求数，`count-nonnull ms` 统计有耗时的请求数，`count-distinct status` 统计不同状态码的个数。示例中的 `api` 有两种状态码，`search` 只有一种。两种字段计数都跳过缺失值和 `null`，保留空字符串和 `false`。精确去重时 `1`、`1.0` 和 `"1"` 算三种值，每组占用的内存随不同取值数增长。
+
+要查看每种状态码出现的次数和占比，可运行下面的命令。出现次数相同时，先出现的状态码排在前面。
+
+```sh
+from-ndjson --strict examples/pipelines/requests.jsonl | histogram status | to-table
+```
+
 ## 计算分组百分位数、中位数与乘积
 
 按服务查看请求耗时分布。同一列可以同时计算多个百分位数和中位数。
@@ -159,6 +174,17 @@ done < examples/pipelines/requests.jsonl
 printf '%s\n' "$count"
 ```
 
+在终端里，`read -n 1 key` 读到一个字符就返回，无需再按回车。用 `read -s -n 1 -t 5 key` 可以关闭按键回显并最多等待 5 秒，超时时返回 142。
+
+要读取文件名列表，可用 `mapfile -d '' -t` 按 NUL 分隔。下面的例子会读入两个元素，保留文件名中的空格和换行。
+
+```sh
+mapfile -d '' -t paths < <(printf '%s\0' 'first file' $'second\nfile')
+printf '%s\n' "${#paths[@]}"
+```
+
+`mapfile` 和 `readarray` 需要可写的索引数组。每次最多保存 256 MiB 的文本，64 位系统上最多保存 8,388,608 条记录，空记录也计入条数。超过限制会报错，已写入的元素会保留。
+
 使用 `set -u` 时，可以先用 `-v` 判断变量是否存在。下面的测试会在变量未设置时跳过右侧的文件检查。
 
 ```sh
@@ -200,6 +226,6 @@ echo '{"items":[{"sku":"A7"}]}' | from-json | get items | flatten | select sku |
 - 用 Alt-B、Alt-F 按词移动。光标在输入末尾且有建议时，Alt-F 接受建议中的下一个词。
 - 输入内容超过一屏时，编辑器会跟随光标滚动。有足够空间时，补全菜单会为当前输入留出位置。在菜单中按退格键删除筛选字符，可以重新看到先前被过滤掉的候选项。
 - 在支持括号粘贴的终端中，Windows 换行会转为可编辑的多行文本。检查内容后再按 Enter。如果粘贴尚未结束就收到中断信号，编辑器会丢弃终端队列中已有的输入，包括已排队的按键。之后才到达的字节会作为新输入处理。
-- 连续按上下方向键经过短行时，编辑器会记住原来的显示列。搜索历史时，Emacs 和 Vi 插入模式按 Ctrl-R，Vi 普通模式按 `/`。按 Esc 取消搜索。
+- 连续按上下方向键经过短行时，编辑器会记住原来的显示列。搜索历史时，Emacs 和 Vi 插入模式按 Ctrl-R，Vi 普通模式按 `/`。空查询显示最近的 20 条不重复命令。输入关键词筛选，用 PageUp、PageDown 翻页，Home、End 跳到首尾。按一次 Enter 将选中命令放入编辑区，再按一次才执行。按 Esc 取消搜索。
 - 在 Jsh 输入 `range 1..100 | par-each -t 4 {|n| $n * 2 + 1} | math sum`，结果为 `10200`。`-t 4` 设定线程上限，简单算术可以直接逐行计算。
 - 用 `help math`、`help summarize` 或 `help where` 查看帮助。输入 `exit` 退出。

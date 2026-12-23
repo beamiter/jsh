@@ -1,5 +1,28 @@
 # Engineering handoff
 
+## 2026-12-23 — field counts, histograms and input
+
+- Project histogram values and field counts as original typed cells. A
+  shared numeric measure must not coerce those cells at the reader.
+  Histograms include missing and null in the same bucket. Both field
+  counts skip them. Check an explicit empty string, record field order,
+  mixed numbers, negative zero and a duplicated JSON key.
+- Keep the projected histogram in the consumer stage. A late parse
+  failure must discard the tentative counts and report the source
+  status. Use `scripts/check_value_pipelines.py --precision --large`
+  to check grouped output and working memory on all four readers.
+- The flat JSON scanner also receives multiple NDJSON records at once.
+  A space after a separator is legal, but crossing LF could combine
+  records. Validate non-ASCII text even in unselected fields.
+- The history search cache lives for one open panel. Narrow the entire
+  candidate set only when the lowercased query is an extension. Results
+  outside the visible top 20 can move to the front on the next key.
+- Run `scripts/check_read_fields.py` with and without `--pipe`. Restore
+  terminal modes and return unused file bytes before assigning shell
+  variables. Validate array targets before input for `mapfile` and after
+  input for `read -a`. A callback can change the target attributes between
+  records.
+
 ## 2026-12-20 — value plans, substitutions and terminal input
 
 - `src/executor/value_plan.rs` prepares only predictable builtin arguments.

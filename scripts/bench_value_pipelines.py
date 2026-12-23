@@ -362,6 +362,46 @@ def grouped_summary(directory: Path, n: int, *, as_array: bool = False) -> Case:
     )
 
 
+def spaced_metrics(directory: Path, n: int) -> dict[str, Case]:
+    """Flat UTF-8 records with the default JSON separators used by Python."""
+    with (
+        (directory / "spaced.json").open("wb") as array,
+        (directory / "spaced.jsonl").open("wb") as lines,
+    ):
+        array.write(b"[")
+        for i in range(n):
+            row = ('{"service": "华东%d", "status": %d, "ms": %d, "region": "r%d"}'
+                   % (i % 16, 503 if i % 5 == 0 else 200, i, i % 3)).encode()
+            array.write((b", " if i else b"") + row)
+            lines.write(row + b"\n")
+        array.write(b"]\n")
+
+    return {
+        f"{label}_spaced_sum": Case(
+            f"{reader} | where status -ge 500 | math sum ms", number(sum(range(0, n, 5))), path
+        )
+        for label, reader, path in (
+            ("json", "from-json", "spaced.json"),
+            ("json_stream", "from-json --stream", "spaced.json"),
+            ("ndjson", "from-ndjson --strict", "spaced.jsonl"),
+        )
+    }
+
+
+def histogram(indices: range) -> str:
+    """Expected service frequencies, preserving insertion order on ties."""
+    counts = {}
+    for i in indices:
+        key = f"s{i % 16}"
+        counts[key] = counts.get(key, 0) + 1
+    largest = max(counts.values())
+    return pretty([
+        {"value": key, "count": count, "freq": count / len(indices),
+         "bar": "*" * int(count / largest * 30 + 0.5)}
+        for key, count in sorted(counts.items(), key=lambda item: -item[1])
+    ])
+
+
 def filtered_metrics(directory: Path, n: int) -> dict[str, Case]:
     """A selective query and a grouped query with unrelated columns."""
     with (
@@ -380,6 +420,8 @@ def filtered_metrics(directory: Path, n: int) -> dict[str, Case]:
         array.write(b"]\n")
 
     selected = range(0, n, 5)
+    all_services = histogram(range(n))
+    errors = histogram(selected)
     groups = {}
     for i in selected:
         key = f"s{i % 16}"
@@ -395,6 +437,12 @@ def filtered_metrics(directory: Path, n: int) -> dict[str, Case]:
         ("csv", "from-csv", "requests.csv"),
     ):
         prefix = f"{reader} | where status -ge 500"
+        queries[f"{label}_histogram"] = Case(
+            f"{reader} | histogram service | to-json", all_services, source
+        )
+        queries[f"{label}_filtered_histogram"] = Case(
+            f"{prefix} | histogram service | to-json", errors, source
+        )
         queries[f"{label}_cross_sum"] = Case(
             f"{prefix} | math sum ms", number(sum(selected)), source
         )
@@ -426,9 +474,16 @@ def references(cases: dict[str, Case], n: int) -> dict[str, list[str]]:
             for name in (
                 "startup", "arithmetic_loop", "function_loop", "function_dispatch",
                 "assignment_loop", "prefix_loop", "prefix_read", "read_wide", "array_presence",
+                "mapfile_lines",
             )
             if name in cases
         },
+        "ndjson_spaced_sum": [
+            "jq", "-n", "reduce (inputs | select(.status >= 500)) as $r (0; . + $r.ms)",
+        ],
+        "json_spaced_sum": [
+            "jq", "reduce (.[] | select(.status >= 500)) as $r (0; . + $r.ms)",
+        ],
         "ndjson_filtered_sum": [
             "jq",
             "-n",
@@ -671,8 +726,11 @@ def main() -> None:
                 args.case
             ):
                 workloads.update(floating_totals(work, args.rows))
+            if args.case and any(name.endswith("_spaced_sum") for name in args.case):
+                workloads.update(spaced_metrics(work, args.rows))
             if args.case and any(
-                name.endswith(("_cross_sum", "_get_sum", "_filtered_groups")) for name in args.case
+                name.endswith(("_cross_sum", "_get_sum", "_filtered_groups", "_histogram"))
+                for name in args.case
             ):
                 workloads.update(filtered_metrics(work, args.rows))
             if args.case and "assignment_loop" in args.case:
@@ -692,6 +750,17 @@ def main() -> None:
                     'a=(); for ((i=0;i<2048;i+=2)); do a[i]=x; done; '
                     'for ((i=0;i<2048;i++)); do if [[ -v a[i] ]]; then echo "$i"; fi; done',
                     digest(b"".join(b"%d\n" % i for i in range(0, 2048, 2))),
+                )
+            if args.case and "mapfile_lines" in args.case:
+                # Verify every stored element, including whitespace and backslashes.
+                path = work / "mapfile.txt"
+                with path.open("wb") as stream:
+                    for i in range(args.rows):
+                        stream.write(b"  %d\tline\\value  \n" % i)
+                workloads["mapfile_lines"] = Case(
+                    r'''mapfile -t rows || exit 1; printf '%s\n' "${rows[@]}"''',
+                    file_digest(path),
+                    path.name,
                 )
             if args.case and "prefix_read" in args.case:
                 (work / "fields.txt").write_bytes(b"alpha,bravo\n" * 20000)

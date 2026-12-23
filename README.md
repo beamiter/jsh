@@ -223,6 +223,8 @@ command has predictable arguments and is one of the following.
   and suggests a similar name when one is available.
 - `sort-by FIELD` can retain just the sort column for `get FIELD`, or a
   window of candidate records for a bounded result such as `take 5`.
+- `histogram FIELD` can read a single typed column, optionally after a
+  simple `where` filter. Equal counts keep the first-seen order.
 - `summarize` without `--runs` decodes just the columns needed for keys
   and measures. Multiple operations on the same field share a single
   lookup. Keys, `first` and `last` keep the original values.
@@ -236,8 +238,8 @@ A failed parse still tries the ordinary NDJSON fallback. Use
 
 With an immediately following `count`, `length` or numeric `math` reduction,
 `from-json --stream`, `from-ndjson` and `from-csv` can extract just the
-requested number as each record arrives. Grouped summaries and field
-predicates can use different columns in the same pass. CSV readers find
+requested number as each record arrives. Grouped summaries, histograms and
+field predicates can use different columns in the same pass. CSV readers find
 the columns once in the header. Unselected fields are still validated.
 For a strict `get`, the first matching record can supply a spelling
 suggestion. If it lacks the requested field, `get` looks for another
@@ -322,7 +324,8 @@ whole-document reader. Downstream `take` can stop between duplicate matches.
 ### Transforming and summarizing rows
 
 `summarize` accepts repeated `--by FIELD` keys and any combination of `count`,
-`first FIELD`, `last FIELD`, `sum FIELD`, `avg FIELD`, `min FIELD`, `max FIELD`,
+`count-nonnull FIELD`, `count-distinct FIELD`, `first FIELD`, `last FIELD`,
+`sum FIELD`, `avg FIELD`, `min FIELD`, `max FIELD`,
 `median FIELD`, `p0 FIELD` through `p100 FIELD`, `product FIELD`,
 `variance FIELD` and `stddev FIELD`.
 With no measures it counts rows.
@@ -333,6 +336,19 @@ or nonnumeric values and yield null when they have no numeric samples.
 Variance and standard deviation use the population convention.
 Memory grows with the number of groups and measures. An integer product
 outside the signed 64-bit range reports an error.
+
+Use `count` for rows, `count-nonnull FIELD` for values other than null,
+and `count-distinct FIELD` for the exact number of different non-null
+values. Both field counts skip missing keys and return zero on empty input.
+Empty strings and `false` count as values. Distinct counts use the same
+typed identity as `unique`, so `1`, `1.0` and `"1"` count as three values.
+Each group stores one key per distinct value. Use `--runs` on clustered
+data to release these keys at the end of each run.
+
+```sh
+from-ndjson --strict examples/pipelines/requests.jsonl \
+  | summarize --by service count count-nonnull ms count-distinct status | to-table
+```
 
 For an exact percentile, use `math p95 ms` or include `p95 ms` in a
 summary. For N numeric values in ascending order, `pK` selects the value
@@ -667,9 +683,17 @@ characters other than whitespace delimit possibly empty fields, and the last
 name receives the rest of the line with its inner separators. Without `-r`, a
 backslash quotes the next character and a backslash-newline joins lines. With no
 names, `REPLY` gets the line untrimmed. At end of input `read` returns `1` but
-still assigns what it read. `-p` prompts only when the input is a terminal. One
-`read` collects at most 256 MiB, and `mapfile`/`readarray` likewise stores at
-most 256 MiB per call. For sequential reads of a seekable regular file,
+still assigns what it read. `-p` prompts only when the input is a terminal.
+On a terminal, `read -n 1` accepts a single key without waiting for Enter.
+A character count or custom delimiter temporarily disables line buffering.
+The original terminal mode is restored on completion, timeout or interrupt.
+
+One `read` collects at most 256 MiB. Each `mapfile` or `readarray` call
+stores at most 256 MiB of text and at most 8,388,608 records on 64-bit
+systems. The record limit also applies to empty lines. These commands
+require a writable indexed array and check the target before reading.
+With `read -a`, the check takes place after reading the line.
+For sequential reads of a seekable regular file,
 `read` can read blocks and rewind unused bytes before assigning variables.
 Pipes, timed reads and character counts use exact reads. The next reader
 continues where the previous call stopped. When multiple processes use a
@@ -1324,10 +1348,12 @@ Tab completes by what the word actually names, not by filename alone.
 History Up/Down preserves the current draft and cursor position, including
 empty and multiline drafts, in both Emacs and Vi editing modes.
 Search history with Ctrl-R in Emacs or Vi insert mode and `/` in Vi
-normal mode. The draft stays in place while you browse.
-Paste a single-line query or type to filter, then press Enter to edit the
-selected command. Esc cancels the search. Backspace removes a full grapheme
-in search, completion and workflow input.
+normal mode. An empty query lists up to 20 recent commands, newest first
+with duplicates removed. Type or paste a single line to filter. Use
+PageUp and PageDown to move a page, Home and End to jump to the first
+or last match, or Ctrl-R to cycle. Enter brings the selected command
+into the editor. Press Enter again to run it. Esc cancels the search.
+Backspace removes a full grapheme in search, completion and workflow input.
 
 Long drafts scroll around the cursor, leaving room for completions when
 possible. Backspace can restore candidates filtered out in the current
@@ -1509,7 +1535,9 @@ cargo bench --bench bench_streaming
 ```
 
 The streaming benchmark compares individual operations on identical generated
-inputs. The [query and editing report](docs/PERFORMANCE_2026-12-20.md) includes
+inputs. The [histogram, UTF-8 and input report](docs/PERFORMANCE_2026-12-23.md)
+compares field projections, shell reads and history search, including
+controls rerun on a second CPU. The [query and editing report](docs/PERFORMANCE_2026-12-20.md) includes
 filtered summaries, large windows, stable sorting and long terminal edits.
 The [startup and pipeline report](docs/PERFORMANCE_STARTUP_2026-12-19.md)
 covers median and tail latency, script parsing, loops, grouped summaries and
@@ -1581,12 +1609,16 @@ timing-dependent `SECONDS` probe are documented in
 Indexed arrays interpret `010` as octal 8. Associative arrays use the
 literal key `010`. The separate list expansion check compares 34,752 cases
 including nested defaults, empty arrays and custom field separators.
-A separate 26-case Linux gate checks Bash 5.2 stdout, stderr, status and
-selected output files with no exceptions. Run the comparisons with
+The `read` comparison checks 52,200 combinations of input, field
+separators and destinations per input mode. A separate 30-case Linux
+gate checks Bash 5.2 stdout, stderr, status and selected output files with
+no exceptions. Run the comparisons with
 
 ```sh
 cargo test --test bash_differential_tests -- --ignored
 python3 scripts/check_list_splitting.py --jsh target/debug/jsh
+python3 scripts/check_read_fields.py --jsh target/debug/jsh
+python3 scripts/check_read_fields.py --jsh target/debug/jsh --pipe
 python3 scripts/bash_compat_gate.py --jsh target/debug/jsh
 ```
 

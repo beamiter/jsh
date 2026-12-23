@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### 2026-12-23 — field counts, history search and shell input
+
+- Add `summarize count-nonnull FIELD` and `count-distinct FIELD`, with
+  grouped, adjacent-run and global counts. Both skip missing and null
+  cells. Distinct counts preserve types and nested structure.
+- Project only the columns needed by `histogram FIELD` and a preceding
+  simple `where`. Recognize unescaped UTF-8 and common separator spacing
+  in flat JSON records while continuing to validate unselected fields.
+- Open history search on recent distinct commands, filter incrementally
+  and support PageUp, PageDown, Home and End. Keep the end of long
+  queries visible and allow selection on short terminals.
+- Let terminal reads with character limits and custom delimiters complete
+  without Enter. Restore terminal settings after a timeout and reduce
+  copying in long raw reads from regular files.
+- Validate indexed array destinations and `mapfile` options, handle NUL
+  delimiters and cap the number of records even when each entry is empty.
+- Add [benchmarks and comparison data](docs/PERFORMANCE_2026-12-23.md) for
+  histograms, UTF-8 logs, history search and shell input.
+
 ### 2026-12-20 — shell substitutions, typed queries and terminal editing
 
 - Read `$(<"$path")` without forking. Parse quoted, continued and multiple
