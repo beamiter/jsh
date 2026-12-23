@@ -20,10 +20,16 @@ pub(crate) struct RecordReader {
     buffer: Vec<u8>,
     start: usize,
     seekable: bool,
-    read_ahead: bool,
+    read_ahead: ReadAhead,
     max_record_bytes: usize,
     /// Remaining bytes of the original input if stdout aliases stdin.
     input_remaining: u64,
+}
+
+enum ReadAhead {
+    None,
+    SingleRecord,
+    Stream,
 }
 
 impl RecordReader {
@@ -38,7 +44,11 @@ impl RecordReader {
         };
         Self::from_fd(
             fd,
-            read_ahead,
+            if offset >= 0 || read_ahead {
+                ReadAhead::Stream
+            } else {
+                ReadAhead::None
+            },
             max_record_bytes,
             offset >= 0,
             input_remaining,
@@ -47,7 +57,7 @@ impl RecordReader {
 
     fn from_fd(
         fd: RawFd,
-        read_ahead: bool,
+        read_ahead: ReadAhead,
         max_record_bytes: usize,
         seekable: bool,
         input_remaining: u64,
@@ -76,21 +86,16 @@ impl RecordReader {
         lseek(fd, 0, Whence::SeekCur).ok()?;
         Some(Self::from_fd(
             fd.as_raw_fd(),
-            false,
+            ReadAhead::SingleRecord,
             usize::MAX,
             true,
             u64::MAX,
         ))
     }
 
-    /// Most calls to read consume only a short line. Start with a small
-    /// block and use larger reads if the current record spans blocks.
     pub(crate) fn next_byte(&mut self) -> Result<Option<u8>, RecordReadError> {
-        if self.buffer().is_empty() {
-            let size = if self.buffer.is_empty() { 256 } else { 4096 };
-            if !self.fill(size)? {
-                return Ok(None);
-            }
+        if self.buffer().is_empty() && !self.fill(usize::MAX)? {
+            return Ok(None);
         }
         let byte = self.buffer[self.start];
         self.start += 1;
@@ -102,10 +107,13 @@ impl RecordReader {
             self.buffer.drain(..self.start);
             self.start = 0;
         }
-        let chunk = if self.seekable || self.read_ahead {
-            64 * 1024
-        } else {
-            1
+        let chunk = match self.read_ahead {
+            ReadAhead::None => 1,
+            // Most calls to read consume only a short line. Apply the same
+            // small first block to raw records and byte-at-a-time decoding.
+            ReadAhead::SingleRecord if self.buffer.capacity() == 0 => 256,
+            ReadAhead::SingleRecord => 4096,
+            ReadAhead::Stream => 64 * 1024,
         }
         .min(max_bytes)
         .min(usize::try_from(self.input_remaining).unwrap_or(usize::MAX));

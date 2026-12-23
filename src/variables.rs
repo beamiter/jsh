@@ -1786,6 +1786,31 @@ impl ShellState {
         }
     }
 
+    /// `mapfile` already has the numeric index and owns the line. Recheck
+    /// the target on each write because a callback can change its attributes.
+    pub(crate) fn assign_record(&mut self, name: &str, index: u32, value: String) -> bool {
+        if !self.allexport() && name != "OPTIND" && !self.dynamic.is_active(name) {
+            let variable = self
+                .local_vars_stack
+                .iter_mut()
+                .rev()
+                .find_map(|scope| scope.vars.get_mut(name))
+                .or_else(|| self.globals.get_mut(name));
+            if let Some(Variable {
+                attrs: VarAttrs::ARRAY,
+                value: VarValue::Indexed(array),
+            }) = variable
+            {
+                array.set(i64::from(index), value);
+                if may_be_in_env(name) {
+                    self.sync_env(name);
+                }
+                return true;
+            }
+        }
+        self.assign_element(name, &index.to_string(), &value, false)
+    }
+
     /// Set one element of array `name`; `index` is an associative key or an
     /// arithmetic index expression (see [`Self::assign_element`]).
     pub fn set_array_element(&mut self, name: &str, index: &str, value: &str) {

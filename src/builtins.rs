@@ -2189,21 +2189,50 @@ fn parse_read_options(args: &[String]) -> Result<(ReadOptions, usize), i32> {
     Ok((options, index))
 }
 
+/// `read -a` and `mapfile` require a writable indexed array. Resolve
+/// namerefs before clearing anything, especially element references.
+fn read_array_target(builtin: &str, name: &str, state: &mut ShellState) -> Result<String, i32> {
+    use crate::variables::VarAttrs;
+    if !crate::environment::is_valid_identifier(name) {
+        eprintln!("jsh: {builtin}: `{name}': not a valid identifier");
+        return Err(1);
+    }
+    let target = state.resolve_nameref(name).map_err(|message| {
+        eprintln!("jsh: {builtin}: {message}");
+        1
+    })?;
+    let name = target.name;
+    if let Some(index) = target.subscript {
+        eprintln!("jsh: {builtin}: `{name}[{index}]': not a valid identifier");
+        return Err(1);
+    }
+    if let Some(var) = state.find_variable(&name) {
+        if var.attrs.contains(VarAttrs::READONLY) {
+            eprintln!("jsh: {name}: readonly variable");
+            return Err(1);
+        }
+        if var.is_assoc() {
+            eprintln!("jsh: {builtin}: {name}: not an indexed array");
+            return Err(1);
+        }
+        // With an unbound nameref the destination is the declaration itself.
+        if var.attrs.contains(VarAttrs::NAMEREF) {
+            eprintln!("jsh: warning: {name}: removing nameref attribute");
+            state.set_attrs(&name, VarAttrs::NONE, VarAttrs::NAMEREF);
+        }
+    }
+    Ok(name)
+}
+
 fn builtin_read(args: &[String], state: &mut ShellState) -> i32 {
     let (options, first_name) = match parse_read_options(args) {
         Ok(parsed) => parsed,
         Err(status) => return status,
     };
     let names = &args[first_name..];
-    // Names are checked before anything is read, so a typo does not swallow
-    // the line the next command expected.
-    if let Some(array) = &options.array {
-        if !crate::environment::is_valid_identifier(array) {
-            eprintln!("jsh: read: `{array}': not a valid identifier");
-            return 1;
-        }
-    }
-    if let Some(bad) = names.iter().find(|name| variable_target(name).is_none()) {
+    // Bash validates the first name before reading. Later targets (and
+    // the -a array) are checked when their assignments are reached.
+    if let Some(bad) = names.first().filter(|name| variable_target(name).is_none()) {
         eprintln!("jsh: read: `{bad}': not a valid identifier");
         return 1;
     }
@@ -2232,18 +2261,29 @@ fn builtin_read(args: &[String], state: &mut ShellState) -> i32 {
         None => None,
     };
 
-    // The prompt and the silent mode only mean something on a terminal.
+    // Character counts and custom delimiters must not wait for Enter.
+    // Apply the mode before printing a prompt so a fast reply to a silent
+    // read cannot be echoed by the terminal.
+    let immediate = options.count.is_some_and(|n| n > 0) || options.delimiter != '\n';
     // SAFETY: isatty only inspects the descriptor.
-    let terminal =
-        (options.silent || options.prompt.is_some()) && unsafe { nix::libc::isatty(fd) } == 1;
+    let terminal = (immediate || options.silent || options.prompt.is_some())
+        && unsafe { nix::libc::isatty(fd) } == 1;
+    let mode_guard = if terminal && (immediate || options.silent) {
+        match ReadTerminalGuard::apply(fd, immediate, options.silent) {
+            Ok(guard) => Some(guard),
+            Err(error) => {
+                eprintln!("jsh: read: cannot set terminal mode: {error}");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
     if let (Some(prompt), true) = (&options.prompt, terminal) {
         use std::io::Write;
         eprint!("{prompt}");
         std::io::stderr().flush().ok();
     }
-    let echo_guard = (options.silent && terminal)
-        .then(|| EchoGuard::disable(fd))
-        .flatten();
     // A background job, subshell or sibling pipeline stage can be reading
     // the same open file description. Rewinding a block would race it.
     // Even a disowned job may still be using an inherited descriptor.
@@ -2252,107 +2292,139 @@ fn builtin_read(args: &[String], state: &mut ShellState) -> i32 {
         || !state.jobs.jobs.is_empty()
         || state.shell_opts.lastpipe;
     let (input, status) = read_input(&options, deadline, may_share_offset);
-    drop(echo_guard);
+    drop(mode_guard);
 
     if status != 0 && status != 1 && status != READ_TIMEOUT_STATUS {
         // An error or a signal: nothing is assigned.
         return status;
     }
 
-    if let Some(array) = &options.array {
-        let ifs = if options.exact {
-            String::new()
-        } else {
-            state.get_var("IFS").unwrap_or(" \t\n").to_string()
-        };
-        let mut fields = Vec::new();
-        let mut rest = trim_leading_ifs_whitespace(&input, &ifs);
-        while !rest.is_empty() {
-            let (field, after) = take_ifs_field(rest, &ifs);
-            fields.push(field);
-            rest = after;
-        }
-        state.set_array(array, fields);
-        return status;
-    }
-    if names.is_empty() {
+    if names.is_empty() && options.array.is_none() {
         // REPLY gets the line as read: escapes removed, nothing trimmed.
-        let line: String = input.iter().map(|&(c, _)| c).collect();
-        state.set_var("REPLY", &line);
-        return status;
+        return if state.assign_scalar("REPLY", &input.text, false) {
+            status
+        } else {
+            1
+        };
     }
-
-    // -N assigns the characters read without splitting them.
+    // -N disables splitting. Capture IFS once because an assignment can
+    // itself modify IFS before the next field is processed.
     let ifs = if options.exact {
         String::new()
     } else {
-        state.get_var("IFS").unwrap_or(" \t\n").to_string()
+        state.get_var("IFS").unwrap_or(" \t\n").to_owned()
     };
-    let mut rest = trim_leading_ifs_whitespace(&input, &ifs);
-    for (index, name) in names.iter().enumerate() {
-        let value = if index + 1 < names.len() {
-            let (field, after) = take_ifs_field(rest, &ifs);
-            rest = after;
-            field
-        } else {
-            last_field(rest, &ifs)
+    if let Some(array) = &options.array {
+        // Bash checks the destination type after consuming the line.
+        let array = match read_array_target("read", array, state) {
+            Ok(array) => array,
+            Err(status) => return status,
         };
-        assign_target(name, &value, state);
+        let fields = input.fields(&ifs).map(str::to_owned).collect();
+        state.set_array(&array, fields);
+    } else if let Some((last, leading)) = names.split_last() {
+        let assigned = if ifs.is_empty() && leading.is_empty() {
+            assign_target(last, &input.text, state)
+        } else {
+            let mut fields = input.fields(&ifs);
+            for name in leading {
+                if !assign_target(name, fields.next().unwrap_or_default(), state) {
+                    return 1;
+                }
+            }
+            assign_target(last, fields.remainder(), state)
+        };
+        if !assigned {
+            return 1;
+        }
     }
     status
 }
 
-/// IFS whitespace: space, tab and newline, when IFS contains them.
-fn is_ifs_whitespace(c: char, ifs: &str) -> bool {
-    matches!(c, ' ' | '\t' | '\n') && ifs.contains(c)
+/// Store UTF-8 directly. An escaped character is never a separator. Allocate
+/// the byte-indexed escape flags only as far as the last escape in the line.
+#[derive(Default)]
+struct ReadLine {
+    text: String,
+    escaped: Vec<bool>,
 }
 
-/// Characters read by `read`, each marked when a backslash escaped it (an
-/// escaped character is never a field separator).
-type ReadChars = [(char, bool)];
+impl ReadLine {
+    fn fields<'a>(&'a self, ifs: &'a str) -> ReadFields<'a> {
+        let mut fields = ReadFields {
+            line: self,
+            ifs,
+            at: 0,
+        };
+        fields.skip_whitespace();
+        fields
+    }
 
-fn trim_leading_ifs_whitespace<'a>(input: &'a ReadChars, ifs: &str) -> &'a ReadChars {
-    let start = input
-        .iter()
-        .position(|&(c, escaped)| escaped || !is_ifs_whitespace(c, ifs))
-        .unwrap_or(input.len());
-    &input[start..]
+    fn is_escaped(&self, offset: usize) -> bool {
+        self.escaped.get(offset).copied().unwrap_or(false)
+    }
 }
 
-/// Bash's `get_word_from_string`: the next field, then the separator after
-/// it (surrounding IFS whitespace plus at most one other IFS character).
-fn take_ifs_field<'a>(input: &'a ReadChars, ifs: &str) -> (String, &'a ReadChars) {
-    let input = trim_leading_ifs_whitespace(input, ifs);
-    let end = input
-        .iter()
-        .position(|&(c, escaped)| !escaped && ifs.contains(c))
-        .unwrap_or(input.len());
-    let field: String = input[..end].iter().map(|&(c, _)| c).collect();
-    let mut rest = trim_leading_ifs_whitespace(&input[end..], ifs);
-    if let Some(&(c, false)) = rest.first() {
-        if ifs.contains(c) && !is_ifs_whitespace(c, ifs) {
-            rest = trim_leading_ifs_whitespace(&rest[1..], ifs);
+struct ReadFields<'a> {
+    line: &'a ReadLine,
+    ifs: &'a str,
+    at: usize,
+}
+
+impl<'a> ReadFields<'a> {
+    fn is_whitespace(&self, at: usize, c: char) -> bool {
+        matches!(c, ' ' | '\t' | '\n') && self.ifs.contains(c) && !self.line.is_escaped(at)
+    }
+
+    fn skip_whitespace(&mut self) {
+        while let Some(c) = self.line.text[self.at..].chars().next() {
+            if !self.is_whitespace(self.at, c) {
+                break;
+            }
+            self.at += 1;
         }
     }
-    (field, rest)
+
+    /// The last name keeps inner separators but loses trailing IFS
+    /// whitespace. A single field also loses its separator (`IFS=, read a`
+    /// with input `x,` gives `x`).
+    fn remainder(mut self) -> &'a str {
+        let start = self.at;
+        let field = self.next().unwrap_or_default();
+        if self.at == self.line.text.len() {
+            return field;
+        }
+        // When the last name spans multiple fields Bash trims IFS
+        // whitespace after dequoting, even a final backslash-escaped space.
+        self.line.text[start..]
+            .trim_end_matches(|c| matches!(c, ' ' | '\t' | '\n') && self.ifs.contains(c))
+    }
 }
 
-/// The value of the last name: everything left, separators included, minus
-/// trailing IFS whitespace. When what is left is a single field followed by
-/// its separator, that separator goes too (`IFS=, read a <<< 'x,'` gives `x`).
-fn last_field(input: &ReadChars, ifs: &str) -> String {
-    if input.is_empty() {
-        return String::new();
+impl<'a> Iterator for ReadFields<'a> {
+    type Item = &'a str;
+
+    /// Bash's get_word_from_string consumes a field, surrounding IFS
+    /// whitespace and at most one non-whitespace separator.
+    fn next(&mut self) -> Option<Self::Item> {
+        let text = &self.line.text[self.at..];
+        if text.is_empty() {
+            return None;
+        }
+        let end = text
+            .char_indices()
+            .find(|&(offset, c)| self.ifs.contains(c) && !self.line.is_escaped(self.at + offset))
+            .map_or(text.len(), |(offset, _)| offset);
+        self.at += end;
+        self.skip_whitespace();
+        if let Some(c) = self.line.text[self.at..].chars().next() {
+            if self.ifs.contains(c) && !self.line.is_escaped(self.at) {
+                self.at += c.len_utf8();
+                self.skip_whitespace();
+            }
+        }
+        Some(&text[..end])
     }
-    let (field, rest) = take_ifs_field(input, ifs);
-    if rest.is_empty() {
-        return field;
-    }
-    let end = input
-        .iter()
-        .rposition(|&(c, escaped)| escaped || !is_ifs_whitespace(c, ifs))
-        .map_or(0, |last| last + 1);
-    input[..end].iter().map(|&(c, _)| c).collect()
 }
 
 /// Read one record: up to the delimiter (unless `-N`), `count` characters, end
@@ -2364,13 +2436,18 @@ fn read_input(
     options: &ReadOptions,
     deadline: Option<std::time::Instant>,
     may_share_offset: bool,
-) -> (Vec<(char, bool)>, i32) {
+) -> (ReadLine, i32) {
     // A regular file can be read in blocks. Drop the reader here, before
     // any assignments can invoke shell code that reads the same descriptor.
     if !may_share_offset && deadline.is_none() && options.count.is_none() {
         // SAFETY: builtin_read validated the descriptor for this call.
         let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(options.fd) };
         if let Some(mut reader) = crate::stream::RecordReader::for_read(fd) {
+            if options.raw && options.delimiter.is_ascii() {
+                let (input, status) =
+                    read_raw_record(&mut reader, options.delimiter as u8, MAX_READ_BYTES);
+                return (input, crate::signal::pending_status().unwrap_or(status));
+            }
             let (input, status) = read_chars(options, || {
                 reader.next_byte().map_err(|error| match error {
                     crate::stream::RecordReadError::Signal(status) => status,
@@ -2387,18 +2464,78 @@ fn read_input(
     })
 }
 
+/// With -r and an ASCII delimiter, record boundaries can be found on
+/// bytes before decoding. The reader rewinds any tail on drop.
+fn read_raw_record(
+    reader: &mut crate::stream::RecordReader,
+    delimiter: u8,
+    limit: usize,
+) -> (ReadLine, i32) {
+    use crate::stream::RecordReadError;
+    let decode = |bytes: &[u8]| {
+        let mut text = String::from_utf8_lossy(bytes).into_owned();
+        if delimiter != 0 && memchr::memchr(0, bytes).is_some() {
+            text.retain(|c| c != '\0');
+        }
+        ReadLine {
+            text,
+            escaped: Vec::new(),
+        }
+    };
+    match reader.next_record_bounded(delimiter, limit) {
+        Ok(Some(bytes)) => match bytes.strip_suffix(&[delimiter]) {
+            Some(line) => (decode(line), 0),
+            None => (decode(bytes), 1),
+        },
+        Ok(None) => (ReadLine::default(), 1),
+        Err(error) => {
+            // The record scanner commits only complete records. A shell
+            // read consumes the prefix even on failure, including the byte
+            // that proved the record too long.
+            let consumed = reader.buffer().len().min(limit.saturating_add(1));
+            let result = if let RecordReadError::Signal(status) = error {
+                (ReadLine::default(), status)
+            } else {
+                if matches!(error, RecordReadError::Limit) {
+                    eprintln!("jsh: read: input exceeds {limit} bytes");
+                }
+                (decode(&reader.buffer()[..consumed.min(limit)]), 1)
+            };
+            reader.consume(consumed);
+            result
+        }
+    }
+}
+
+#[test]
+fn raw_read_over_limit_consumes_the_overflow_byte_once() {
+    use std::io::{Seek, Write};
+    use std::os::fd::AsFd;
+
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(b"abcXtail\n").unwrap();
+    file.rewind().unwrap();
+    let mut reader = crate::stream::RecordReader::for_read(file.as_fd()).unwrap();
+    let (line, status) = read_raw_record(&mut reader, b'\n', 3);
+    assert_eq!((line.text.as_str(), status), ("abc", 1));
+    let (line, status) = read_raw_record(&mut reader, b'\n', 5);
+    assert_eq!((line.text.as_str(), status), ("tail", 0));
+}
+
 fn read_chars(
     options: &ReadOptions,
     mut next: impl FnMut() -> Result<Option<u8>, i32>,
-) -> (Vec<(char, bool)>, i32) {
-    let mut chars: Vec<(char, bool)> = Vec::new();
+) -> (ReadLine, i32) {
+    let mut line = ReadLine::default();
+    let mut count = 0usize;
+    let mut pending_byte = None;
     let mut bytes_read = 0usize;
     let mut escape_pending = false;
     let status = loop {
-        if options.count.is_some_and(|count| chars.len() >= count) {
+        if options.count == Some(count) {
             break 0;
         }
-        let c = match read_char(&mut next) {
+        let c = match read_char(&mut next, &mut pending_byte) {
             Ok(Some((c, width))) => {
                 bytes_read += width;
                 c
@@ -2414,7 +2551,10 @@ fn read_chars(
             escape_pending = false;
             // A backslash-newline is a line continuation.
             if c != '\n' {
-                chars.push((c, true));
+                line.escaped.resize(line.text.len(), false);
+                line.escaped.push(true);
+                line.text.push(c);
+                count += 1;
             }
             continue;
         }
@@ -2425,9 +2565,21 @@ fn read_chars(
         if c == options.delimiter && !options.exact {
             break 0;
         }
-        chars.push((c, false));
+        // Unescaped NULs neither enter shell variables nor consume
+        // character counts. -d '' already stopped at the delimiter above.
+        if c != '\0' {
+            line.text.push(c);
+            count += 1;
+        }
     };
-    (chars, status)
+    if !line.escaped.is_empty() {
+        // A backslash-quoted NUL counts as a character but terminates the
+        // shell string. The remaining input was consumed normally.
+        if let Some(end) = memchr::memchr(0, line.text.as_bytes()) {
+            line.text.truncate(end);
+        }
+    }
+    (line, status)
 }
 
 /// Read one character. Both file and pipe paths use the same UTF-8 rules.
@@ -2436,9 +2588,14 @@ fn read_chars(
 /// of input.
 fn read_char(
     next: &mut impl FnMut() -> Result<Option<u8>, i32>,
+    pending: &mut Option<u8>,
 ) -> Result<Option<(char, usize)>, i32> {
-    let Some(first) = next()? else {
-        return Ok(None);
+    let first = match pending.take() {
+        Some(byte) => byte,
+        None => match next()? {
+            Some(byte) => byte,
+            None => return Ok(None),
+        },
     };
     let width = match first {
         0x00..=0x7f => return Ok(Some((first as char, 1))),
@@ -2451,11 +2608,13 @@ fn read_char(
     let mut filled = 1;
     while filled < width {
         let Some(byte) = next()? else { break };
-        buffer[filled] = byte;
-        filled += 1;
         if byte & 0xc0 != 0x80 {
+            // The following byte may itself delimit this record.
+            *pending = Some(byte);
             break;
         }
+        buffer[filled] = byte;
+        filled += 1;
     }
     let c = std::str::from_utf8(&buffer[..filled])
         .ok()
@@ -2464,27 +2623,37 @@ fn read_char(
     Ok(Some((c, filled)))
 }
 
-/// Restores the exact terminal mode even when a silent read exits early.
-struct EchoGuard {
+/// Restore the original mode and control characters even on timeout or signal.
+struct ReadTerminalGuard {
     fd: std::os::fd::RawFd,
     original: nix::sys::termios::Termios,
 }
 
-impl EchoGuard {
-    fn disable(fd: std::os::fd::RawFd) -> Option<Self> {
-        use nix::sys::termios::{tcgetattr, tcsetattr, LocalFlags, SetArg};
+impl ReadTerminalGuard {
+    fn apply(fd: std::os::fd::RawFd, immediate: bool, silent: bool) -> nix::Result<Self> {
+        use nix::sys::termios::{
+            tcgetattr, tcsetattr, LocalFlags, SetArg, SpecialCharacterIndices,
+        };
 
         // SAFETY: the descriptor is only borrowed for these two calls.
         let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
-        let original = tcgetattr(borrowed).ok()?;
-        let mut hidden = original.clone();
-        hidden.local_flags.remove(LocalFlags::ECHO);
-        tcsetattr(borrowed, SetArg::TCSANOW, &hidden).ok()?;
-        Some(Self { fd, original })
+        let original = tcgetattr(borrowed)?;
+        let mut mode = original.clone();
+        if immediate {
+            mode.local_flags.remove(LocalFlags::ICANON);
+            mode.control_chars[SpecialCharacterIndices::VMIN as usize] = 1;
+            mode.control_chars[SpecialCharacterIndices::VTIME as usize] = 0;
+        }
+        if silent {
+            mode.local_flags
+                .remove(LocalFlags::ECHO | LocalFlags::ECHONL);
+        }
+        tcsetattr(borrowed, SetArg::TCSANOW, &mode)?;
+        Ok(Self { fd, original })
     }
 }
 
-impl Drop for EchoGuard {
+impl Drop for ReadTerminalGuard {
     fn drop(&mut self) {
         // SAFETY: the descriptor outlives the read that created the guard.
         let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(self.fd) };
@@ -3320,15 +3489,12 @@ fn variable_target(target: &str) -> Option<(&str, Option<&str>)> {
 /// 'a[1]'`, `printf -v 'a[1]'`), exactly as the assignment `a[1]=value` would.
 fn assign_target(target: &str, value: &str, state: &mut ShellState) -> bool {
     match variable_target(target) {
-        Some((name, Some(subscript))) => {
-            state.set_array_element(name, subscript, value);
-            true
+        Some((name, Some(subscript))) => state.assign_element(name, subscript, value, false),
+        Some((name, None)) => state.assign_scalar(name, value, false),
+        None => {
+            eprintln!("jsh: `{target}': not a valid identifier");
+            false
         }
-        Some((name, None)) => {
-            state.set_var(name, value);
-            true
-        }
-        None => false,
     }
 }
 

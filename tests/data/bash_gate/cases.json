@@ -140,5 +140,31 @@
     "name": "errexit_two_redirected_calls",
     "script": "set -e; trap 'echo \"end $? $x [$*] [${FUNCNAME[*]}] <$BASH_COMMAND>\"' EXIT; x=top; f(){ local x=f; g b 2>/dev/null; }; g(){ local x=g; false; }; f a 2>/dev/null",
     "files": []
+  },
+  {
+    "name": "read_raw_and_counted_nul",
+    "script": "printf 'a\\0b\\nxy\\0z\\nend' >rows; { IFS= read -r x; read -N3 y; read -r z; read -r tail; printf '%s:<%s><%s><%s><%s>\\n' \"$?\" \"$x\" \"$y\" \"$z\" \"$tail\"; } <rows",
+    "files": [
+      "rows"
+    ]
+  },
+  {
+    "name": "read_escaped_separators",
+    "script": "IFS=': ' read a b c <<< '  a\\:b :: c:d:  '; printf '<%s>\\n' \"$a\" \"$b\" \"$c\"; read -a fields <<< 'a\\ b c\\  d'; printf '[%s]\\n' \"${fields[@]}\"",
+    "files": []
+  },
+  {
+    "name": "mapfile_nul_and_origin",
+    "script": "printf 'a b\\0\\0c\\n\\0tail' >rows; a=(x y); declare -n ref=a; { mapfile -n 3 -d '' -O 1 ref; printf '<%s>\\n' \"${a[@]}\"; read -r last; printf '%s:<%s>\\n' \"$?\" \"$last\"; } <rows",
+    "files": [
+      "rows"
+    ]
+  },
+  {
+    "name": "mapfile_bad_target_position",
+    "script": "printf 'one\\ntwo\\n' >rows; declare -A a=([key]=old); { mapfile -t a 2>/dev/null; echo \"$?\"; read -a a 2>/dev/null; echo \"$?\"; read -r next; echo \"${a[key]}:$next\"; } <rows",
+    "files": [
+      "rows"
+    ]
   }
 ]

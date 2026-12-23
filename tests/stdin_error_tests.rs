@@ -63,3 +63,88 @@ fn read_leaves_unconsumed_bytes_for_the_next_external_command() {
         assert_eq!(output.stdout, *expected, "{read}");
     }
 }
+
+#[test]
+fn read_preserves_record_boundaries_on_both_files_and_pipes() {
+    use std::io::Seek;
+    let cases: &[(&str, &[u8], &[u8])] = &[
+        ("read -r v", b"a\0b\ntail", b"0:<ab>tail"),
+        ("read -N3 v", b"a\0b\nend", b"0:<ab\n>end"),
+        ("read -n3 v", b"a\0b\nend", b"0:<ab>end"),
+        ("read -rd '' v", b"a\nb\0end", b"0:<a\nb>end"),
+        ("read v", b"a\\\0b\nend", b"0:<a>end"),
+        ("read v", b"a\xe2\nend", "0:<a�>end".as_bytes()),
+        ("read -r v", b"a\xe2\nend", "0:<a�>end".as_bytes()),
+        ("read -r v", b" a\0b  ", b"1:<ab>"),
+        ("IFS= read -r v", b" a\0b  ", b"1:< ab  >"),
+        ("read -r v", b"\nnext", b"0:<>next"),
+        ("read -r v", b"", b"1:<>"),
+    ];
+    for (read, input, expected) in cases {
+        let command = format!(r#"{read}; printf '%s:<%s>' "$?" "$v"; /usr/bin/cat"#);
+        let pipe = run_with_input(&command, input);
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(input).unwrap();
+        file.rewind().unwrap();
+        let regular = Command::new(env!("CARGO_BIN_EXE_jsh"))
+            .args(["--norc", "-c", &command])
+            .stdin(file)
+            .output()
+            .unwrap();
+        for output in [pipe, regular] {
+            assert_eq!(output.status.code(), Some(0), "{read}: {:?}", output.stderr);
+            assert_eq!(output.stdout, *expected, "{read}: {input:?}");
+        }
+    }
+}
+
+#[test]
+fn invalid_array_targets_keep_their_values_and_respect_input_position() {
+    for (declaration, check) in [
+        ("declare -A rows=([key]=old)", "${rows[key]}"),
+        ("readonly rows=old", "$rows"),
+        ("a=(old); declare -n rows='a[0]'", "${a[0]}"),
+    ] {
+        for (builtin, expected) in [
+            ("read -a rows", "1:<old>second\n"),
+            ("mapfile -t rows", "1:<old>first\nsecond\n"),
+            ("readarray -O 1 rows", "1:<old>first\nsecond\n"),
+        ] {
+            let script = format!(
+                r#"{declaration}; {builtin}; printf '%s:<%s>' "$?" "{check}"; /usr/bin/cat"#
+            );
+            let output = run_with_input(&script, b"first\nsecond\n");
+            assert_eq!(output.stdout, expected.as_bytes(), "{script}");
+            assert!(!output.stderr.is_empty());
+        }
+    }
+}
+
+#[test]
+fn mapfile_rejects_oversized_options_before_consuming_input() {
+    for flag in ["-n", "-s", "-O", "-c"] {
+        for value in ["4294967296", "18446744073709551615"] {
+            let script = format!("mapfile {flag} {value} rows; echo $?; /usr/bin/cat");
+            let output = run_with_input(&script, b"a\nb\n");
+            assert_eq!(output.stdout, b"1\na\nb\n", "{script}");
+            assert!(!output.stderr.is_empty());
+        }
+    }
+}
+
+#[test]
+fn read_stops_assignments_at_first_invalid_or_readonly_target() {
+    for (builtin, expected) in [
+        ("read 1bad a", "1:<old>:<fixed>:<old>one two three\ntail\n"),
+        ("read a 1bad b", "1:<one>:<fixed>:<old>tail\n"),
+        ("read a fixed b", "1:<one>:<fixed>:<old>tail\n"),
+        ("read -a 1bad", "1:<old>:<fixed>:<old>tail\n"),
+    ] {
+        let script = format!(
+            r#"a=old b=old; readonly fixed=fixed; {builtin}; printf '%s:<%s>:<%s>:<%s>' "$?" "$a" "$fixed" "$b"; /usr/bin/cat"#
+        );
+        let output = run_with_input(&script, b"one two three\ntail\n");
+        assert_eq!(output.stdout, expected.as_bytes(), "{script}");
+        assert!(!output.stderr.is_empty());
+    }
+}

@@ -1063,3 +1063,75 @@ fn terminal_test_invalid_descriptors_do_not_abort_shell() {
         0,
     )]);
 }
+
+#[test]
+fn read_splitting_preserves_escaped_unicode_and_ifs_whitespace() {
+    check(&[
+        (
+            r#"IFS=: read a b <<< '甲\:乙:丙:丁'; printf '<%s>' "$a" "$b""#,
+            "<甲:乙><丙:丁>",
+            0,
+        ),
+        (
+            r#"read -a a <<< '中\ 文 x\  雪'; printf '<%s>' "${a[@]}""#,
+            "<中 文><x ><雪>",
+            0,
+        ),
+        (
+            r#"IFS=: read a b <<< 'a::c:'; printf '<%s>' "$a" "$b""#,
+            "<a><:c:>",
+            0,
+        ),
+        (
+            r#"read a b <<< 'a b c\ '; printf '<%s>' "$a" "$b""#,
+            "<a><b c>",
+            0,
+        ),
+        (
+            r#"read a b <<< 'a b\ '; printf '<%s>' "$a" "$b""#,
+            "<a><b >",
+            0,
+        ),
+    ]);
+}
+
+#[test]
+fn mapfile_origin_nuls_and_destination_attributes_match_bash() {
+    check(&[
+        (
+            r#"a=(x y); declare -n r=a; mapfile -t -O4294967295 r <<< $'p\nq'; printf '%s\n' "$?" "${!a[*]}" "${a[*]}""#,
+            "0\n0 1 4294967295\nq y p\n",
+            0,
+        ),
+        (
+            r#"mapfile -d '' a < <(printf 'abc\0def\0'); printf '<%s>' "${a[@]}""#,
+            "<abc><def>",
+            0,
+        ),
+        (
+            r#"mapfile a < <(printf 'a\0b\nc\n'); printf '<%s>' "${a[@]}""#,
+            "<a><c\n>",
+            0,
+        ),
+        (
+            r#"a=old; mapfile -O1 a </dev/null; declare -p a"#,
+            "declare -a a=([0]=\"old\")\n",
+            0,
+        ),
+        (
+            r#"a=outer; f() { local -a a; mapfile -t a <<< $'x\ny'; echo "${a[*]}"; }; f; echo "$a""#,
+            "x y\nouter\n",
+            0,
+        ),
+        (
+            r#"declare -ai a; mapfile -t a <<< $'1+2\n3*4'; echo "${a[*]}""#,
+            "3 12\n",
+            0,
+        ),
+        (
+            r#"callback() { if [[ $1 == 1 ]]; then declare -gu a; fi; }; mapfile -t -C callback -c 1 a <<< $'x\ny\nz'; echo "${a[*]}""#,
+            "x Y Z\n",
+            0,
+        ),
+    ]);
+}

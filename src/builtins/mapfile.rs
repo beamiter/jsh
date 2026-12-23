@@ -10,13 +10,18 @@ use std::os::fd::RawFd;
 /// `/dev/zero` has no line ends at all; failing loudly beats exhausting memory.
 pub(super) const MAX_MAPFILE_BYTES: usize = 256 * 1024 * 1024;
 
+/// Even empty records occupy an index and a String. Give that storage
+/// its own budget so `mapfile -td ''` cannot grow without bound on NULs.
+const MAX_MAPFILE_RECORDS: usize = MAX_MAPFILE_BYTES / size_of::<(i64, String)>();
+
 /// Bash runs the `-C` callback every 5000 lines unless `-c` says otherwise.
 const DEFAULT_CALLBACK_QUANTUM: usize = 5000;
 
 const USAGE: &str = "mapfile: usage: mapfile [-d delim] [-n count] [-O origin] [-s count] [-t] [-u fd] [-C callback] [-c quantum] [array]";
 
-fn parse_count(value: &str) -> Option<usize> {
-    value.trim().parse::<usize>().ok()
+// Bash stores the origin, counts and callback quantum as unsigned int.
+fn parse_count(value: &str) -> Option<u32> {
+    value.trim().parse::<u32>().ok()
 }
 
 fn read_record(reader: &mut RecordReader, delimiter: u8) -> Result<Option<Vec<u8>>, i32> {
@@ -40,7 +45,7 @@ fn read_record(reader: &mut RecordReader, delimiter: u8) -> Result<Option<Vec<u8
 pub(super) fn builtin_mapfile(name: &str, args: &[String], state: &mut ShellState) -> i32 {
     let mut delimiter = b'\n';
     let mut max_records: Option<usize> = None;
-    let mut origin: Option<usize> = None;
+    let mut origin = None;
     let mut skip = 0usize;
     let mut trim = false;
     let mut fd: RawFd = 0;
@@ -83,7 +88,7 @@ pub(super) fn builtin_mapfile(name: &str, args: &[String], state: &mut ShellStat
                 'd' => delimiter = value.bytes().next().unwrap_or(0),
                 'n' => match parse_count(&value) {
                     Some(0) => max_records = None,
-                    Some(count) => max_records = Some(count),
+                    Some(count) => max_records = Some(count as usize),
                     None => {
                         eprintln!("jsh: {name}: {value}: invalid line count");
                         return 1;
@@ -97,7 +102,7 @@ pub(super) fn builtin_mapfile(name: &str, args: &[String], state: &mut ShellStat
                     }
                 },
                 's' => match parse_count(&value) {
-                    Some(count) => skip = count,
+                    Some(count) => skip = count as usize,
                     None => {
                         eprintln!("jsh: {name}: {value}: invalid line count");
                         return 1;
@@ -112,7 +117,7 @@ pub(super) fn builtin_mapfile(name: &str, args: &[String], state: &mut ShellStat
                 },
                 'C' => callback = Some(value),
                 _ => match parse_count(&value) {
-                    Some(count) if count > 0 => quantum = count,
+                    Some(count) if count > 0 => quantum = count as usize,
                     _ => {
                         eprintln!("jsh: {name}: {value}: invalid callback quantum");
                         return 1;
@@ -124,10 +129,6 @@ pub(super) fn builtin_mapfile(name: &str, args: &[String], state: &mut ShellStat
     }
     // Bash ignores operands after the array name.
     let array = args.get(index).map_or("MAPFILE", String::as_str);
-    if !crate::environment::is_valid_identifier(array) {
-        eprintln!("jsh: {name}: `{array}': not a valid identifier");
-        return 1;
-    }
     // SAFETY: F_GETFD only queries the descriptor's flags.
     if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
         let error = std::io::Error::last_os_error();
@@ -138,10 +139,16 @@ pub(super) fn builtin_mapfile(name: &str, args: &[String], state: &mut ShellStat
         return 1;
     }
 
-    // Without -O the array is emptied first; with it, elements below the
-    // origin survive.
+    // Check before consuming input. Even with -O and empty input Bash
+    // creates the indexed array, preserving existing elements.
+    let array = match super::read_array_target(name, array, state) {
+        Ok(array) => array,
+        Err(status) => return status,
+    };
     if origin.is_none() {
-        state.set_array(array, Vec::new());
+        state.set_array(&array, Vec::new());
+    } else if !state.is_array(&array) {
+        state.append_array(&array, Vec::new());
     }
     let mut next_index = origin.unwrap_or(0);
     let read_ahead = callback.is_none() && max_records.is_none();
@@ -168,16 +175,26 @@ pub(super) fn builtin_mapfile(name: &str, args: &[String], state: &mut ShellStat
                 break;
             }
         };
-        if trim && record.last() == Some(&delimiter) {
+        // A NUL terminates the shell string even without -t. The reader
+        // has already consumed through the requested record delimiter.
+        if let Some(end) = memchr::memchr(0, &record) {
+            record.truncate(end);
+            record.shrink_to_fit();
+        } else if trim && record.last() == Some(&delimiter) {
             record.pop();
         }
-        stored_bytes += record.len();
+        let line = String::from_utf8(record)
+            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
+        if stored >= MAX_MAPFILE_RECORDS {
+            eprintln!("jsh: {name}: input exceeds {MAX_MAPFILE_RECORDS} records");
+            return 1;
+        }
+        stored_bytes += line.len();
         if stored_bytes > MAX_MAPFILE_BYTES {
             eprintln!("jsh: {name}: input exceeds {MAX_MAPFILE_BYTES} bytes");
             status = 1;
             break;
         }
-        let line = String::from_utf8_lossy(&record).into_owned();
         stored += 1;
         // The callback sees the index about to be assigned and the line,
         // before the assignment, exactly as bash evaluates it.
@@ -197,8 +214,10 @@ pub(super) fn builtin_mapfile(name: &str, args: &[String], state: &mut ShellStat
                 }
             }
         }
-        state.set_array_element(array, &next_index.to_string(), &line);
-        next_index += 1;
+        if !state.assign_record(&array, next_index, line) {
+            return 1;
+        }
+        next_index = next_index.wrapping_add(1);
     }
     status
 }

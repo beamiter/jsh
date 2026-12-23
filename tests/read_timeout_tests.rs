@@ -247,3 +247,56 @@ fn bytes_arriving_after_timeout_remain_for_the_next_command() {
     assert!(finish_promptly(child).status.success());
     assert_eq!(reader.join().unwrap(), b"later\n");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn terminal_read_accepts_keys_without_enter_and_restores_mode() {
+    use nix::pty::openpty;
+    use nix::sys::termios::{tcgetattr, tcsetattr, LocalFlags, SetArg, SpecialCharacterIndices};
+    use std::fs::File;
+
+    for (options, input, expected) in [
+        ("-n1", "雪", "0:<雪>"),
+        ("-sN2", "x\n", "0:<x\n>"),
+        ("-sd:", "中:", "0:<中>"),
+        ("-sn2", "x", "142:<x>"),
+    ] {
+        let pty = openpty(None, None).unwrap();
+        let mut master = File::from(pty.master);
+        // Exercise restoration of the noncanonical control characters too.
+        let mut mode = tcgetattr(&pty.slave).unwrap();
+        mode.control_chars[SpecialCharacterIndices::VMIN as usize] = 4;
+        mode.control_chars[SpecialCharacterIndices::VTIME as usize] = 3;
+        tcsetattr(&pty.slave, SetArg::TCSANOW, &mode).unwrap();
+        let saved = tcgetattr(&pty.slave).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_jsh"))
+            .args([
+                "--norc",
+                "-c",
+                &format!(r#"read {options} -p ready -t 0.5 v; printf '%s:<%s>' "$?" "$v""#),
+            ])
+            .stdin(pty.slave.try_clone().unwrap())
+            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut prompt = [0; 5];
+        child
+            .stderr
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut prompt)
+            .unwrap();
+        assert_eq!(&prompt, b"ready");
+        let active = tcgetattr(&pty.slave).unwrap();
+        master.write_all(input.as_bytes()).unwrap();
+        let output = finish_promptly(child);
+        assert_eq!(output.stdout, expected.as_bytes(), "{options}");
+        assert!(!active.local_flags.contains(LocalFlags::ICANON));
+        assert_eq!(
+            active.local_flags.contains(LocalFlags::ECHO),
+            !options.contains('s')
+        );
+        assert_eq!(tcgetattr(&pty.slave).unwrap(), saved, "{options}");
+    }
+}
