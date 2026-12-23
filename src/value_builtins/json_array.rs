@@ -212,7 +212,7 @@ impl<R: BufRead> ArrayReader<R> {
             let window = &member[..member.len().min(BUFFER_BYTES).min(MAX_OPEN_FILE_BYTES + 1)];
             // On compact objects the scanner finds the member end as
             // it validates the fields. A split delimiter still needs framing.
-            if let Some(projection) = &self.projection {
+            if let Some(projection) = &mut self.projection {
                 if let Some((value, used)) = projection.compact_prefix(window) {
                     let end = used + whitespace(&window[used..]);
                     if let Some(delimiter @ (b',' | b']')) = window.get(end) {

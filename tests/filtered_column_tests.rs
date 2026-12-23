@@ -668,3 +668,55 @@ fn field_counts_preserve_typed_identity_and_skip_only_null_and_missing() {
         "",
     );
 }
+
+#[test]
+fn projected_json_rechecks_key_order_prefixes_and_duplicate_keys() {
+    // Keep the last selected column beyond the positional key cache on
+    // one row. A later escaped key still takes precedence after fallback.
+    let ignored = (0..20)
+        .map(|i| format!(r#""key{i}":false,"#))
+        .collect::<String>();
+    let rows = [
+        r#"{"匹配":1,"n":3}"#,
+        r#"{"匹配":1,"n":4}"#,
+        r#"{"匹配":0,"n":500}"#,
+        r#"{"匹配":1,"n0":500}"#,
+        r#"{"匹配":1,"n":5,"n":6}"#,
+        r#"{"n":7,"匹配":1}"#,
+        r#"{"匹配项":1,"n":500}"#,
+        r#"{"匹配":1,"n":500,"匹配":0}"#,
+        &format!(r#"{{"匹配":1,{ignored}"n":8}}"#),
+        r#"{"匹配":1,"n":9,"\u006e":10}"#,
+    ]
+    .join("\r\n");
+    check_json(
+        &rows,
+        "where 匹配 -ge 1 | math sum n",
+        "38\nstatus 0 0 0 0\n",
+    );
+    check_json(
+        &rows,
+        "where 匹配 -ge 1 | get --optional n | to-ndjson",
+        "3\n4\nnull\n6\n7\n8\n10\nstatus 0 0 0 0 0\n",
+    );
+    check_json(
+        &rows,
+        "where 匹配 -ge 1 | summarize sum n count-nonnull n | to-ndjson",
+        "{\"sum_n\":38,\"count-nonnull_n\":6}\nstatus 0 0 0 0 0\n",
+    );
+}
+
+#[test]
+fn rejected_ndjson_rows_still_check_framing_and_count_crlf_lines() {
+    let prefix = "{\"x\":0,\"n\":999}\r\n".repeat(5000);
+    let lines = format!("{prefix}{{\"x\":0,\"n\":42}}z\n{{\"x\":1,\"n\":3}}");
+    let stage = "where x -gt 0 | math sum n";
+    check(
+        "from-ndjson --strict",
+        &lines,
+        stage,
+        "status 1 1 1 1\n",
+        "jsh: from-ndjson: line 5001, column 15: invalid JSON: trailing characters\n",
+    );
+    check("from-ndjson", &lines, stage, "3\nstatus 0 0 0 0\n", "");
+}

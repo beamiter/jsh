@@ -108,7 +108,7 @@ impl RowProjection {
     /// leaves the delimiter check to the caller. A rejected row still
     /// consumes its input and contributes to later error locations.
     #[inline]
-    pub(super) fn compact_prefix(&self, bytes: &[u8]) -> Option<(Option<Value>, usize)> {
+    pub(super) fn compact_prefix(&mut self, bytes: &[u8]) -> Option<(Option<Value>, usize)> {
         match self {
             Self::Reduce(plan) => plan.compact_prefix(bytes).map(|(v, n)| (Some(v), n)),
             Self::Columns(plan) => plan.compact_prefix(bytes),
@@ -137,24 +137,6 @@ impl RowProjection {
             Self::Filter(test) => {
                 let cell = parser.deserialize_any(crate::value::JsonColumn(&test.field))?;
                 Ok(cell.filter(|v| test.matches_cell(v)))
-            }
-        }
-    }
-
-    /// The compact decoder validates all fields, including ignored
-    /// ones. None requests a full decode. Some(None) rejects the row.
-    #[inline]
-    fn compact_line(&self, bytes: &[u8]) -> Option<Option<Value>> {
-        match self {
-            // The numeric path has already inspected the read buffer.
-            Self::Reduce(_) => None,
-            Self::Columns(plan) => {
-                let (cell, used) = plan.compact_prefix(bytes)?;
-                (used == bytes.len()).then_some(cell)
-            }
-            Self::Filter(test) => {
-                let (cell, used) = crate::value::JsonColumn(&test.field).plain_object(bytes)?;
-                (used == bytes.len()).then(|| cell.filter(|v| test.matches_cell(v)))
             }
         }
     }
@@ -459,9 +441,12 @@ fn file_source(
             // line or a final line without LF still uses bounded read_until.
             let bytes = reader.buffer();
             let bytes = &bytes[..bytes.len().min(MAX_OPEN_FILE_BYTES)];
-            if let Some((value, len)) = parser.buffered_number(bytes) {
+            if let Some((value, len)) = parser.buffered_projection(bytes) {
                 reader.consume(len);
-                return Some(value);
+                if value.is_some() {
+                    return value;
+                }
+                continue;
             }
             if let Some(end) = memchr::memchr(b'\n', bytes) {
                 let value = parser.parse_line(&bytes[..end]);
@@ -509,11 +494,15 @@ fn stdin_source(read_ahead: bool) -> impl FnMut(&mut LineParser) -> Option<Value
     move |parser: &mut LineParser| {
         while !parser.finished && crate::signal::pending_status().is_none() {
             let bytes = reader.buffer();
-            if let Some((value, len)) = parser.buffered_number(&bytes[..bytes.len().min(remaining)])
+            if let Some((value, len)) =
+                parser.buffered_projection(&bytes[..bytes.len().min(remaining)])
             {
                 reader.consume(len);
                 remaining -= len;
-                return Some(value);
+                if value.is_some() {
+                    return value;
+                }
+                continue;
             }
             let line = match reader.next_record_bounded(b'\n', remaining) {
                 Ok(Some(line)) => line,
@@ -597,11 +586,11 @@ impl LineParser {
     /// ignored fields. If the following LF or CRLF is buffered, use it
     /// directly instead of searching for a line ending in a second pass.
     #[inline]
-    fn buffered_number(&mut self, bytes: &[u8]) -> Option<(Value, usize)> {
+    fn buffered_projection(&mut self, bytes: &[u8]) -> Option<(Option<Value>, usize)> {
         let LineFormat::Json {
-            projection: Some(RowProjection::Reduce(plan)),
+            projection: Some(plan),
             ..
-        } = &self.format
+        } = &mut self.format
         else {
             return None;
         };
@@ -633,8 +622,10 @@ impl LineParser {
                 projection: Some(plan),
                 ..
             } => {
-                if let Some(value) = plan.compact_line(bytes) {
-                    return value;
+                if let Some((value, used)) = plan.compact_prefix(bytes) {
+                    if used == bytes.len() {
+                        return value;
+                    }
                 }
             }
             LineFormat::Ordered { order, .. } => {
@@ -1165,7 +1156,7 @@ mod reader_tests {
         for input in [r#"{"n":4}{}"#, r#"{"n":4},"#, r#"{"n":4,"x":1e999}"#] {
             let expected = serde_json::from_str::<serde_json::Value>(input).unwrap_err();
             assert!(parser
-                .buffered_number(format!("{input}\n").as_bytes())
+                .buffered_projection(format!("{input}\n").as_bytes())
                 .is_none());
             let LineFormat::Json {
                 projection: Some(plan),
@@ -1179,13 +1170,16 @@ mod reader_tests {
         }
         let bytes = b"{\"n\":4}\r\n{\"n\":2}\ntail";
         for end in 0..9 {
-            assert!(parser.buffered_number(&bytes[..end]).is_none());
+            assert!(parser.buffered_projection(&bytes[..end]).is_none());
         }
         assert_eq!(parser.line_number, 0);
-        assert_eq!(parser.buffered_number(bytes), Some((Value::Int(4), 9)));
         assert_eq!(
-            parser.buffered_number(&bytes[9..]),
-            Some((Value::Int(2), 8))
+            parser.buffered_projection(bytes),
+            Some((Some(Value::Int(4)), 9))
+        );
+        assert_eq!(
+            parser.buffered_projection(&bytes[9..]),
+            Some((Some(Value::Int(2)), 8))
         );
         assert_eq!(parser.line_number, 2);
     }

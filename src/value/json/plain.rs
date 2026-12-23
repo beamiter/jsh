@@ -64,11 +64,22 @@ pub(super) fn object<'a>(
 
 pub(super) fn scan_object<'a>(
     bytes: &'a [u8],
-    mut field: impl FnMut(&'a [u8], Cell<'a>),
+    field: impl FnMut(&'a [u8], Cell<'a>),
+) -> Option<usize> {
+    scan_fields(bytes, plain_string, field)
+}
+
+/// A projection may recognize a previously validated key and return its
+/// column index directly. Always check the colon and the full value here.
+#[inline]
+pub(super) fn scan_fields<'a, K>(
+    bytes: &'a [u8],
+    mut parse_key: impl FnMut(&'a [u8]) -> Option<(K, &'a [u8])>,
+    mut field: impl FnMut(K, Cell<'a>),
 ) -> Option<usize> {
     let mut rest = bytes.strip_prefix(b"{\"")?;
     loop {
-        let (key, tail) = plain_string(rest)?;
+        let (key, tail) = parse_key(rest)?;
         rest = tail.strip_prefix(b":")?;
         // Accept the single space emitted by common JSON encoders. Never
         // cross LF here, since this buffer may span several NDJSON rows.
@@ -131,10 +142,12 @@ pub(super) fn array<'a>(
     array_fields(
         bytes,
         None,
-        |sample, key, cell| {
-            if Some(key) == wanted {
-                *sample = Some(cell);
-            }
+        |sample, row| {
+            scan_object(row, |key, cell| {
+                if Some(key) == wanted {
+                    *sample = Some(cell);
+                }
+            })
         },
         |sample, row| visit(row, sample.take()),
     )
@@ -157,7 +170,7 @@ pub(super) fn skip_spaces(mut bytes: &[u8]) -> &[u8] {
 pub(super) fn array_fields<'a, R>(
     bytes: &'a [u8],
     mut scratch: R,
-    mut field: impl FnMut(&mut R, &'a [u8], Cell<'a>),
+    mut scan: impl FnMut(&mut R, &'a [u8]) -> Option<usize>,
     mut visit: impl FnMut(&mut R, &'a [u8]),
 ) -> Result<(), usize> {
     let input = bytes.trim_ascii_end();
@@ -165,7 +178,7 @@ pub(super) fn array_fields<'a, R>(
     let mut resume = 0;
     loop {
         rest = skip_spaces(rest);
-        let used = scan_object(rest, |key, cell| field(&mut scratch, key, cell)).ok_or(resume)?;
+        let used = scan(&mut scratch, rest).ok_or(resume)?;
         match skip_spaces(&rest[used..]) {
             [b',', tail @ ..] => {
                 visit(&mut scratch, &rest[..used]);
@@ -197,7 +210,7 @@ const STRING_STOP: [bool; 256] = {
 };
 
 #[inline(always)]
-fn plain_string(text: &[u8]) -> Option<(&[u8], &[u8])> {
+pub(super) fn plain_string(text: &[u8]) -> Option<(&[u8], &[u8])> {
     for (i, &byte) in text.iter().take(SHORT_STRING_BYTES).enumerate() {
         if STRING_STOP[byte as usize] {
             return if byte == b'"' {

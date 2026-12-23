@@ -5,7 +5,7 @@ mod fields;
 mod plain;
 use super::{NumericValue, Value};
 pub(crate) use column::{JsonColumn, JsonRow};
-pub(crate) use fields::JsonFields;
+pub(crate) use fields::{JsonFields, JsonKeyCache};
 use indexmap::IndexMap;
 use serde::de::{Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use std::fmt;
@@ -504,9 +504,13 @@ mod tests {
                     columns: &fields,
                     required: None,
                 }
-                .array(&mut bytes, |row| {
-                    actual.push(row.to_vec());
-                });
+                .array(
+                    &mut bytes,
+                    |_| true,
+                    |row| {
+                        actual.push(row.to_vec());
+                    },
+                );
                 assert_eq!(bytes, input);
                 let mut expected = Vec::new();
                 let valid = visit_json_array(input, |row| {

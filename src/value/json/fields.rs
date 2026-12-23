@@ -10,6 +10,19 @@ use std::fmt;
 const SMALL_COLUMNS: usize = 4;
 type Pending<'a> = [Option<plain::Cell<'a>>; SMALL_COLUMNS];
 
+/// Most log records repeat short keys in the same order. Keep a bounded
+/// hint per position, including keys ignored by this particular projection.
+/// Never retain slices from a reader's input buffer across refills.
+#[derive(Default)]
+pub(crate) struct JsonKeyCache([CachedKey; 16]);
+
+#[derive(Default)]
+struct CachedKey {
+    spelling: [u8; 16],
+    len: u8,
+    slot: Option<u8>,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct JsonFields<'a> {
     pub(crate) columns: &'a IndexMap<String, bool>,
@@ -33,32 +46,87 @@ impl JsonFields<'_> {
         }
     }
 
-    fn stage<'a>(self, pending: &mut Pending<'a>, key: &[u8], cell: plain::Cell<'a>) {
-        if let Some(i) = self.columns.keys().position(|name| name.as_bytes() == key) {
-            pending[i] = Some(cell);
+    // Evaluate the final occurrence of the predicate key before converting
+    // any other columns. Text and numeric strings can be expensive. Clear
+    // all pending slots on rejection, including when that key is absent.
+    fn commit(
+        self,
+        pending: &mut Pending<'_>,
+        row: &mut [Value],
+        accepts: &impl Fn(&Value) -> bool,
+    ) -> bool {
+        if let Some(i) = self.required {
+            let accepted = pending[i].take().is_some_and(|cell| {
+                cell.write_value(&mut row[i]);
+                accepts(&row[i])
+            });
+            if !accepted {
+                *pending = [const { None }; SMALL_COLUMNS];
+                return false;
+            }
         }
-    }
-
-    // Only the last occurrence of a key determines its type and value.
-    // Always clear the scratch row, even when the predicate key is absent.
-    fn commit(self, pending: &mut Pending<'_>, row: &mut [Value]) -> bool {
-        let present = self.required.is_none_or(|i| pending[i].is_some());
         for (i, slot) in row.iter_mut().enumerate() {
             match pending[i].take() {
+                None if Some(i) == self.required => {}
                 None => *slot = Value::Null,
                 Some(cell) if self.columns[i] => *slot = numeric_cell(cell.number()),
                 Some(cell) => cell.write_value(slot),
             }
         }
-        present
+        true
     }
 
     #[inline]
-    fn scan<'b>(self, bytes: &'b [u8], pending: &mut Pending<'b>) -> Option<usize> {
+    fn column<'b>(
+        self,
+        text: &'b [u8],
+        entry: Option<&mut CachedKey>,
+    ) -> Option<(Option<u8>, &'b [u8])> {
+        if let Some(key) = entry.as_deref() {
+            // Include the closing quote. A longer name sharing the
+            // same prefix must still go through full validation.
+            if key.len != 0 {
+                if let Some(tail) = text.strip_prefix(&key.spelling[..key.len as usize]) {
+                    return Some((key.slot, tail));
+                }
+            }
+        }
+        let (name, tail) = plain::plain_string(text)?;
+        let slot = self
+            .columns
+            .keys()
+            .position(|k| k.as_bytes() == name)
+            .map(|i| i as u8);
+        if let Some(key) = entry {
+            if name.len() < key.spelling.len() {
+                key.spelling[..=name.len()].copy_from_slice(&text[..=name.len()]);
+                key.len = (name.len() + 1) as u8;
+                key.slot = slot;
+            }
+        }
+        Some((slot, tail))
+    }
+
+    #[inline]
+    fn scan<'b>(
+        self,
+        bytes: &'b [u8],
+        pending: &mut Pending<'b>,
+        keys: &mut JsonKeyCache,
+    ) -> Option<usize> {
         if self.columns.len() > SMALL_COLUMNS {
             return None;
         }
-        plain::scan_object(bytes, |key, cell| self.stage(pending, key, cell))
+        let mut entries = keys.0.iter_mut();
+        plain::scan_fields(
+            bytes,
+            |text| self.column(text, entries.next()),
+            |slot, cell| {
+                if let Some(i) = slot {
+                    pending[i as usize] = Some(cell);
+                }
+            },
+        )
     }
 
     /// Validate the whole object first. A rejected row needs neither a
@@ -66,11 +134,12 @@ impl JsonFields<'_> {
     pub(crate) fn plain_cell(
         self,
         bytes: &[u8],
+        keys: &mut JsonKeyCache,
         output: Option<usize>,
         accepts: impl FnOnce(&Value) -> bool,
     ) -> Option<(Option<Value>, usize)> {
         let mut pending = [const { None }; SMALL_COLUMNS];
-        let used = self.scan(bytes, &mut pending)?;
+        let used = self.scan(bytes, &mut pending, keys)?;
         if let Some(i) = self.required {
             let Some(cell) = pending[i].take().map(plain::Cell::value).filter(accepts) else {
                 return Some((None, used));
@@ -96,10 +165,11 @@ impl JsonFields<'_> {
     pub(crate) fn plain_group(
         self,
         bytes: &[u8],
+        keys: &mut JsonKeyCache,
         accepts: impl FnOnce(&Value) -> bool,
     ) -> Option<(Option<Value>, usize)> {
         let mut pending = [const { None }; SMALL_COLUMNS];
-        let used = self.scan(bytes, &mut pending)?;
+        let used = self.scan(bytes, &mut pending, keys)?;
         let mut tested = None;
         if let Some(i) = self.required {
             tested = pending[i].take().map(plain::Cell::value).filter(accepts);
@@ -128,30 +198,36 @@ impl JsonFields<'_> {
         Ok(present.then_some(row))
     }
 
-    pub(crate) fn array(self, bytes: &mut [u8], mut visit: impl FnMut(&[Value])) -> bool {
+    pub(crate) fn array(
+        self,
+        bytes: &mut [u8],
+        accepts: impl Fn(&Value) -> bool,
+        mut visit: impl FnMut(&[Value]),
+    ) -> bool {
         // Reuse storage between rows and resume the general decoder at the
         // first uncommitted record, even on a late escape or nested value.
         if self.columns.len() > SMALL_COLUMNS {
-            return visit_array(bytes, Rows(self, visit));
+            return visit_array(bytes, Rows(self, accepts, visit));
         }
         let mut row = vec![Value::Null; self.columns.len()];
+        let mut keys = JsonKeyCache::default();
         let parsed = plain::array_fields(
             bytes,
             [const { None }; SMALL_COLUMNS],
-            |pending, key, cell| self.stage(pending, key, cell),
+            |pending, bytes| self.scan(bytes, pending, &mut keys),
             |pending, _| {
-                if self.commit(pending, &mut row) {
+                if self.commit(pending, &mut row, &accepts) {
                     visit(&row);
                 }
             },
         );
         complete_array(bytes, parsed, |suffix| {
-            visit_array(suffix, Rows(self, visit))
+            visit_array(suffix, Rows(self, accepts, visit))
         })
     }
 }
 
-struct Rows<'a, F>(JsonFields<'a>, F);
+struct Rows<'a, P, F>(JsonFields<'a>, P, F);
 struct Row<'a, 'r>(JsonFields<'a>, &'r mut [Value]);
 
 impl<'de> Visitor<'de> for JsonFields<'_> {
@@ -216,7 +292,7 @@ impl<'de> Visitor<'de> for Row<'_, '_> {
     }
 }
 
-impl<'de, F: FnMut(&[Value])> Visitor<'de> for Rows<'_, F> {
+impl<'de, P: Fn(&Value) -> bool, F: FnMut(&[Value])> Visitor<'de> for Rows<'_, P, F> {
     type Value = ();
 
     fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -224,10 +300,10 @@ impl<'de, F: FnMut(&[Value])> Visitor<'de> for Rows<'_, F> {
     }
 
     fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
-        let Self(fields, mut visit) = self;
+        let Self(fields, accepts, mut visit) = self;
         let mut row = vec![Value::Null; fields.columns.len()];
         while let Some(present) = seq.next_element_seed(Decode(Row(fields, &mut row)))? {
-            if present {
+            if present && fields.required.is_none_or(|i| accepts(&row[i])) {
                 visit(&row);
             }
             row.fill(Value::Null);

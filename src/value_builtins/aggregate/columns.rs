@@ -3,7 +3,7 @@
 use super::{
     numeric_sample, Fold, GroupedSummary, JsonReduction, Measure, NumericReduction, Reduction,
 };
-use crate::value::{JsonColumn, JsonFields, JsonRow, JsonValueInput, Value};
+use crate::value::{JsonColumn, JsonFields, JsonKeyCache, JsonRow, JsonValueInput, Value};
 use crate::value_builtins::{
     get_arguments, parse_cell_path, FieldComparison, PathSeg, RowProjection,
 };
@@ -20,6 +20,7 @@ pub(crate) struct ColumnProjection {
     pub(in crate::value_builtins) fields: IndexMap<String, bool>,
     predicate: Option<(usize, FieldComparison)>,
     output: Output,
+    keys: JsonKeyCache,
 }
 
 impl ColumnProjection {
@@ -28,6 +29,18 @@ impl ColumnProjection {
             columns: &self.fields,
             required: self.required(),
         }
+    }
+
+    fn array(&self, bytes: &mut [u8], visit: impl FnMut(&[Value])) -> bool {
+        self.json().array(
+            bytes,
+            |cell| {
+                self.predicate
+                    .as_ref()
+                    .is_none_or(|(_, test)| test.matches_cell(cell))
+            },
+            visit,
+        )
     }
 
     pub(in crate::value_builtins) fn required(&self) -> Option<usize> {
@@ -66,18 +79,21 @@ impl ColumnProjection {
 
     #[inline]
     pub(in crate::value_builtins) fn compact_prefix(
-        &self,
+        &mut self,
         bytes: &[u8],
     ) -> Option<(Option<Value>, usize)> {
-        let fields = self.json();
+        let fields = JsonFields {
+            columns: &self.fields,
+            required: self.required(),
+        };
         let accepts = |cell: &Value| {
             self.predicate
                 .as_ref()
                 .is_none_or(|(_, test)| test.matches_cell(cell))
         };
         match self.output {
-            Output::Cell(slot) => fields.plain_cell(bytes, slot, accepts),
-            Output::Group => fields.plain_group(bytes, accepts),
+            Output::Cell(slot) => fields.plain_cell(bytes, &mut self.keys, slot, accepts),
+            Output::Group => fields.plain_group(bytes, &mut self.keys, accepts),
             Output::FirstRecord => self.rejected_prefix(bytes).map(|used| (None, used)),
         }
     }
@@ -152,6 +168,7 @@ impl GetColumn {
             fields,
             predicate,
             output: Output::Cell(Some(0)),
+            keys: JsonKeyCache::default(),
         }
     }
 
@@ -210,12 +227,7 @@ impl GetColumn {
         {
             let columns = self.columns();
             columns
-                .json()
-                .array(bytes, |row| {
-                    if columns.accepts(row) {
-                        emit(row[0].clone());
-                    }
-                })
+                .array(bytes, |row| emit(row[0].clone()))
                 .then_some(())?;
             if !optional && count == 1 && first_null {
                 // Only a singleton needs the original keys for strict get.
@@ -323,6 +335,7 @@ impl JsonReduction {
             fields,
             predicate,
             output,
+            keys: JsonKeyCache::default(),
         })
     }
 
@@ -332,25 +345,17 @@ impl JsonReduction {
         filter: Option<FieldComparison>,
     ) -> Option<Self> {
         let layout = self.columns(filter)?;
-        let fields = layout.json();
         let valid = match (&mut self.0, &layout.output) {
             (Reduction::Histogram(_, histogram), Output::Cell(Some(slot))) => {
-                fields.array(bytes, |row| {
-                    if layout.accepts(row) {
-                        histogram.add(std::borrow::Cow::Borrowed(&row[*slot]));
-                    }
+                layout.array(bytes, |row| {
+                    histogram.add(std::borrow::Cow::Borrowed(&row[*slot]));
                 })
             }
-            (Reduction::Groups(groups), Output::Group) => fields.array(bytes, |row| {
-                if layout.accepts(row) {
-                    groups.add_projected(row);
-                }
-            }),
+            (Reduction::Groups(groups), Output::Group) => {
+                layout.array(bytes, |row| groups.add_projected(row))
+            }
             (Reduction::Numeric(NumericReduction { acc, .. }), Output::Cell(slot)) => {
-                fields.array(bytes, |row| {
-                    if !layout.accepts(row) {
-                        return;
-                    }
+                layout.array(bytes, |row| {
                     if matches!(acc.fold, Fold::Count) {
                         acc.n += 1;
                     } else if let Some(number) = slot.and_then(|i| row[i].as_number()) {
