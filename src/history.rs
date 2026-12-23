@@ -114,6 +114,37 @@ fn prefix_key(command: &str) -> u64 {
     u64::from_le_bytes(key)
 }
 
+/// Keep the original quoting for history expansion, Alt-. and Tab previews.
+/// Scan token spans once, with no variable, glob or command expansion.
+#[derive(Default)]
+pub(crate) struct HistoryWords<'a> {
+    pub(crate) first_argument: Option<&'a str>,
+    pub(crate) last: Option<&'a str>,
+}
+
+impl<'a> HistoryWords<'a> {
+    pub(crate) fn parse(command: &'a str) -> Self {
+        use crate::parser::lexer::{Lexer, Token};
+
+        let mut lexer = Lexer::new(command);
+        let mut words = Self::default();
+        loop {
+            let token = lexer.next_token();
+            match token.token {
+                Token::Eof => return words,
+                Token::Word(_) | Token::LBrace | Token::RBrace => {
+                    let word = &command[token.span.0..token.span.1];
+                    if words.last.is_some() && words.first_argument.is_none() {
+                        words.first_argument = Some(word);
+                    }
+                    words.last = Some(word);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 pub struct History {
     entries: VecDeque<StoredHistoryEntry>,
     // Lazy so that history file readers and short-lived shells pay no cost.
@@ -473,6 +504,83 @@ impl History {
         self.entries
             .get(index)
             .map(|stored| stored.entry.command.as_str())
+    }
+
+    /// Interactive history references. Inserting a previous command is a
+    /// single pass. Never rescan its text for further references.
+    pub(crate) fn expand(&self, line: &str) -> Result<String, &'static str> {
+        self.expand_with_limit(line, crate::shell::MAX_PROGRAM_BYTES)
+    }
+
+    fn expand_with_limit(&self, line: &str, limit: usize) -> Result<String, &'static str> {
+        const MISSING: &str = "event not found";
+        const TOO_LONG: &str = "expanded command exceeds program size limit";
+        if !line.contains('!') {
+            return Ok(line.to_owned());
+        }
+
+        let mut output = String::with_capacity(line.len().min(limit));
+        let mut chars = line.chars().peekable();
+        let mut single = false;
+        let mut double = false;
+        let mut words = None;
+        while let Some(c) = chars.next() {
+            if c == '\\' && !single {
+                output.push(c);
+                if let Some(escaped) = chars.next() {
+                    output.push(escaped);
+                }
+            } else if c == '!' && !single {
+                let replacement = match chars.peek().copied() {
+                    Some('!') => {
+                        chars.next();
+                        self.last()
+                    }
+                    Some(selector @ ('$' | '^')) => {
+                        chars.next();
+                        let last = self.last().ok_or(MISSING)?;
+                        let previous = words.get_or_insert_with(|| HistoryWords::parse(last));
+                        if selector == '^' {
+                            previous.first_argument
+                        } else {
+                            previous.last
+                        }
+                    }
+                    Some('-' | '0'..='9') => {
+                        let relative = chars.next_if_eq(&'-').is_some();
+                        let mut n = 0usize;
+                        while let Some(digit) = chars.next_if(char::is_ascii_digit) {
+                            n = n
+                                .checked_mul(10)
+                                .and_then(|v| v.checked_add(digit as usize - '0' as usize))
+                                .ok_or(MISSING)?;
+                        }
+                        if n == 0 || n > self.len() {
+                            return Err(MISSING);
+                        }
+                        self.get(if relative { self.len() - n } else { n - 1 })
+                    }
+                    _ => Some("!"),
+                }
+                .ok_or(MISSING)?;
+                // Bound repeated references before copying a large record.
+                if replacement.len() > limit.saturating_sub(output.len()) {
+                    return Err(TOO_LONG);
+                }
+                output.push_str(replacement);
+            } else {
+                if c == '\'' && !double {
+                    single = !single;
+                } else if c == '"' && !single {
+                    double = !double;
+                }
+                output.push(c);
+            }
+            if output.len() > limit {
+                return Err(TOO_LONG);
+            }
+        }
+        Ok(output)
     }
 
     pub fn entries(&self) -> Vec<&str> {
@@ -1215,6 +1323,67 @@ mod tests {
     use nix::unistd::mkfifo;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn history_words_preserve_original_shell_spelling() {
+        for (command, first, last) in [
+            (
+                "echo 'first arg' final\\ word",
+                Some("'first arg'"),
+                Some("final\\ word"),
+            ),
+            (
+                r#"echo "雪 a" "$(printf '%s' hi)""#,
+                Some(r#""雪 a""#),
+                Some(r#""$(printf '%s' hi)""#),
+            ),
+            (
+                r#"echo '' $'a b' # ignore comment"#,
+                Some("''"),
+                Some("$'a b'"),
+            ),
+            ("echo", None, Some("echo")),
+            ("# only comment", None, None),
+        ] {
+            let words = HistoryWords::parse(command);
+            assert_eq!(
+                (words.first_argument, words.last),
+                (first, last),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn history_expansion_reuses_quoted_words_and_respects_literals() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut history = History::new_for_test(10, dir.path().join("history"));
+        assert!(history.expand("!$").is_err());
+        history.add("old");
+        assert!(history.expand("!^").is_err());
+        history.add(r#"echo '雪 a' final\ word"#);
+        for (input, expected) in [
+            ("!^ !$", r#"'雪 a' final\ word"#),
+            ("!1 !-2 !!", r#"old old echo '雪 a' final\ word"#),
+            (r#"echo '!$' \!^ \!!"#, r#"echo '!$' \!^ \!!"#),
+            (r#"echo "it's" '!^' !$"#, r#"echo "it's" '!^' final\ word"#),
+            ("! cmd != !", "! cmd != !"),
+        ] {
+            assert_eq!(history.expand(input).unwrap(), expected);
+        }
+        for bad in ["!0", "!-0", "!3", "!-3", "!99999999999999999999999999999"] {
+            assert_eq!(history.expand(bad).unwrap_err(), "event not found");
+        }
+        history.add("echo '!!'");
+        assert_eq!(history.expand("!$").unwrap(), "'!!'");
+        assert_eq!(history.expand_with_limit("!1!1", 6).unwrap(), "oldold");
+        for input in ["!1!1!", "!1!1x", "!1!!"] {
+            assert_eq!(
+                history.expand_with_limit(input, 6).unwrap_err(),
+                "expanded command exceeds program size limit"
+            );
+        }
+    }
 
     fn load_test_history(path: &Path, max_size: usize) -> History {
         if let Some(parent) = path.parent().filter(|parent| parent.is_dir()) {

@@ -800,8 +800,11 @@ fn complete_history_expansion(designator: &str) -> Vec<Completion> {
                 .push(Completion::new("!!".to_string(), CompletionKind::Other).with_desc(last));
         }
     }
+    let words = last
+        .map(crate::history::HistoryWords::parse)
+        .unwrap_or_default();
     if designator.is_empty() || designator.starts_with('$') {
-        if let Some(word) = last.and_then(|command| command.split_whitespace().last()) {
+        if let Some(word) = words.last {
             completions.push(
                 Completion::new("!$".to_string(), CompletionKind::Other)
                     .with_desc(&format!("last argument — {word}")),
@@ -809,7 +812,7 @@ fn complete_history_expansion(designator: &str) -> Vec<Completion> {
         }
     }
     if designator.is_empty() || designator.starts_with('^') {
-        if let Some(word) = last.and_then(|command| command.split_whitespace().nth(1)) {
+        if let Some(word) = words.first_argument {
             completions.push(
                 Completion::new("!^".to_string(), CompletionKind::Other)
                     .with_desc(&format!("first argument — {word}")),

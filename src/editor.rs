@@ -168,6 +168,13 @@ impl PaintedInput {
     }
 }
 
+// Consecutive Alt-. presses rewrite only the last inserted argument.
+// Store no copies of commands or history entries between keystrokes.
+struct ArgumentRecall {
+    start: usize,
+    entry: usize,
+}
+
 pub struct Editor {
     buffer: String,
     cursor: usize,                // byte position in buffer
@@ -177,6 +184,7 @@ pub struct Editor {
     last_was_kill: bool,
     edits: Edits,
     history_draft: Option<(String, usize, Edits)>,
+    argument_recall: Option<ArgumentRecall>,
     suggestion: Option<String>,
     terminal_width: u16,
     terminal_height: u16,
@@ -302,6 +310,7 @@ impl Editor {
             last_was_kill: false,
             edits: Edits::default(),
             history_draft: None,
+            argument_recall: None,
             suggestion: None,
             terminal_width: w,
             terminal_height: h,
@@ -347,6 +356,7 @@ impl Editor {
         self.suggestion = None;
         self.edits = Edits::default();
         self.history_draft = None;
+        self.argument_recall = None;
         self.completion_menu = None;
         self.search_mode = None;
         self.workflow_mode = None;
@@ -554,6 +564,7 @@ impl Editor {
     }
 
     fn paste_command(&mut self, mut text: String) {
+        self.argument_recall = None;
         if text.is_empty() {
             return;
         }
@@ -643,6 +654,18 @@ impl Editor {
             && self.vi_mode == ViMode::Normal;
         let panel = self.search_mode.is_some() || self.workflow_mode.is_some();
         let was_typing = std::mem::take(&mut self.edits.typing);
+        if !vi_normal
+            && !panel
+            && key.code == KeyCode::Char('.')
+            && key.modifiers == KeyModifiers::ALT
+        {
+            // One undo should remove the whole run, including any cycling.
+            if self.argument_recall.is_some() {
+                return self.dispatch_key(key, state, history);
+            }
+        } else {
+            self.argument_recall = None;
+        }
         if !panel && self.vi_pending.is_none() {
             let redo = match (key.code, key.modifiers) {
                 // A traditional terminal sends 0x1f for Ctrl-_, which
@@ -701,7 +724,10 @@ impl Editor {
                     vi_normal || self.cursor < self.buffer.len() || self.suggestion.is_none()
                 }
                 (KeyCode::Char('b'), KeyModifiers::ALT)
-                | (KeyCode::Char('a' | 'b' | 'e' | 'r' | 'g'), KeyModifiers::CONTROL)
+                | (
+                    KeyCode::Char('a' | 'b' | 'e' | 'f' | 'p' | 'n' | 'r' | 'g'),
+                    KeyModifiers::CONTROL,
+                )
                 | (KeyCode::Esc, _) => true,
                 (
                     KeyCode::Char('h' | 'j' | 'k' | 'l' | '0' | 'w' | 'b' | 'e'),
@@ -766,10 +792,14 @@ impl Editor {
                     KeyCode::Tab | KeyCode::BackTab | KeyCode::Enter | KeyCode::Up | KeyCode::Down,
                     _,
                 ) => {}
+                (KeyCode::Char('p' | 'n'), KeyModifiers::CONTROL) => {}
                 // Restore the typed draft before cutting, yanking or opening a panel.
                 (KeyCode::Esc, _)
-                | (KeyCode::Char('u' | 'k' | 'w' | 'y' | 'r' | 'g'), KeyModifiers::CONTROL)
-                | (KeyCode::Backspace | KeyCode::Char('d'), KeyModifiers::ALT) => {
+                | (
+                    KeyCode::Char('u' | 'k' | 'w' | 'y' | 'r' | 'g' | 't' | 'f'),
+                    KeyModifiers::CONTROL,
+                )
+                | (KeyCode::Backspace | KeyCode::Char('d' | '.'), KeyModifiers::ALT) => {
                     self.cancel_completion();
                 }
                 _ => self.completion_menu = None,
@@ -914,9 +944,16 @@ impl Editor {
                 self.search_mode = Some(SearchMode::open(history));
             }
             (KeyCode::Char('f'), KeyModifiers::CONTROL) => {
-                // AI fix: suggest corrected command based on last error
-                self.trigger_ai_fix(state, history);
+                // Keep AI fix after a failed command. Otherwise Ctrl-F is
+                // forward-char and cannot silently accept a suggestion.
+                if self.ai_worker.is_some() && self.last_error_info.is_some() {
+                    self.trigger_ai_fix(state, history);
+                } else {
+                    self.move_right();
+                }
             }
+            (KeyCode::Char('t'), KeyModifiers::CONTROL) => self.transpose_graphemes(),
+            (KeyCode::Char('.'), KeyModifiers::ALT) => self.recall_argument(history),
             (KeyCode::Char('e'), KeyModifiers::ALT) => {
                 // AI explain: explain the current buffer command
                 if !self.buffer.is_empty() {
@@ -960,12 +997,20 @@ impl Editor {
             // While the completion menu is open the arrows belong to it.
             // Walking away into history would discard a menu the person is
             // still reading, and there is no way back to it.
-            (KeyCode::Up, _) if self.completion_menu.is_some() => {
+            (KeyCode::Up, _) | (KeyCode::Char('p'), KeyModifiers::CONTROL)
+                if self.completion_menu.is_some() =>
+            {
                 self.step_completion_menu(-1);
             }
-            (KeyCode::Down, _) if self.completion_menu.is_some() => {
+            (KeyCode::Down, _) | (KeyCode::Char('n'), KeyModifiers::CONTROL)
+                if self.completion_menu.is_some() =>
+            {
                 self.step_completion_menu(1);
             }
+            // Readline history keys navigate whole entries even when an
+            // arrow would still move within a multiline draft.
+            (KeyCode::Char('p'), KeyModifiers::CONTROL) => self.previous_history(history),
+            (KeyCode::Char('n'), KeyModifiers::CONTROL) => self.next_history(history),
             (KeyCode::Up, _) => {
                 // Multiline: move cursor up within buffer if not on first line
                 let before_cursor = &self.buffer[..self.cursor];
@@ -2868,6 +2913,28 @@ impl Editor {
 
     // Character/cursor helpers
 
+    fn recall_argument(&mut self, history: &History) {
+        let (start, end, before) = match &self.argument_recall {
+            Some(recall) => (recall.start, self.cursor, recall.entry),
+            None => {
+                let start = self.grapheme_start_at_cursor();
+                (start, start, history.len())
+            }
+        };
+        for entry in (0..before).rev() {
+            let Some(word) = history
+                .get(entry)
+                .and_then(|command| crate::history::HistoryWords::parse(command).last)
+            else {
+                continue;
+            };
+            self.buffer.replace_range(start..end, word);
+            self.cursor = start + word.len();
+            self.argument_recall = Some(ArgumentRecall { start, entry });
+            return;
+        }
+    }
+
     fn previous_history(&mut self, history: &mut History) {
         if let Some(entry) = history.prev() {
             self.vertical_goal = None;
@@ -3041,6 +3108,26 @@ impl Editor {
         } else {
             self.next_grapheme_boundary_from(pos)
         }
+    }
+
+    fn transpose_graphemes(&mut self) {
+        // At EOL transpose the last two clusters. Never move a line break
+        // into an adjacent command, even from a caret inside a cluster.
+        let end = if self.at_line_end() {
+            self.cursor
+        } else {
+            self.next_grapheme_boundary()
+        };
+        let middle = self.prev_grapheme_boundary_from(end);
+        let start = self.prev_grapheme_boundary_from(middle);
+        if start == middle || self.buffer[start..end].contains(['\n', '\r']) {
+            return;
+        }
+        let mut swapped = String::with_capacity(end - start);
+        swapped.push_str(&self.buffer[middle..end]);
+        swapped.push_str(&self.buffer[start..middle]);
+        self.buffer.replace_range(start..end, &swapped);
+        self.cursor = self.grapheme_end_at(end);
     }
 
     fn kill_to(&mut self, target: usize, consecutive: bool) {
@@ -4526,6 +4613,141 @@ mod tests {
             editor.handle_key(undo, &mut state, &mut history).unwrap();
         }
         assert_eq!(editor.buffer, "echo ");
+    }
+
+    #[test]
+    fn readline_history_keys_restore_a_multiline_draft_its_caret_and_edit_stack() {
+        use crate::environment::EditingMode;
+        for mode in [EditingMode::Emacs, EditingMode::Vi] {
+            let (dir, mut editor, mut state, _) = vi_test_editor("a\n雪", 2);
+            editor.vi_mode = ViMode::Insert;
+            state.editing_mode = mode;
+            let mut history = History::new_for_test(10, dir.path().join("history"));
+            history.add("first");
+            history.add("second\nthird");
+            let mut press = |key| {
+                editor
+                    .handle_key(
+                        KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL),
+                        &mut state,
+                        &mut history,
+                    )
+                    .unwrap();
+                (editor.buffer.clone(), editor.cursor)
+            };
+            assert_eq!(press('p').0, "second\nthird");
+            assert_eq!(press('p').0, "first");
+            assert_eq!(press('n').0, "second\nthird");
+            assert_eq!(press('n'), ("a\n雪".into(), 2));
+            assert_eq!(press('_'), ("a\n雪".into(), 2));
+        }
+    }
+
+    #[test]
+    fn readline_history_keys_scroll_the_open_completion_menu() {
+        let (_dir, mut editor, mut state, mut history) = vi_test_editor("git ch", 6);
+        editor.vi_mode = ViMode::Insert;
+        editor.completion_menu = Some(menu_of(&["checkout", "cherry-pick"], "ch"));
+        for (key, expected) in [('n', "git cherry-pick"), ('p', "git checkout")] {
+            editor
+                .handle_key(
+                    KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL),
+                    &mut state,
+                    &mut history,
+                )
+                .unwrap();
+            assert_eq!(editor.buffer, expected);
+            assert!(editor.edits.undo.states.is_empty());
+        }
+        editor.cancel_completion();
+        assert_eq!(editor.buffer, "git ch");
+    }
+
+    #[test]
+    fn readline_forward_and_transpose_preserve_clusters_and_stop_at_newlines() {
+        for (line, at, result) in [
+            ("e\u{301}界", "e\u{301}", "界e\u{301}"),
+            ("a👍🏽b", "a👍", "👍🏽ab"),
+            ("🇨🇦雪", "🇨🇦雪", "雪🇨🇦"),
+            ("a\n雪", "a\n雪", "a\n雪"),
+            ("a\n雪界", "a\n", "a\n雪界"),
+            ("ab\n雪", "ab", "ba\n雪"),
+            ("ab", "", "ab"),
+            ("", "", ""),
+        ] {
+            let (_dir, mut editor, mut state, mut history) = vi_test_editor(line, at.len());
+            editor.vi_mode = ViMode::Insert;
+            editor
+                .handle_key(
+                    KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+                    &mut state,
+                    &mut history,
+                )
+                .unwrap();
+            assert_eq!(editor.buffer, result);
+            assert_eq!(editor.grapheme_start_at_cursor(), editor.cursor);
+            editor
+                .handle_key(
+                    KeyEvent::new(KeyCode::Char('_'), KeyModifiers::CONTROL),
+                    &mut state,
+                    &mut history,
+                )
+                .unwrap();
+            assert_eq!((editor.buffer.as_str(), editor.cursor), (line, at.len()));
+        }
+        let (_dir, mut editor, mut state, mut history) = vi_test_editor("👍🏽", 0);
+        editor.vi_mode = ViMode::Insert;
+        editor.ai_worker = None;
+        editor.last_error_info = Some(("false".into(), "failed".into(), 1));
+        editor.suggestion = Some(" tail".into());
+        for _ in 0..2 {
+            editor
+                .handle_key(
+                    KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+                    &mut state,
+                    &mut history,
+                )
+                .unwrap();
+            assert_eq!(editor.buffer, "👍🏽");
+            assert_eq!(editor.cursor, editor.buffer.len());
+        }
+        assert!(editor.edits.undo.states.is_empty());
+    }
+
+    #[test]
+    fn argument_recall_cycles_before_the_suffix_as_one_undo_step() {
+        let (dir, mut editor, mut state, _) = vi_test_editor("git ch tail", 6);
+        let mut history = History::new_for_test(10, dir.path().join("history"));
+        history.add(r#"echo old\ name"#);
+        history.add("echo '雪 a'");
+        history.add("# skip this");
+        editor.vi_mode = ViMode::Insert;
+        editor.completion_menu = Some(menu_of(&["checkout", "cherry-pick"], "ch"));
+        editor.step_completion_menu(0);
+        let alt_dot = KeyEvent::new(KeyCode::Char('.'), KeyModifiers::ALT);
+        for word in ["'雪 a'", r"old\ name", r"old\ name"] {
+            editor
+                .handle_key(alt_dot, &mut state, &mut history)
+                .unwrap();
+            assert_eq!(editor.buffer, format!("git ch{word} tail"));
+            assert_eq!(editor.cursor, 6 + word.len());
+        }
+        editor
+            .handle_key(
+                KeyEvent::new(KeyCode::Char('_'), KeyModifiers::CONTROL),
+                &mut state,
+                &mut history,
+            )
+            .unwrap();
+        assert_eq!((editor.buffer.as_str(), editor.cursor), ("git ch tail", 6));
+        editor
+            .handle_key(alt_dot, &mut state, &mut history)
+            .unwrap();
+        editor.paste_command(" ".into());
+        editor
+            .handle_key(alt_dot, &mut state, &mut history)
+            .unwrap();
+        assert_eq!(editor.buffer, "git ch'雪 a' '雪 a' tail");
     }
 
     #[test]

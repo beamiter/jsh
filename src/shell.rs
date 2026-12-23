@@ -329,78 +329,6 @@ pub fn run_noninteractive() -> Option<i32> {
     None // interactive mode
 }
 
-/// Expand history references: !!, !$, !n, !-n
-fn expand_history(line: &str, history: &crate::history::History) -> Option<String> {
-    if !line.contains('!') {
-        return Some(line.to_string());
-    }
-
-    let mut result = String::new();
-    let mut chars = line.chars().peekable();
-    let mut in_single_quote = false;
-
-    while let Some(c) = chars.next() {
-        if c == '\'' {
-            in_single_quote = !in_single_quote;
-            result.push(c);
-            continue;
-        }
-        if in_single_quote || c != '!' {
-            result.push(c);
-            continue;
-        }
-        match chars.peek() {
-            Some(&'!') => {
-                chars.next();
-                result.push_str(history.last()?);
-            }
-            Some(&'$') => {
-                chars.next();
-                let prev = history.last()?;
-                let last_arg = prev.split_whitespace().last().unwrap_or(prev);
-                result.push_str(last_arg);
-            }
-            Some(&c2) if c2.is_ascii_digit() => {
-                let mut num_str = String::new();
-                while let Some(&d) = chars.peek() {
-                    if d.is_ascii_digit() {
-                        num_str.push(d);
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-                let n: usize = num_str.parse().unwrap_or(0);
-                if n == 0 {
-                    return None;
-                }
-                result.push_str(history.get(n - 1)?);
-            }
-            Some(&'-') => {
-                chars.next();
-                let mut num_str = String::new();
-                while let Some(&d) = chars.peek() {
-                    if d.is_ascii_digit() {
-                        num_str.push(d);
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-                let n: usize = num_str.parse().unwrap_or(0);
-                if n == 0 || n > history.len() {
-                    return None;
-                }
-                result.push_str(history.get(history.len() - n)?);
-            }
-            _ => {
-                result.push('!');
-            }
-        }
-    }
-    Some(result)
-}
-
 pub(crate) fn run_exit_trap(state: &mut ShellState) -> i32 {
     state.trap_runtime.explicit_exit = false;
     if let Some(program) = &state.trap_runtime.nested_program {
@@ -676,15 +604,15 @@ impl Shell {
                     }
 
                     // History expansion
-                    let line = match expand_history(&line, &self.history) {
-                        Some(expanded) => {
+                    let line = match self.history.expand(&line) {
+                        Ok(expanded) => {
                             if expanded != line {
                                 eprintln!("{}", expanded);
                             }
                             expanded
                         }
-                        None => {
-                            eprintln!("jsh: !: event not found");
+                        Err(message) => {
+                            eprintln!("jsh: !: {message}");
                             continue;
                         }
                     };

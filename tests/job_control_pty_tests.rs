@@ -259,6 +259,46 @@ fn history_search_recall_pages_recent_results_and_waits_for_a_second_enter() {
 }
 
 #[test]
+fn readline_history_navigation_and_transpose_keep_unicode_edits_local() {
+    let mut shell = TerminalShell::start_with_env(&[("JSH_TERMINAL_ENTER", "cr")]);
+    shell.send("echo previous\\ value\r");
+    shell.expect(PROMPT_READY);
+    // Ctrl-P crosses the multiline draft in one step. Ctrl-N restores
+    // the original cursor, Ctrl-F moves by a cluster and Ctrl-T swaps it.
+    shell.send("\x1b[200~echo 'first\n雪👍🏽x' > recalled\x1b[201~");
+    shell.send("\x01\x10");
+    shell.expect("echo previous\\ value");
+    shell.send("\x0e\x06\x14!\r");
+    shell.expect(PROMPT_READY);
+    assert_eq!(
+        std::fs::read_to_string(shell.home.path().join("recalled")).unwrap(),
+        "first\n👍🏽雪!x\n"
+    );
+}
+
+#[test]
+fn history_recall_and_expansion_keep_quoted_words_as_one_argument() {
+    let mut shell = TerminalShell::start_with_env(&[("JSH_TERMINAL_ENTER", "cr")]);
+    shell.send("echo '雪 a' next\\ word\r");
+    shell.expect(PROMPT_READY);
+    shell.send("printf '<%s>\\n' !^ !$ '!$' \\!^ > expanded\r");
+    shell.expect(PROMPT_READY);
+    assert_eq!(
+        std::fs::read_to_string(shell.home.path().join("expanded")).unwrap(),
+        "<雪 a>\n<next word>\n<!$>\n<!^>\n"
+    );
+
+    // Alt-. replaces the previous insertion while cycling, without
+    // submitting anything until the command is complete.
+    shell.send("printf '<%s>\\n' \x1b.\x1b. > cycled\r");
+    shell.expect(PROMPT_READY);
+    assert_eq!(
+        std::fs::read_to_string(shell.home.path().join("cycled")).unwrap(),
+        "<next word>\n"
+    );
+}
+
+#[test]
 fn editor_scrolls_a_long_unicode_draft_without_losing_the_tail() {
     let mut shell = TerminalShell::start_with_size(&[], 8, 40);
     let unit = "a雪👍🏽e\u{301}ﾊﾟ";
