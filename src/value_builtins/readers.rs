@@ -441,7 +441,11 @@ fn file_source(
             // line or a final line without LF still uses bounded read_until.
             let bytes = reader.buffer();
             let bytes = &bytes[..bytes.len().min(MAX_OPEN_FILE_BYTES)];
-            if let Some((value, len)) = parser.buffered_projection(bytes) {
+            if let Some((value, len)) = parser.buffered_number(bytes) {
+                reader.consume(len);
+                return Some(value);
+            }
+            if let Some((value, len)) = parser.buffered_columns(bytes) {
                 reader.consume(len);
                 if value.is_some() {
                     return value;
@@ -494,9 +498,13 @@ fn stdin_source(read_ahead: bool) -> impl FnMut(&mut LineParser) -> Option<Value
     move |parser: &mut LineParser| {
         while !parser.finished && crate::signal::pending_status().is_none() {
             let bytes = reader.buffer();
-            if let Some((value, len)) =
-                parser.buffered_projection(&bytes[..bytes.len().min(remaining)])
-            {
+            let bytes = &bytes[..bytes.len().min(remaining)];
+            if let Some((value, len)) = parser.buffered_number(bytes) {
+                reader.consume(len);
+                remaining -= len;
+                return Some(value);
+            }
+            if let Some((value, len)) = parser.buffered_columns(bytes) {
                 reader.consume(len);
                 remaining -= len;
                 if value.is_some() {
@@ -582,24 +590,44 @@ impl LineParser {
         }
     }
 
-    /// The compact scanner recognizes an entire object, including
-    /// ignored fields. If the following LF or CRLF is buffered, use it
-    /// directly instead of searching for a line ending in a second pass.
+    /// A compact object is not a complete line until LF or CRLF follows.
     #[inline]
-    fn buffered_projection(&mut self, bytes: &[u8]) -> Option<(Option<Value>, usize)> {
+    fn line_length(bytes: &[u8], used: usize) -> Option<usize> {
+        match &bytes[used..] {
+            [b'\n', ..] => Some(used + 1),
+            [b'\r', b'\n', ..] => Some(used + 2),
+            _ => None,
+        }
+    }
+
+    /// Every numeric projection produces exactly one value per line.
+    /// Keep this hot path independent of the optional output of a filter.
+    #[inline]
+    fn buffered_number(&mut self, bytes: &[u8]) -> Option<(Value, usize)> {
         let LineFormat::Json {
-            projection: Some(plan),
+            projection: Some(RowProjection::Reduce(plan)),
+            ..
+        } = &self.format
+        else {
+            return None;
+        };
+        let (value, used) = plan.compact_prefix(bytes)?;
+        let len = Self::line_length(bytes, used)?;
+        self.line_number += 1;
+        Some((value, len))
+    }
+
+    #[inline]
+    fn buffered_columns(&mut self, bytes: &[u8]) -> Option<(Option<Value>, usize)> {
+        let LineFormat::Json {
+            projection: Some(plan @ (RowProjection::Columns(_) | RowProjection::Filter(_))),
             ..
         } = &mut self.format
         else {
             return None;
         };
         let (value, used) = plan.compact_prefix(bytes)?;
-        let len = match &bytes[used..] {
-            [b'\n', ..] => used + 1,
-            [b'\r', b'\n', ..] => used + 2,
-            _ => return None,
-        };
+        let len = Self::line_length(bytes, used)?;
         self.line_number += 1;
         Some((value, len))
     }
@@ -619,7 +647,7 @@ impl LineParser {
         let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
         match &mut self.format {
             LineFormat::Json {
-                projection: Some(plan),
+                projection: Some(plan @ (RowProjection::Columns(_) | RowProjection::Filter(_))),
                 ..
             } => {
                 if let Some((value, used)) = plan.compact_prefix(bytes) {
@@ -1156,7 +1184,7 @@ mod reader_tests {
         for input in [r#"{"n":4}{}"#, r#"{"n":4},"#, r#"{"n":4,"x":1e999}"#] {
             let expected = serde_json::from_str::<serde_json::Value>(input).unwrap_err();
             assert!(parser
-                .buffered_projection(format!("{input}\n").as_bytes())
+                .buffered_number(format!("{input}\n").as_bytes())
                 .is_none());
             let LineFormat::Json {
                 projection: Some(plan),
@@ -1170,15 +1198,32 @@ mod reader_tests {
         }
         let bytes = b"{\"n\":4}\r\n{\"n\":2}\ntail";
         for end in 0..9 {
-            assert!(parser.buffered_projection(&bytes[..end]).is_none());
+            assert!(parser.buffered_number(&bytes[..end]).is_none());
         }
+        assert!(parser.buffered_columns(bytes).is_none());
         assert_eq!(parser.line_number, 0);
+        assert_eq!(parser.buffered_number(bytes), Some((Value::Int(4), 9)));
         assert_eq!(
-            parser.buffered_projection(bytes),
-            Some((Some(Value::Int(4)), 9))
+            parser.buffered_number(&bytes[9..]),
+            Some((Value::Int(2), 8))
         );
+        assert_eq!(parser.line_number, 2);
+    }
+
+    #[test]
+    fn buffered_filter_consumes_a_rejected_line_without_emitting_a_number() {
+        let filter = crate::value_builtins::FieldComparison::new("n", "-gt", "1").unwrap();
+        let mut parser = LineParser::new(LineFormat::Json {
+            strict: true,
+            projection: Some(RowProjection::Filter(Box::new(filter))),
+        });
+        let bytes = b"{\"n\":0}\r\n{\"n\":2}\n";
+        assert!(parser.buffered_number(bytes).is_none());
+        assert!(parser.buffered_columns(&bytes[..8]).is_none());
+        assert_eq!(parser.line_number, 0);
+        assert_eq!(parser.buffered_columns(bytes), Some((None, 9)));
         assert_eq!(
-            parser.buffered_projection(&bytes[9..]),
+            parser.buffered_columns(&bytes[9..]),
             Some((Some(Value::Int(2)), 8))
         );
         assert_eq!(parser.line_number, 2);

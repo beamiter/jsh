@@ -62,6 +62,7 @@ pub(super) fn object<'a>(
     Some((sample, used))
 }
 
+#[inline]
 pub(super) fn scan_object<'a>(
     bytes: &'a [u8],
     field: impl FnMut(&'a [u8], Cell<'a>),
