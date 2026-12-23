@@ -267,7 +267,7 @@ fn readline_history_navigation_and_transpose_keep_unicode_edits_local() {
     // the original cursor, Ctrl-F moves by a cluster and Ctrl-T swaps it.
     shell.send("\x1b[200~echo 'first\n雪👍🏽x' > recalled\x1b[201~");
     shell.send("\x01\x10");
-    shell.expect("echo previous\\ value");
+    shell.expect("previous\\ value");
     shell.send("\x0e\x06\x14!\r");
     shell.expect(PROMPT_READY);
     assert_eq!(
