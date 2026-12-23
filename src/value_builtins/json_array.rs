@@ -1,7 +1,7 @@
 //! Pull one member of a top-level JSON array from a buffered file.
 //!
 //! Validate complete elements before publishing them. Numeric projections
-//! recognize a subset of flat ASCII records and defer all other forms to
+//! recognize a subset of flat JSON records and defer all other forms to
 //! serde_json. Keep framing state across reads to avoid rescanning split rows.
 use super::{order::RecordOrder, readers::RowProjection, PipelineData, Value, MAX_OPEN_FILE_BYTES};
 use crate::pipeline_data::{record_stream_failure, ValueStream};

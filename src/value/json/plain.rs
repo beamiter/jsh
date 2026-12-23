@@ -1,4 +1,4 @@
-//! Recognize the subset of compact JSON records used in common log files.
+//! Recognize flat JSON records used in common log files.
 //! Validate every byte of the object, including ignored fields. Escapes,
 //! nesting, exponents and long numbers use the normal serde parser.
 use super::{NumericValue, Value};
@@ -26,7 +26,7 @@ impl Cell<'_> {
         // String keys often change every row while their lengths are stable.
         if let (Self::Text(bytes), Value::String(text)) = (&self, &mut *slot) {
             text.clear();
-            text.push_str(std::str::from_utf8(bytes).expect("ASCII string"));
+            text.push_str(std::str::from_utf8(bytes).expect("validated JSON string"));
         } else {
             *slot = self.value();
         }
@@ -38,9 +38,11 @@ impl Cell<'_> {
             Self::Bool(b) => Value::Bool(b),
             Self::Int(n) => Value::Int(n),
             Self::Float(n) => Value::Float(n),
-            Self::Text(text) => {
-                Value::String(std::str::from_utf8(text).expect("ASCII string").to_owned())
-            }
+            Self::Text(text) => Value::String(
+                std::str::from_utf8(text)
+                    .expect("validated JSON string")
+                    .to_owned(),
+            ),
         }
     }
 }
@@ -64,13 +66,16 @@ pub(super) fn scan_object<'a>(
     bytes: &'a [u8],
     mut field: impl FnMut(&'a [u8], Cell<'a>),
 ) -> Option<usize> {
-    let mut rest = bytes.strip_prefix(b"{")?;
+    let mut rest = bytes.strip_prefix(b"{\"")?;
     loop {
         let (key, tail) = plain_string(rest)?;
         rest = tail.strip_prefix(b":")?;
+        // Accept the single space emitted by common JSON encoders. Never
+        // cross LF here, since this buffer may span several NDJSON rows.
+        rest = rest.strip_prefix(b" ").unwrap_or(rest);
         let value = match *rest.first()? {
             b'"' => {
-                let (text, tail) = plain_string(rest)?;
+                let (text, tail) = plain_string(&rest[1..])?;
                 rest = tail;
                 Cell::Text(text)
             }
@@ -101,9 +106,9 @@ pub(super) fn scan_object<'a>(
             _ => return None,
         };
         field(key, value);
-        match rest.split_first()? {
-            (b',', tail) => rest = tail,
-            (b'}', tail) => return Some(bytes.len() - tail.len()),
+        match rest {
+            [b',', b'"', tail @ ..] | [b',', b' ', b'"', tail @ ..] => rest = tail,
+            [b'}', tail @ ..] => return Some(bytes.len() - tail.len()),
             _ => return None,
         }
     }
@@ -172,24 +177,24 @@ pub(super) fn array_fields<'a, R>(
 
 const SHORT_STRING_BYTES: usize = 12;
 
-/// Accept unescaped ASCII only. Stop at quotes, escapes and control bytes.
+/// Keep the common short ASCII case in line. Longer or non-ASCII strings
+/// can use a block scan before validating UTF-8.
 #[inline(always)]
-fn plain_string(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
-    let text = bytes.strip_prefix(b"\"")?;
+fn plain_string(text: &[u8]) -> Option<(&[u8], &[u8])> {
     // Short keys and values usually end in the first few bytes.
     for (i, &byte) in text.iter().take(SHORT_STRING_BYTES).enumerate() {
         match byte {
             b'"' => return Some((&text[..i], &text[i + 1..])),
-            b'\\' | 0..=31 | 128.. => return None,
+            b'\\' | 0..=31 | 128.. => return long_string(text, i),
             _ => {}
         }
     }
-    long_string(text)
+    long_string(text, SHORT_STRING_BYTES)
 }
 
 #[inline(never)]
-fn long_string(text: &[u8]) -> Option<(&[u8], &[u8])> {
-    let tail = text.get(SHORT_STRING_BYTES..)?;
+fn long_string(text: &[u8], start: usize) -> Option<(&[u8], &[u8])> {
+    let tail = text.get(start..)?;
     let end = memchr::memchr2(b'"', b'\\', tail)?;
     if tail[end] == b'\\' {
         return None;
@@ -205,9 +210,13 @@ fn long_string(text: &[u8]) -> Option<(&[u8], &[u8])> {
         flags |= word | word.wrapping_sub(u64::from_ne_bytes([b' '; 8]));
     }
     if !flags.to_ne_bytes().is_ascii() || remainder.iter().any(|b| !(32..128).contains(b)) {
-        return None;
+        // The prefix is ASCII, so this suffix must begin on a code point.
+        std::str::from_utf8(&tail[..end]).ok()?;
+        if tail[..end].iter().any(|&byte| byte < b' ') {
+            return None;
+        }
     }
-    Some((&text[..SHORT_STRING_BYTES + end], &tail[end + 1..]))
+    Some((&text[..start + end], &tail[end + 1..]))
 }
 
 /// Eighteen digits fit in i64. Delegate longer integers and bare -0 to

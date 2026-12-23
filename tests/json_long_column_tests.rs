@@ -86,6 +86,30 @@ fn string_boundaries_preserve_selected_types_and_numeric_conversion() {
 }
 
 #[test]
+fn spaced_utf8_rows_preserve_duplicate_fields_and_escaped_fallbacks() {
+    let rows = [
+        r#"{"地区": "华东", "n": 1}"#,
+        r#"{"n": 3, "地区": "重复", "地区": "华北"}"#,
+        r#"{"地区": "华南", "n": 9, "\u006e": 2}"#,
+        r#"{"地区":"中文𝄞","n":5}"#,
+    ]
+    .map(|row| row.as_bytes().to_vec());
+    check(&rows, "math sum n", "11\nstatus 0 0 0\n", None);
+    check(
+        &rows,
+        "where n -gt 1 | get 地区 | to-ndjson",
+        "\"华北\"\n\"华南\"\n\"中文𝄞\"\nstatus 0 0 0 0 0\n",
+        None,
+    );
+    check(
+        &rows,
+        "sort-by n | take 2 | get 地区 | to-ndjson",
+        "\"华东\"\n\"华南\"\nstatus 0 0 0 0 0 0\n",
+        None,
+    );
+}
+
+#[test]
 fn skipped_long_strings_still_reject_control_bytes_and_invalid_utf8() {
     for (offset, byte, trailing) in [
         (11, 31, 16),

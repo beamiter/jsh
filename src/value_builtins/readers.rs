@@ -104,7 +104,7 @@ impl RowProjection {
         }
     }
 
-    /// The compact scanner validates the entire ASCII object but
+    /// The compact scanner validates the entire flat object but
     /// leaves the delimiter check to the caller. A rejected row still
     /// consumes its input and contributes to later error locations.
     #[inline]
@@ -141,7 +141,7 @@ impl RowProjection {
         }
     }
 
-    /// The compact decoder validates all ASCII fields, including ignored
+    /// The compact decoder validates all fields, including ignored
     /// ones. None requests a full decode. Some(None) rejects the row.
     #[inline]
     fn compact_line(&self, bytes: &[u8]) -> Option<Option<Value>> {

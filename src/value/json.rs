@@ -406,7 +406,7 @@ mod tests {
 
     #[test]
     fn compact_projection_matches_serde_on_single_byte_mutations() {
-        let sample = br#"[{"x":"ab","n":-23,"y":true},{"n":false,"n":"3.5"},{"n":4,"n":null},{"n":-0.125,"v":17.02}]"#;
+        let sample = r#"[{"x":"ab","n":-23,"y":true},{"n":false,"n":"3.5"},{"n":4,"n":null},{"n":-0.125,"v":17.02},{"标签": "华东", "n": 2}]"#.as_bytes();
         let projection = NumberProjection::Field("n");
         let check = |bytes: &[u8]| {
             let mut fast = Vec::new();
@@ -440,6 +440,27 @@ mod tests {
     }
 
     #[test]
+    fn plain_rows_accept_utf8_and_common_separator_spacing() {
+        for n in [0, 1, 11, 12, 13, 31, 64, 1024] {
+            let pad = "x".repeat(n);
+            let text = format!("{pad}华东𝄞λ{pad}");
+            let key = format!("{pad}地区");
+            let bytes =
+                format!(r#"[{{"{key}":1,"{key}":"{text}"}}, {{"n": true, "{key}": "{text}"}}]"#);
+            let mut count = 0;
+            plain::array(bytes.as_bytes(), Some(&key), |row, cell| {
+                let JsonValueInput(full) = serde_json::from_slice(row).unwrap();
+                let selected = cell.unwrap().value();
+                assert_eq!(Some(&selected), full.get(&key));
+                assert_eq!(selected, Value::String(text.clone()));
+                count += 1;
+            })
+            .unwrap();
+            assert_eq!(count, 2);
+        }
+    }
+
+    #[test]
     fn compact_projection_defers_noncanonical_rows_to_serde() {
         for row in [
             r#"{"n":-0}"#,
@@ -448,11 +469,11 @@ mod tests {
             r#"{"n":0.0000000000000005}"#,
             r#"{"n":9999999999999999999}"#,
             r#"{"n":1,"x":1e999}"#,
-            r#"{"n":1,"x":"λ"}"#,
+            r#"{"n":1,"x":"\u03bb"}"#,
             r#"{"n":1,"x":"\uD800"}"#,
             r#"{"n":1,}"#,
             r#"{"n":1},"#,
-            r#"{"n": 1}"#,
+            "{\"n\":\n1}",
         ] {
             let bytes = format!("[{row}]");
             assert!(
@@ -516,6 +537,7 @@ mod tests {
         };
         let rows = [
             r#"{"service":"a","n":1,"amount":"3","v":"01"}"#,
+            r#"{"service": "华东", "n": 1, "v": "地区", "amount": 1.75}"#,
             r#"{"service":0.5,"n":-0.25,"amount":42.0,"v":-0.0}"#,
             r#"{"service":"longer","n":-10,"n":null,"amount":true}"#,
             r#"{"v":"s","n":"4.5","service":"b","service":"c"}"#,
