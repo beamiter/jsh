@@ -1563,7 +1563,9 @@ cargo bench --bench bench_streaming
 ```
 
 The streaming benchmark compares individual operations on identical generated
-inputs. The [histogram, UTF-8 and input report](docs/PERFORMANCE_2026-12-23.md)
+inputs. The [startup, compact query and mapfile follow-up](docs/PERFORMANCE_SHELL_2026-12-23.md)
+includes startup distributions, wall and CPU time, and repeat measurements.
+The [histogram, UTF-8 and input report](docs/PERFORMANCE_2026-12-23.md)
 compares field projections, shell reads and history search, including
 controls rerun on a second CPU. The [query and editing report](docs/PERFORMANCE_2026-12-20.md) includes
 filtered summaries, large windows, stable sorting and long terminal edits.
