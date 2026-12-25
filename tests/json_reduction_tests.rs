@@ -368,6 +368,62 @@ fn ndjson_numeric_batches_resume_at_refills_and_report_the_first_bad_line() {
 }
 
 #[test]
+fn varying_numeric_layouts_validate_unselected_values_and_key_order() {
+    // Exercise both sides of the bounded layout cache. A duplicate,
+    // reordered key or missing field must change the selected sample.
+    for extra in [0, 5, 6, 24] {
+        let padding = r#""skip":0,"#.repeat(extra);
+        let rows = [
+            r#"{"tag":"a","n":1,"x":true}"#,
+            r#"{"tag":"b","n":-0.25,"x":"ok"}"#,
+            r#"{"tag":"c","n":"2.25","x":null}"#,
+            r#"{"tag":"d","n":false,"x":23}"#,
+            r#"{"tag":"e","n":5,"x":1,"n":3}"#,
+            r#"{"tag":"f","x":7,"n":4}"#,
+            r#"{"tag":"g","m":8,"x":2}"#,
+            r#"{"tag":"h","n":1.5e1,"x":{}}"#,
+        ]
+        .map(|row| format!("{{{padding}{}", &row[1..]));
+        success(&format!("[{}]", rows.join(",")), "math sum n", "25");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let rows = [
+        r#"{"tag":"a","n":1,"x":false}"#,
+        r#"{"tag":"b","n":2,"x":"ok"}"#,
+        r#"{"tag":"c","n":3,"x":true}"#,
+        r#"{"tag":"d","n":4,"x":1e999}"#,
+        r#"{"tag":"e","n":5,"x":null}"#,
+    ];
+    let lines = rows.join("\r\n");
+    for (reader, result) in [
+        ("from-ndjson", "11\nstatus 0 0 0\n"),
+        ("from-ndjson --strict", "status 1 1 1\n"),
+    ] {
+        let (out, err) = run(
+            dir.path(),
+            &format!("{reader} | math sum n"),
+            lines.as_bytes(),
+        );
+        assert_eq!(out, result, "{err}");
+        if reader.ends_with("--strict") {
+            assert!(
+                err.contains("line 4, column") && err.contains("number out of range"),
+                "{err}"
+            );
+        } else {
+            assert!(err.is_empty(), "{err}");
+        }
+    }
+    let array = format!("[{}]", rows.join(","));
+    check(
+        array.as_bytes(),
+        "math sum n",
+        "status 1 1 1\n",
+        "number out of range",
+    );
+}
+
+#[test]
 fn hidden_rows_in_document_slices_are_validated_before_publication() {
     for query in ["take 1", "first 0", "last", "last 0"] {
         check(

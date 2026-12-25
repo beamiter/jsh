@@ -2,6 +2,7 @@
 //! array elements and object fields in one tree throughout an import.
 mod column;
 mod fields;
+mod numeric;
 mod plain;
 use super::{NumericValue, Value};
 pub(crate) use column::{JsonColumn, JsonRow};
@@ -175,40 +176,28 @@ impl NumberProjection<'_> {
         Some((sample.and_then(plain::Cell::number), used))
     }
 
-    /// Try one layout per input buffer. On the first mismatch, keep the
-    /// ordinary scanner for the remaining rows so changing fields do not
-    /// incur repeated failed comparisons and reparsing.
-    pub(crate) fn buffered_objects<'a>(
-        &'a self,
-    ) -> impl FnMut(&'a [u8]) -> Option<(Option<NumericValue>, usize)> + 'a {
-        let mut probe = self.field();
-        let mut run: Option<plain::FieldRun<'a>> = None;
-        move |bytes| {
-            if let Some(name) = probe.take() {
-                return plain::FieldRun::first(bytes, name, &mut run);
-            }
-            if let Some(layout) = &run {
-                if let Some((cell, used)) = layout.next(bytes) {
-                    return Some((cell.number(), used));
-                }
-                run = None;
-            }
-            self.plain_object(bytes)
-        }
-    }
-
     pub(crate) fn project_array(
         self,
         bytes: &mut [u8],
-        visit: impl FnMut(Option<NumericValue>),
+        mut visit: impl FnMut(Option<NumericValue>),
     ) -> bool {
-        project_rows(
-            bytes,
-            self,
-            self.field(),
-            |cell| cell.and_then(plain::Cell::number),
-            visit,
-        )
+        if self.field().is_none() {
+            return project_rows(bytes, self, None, |_| None, visit);
+        }
+        let parsed = {
+            let mut scan = self.buffered_objects();
+            plain::array_fields(
+                bytes,
+                None,
+                |sample, row| {
+                    let (value, used) = scan(row)?;
+                    *sample = value;
+                    Some(used)
+                },
+                |sample, _| visit(sample.take()),
+            )
+        };
+        complete_array(bytes, parsed, |suffix| visit_rows(suffix, self, visit))
     }
 }
 
@@ -466,11 +455,17 @@ mod tests {
         let first = r#"{"n":7,"标签":"东","n":123,"ok":true}"#.as_bytes();
         let projection = NumberProjection::Field("n");
         let check = |row: &[u8]| {
-            let mut scan = projection.buffered_objects();
-            scan(first).unwrap();
-            let cached = scan(row);
             let ordinary = projection.plain_object(row);
-            assert_eq!(format!("{cached:?}"), format!("{ordinary:?}"), "{row:?}");
+            for dynamic in [false, true] {
+                let mut scan = projection.buffered_objects();
+                scan(first).unwrap();
+                if dynamic {
+                    // A changing unselected cell transitions to key matching.
+                    scan(r#"{"n":3,"标签":"西","n":2,"ok":false}"#.as_bytes()).unwrap();
+                }
+                let cached = scan(row);
+                assert_eq!(format!("{cached:?}"), format!("{ordinary:?}"), "{row:?}");
+            }
         };
         let mut row = first.to_vec();
         for (index, &original) in first.iter().enumerate() {
