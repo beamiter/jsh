@@ -660,14 +660,24 @@ def direct_startup(
     *,
     timeout: float | None = 10,
     expected_stdout: bytes = b"",
+    first_build: list[str] | None = None,
 ) -> dict[str, object]:
     """Time fresh processes without the fixed overhead of GNU time."""
     env = environment(directory)
     warmups = 6
     timings: dict[str, list[float]] = {label: [] for label in commands}
     cpu: dict[str, list[float]] = {label: [] for label in commands}
+    labels = list(commands)
+    if first_build is not None and (
+        len(labels) != 2 or len(first_build) != samples or not set(first_build) <= set(labels)
+    ):
+        raise ValueError("expected two builds and one valid first build per sample")
     for run in range(-warmups, samples):
-        for label in rotated_order(list(commands), run):
+        if first_build is None or run < 0:
+            order = rotated_order(labels, run)
+        else:
+            order = labels if first_build[run] == labels[0] else labels[::-1]
+        for label in order:
             command, _ = commands[label]
             before = child_cpu_ms()
             start = time.perf_counter_ns()
@@ -686,7 +696,11 @@ def direct_startup(
                 timings[label].append(round(elapsed, 4))
                 cpu[label].append(round(child_cpu_ms() - before, 3))
     return {
-        "method": "Alternate fresh launches. Wall time includes Python launch and wait. CPU time is child user + system. Nearest-rank p95.",
+        **({"first_build": first_build} if first_build is not None else {}),
+        "method": (
+            ("Alternate fresh launches. " if first_build is None else "Paired fresh launches. ")
+            + "Wall time includes Python launch and wait. CPU time is child user + system. Nearest-rank p95."
+        ),
         "subprocess_timeout_seconds": timeout,
         "warmups_per_binary": warmups,
         "samples_per_binary": samples,

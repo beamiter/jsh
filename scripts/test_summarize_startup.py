@@ -7,10 +7,28 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+from unittest.mock import patch
+
+import bench_value_pipelines as bench
 import summarize_startup as startup
 
 
 class StartupTests(unittest.TestCase):
+    def test_launch_order_excludes_warmups_and_honors_custom_labels(self):
+        commands = {label: ([label], None) for label in ("prev", "next")}
+        plan = ["next", "next", "prev", "prev", "next"]
+        proc = SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+        with patch.object(bench.subprocess, "run", return_value=proc) as run:
+            result = bench.direct_startup(Path("."), commands, len(plan), first_build=plan)
+        order = [call.args[0][0] for call in run.call_args_list]
+        self.assertEqual(result["first_build"], plan)
+        self.assertEqual(order[12::2], plan)
+        self.assertEqual(order[13::2], ["prev", "prev", "next", "next", "prev"])
+        self.assertEqual(len(result["results"]["prev"]["ms"]), len(plan))
+        for invalid in [[], ["prev"], ["unknown"] * len(plan)]:
+            with self.assertRaises(ValueError):
+                bench.direct_startup(Path("."), commands, len(plan), first_build=invalid)
+
     def test_rank_boundaries(self):
         self.assertEqual(
             startup.percentiles(range(1, 101)), {"p50": 50.5, "p95": 95, "p99": 99}

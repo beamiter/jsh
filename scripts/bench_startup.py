@@ -17,7 +17,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from bench_value_pipelines import direct_startup, environment, file_digest
+from bench_value_pipelines import direct_startup, environment, file_digest, paired_first
 
 CASES = (
     "simple", "terminated_builtin", "literal_printf", "positional_printf", "literal_script",
@@ -82,6 +82,10 @@ def main() -> None:
     parser.add_argument(
         "--binary", nargs=2, metavar=("LABEL", "PATH"), action="append", required=True
     )
+    parser.add_argument(
+        "--order-seed", type=int,
+        help="randomize which of two binaries runs first, balanced in blocks of four pairs",
+    )
     parser.add_argument("--samples", type=int, default=1000)
     parser.add_argument("--case", choices=CASES, action="append")
     parser.add_argument("--method", choices=METHODS, help="run just one wait method (default: both)")
@@ -90,11 +94,14 @@ def main() -> None:
     binaries = {label: Path(path).resolve() for label, path in args.binary}
     if len(binaries) != len(args.binary) or args.samples < 1:
         parser.error("use unique binary labels and a positive number of samples")
+    if args.order_seed is not None and len(binaries) != 2:
+        parser.error("--order-seed requires exactly two binaries")
     cases = {}
     report = {
         "system": f"{platform.system()} {platform.machine()}",
         "python": platform.python_version(),
         "cpu_affinity": sorted(os.sched_getaffinity(0)),
+        **({"order_seed": args.order_seed} if args.order_seed is not None else {}),
         "binary_sha256": {name: file_digest(path) for name, path in binaries.items()},
         "cases": cases,
     }
@@ -115,6 +122,10 @@ def main() -> None:
         for case in args.case or ["simple"]:
             argv, expected = invocation(case, Path(tmp))
             commands = {k: ([str(v), "--norc", *argv], None) for k, v in binaries.items()}
+            first = None
+            if args.order_seed is not None:
+                labels = dict(zip(("baseline", "candidate"), binaries, strict=True))
+                first = [labels[k] for k in paired_first(args.order_seed, case, args.samples)]
             cases[case] = {}
             for method, timeout in METHODS.items():
                 if args.method and args.method != method:
@@ -122,7 +133,8 @@ def main() -> None:
                 signal.alarm(30 + args.samples * len(commands))
                 try:
                     result = direct_startup(
-                        Path(tmp), commands, args.samples, timeout=timeout, expected_stdout=expected
+                        Path(tmp), commands, args.samples, timeout=timeout,
+                        expected_stdout=expected, first_build=first,
                     )
                 finally:
                     signal.alarm(0)
