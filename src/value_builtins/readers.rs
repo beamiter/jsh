@@ -650,20 +650,24 @@ impl LineParser {
         line_number: &mut usize,
     ) -> usize {
         let visitor = numbers.visitor();
-        let mut scan = visitor.buffered_objects();
         let mut push = fold.number_sink();
-        let mut rest = bytes;
         let mut rows = 0;
-        while let Some((number, used)) = scan(rest) {
+        let mut rest = visitor.integer_lines(bytes, |number| {
+            push(Some(NumericValue::Int(number)));
+            rows += 1;
+            crate::signal::pending_status().is_none()
+        });
+        let mut scan = visitor.buffered_objects();
+        while !rest.is_empty() && crate::signal::pending_status().is_none() {
+            let Some((number, used)) = scan(rest) else {
+                break;
+            };
             let Some(len) = Self::line_length(rest, used) else {
                 break;
             };
             push(number);
             rows += 1;
             rest = &rest[len..];
-            if rest.is_empty() || crate::signal::pending_status().is_some() {
-                break;
-            }
         }
         *line_number += rows;
         bytes.len() - rest.len()

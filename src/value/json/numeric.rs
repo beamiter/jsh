@@ -5,6 +5,46 @@ use super::plain::consume_prefix;
 use super::{plain, NumberProjection, NumericValue};
 
 impl NumberProjection<'_> {
+    /// Consume runs of equal-width integer records. Check the entire line
+    /// (including its terminator) in the same window as the selected field.
+    /// Keep two widths, leaving churn and the short tail to buffered_objects.
+    #[inline(never)]
+    pub(crate) fn integer_lines(
+        self,
+        mut rest: &[u8],
+        mut visit: impl FnMut(i64) -> bool,
+    ) -> &[u8] {
+        let Self::Field(name) = self else {
+            return rest;
+        };
+        if rest.len() < WINDOW * 2 {
+            return rest;
+        }
+        let mut slots = [None, None];
+        let mut next = 0;
+        loop {
+            let slot = &mut slots[next];
+            if slot.is_none() {
+                *slot = IntegerRow::learn_line(rest, name);
+            }
+            let Some(row) = slot else {
+                break;
+            };
+            let before = rest.len();
+            while let Some(([number], used)) = row.scan(rest) {
+                rest = &rest[used..];
+                if !visit(number) {
+                    return rest;
+                }
+            }
+            if rest.len() == before {
+                break;
+            }
+            next ^= 1;
+        }
+        rest
+    }
+
     /// First try records where only the selected cell changes. If other
     /// values change, keep just the key spellings and separators. Try
     /// predicting a sequence of layouts only after a key mismatch.
@@ -289,6 +329,26 @@ struct Digits {
     start: u8,
     end: u8,
     negative: bool,
+}
+
+impl IntegerRow<1> {
+    fn learn_line(input: &[u8], name: &str) -> Option<Self> {
+        let mut row = Self::learn(input, [name])?;
+        let end = usize::from(row.used);
+        let len = match &input[end..] {
+            [b'\n', ..] => 1,
+            [b'\r', b'\n', ..] => 2,
+            _ => return None,
+        };
+        // lower still contains the original bytes after the object. Require
+        // the same line ending and reject a terminator outside the window.
+        row.width.get_mut(end..end + len)?.fill(0);
+        row.used += len as u8;
+        // Leave rotating layouts to the ordinary sequence predictor unless
+        // the next record actually repeats this shape.
+        row.scan(&input[usize::from(row.used)..])?;
+        Some(row)
+    }
 }
 
 impl<const N: usize> IntegerRow<N> {
