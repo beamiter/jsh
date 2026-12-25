@@ -202,18 +202,50 @@ pub(crate) struct PackedRecords {
 }
 
 impl PackedRecords {
-    pub(crate) fn push(&mut self, value: &str) {
+    fn reserve(&mut self, additional: usize) {
         // Grow to a power of two even when a very long record arrives
         // first. Otherwise the next append could double an almost-full
         // 256 MiB allocation.
-        let end = self.text.len() + value.len();
+        let end = self.text.len() + additional;
         if end > self.text.capacity() {
             self.text
                 .reserve_exact(end.next_power_of_two() - self.text.len());
         }
+    }
+
+    pub(crate) fn push(&mut self, value: &str) {
+        self.reserve(value.len());
         self.text.push_str(value);
+        self.finish_record();
+    }
+
+    fn finish_record(&mut self) {
         self.ends
             .push(u32::try_from(self.text.len()).expect("bounded mapfile input"));
+    }
+
+    // Only for malformed UTF-8. Count replacement bytes before growing
+    // storage so a rejected record never allocates a second decoded line.
+    pub(crate) fn push_lossy(&mut self, input: &[u8], remaining: usize) -> Option<usize> {
+        let mut len = 0;
+        for chunk in input.utf8_chunks() {
+            len += chunk.valid().len();
+            if !chunk.invalid().is_empty() {
+                len += char::REPLACEMENT_CHARACTER.len_utf8();
+            }
+            if len > remaining {
+                return None;
+            }
+        }
+        self.reserve(len);
+        for chunk in input.utf8_chunks() {
+            self.text.push_str(chunk.valid());
+            if !chunk.invalid().is_empty() {
+                self.text.push(char::REPLACEMENT_CHARACTER);
+            }
+        }
+        self.finish_record();
+        Some(len)
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -336,6 +368,10 @@ impl IndexedArray {
     }
 
     pub fn remove(&mut self, index: i64) -> Option<String> {
+        if let Some(records) = &self.records {
+            // An unset outside the array must not materialize every row.
+            records.ends.get(usize::try_from(index).ok()?)?;
+        }
         self.unpack();
         let Some(slot) = usize::try_from(index)
             .ok()
@@ -3324,6 +3360,19 @@ mod tests {
     }
 
     #[test]
+    fn packed_lossy_rows_count_replacements_before_appending() {
+        let mut rows = PackedRecords::default();
+        rows.push("start");
+        let bytes = b"ok\xff\xf0\x9f\x98\x80\xed\xa0\x80end\xe0\x80";
+        let expected = String::from_utf8_lossy(bytes);
+        assert_eq!(rows.push_lossy(bytes, expected.len() - 1), None);
+        assert_eq!(rows.text, "start");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.push_lossy(bytes, expected.len()), Some(expected.len()));
+        assert_eq!(rows.get(1), Some(expected.as_ref()));
+    }
+
+    #[test]
     fn packed_records_preserve_empty_values_and_unpack_only_on_edit() {
         let values = ["", "雪", "", "x\\y\n", ""];
         let mut records = PackedRecords::default();
@@ -3342,6 +3391,8 @@ mod tests {
             array,
             IndexedArray::from_values(values.map(str::to_owned).to_vec())
         );
+        assert_eq!(array.remove(i64::MAX), None);
+        assert_eq!(array.remove(-1), None);
         assert!(array.records.as_ref().unwrap().owned.get().is_none());
 
         copy.set(i64::MAX, "tail".into());

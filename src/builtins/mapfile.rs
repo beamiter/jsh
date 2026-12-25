@@ -11,7 +11,7 @@ use std::os::fd::RawFd;
 /// `/dev/zero` has no line ends at all; failing loudly beats exhausting memory.
 pub(super) const MAX_MAPFILE_BYTES: usize = 256 * 1024 * 1024;
 
-/// Even empty records occupy an index and a String. Give that storage
+/// Even empty records need an index and can become owned strings. Give that storage
 /// its own budget so `mapfile -td ''` cannot grow without bound on NULs.
 const MAX_MAPFILE_RECORDS: usize = MAX_MAPFILE_BYTES / size_of::<(i64, String)>();
 
@@ -248,24 +248,33 @@ pub(super) fn builtin_mapfile(name: &str, args: &[String], state: &mut ShellStat
         } else if trim && record.last() == Some(&delimiter) {
             record = &record[..record.len() - 1];
         }
-        // Validate the common case in blocks. The lossy decoder is needed
-        // only for malformed input, whose replacements can change the size.
-        let line = std::str::from_utf8(record)
-            .map(std::borrow::Cow::Borrowed)
-            .unwrap_or_else(|_| String::from_utf8_lossy(record));
-        stored_bytes += line.len();
-        if stored_bytes > MAX_MAPFILE_BYTES {
-            eprintln!("jsh: {name}: input exceeds {MAX_MAPFILE_BYTES} bytes");
-            status = 1;
-            return None;
-        }
-        let index = origin.wrapping_add(stored as u32);
-        stored += 1;
+        let remaining = MAX_MAPFILE_BYTES - stored_bytes;
         if let Some(target) = bulk.as_deref_mut() {
-            target.push(&line);
+            let added = match std::str::from_utf8(record) {
+                Ok(text) if text.len() <= remaining => {
+                    target.push(text);
+                    Some(text.len())
+                }
+                Ok(_) => None,
+                Err(_) => target.push_lossy(record, remaining),
+            };
+            if let Some(len) = added {
+                stored_bytes += len;
+                stored += 1;
+                continue;
+            }
         } else {
-            return Some((index, stored, line.into_owned()));
+            let line = String::from_utf8_lossy(record);
+            if line.len() <= remaining {
+                let index = origin.wrapping_add(stored as u32);
+                stored_bytes += line.len();
+                stored += 1;
+                return Some((index, stored, line.into_owned()));
+            }
         }
+        eprintln!("jsh: {name}: input exceeds {MAX_MAPFILE_BYTES} bytes");
+        status = 1;
+        return None;
     };
     if callback.is_none()
         && state.try_load_records(&array, |target| {
