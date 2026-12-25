@@ -269,10 +269,7 @@ impl NumericReduction {
             };
             return Ok(PipelineData::Values(vec![plan.finish_group(group, state)?]));
         }
-        if self.acc.n == 0 && !matches!(self.acc.fold, Fold::Count) {
-            return no_numbers();
-        }
-        math_result(self.acc.finish(), state)
+        math_result(&mut self.acc, Some(state))
     }
 }
 
@@ -495,6 +492,16 @@ impl JsonReduction {
         Ok(self)
     }
 
+    /// A fresh CLI evaluating only a numeric pipeline has no later command
+    /// to observe the shell error record. Keep the same output and status.
+    pub(crate) fn finish_standalone(self) -> Result<PipelineData, i32> {
+        let Reduction::Numeric(mut numeric) = self.0 else {
+            unreachable!("only math, count and length can finish without shell state")
+        };
+        debug_assert!(numeric.summary.is_none());
+        math_result(&mut numeric.acc, None)
+    }
+
     pub(crate) fn finish(self, state: &mut ShellState) -> Result<PipelineData, i32> {
         match self.0 {
             Reduction::Numeric(numeric) => numeric.finish(state),
@@ -558,19 +565,21 @@ pub(super) fn vb_math(
         }
     }
     check_stream_completion()?;
-    if accumulator.n == 0 {
-        return no_numbers();
-    }
-    math_result(accumulator.finish(), state)
+    math_result(&mut accumulator, Some(state))
 }
 
 fn math_result(
-    answer: Result<Value, &'static str>,
-    state: &mut ShellState,
+    accumulator: &mut Accumulator,
+    state: Option<&mut ShellState>,
 ) -> Result<PipelineData, i32> {
-    let result = answer.map_err(|message| {
+    if accumulator.n == 0 && !matches!(accumulator.fold, Fold::Count) {
+        return no_numbers();
+    }
+    let result = accumulator.finish().map_err(|message| {
         eprintln!("{message}");
-        state.set_error(message.to_owned(), 1);
+        if let Some(state) = state {
+            state.set_error(message.to_owned(), 1);
+        }
         1
     })?;
     Ok(PipelineData::Values(vec![result]))
