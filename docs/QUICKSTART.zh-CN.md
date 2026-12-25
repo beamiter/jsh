@@ -152,7 +152,7 @@ python3 scripts/bench_startup.py --binary old /path/to/old/jsh \
   --case literal_printf --case short_script --output startup.json
 ```
 
-每个版本都会启动独立进程。脚本同时记录带超时轮询和阻塞等待两种结果，便于判断 Python 等待子进程退出的方式对 P95 的影响。同时记录子进程的 CPU 时间。可以加上 `--case positional_printf --case literal_script` 测量带位置参数的命令和单命令脚本。最新结果与分析方法见[启动、NDJSON 与数组性能报告](PERFORMANCE_2026-12-25.md)。
+每个版本都会启动独立进程。脚本默认同时记录带超时轮询和阻塞等待两种结果，便于判断 Python 等待子进程退出的方式对 P95 的影响。同时记录子进程的 CPU 时间。可以加上 `--case positional_printf --case literal_script` 测量带位置参数的命令和单命令脚本。只测阻塞等待可以加 `--method blocking`。用 `--case many_positionals` 可验证 4,096 个参数的输出。上轮测试见[启动、NDJSON 与数组性能报告](PERFORMANCE_2026-12-25.md)。
 
 在仓库目录运行下面的命令，可以用报告里的原始数据复算简单启动的中位数、P95、P99 和 P99 变化的 95% 区间。
 
@@ -170,11 +170,11 @@ python3 scripts/summarize_startup.py "$d/launch-3.json" "$d/launch-4.json" \
 jsh -euo pipefail -c 'printf "%s\n" "$1" | tr a-z A-Z' task ready
 ```
 
-`-e` 让未处理的命令失败时停止执行，`-u` 检查未设置的变量，`-o pipefail` 让管道能反映前面阶段的失败。选项可以组合，也可以用 `+u`、`+o pipefail` 逐项关闭。例子里的 `task` 是 `$0`，`ready` 是 `$1`。
+`-e` 让未处理的命令失败时停止执行，`-u` 检查未设置的变量，`-o pipefail` 让管道能反映前面阶段的失败。选项可以组合，也可以用 `+u`、`+o pipefail` 逐项关闭。例子里的 `task` 是 `$0`，`ready` 是 `$1`。省略 `task` 和后续参数时，`$0` 会保留启动命令里的路径。例如，`./jsh -c 'echo "$0"'` 会输出 `./jsh`。读取标准输入时，`$0` 也保留启动路径。
 
 短选项可以写在 `-c`、`-s` 前后，也可以合并。例如 `jsh -c -eu 'echo "$1"' task ready` 和 `jsh -euc 'echo "$1"' task ready` 都会输出 `ready`。用 `--` 结束选项解析。运行 `jsh -s -eu -- -x` 时，脚本从标准输入读取，`$1` 的值为 `-x`。只想检查语法可用 `jsh -n script.jsh`，脚本名不含斜杠时会先查当前目录，再查 `PATH`。
 
-## 为命令参数加引号
+## 为命令参数加引号、统计输出字节
 
 用 `printf '%q'` 可以把包含空格的参数转成可重用的 Shell 文本。要先截取输入再加引号，可以用 Bash 5.2 的 `%Q`，精度按字节计算。下面第一行保留 `a b`，第二行只保留 `a` 和紧随其后的空格。
 
@@ -184,6 +184,13 @@ printf '[%.2Q]\n' 'a b'
 ```
 
 `printf -v name` 将输出写入变量，遇到第一个 NUL 字节就结束。需要输出完整二进制内容时，直接重定向到文件或管道。
+
+用 `%n` 将当前这一轮格式化已输出的字节数写入变量。格式串重复使用时重新计数。下面的 `你好` 在 UTF-8 下占 6 字节，加上方括号，结果为 `[你好] 8`。
+
+```sh
+printf -v saved '[%s]%n' '你好' bytes
+printf '%s %s\n' "$saved" "$bytes"
+```
 
 ## 读取文件与进程输出
 
@@ -257,6 +264,7 @@ echo '{"items":[{"sku":"A7"}]}' | from-json | get items | flatten | select sku |
 - 剪切记录在新提示符下仍可使用。编辑器最多保留 10 条，合计不超过 1 MiB。如果最新一条超过 1 MiB，编辑器只保留这一条，内容完整。
 - 用 Ctrl-_ 撤销，Alt-_ 重做。Vi 普通模式使用 `u` 和 Ctrl-R。连续输入算一步。浏览历史会保留草稿的编辑记录，新提示符会重置撤销和重做记录。每个方向最多保存 128 步、1 MiB 文本，超大草稿可能无法恢复。
 - Ctrl-P 和 Ctrl-N 浏览历史命令。按 Alt-. 插入上一条命令的最后一个词，连按可改用更早的记录。比如上一条命令是 `echo 'a b'`，插入时会保留引号。也可以输入 `!^` 和 `!$` 引用上一条命令的第一个参数和最后一个词。
+- 在 Emacs 或 Vi 插入模式下，按 Alt-U、Alt-L、Alt-C 可以从光标处到词尾改成大写、小写或首字母大写。在行尾按 Alt-T 可交换最后两个词，中间的标点和空格会保留。每次操作都可以一步撤销。
 - Ctrl-T 交换同一行里的相邻字符，组合字符和表情会一起移动。Ctrl-F 向右移动一个字符。如果已启用 AI 且上一条命令失败，Ctrl-F 仍会请求修复建议。
 - 终端开启括号粘贴时，超过 64 MiB 或含无效 UTF-8 的粘贴会整段丢弃，正在编辑的草稿会保留。
 - 用 Alt-B、Alt-F 按词移动。光标在输入末尾且有建议时，Alt-F 接受建议中的下一个词。

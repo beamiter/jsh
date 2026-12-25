@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### 2026-12-25 — startup latency, JSON field scans and shell editing
+
+- Recognize a single builtin after checking the end of input. Reuse final
+  quoted positional arguments and defer PATH lookup for local scripts.
+  Preserve invocation paths in `$0` for command strings and stdin.
+- Reuse validated key separators across JSON objects with spaces and tabs.
+  Check every changing value in numeric projections and fall back on a
+  layout mismatch.
+- Support `printf %n` byte counts, retain partial `-v` output on invalid
+  conversions and continue formatting after a malformed dynamic field.
+- Add Alt-U, Alt-L, Alt-C and Alt-T word editing in Emacs and Vi insert
+  modes, with Unicode case conversion and single-step undo.
+- Raise the Linux Bash gate to 47 cases. Add a 4,096-argument startup
+  benchmark, rotating JSON layouts and paired P95 pipeline intervals.
+
 ### 2026-12-25 — NDJSON sums, shell arrays and command-line editing
 
 - Reduce complete NDJSON records directly in the read buffer. Verify

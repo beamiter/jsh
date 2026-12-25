@@ -242,8 +242,11 @@ requested number as each record arrives. Grouped summaries, histograms and
 field predicates can use different columns in the same pass. CSV readers find
 the columns once in the header. Unselected fields are still validated.
 For complete NDJSON reductions, Jsh can reuse the validated bytes around
-a changing numeric field within an input buffer. A different prefix or
-suffix returns the remaining records to the ordinary scanner.
+a changing numeric field within an input buffer. When several values
+change, numeric reductions over NDJSON and JSON arrays can instead check
+the sequence of up to eight keys and separators. This includes spaces
+and tabs around the punctuation. The reader validates every changing
+value and resumes ordinary projection when the layout changes.
 For a strict `get`, the first matching record can supply a spelling
 suggestion. If it lacks the requested field, `get` looks for another
 match to distinguish a singleton error from a null in a table. Use
@@ -551,7 +554,10 @@ Important options:
 
 - `-c, --command COMMAND` executes a command string. As in Bash, the following
   `NAME` becomes `$0`, and later values become `$1`, `$2`, and so on.
-- `-s, --stdin` reads a program from standard input.
+  Without `NAME`, `$0` keeps the original invocation, including any path
+  prefix such as `./`.
+- `-s, --stdin` reads a program from standard input. Here `$0` also keeps
+  the invocation, and the first supplied argument becomes `$1`.
 - `-a`, `-e`, `-f`, `-u`, `-x`, `-C`, `-E` and `-T` set the corresponding
   shell options before the first command. Use `+` to turn an option off.
   The named forms include `-o pipefail` and `+o pipefail`. Short options
@@ -589,11 +595,15 @@ jsh -euo pipefail -c 'printf "%s\n" "$1" | tr a-z A-Z' task ready
 
 A fresh CLI process can skip environment import for empty input or a single
 `echo`, ordinary `printf`, `:`, `true` or `false`. Jsh parses the entire
-command string, script or standard input first. Arguments can be literals
-or individually quoted positional parameters such as `"$0"`, `"$1"`, `"$#"`
-and `"$@"`. Other expansions, redirects, assignments, shell option changes
-and supervised Workspace commands use normal dispatch. Syntax checks of a
-bare script name use the same current-directory and PATH search as execution.
+command string, script or standard input first. A single ordinary builtin
+name needs just the strict lexer's confirmation of end of input. Arguments
+can be literals or individually quoted positional parameters such as
+`"$0"`, `"$1"`, `"$#"`
+and `"$@"`. A final `"$@"` can reuse the argument strings. Commands that
+need shell state, including `printf -v` and `printf %n`, use normal dispatch.
+The same applies to other expansions, redirects, assignments, shell option
+changes and supervised Workspace commands. Syntax checks of a bare script
+name use the same current-directory and PATH search as execution.
 
 CLI errors and syntax errors exit with status `2`. Command-not-found and
 missing-script failures use `127`; commands or scripts that cannot be
@@ -674,7 +684,7 @@ evaluates each argument. `let NAME = EXPR`, with a bare `=`, remains jsh's
 typed binding.
 
 `printf` supports field flags, width and precision, dynamic `*` fields, and
-`%s`, `%b`, `%c`, `%q`, `%Q`, `%d`, `%i`, `%u`, `%o`, `%x`, `%X`, `%f`, `%F`, `%e`,
+`%s`, `%b`, `%c`, `%n`, `%q`, `%Q`, `%d`, `%i`, `%u`, `%o`, `%x`, `%X`, `%f`, `%F`, `%e`,
 `%E`, `%g`, `%G` and `%(FORMAT)T`. Formats repeat over remaining arguments. `%b`
 decodes escapes; `\c` in a `%b` argument stops output. `%q` quotes its argument
 for reuse as shell input, as bash does (`''`, backslash escapes, or `$'...'` for
@@ -687,6 +697,12 @@ shell's start time, including time spent waiting for input.
 Use `printf --` before a format beginning with `-`.
 `printf -v NAME` (or `NAME[SUBSCRIPT]`) assigns up to the first NUL and
 limits formatted output to 64 MiB. Standard output retains embedded NULs.
+A bad or missing conversion leaves the formatted prefix in the variable.
+`%n` takes a variable name and assigns the byte count so far, including
+NULs. The count starts at zero each time the format repeats. For example,
+`printf -v line '[%s]%n' hello bytes` sets `line` to `[hello]` and `bytes` to
+`7`. A malformed `*` operand such as `6x` uses its numeric prefix, reports
+an error and continues formatting with a failing status.
 Width and precision are capped at 1,048,576 per field. Floating-point
 formatting uses `f64`. String precision
 counts bytes; `%c` preserves one complete Unicode character. Output is
@@ -1398,6 +1414,11 @@ preserves `'a b'` as a single argument.
 
 Ctrl-T swaps adjacent graphemes on one line. Ctrl-F moves forward one
 grapheme unless AI correction is available for a failed command.
+In Emacs and Vi insert modes, use Alt-U, Alt-L or Alt-C to uppercase,
+lowercase or capitalize from the cursor through the end of a word. Alt-T
+swaps two words on the current line and keeps the separator between them.
+At the end of a line this swaps the last two words. Each edit takes one
+undo step.
 
 Bracketed pastes larger than 64 MiB or containing invalid UTF-8 are
 discarded through the end marker. The draft remains editable.
@@ -1630,6 +1651,12 @@ python3 scripts/bench_startup.py --binary old /path/to/old/jsh \
   --case short_script --output startup.json
 ```
 
+Add `--method blocking` for just the blocking run or `--case many_positionals`
+to check the output of 4,096 arguments, including empty and multiline values.
+Use `scripts/summarize_startup.py` and `scripts/summarize_pipelines.py` to pool
+paired reports from the same builds. The first estimates the change in P99
+launch latency and the second estimates the change in P95 pipeline time.
+
 With `nu` on PATH, run the separate 17-query Nushell comparison using
 
 ```sh
@@ -1669,7 +1696,7 @@ separators and destinations per input mode. The `mapfile` comparison
 includes 10,716 cases covering delimiters, numeric options, destination
 arrays and callbacks. Another 1,288 cases check startup flags, positional
 arguments and xtrace for command, script and stdin input. A separate
-42-case Linux gate checks stdout, stderr, status and selected files with
+47-case Linux gate checks stdout, stderr, status and selected files with
 no exceptions. Run the comparisons with
 
 ```sh
