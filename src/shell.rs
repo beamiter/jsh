@@ -197,15 +197,29 @@ impl<'a> Source<'a> {
     }
 }
 
-/// Recognize a whole, literal command before constructing parser nodes.
+struct SimpleBuiltin<'a> {
+    name: &'a str,
+    args: Vec<String>,
+    append_positionals: bool,
+}
+
+/// Recognize a whole command of literals and complete, quoted positional
+/// parameters before constructing parser nodes.
 /// The initial comment often holds a script interpreter. Discard it only
 /// for this probe: a fallback must see the original source and line numbers.
-fn literal_builtin(text: &str) -> Option<(&str, Vec<String>)> {
+fn simple_builtin<'a>(
+    text: &'a str,
+    arg0: &str,
+    positional: &[String],
+) -> Option<SimpleBuiltin<'a>> {
     let text = match text.strip_prefix("#!") {
         Some(script) => script.split_once('\n')?.1,
         None => text,
     };
-    let text = text.strip_suffix([';', '\n']).unwrap_or(text);
+    // One optional semicolon may precede trailing blank lines. Do not
+    // trim a newline before the semicolon (a separate empty command).
+    let text = text.trim_end_matches([' ', '\t', '\n']);
+    let text = text.strip_suffix(';').unwrap_or(text);
     let text = text.trim_start_matches([' ', '\t']);
     // Reject other programs after looking at most one builtin name ahead.
     let end = text
@@ -223,21 +237,41 @@ fn literal_builtin(text: &str) -> Option<(&str, Vec<String>)> {
     loop {
         rest = rest.trim_start_matches([' ', '\t']);
         let Some(&first) = rest.as_bytes().first() else {
-            return Some((name, args));
+            return Some(SimpleBuiltin {
+                name,
+                args,
+                append_positionals: false,
+            });
         };
         let word;
         if matches!(first, b'\'' | b'"') {
             let (body, tail) = rest[1..].split_once(char::from(first))?;
-            // Adjacent word parts, double-quote escapes and any possible
-            // expansion all belong to the regular parser.
-            if (!tail.is_empty() && !tail.starts_with([' ', '\t']))
-                || (first == b'"' && body.contains(['\\', '$', '`']))
-                || body.contains('\0')
-            {
+            if (!tail.is_empty() && !tail.starts_with([' ', '\t'])) || body.contains('\0') {
                 return None;
             }
-            word = body;
             rest = tail;
+            word = if first == b'"' && body.contains(['\\', '$', '`']) {
+                // Unbraced indices have exactly one digit. Leave missing
+                // arguments, mixed words and all operators to expansion.
+                match body.as_bytes() {
+                    b"$@" if tail.trim_matches([' ', '\t']).is_empty() => {
+                        return Some(SimpleBuiltin {
+                            name,
+                            args,
+                            append_positionals: true,
+                        });
+                    }
+                    b"$#" => {
+                        args.push(positional.len().to_string());
+                        continue;
+                    }
+                    b"$0" => arg0,
+                    [b'$', digit @ b'1'..=b'9'] => positional.get(usize::from(*digit - b'1'))?,
+                    _ => return None,
+                }
+            } else {
+                body
+            };
         } else {
             let end = rest.find([' ', '\t']).unwrap_or(rest.len());
             (word, rest) = rest.split_at(end);
@@ -273,8 +307,18 @@ fn run_source(
     {
         let parsed = match source.read() {
             Ok(text) => {
-                if let Some((name, words)) = literal_builtin(&text) {
-                    if let Some(status) = executor::standalone_builtin(name, &words, start) {
+                if let Some(builtin) = simple_builtin(&text, &arg0, &args) {
+                    let status = if builtin.append_positionals {
+                        executor::standalone_with_positionals(
+                            builtin.name,
+                            builtin.args,
+                            &mut args,
+                            start,
+                        )
+                    } else {
+                        executor::standalone_builtin(builtin.name, &builtin.args, start)
+                    };
+                    if let Some(status) = status {
                         return status;
                     }
                 }
@@ -996,11 +1040,15 @@ mod tests {
 
     #[test]
     fn standalone_literals_require_a_complete_command() {
-        let (_, args) =
-            literal_builtin("#!/usr/bin/env jsh\nprintf '<%s>\\n' 'first item' ''\n").unwrap();
-        assert_eq!(args, ["<%s>\\n", "first item", ""]);
-        let (_, args) = literal_builtin("  echo\t\"雪 ❄\" 'x$y' hello;").unwrap();
-        assert_eq!(args, ["雪 ❄", "x$y", "hello"]);
+        let command = simple_builtin(
+            "#!/usr/bin/env jsh\nprintf '<%s>\\n' 'first item' ''\n",
+            "",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(command.args, ["<%s>\\n", "first item", ""]);
+        let command = simple_builtin("  echo\t\"雪 ❄\" 'x$y' hello;", "", &[]).unwrap();
+        assert_eq!(command.args, ["雪 ❄", "x$y", "hello"]);
         for source in [
             "#!jsh\necho 'ok'\nfalse\n",
             "echo 'x'foo",
@@ -1019,7 +1067,34 @@ mod tests {
             "echo 'abc'&&false",
             "echo 'x'\\\n",
         ] {
-            assert!(literal_builtin(source).is_none(), "{source:?}");
+            assert!(simple_builtin(source, "", &[]).is_none(), "{source:?}");
+        }
+    }
+
+    #[test]
+    fn simple_command_accepts_only_complete_quoted_positionals() {
+        let argv = ["first one".to_owned(), String::new()];
+        let command = simple_builtin(
+            "printf '%s' \"$0\" \"$#\" \"$1\" \"$2\" \"$@\"; \n\n",
+            "file",
+            &argv,
+        )
+        .unwrap();
+        assert_eq!(command.args, ["%s", "file", "2", "first one", ""]);
+        assert!(command.append_positionals);
+        for text in [
+            r#"echo "$10""#,
+            r#"echo "$3""#,
+            r#"echo "$1b""#,
+            r#"echo "$2"b"#,
+            r#"echo "$@" "$1""#,
+            r#"echo $@"#,
+            r#"printf "$1" "$@" > out"#,
+            "true\n; \n",
+            "true;;\n",
+            "true; ;\n",
+        ] {
+            assert!(simple_builtin(text, "file", &argv).is_none(), "{text:?}");
         }
     }
 

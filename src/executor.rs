@@ -231,18 +231,7 @@ pub(crate) fn try_standalone(
             if let [WordPart::Variable(parameter)] = parts.as_slice() {
                 match parameter.as_str() {
                     "@" if i + 1 == words.len() => {
-                        // A final "$@" needs no copies of the positional
-                        // strings. Restore them for stateful printf options.
-                        if args.is_empty() {
-                            return standalone_builtin(name, positional, start);
-                        }
-                        let prefix = args.len();
-                        args.append(positional);
-                        let status = standalone_builtin(name, &args, start);
-                        if status.is_none() {
-                            positional.extend(args.drain(prefix..));
-                        }
-                        return status;
+                        return standalone_with_positionals(name, args, positional, start);
                     }
                     "@" => args.extend_from_slice(positional),
                     "#" => args.push(positional.len().to_string()),
@@ -262,6 +251,26 @@ pub(crate) fn try_standalone(
         args.push(arg);
     }
     standalone_builtin(name, &args, start)
+}
+
+/// A final "$@" needs no copies of the positional strings. Restore
+/// them if printf options or a count assignment need the shell state.
+pub(crate) fn standalone_with_positionals(
+    name: &str,
+    mut args: Vec<String>,
+    positional: &mut Vec<String>,
+    start: std::time::SystemTime,
+) -> Option<i32> {
+    if args.is_empty() {
+        return standalone_builtin(name, positional, start);
+    }
+    let prefix = args.len();
+    args.append(positional);
+    let status = standalone_builtin(name, &args, start);
+    if status.is_none() {
+        positional.extend(args.drain(prefix..));
+    }
+    status
 }
 
 pub(crate) fn standalone_builtin(
