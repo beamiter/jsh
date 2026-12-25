@@ -67,3 +67,46 @@ fn numeric_batches_keep_line_numbers_and_commit_only_complete_records() {
         }
     }
 }
+
+#[test]
+fn filtered_integer_runs_preserve_matches_and_diagnostics_across_refills() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rows");
+    let matching = "{\"status\":200,\"ms\":99,\"status\":503,\"ms\":12}\r\n";
+    let rejected = "{\"status\":503,\"ms\":12,\"status\":200,\"ms\":99}\r\n";
+    let mut rows = format!("{matching}{rejected}").repeat(1024);
+    let end_of_run = rows.len();
+    rows.push_str("{\"status\":501,\"ms\":0.25}\n{\"status\":502,\"ms\":null}\n");
+    rows.push_str(&matching.repeat(32));
+    let run = |stage: &str| {
+        let script = format!("from-ndjson --strict rows | where status -ge 500 | {stage}");
+        Command::new(env!("CARGO_BIN_EXE_jsh"))
+            .args(["--norc", "-c", &script])
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .env_remove("JSH_SESSION_ID")
+            .output()
+            .unwrap()
+    };
+    fs::write(&path, &rows).unwrap();
+    for (stage, expected) in [
+        ("math sum ms", "12672.25\n"),
+        ("math sum status", "532171\n"),
+        ("count", "1058\n"),
+    ] {
+        let output = run(stage);
+        assert!(output.status.success(), "{stage}: {output:?}");
+        assert!(output.stderr.is_empty(), "{stage}: {output:?}");
+        assert_eq!(output.stdout, expected.as_bytes(), "{stage}");
+    }
+
+    // Even a rejected row must pass full validation. Keep a long valid
+    // suffix so the malformed number falls within a learned window.
+    rows.insert_str(end_of_run, &rejected.replace("99", "09"));
+    fs::write(path, rows).unwrap();
+    let output = run("math sum ms");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let err = String::from_utf8(output.stderr).unwrap();
+    assert!(err.contains("line 2049,"), "{err}");
+}

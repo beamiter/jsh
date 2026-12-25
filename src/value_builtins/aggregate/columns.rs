@@ -3,7 +3,9 @@
 use super::{
     numeric_sample, Fold, GroupedSummary, JsonReduction, Measure, NumericReduction, Reduction,
 };
-use crate::value::{JsonColumn, JsonFields, JsonKeyCache, JsonRow, JsonValueInput, Value};
+use crate::value::{
+    JsonColumn, JsonFields, JsonKeyCache, JsonRow, JsonValueInput, NumericValue, Value,
+};
 use crate::value_builtins::{
     get_arguments, parse_cell_path, FieldComparison, PathSeg, RowProjection,
 };
@@ -75,6 +77,27 @@ impl ColumnProjection {
         self.predicate
             .as_ref()
             .is_none_or(|(slot, filter)| filter.matches_cell(&row[*slot]))
+    }
+
+    /// Only for eager numeric folds. A rejected line still advances the
+    /// source position, and a matched row without an output still counts.
+    pub(in crate::value_builtins) fn fold_integer_lines<'a>(
+        &self,
+        bytes: &'a [u8],
+        line_number: &mut usize,
+        mut push: impl FnMut(Option<NumericValue>),
+    ) -> &'a [u8] {
+        let (Output::Cell(output), Some((_, test))) = (&self.output, &self.predicate) else {
+            return bytes;
+        };
+        self.json()
+            .filtered_integer_lines(bytes, *output, |key, sample| {
+                *line_number += 1;
+                if test.matches_cell(&Value::Int(key)) {
+                    push(sample.map(NumericValue::Int));
+                }
+                crate::signal::pending_status().is_none()
+            })
     }
 
     #[inline]

@@ -2,47 +2,81 @@
 //! one NDJSON buffer or one JSON document. Never retain a reader's bytes
 //! across refills.
 use super::plain::consume_prefix;
-use super::{plain, NumberProjection, NumericValue};
+use super::{plain, JsonFields, NumberProjection, NumericValue};
+
+/// Consume runs of equal-width integer records. Check the entire line
+/// (including its terminator) in the same window as the selected fields.
+/// Keep two widths, leaving churn and the short tail to the caller.
+#[inline(never)]
+fn integer_lines<'a, const N: usize>(
+    mut rest: &'a [u8],
+    names: [&str; N],
+    mut visit: impl FnMut([i64; N]) -> bool,
+) -> &'a [u8] {
+    if rest.len() < WINDOW * 2 {
+        return rest;
+    }
+    let mut slots = [None, None];
+    let mut next = 0;
+    loop {
+        let slot = &mut slots[next];
+        if slot.is_none() {
+            *slot = IntegerRow::learn_line(rest, names);
+        }
+        let Some(row) = slot else {
+            break;
+        };
+        let before = rest.len();
+        while let Some((values, used)) = row.scan(rest) {
+            rest = &rest[used..];
+            if !visit(values) {
+                return rest;
+            }
+        }
+        if rest.len() == before {
+            break;
+        }
+        next ^= 1;
+    }
+    rest
+}
+
+impl JsonFields<'_> {
+    /// A filter may test the output field itself, or have no output
+    /// field at all (count). Learn each distinct field only once.
+    pub(crate) fn filtered_integer_lines(
+        self,
+        bytes: &[u8],
+        output: Option<usize>,
+        mut visit: impl FnMut(i64, Option<i64>) -> bool,
+    ) -> &[u8] {
+        let Some(required) = self.required else {
+            return bytes;
+        };
+        let names = self.columns.keys();
+        let test = &names[required];
+        if let Some(slot) = output.filter(|&i| i != required) {
+            integer_lines(bytes, [test, &names[slot]], |[key, value]| {
+                visit(key, Some(value))
+            })
+        } else {
+            integer_lines(bytes, [test], |[key]| visit(key, output.map(|_| key)))
+        }
+    }
+}
 
 impl NumberProjection<'_> {
-    /// Consume runs of equal-width integer records. Check the entire line
-    /// (including its terminator) in the same window as the selected field.
-    /// Keep two widths, leaving churn and the short tail to buffered_objects.
-    #[inline(never)]
     pub(crate) fn integer_lines(
         self,
-        mut rest: &[u8],
-        mut visit: impl FnMut(i64) -> bool,
+        bytes: &[u8],
+        mut visit: impl FnMut(Option<i64>) -> bool,
     ) -> &[u8] {
-        let Self::Field(name) = self else {
-            return rest;
-        };
-        if rest.len() < WINDOW * 2 {
-            return rest;
+        match self {
+            Self::Field(name) => integer_lines(bytes, [name], |[value]| visit(Some(value))),
+            // A count needs only a validated boundary. An object is
+            // never itself a numeric scalar.
+            Self::Skip | Self::Scalar => integer_lines(bytes, [], |[]| visit(None)),
         }
-        let mut slots = [None, None];
-        let mut next = 0;
-        loop {
-            let slot = &mut slots[next];
-            if slot.is_none() {
-                *slot = IntegerRow::learn_line(rest, name);
-            }
-            let Some(row) = slot else {
-                break;
-            };
-            let before = rest.len();
-            while let Some(([number], used)) = row.scan(rest) {
-                rest = &rest[used..];
-                if !visit(number) {
-                    return rest;
-                }
-            }
-            if rest.len() == before {
-                break;
-            }
-            next ^= 1;
-        }
-        rest
     }
 
     /// First try records where only the selected cell changes. If other
@@ -331,9 +365,9 @@ struct Digits {
     negative: bool,
 }
 
-impl IntegerRow<1> {
-    fn learn_line(input: &[u8], name: &str) -> Option<Self> {
-        let mut row = Self::learn(input, [name])?;
+impl<const N: usize> IntegerRow<N> {
+    fn learn_line(input: &[u8], names: [&str; N]) -> Option<Self> {
+        let mut row = Self::learn(input, names)?;
         let end = usize::from(row.used);
         let len = match &input[end..] {
             [b'\n', ..] => 1,
@@ -349,9 +383,7 @@ impl IntegerRow<1> {
         row.scan(&input[usize::from(row.used)..])?;
         Some(row)
     }
-}
 
-impl<const N: usize> IntegerRow<N> {
     #[inline(never)]
     fn learn(bytes: &[u8], names: [&str; N]) -> Option<Self> {
         let input = bytes.first_chunk::<WINDOW>()?;
@@ -561,7 +593,7 @@ mod tests {
                 let input = line.repeat(5);
                 let mut seen = 0;
                 let rest = field.integer_lines(input.as_bytes(), |n| {
-                    assert_eq!(n, 42);
+                    assert_eq!(n, Some(42));
                     seen += 1;
                     seen < 2
                 });
@@ -597,11 +629,48 @@ mod tests {
             let input = format!("{prefix}{other}\n{}", a.repeat(8));
             let mut values = Vec::new();
             let rest = NumberProjection::Field("n").integer_lines(input.as_bytes(), |n| {
-                values.push(n);
+                values.push(n.unwrap());
                 true
             });
             assert_eq!(values, [42, 42, -123, -123, 42, 42]);
             assert_eq!(rest, &input.as_bytes()[prefix.len()..]);
+        }
+    }
+
+    #[test]
+    fn integer_lines_validate_ignored_bytes_even_with_zero_or_two_projected_cells() {
+        let accepted = "{\"p\":0,\"x\":11,\"p\":7,\"n\":99,\"n\":-3}\r\n";
+        let rejected = "{\"p\":7,\"x\":22,\"p\":0,\"n\":42,\"n\":-5}\r\n";
+        let bad = rejected.replace("22", "02");
+        let input = format!("{accepted}{rejected}{accepted}{bad}{}", rejected.repeat(4));
+        let unconsumed = &input.as_bytes()[2 * accepted.len() + rejected.len()..];
+        for projection in [NumberProjection::Skip, NumberProjection::Scalar] {
+            let mut count = 0;
+            let rest = projection.integer_lines(input.as_bytes(), |value| {
+                assert!(value.is_none());
+                count += 1;
+                true
+            });
+            assert_eq!(count, 3);
+            assert_eq!(rest, unconsumed);
+        }
+
+        let fields = JsonFields {
+            columns: &indexmap::indexmap! { "n".into() => true, "p".into() => false },
+            required: Some(1),
+        };
+        for (output, first, second) in [
+            (None, None, None),
+            (Some(1), Some(7), Some(0)),
+            (Some(0), Some(-3), Some(-5)),
+        ] {
+            let mut rows = Vec::new();
+            let rest = fields.filtered_integer_lines(input.as_bytes(), output, |key, value| {
+                rows.push((key, value));
+                true
+            });
+            assert_eq!(rows, [(7, first), (0, second), (7, first)]);
+            assert_eq!(rest, unconsumed);
         }
     }
 

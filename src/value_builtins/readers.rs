@@ -653,7 +653,7 @@ impl LineParser {
         let mut push = fold.number_sink();
         let mut rows = 0;
         let mut rest = visitor.integer_lines(bytes, |number| {
-            push(Some(NumericValue::Int(number)));
+            push(number.map(NumericValue::Int));
             rows += 1;
             crate::signal::pending_status().is_none()
         });
@@ -694,8 +694,14 @@ impl LineParser {
         }
         if let RowProjection::Columns(columns) = plan {
             let mut push = self.fold.as_mut().map(|fold| fold.number_sink());
-            let mut rest = bytes;
-            while let Some((value, used)) = columns.compact_prefix(rest) {
+            let mut rest = match &mut push {
+                Some(push) => columns.fold_integer_lines(bytes, &mut self.line_number, push),
+                None => bytes,
+            };
+            while !rest.is_empty() && crate::signal::pending_status().is_none() {
+                let Some((value, used)) = columns.compact_prefix(rest) else {
+                    break;
+                };
                 let Some(len) = Self::line_length(rest, used) else {
                     break;
                 };
@@ -708,9 +714,6 @@ impl LineParser {
                     };
                     // A matching null counts as a row. A rejection never does.
                     push(value.as_number());
-                }
-                if rest.is_empty() || crate::signal::pending_status().is_some() {
-                    break;
                 }
             }
             // Leave a split line or unsupported record for normal framing
