@@ -57,6 +57,11 @@ COMMANDS = (
     "echo '#' 'a\\\nb'", "echo '' '' ''", 'echo 一二三', 'echo "🌎 hi"', 'echo a\x00b',
     'echo "a\x00b"', "echo 'a\x00b'", "printf '%s' 'x\x00y'", "echo 'e'\t\t\t;",
     "printf '%s' 'z' \t #tail",
+    'echo "$0" "$1" "$2" "$3" "$#";\n\n',
+    'printf "<%s>" "$4" "$5" "$6" "$7" "$8" "$9"\n\n',
+    'printf "<%s>" "$0" "$#" "$@" \t; \n\t\n', 'echo "$@"\n\n',
+    'printf "<%s>" "$@" tail', 'echo "$1"suffix', 'echo pre"$@"',
+    'printf "<%s>" "$10" "${1}" "$*"', 'echo "$@" >side', 'echo "$1";\nfalse',
 )
 
 
