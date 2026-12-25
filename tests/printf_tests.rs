@@ -183,6 +183,7 @@ fn printf_writes_through_its_own_temporary_target_only() {
         r#"n=before; n=prefix builtin printf -v n 'abc'; echo "$n""#,
         r#"n=(a b); n=x printf 'abc%n' n; echo "${n[*]}""#,
         r#"n=(a b); n=x printf -v 'n[1]' k; echo "${n[*]}""#,
+        r#"n=old; f(){ local -n r=n; n=x printf 'ab%n' r; }; f; echo "$n""#,
         r#"n=before; declare -n ref=n; n=prefix printf 'abc%n' ref; echo "$n""#,
         r#"n=before; f(){ local n=local; n=prefix printf 'abc%n' n; echo "$n"; }; f; echo "$n""#,
         r#"n=before; f(){ printf 'abc%n' n; echo "$n"; }; n=prefix f; echo "$n""#,
@@ -395,4 +396,24 @@ fn mapfile_printf_streams_past_the_output_buffer() {
         r#"mapfile -t a < <(printf '  line %s \\*\n' {1..5000}); printf '%s\n' "${a[@]}""#,
         &[],
     );
+}
+
+#[test]
+fn byte_valued_printf_targets_survive_direct_expansion_and_reassignment() {
+    for script in [
+        r#"printf -v x '%.1s%n|' '你好' n; echo "$?:$n:$x""#,
+        r#"printf -v x '%.2s' '你好'; echo "$x" '�' "$x"; printf '%s:%c:%s' "$x" "$x" '�'"#,
+        r#"printf -v x '%.1s' '雪'; printf -v y 'a%s%s%n' "$x" "$x" n; echo "$y:$n""#,
+        r#"printf -v x '%.1s' '雪'; printf '%q|%Q|%.1s|%b' "$x" "$x" "$x" "$x""#,
+        r#"printf -v x '\377'; echo -e "x\n$x"; x='�'; echo "$x""#,
+        r#"printf -v x '\377'; printf '%.1s|%s|%c|' "$x" "$x" "$x"; unset x; echo "$x""#,
+        r#"printf -v x '%.1s' '雪'; f(){ local x=other; echo "$x"; }; f; echo "$x""#,
+        r#"printf -v x '%.1s' '雪'; command printf '%s' "$x"; builtin echo "$x""#,
+        r#"printf -v x '%.1s' '雪'; printf '%s' "$x" | cat; echo $x"#,
+        r#"printf -v x '\377'; y=$x; z="$y"; x=$x; echo "$x:$z"; exec /usr/bin/printf '%s' "$y""#,
+        r#"printf -v x '\377'; printf "$x"; echo "$x""$x" a"$x"b; /usr/bin/printf '%s' -"$x""#,
+        r#"printf -v x '\377\0abc'; /usr/bin/printf '%s\n' "$x"; export x; /usr/bin/printenv x"#,
+    ] {
+        matches_bash(script, &[]);
+    }
 }

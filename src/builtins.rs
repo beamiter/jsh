@@ -26,6 +26,8 @@ pub struct BuiltinState {
     reaped: std::collections::VecDeque<(i32, i32)>,
     /// When the shell started; `printf '%(...)T' -2` formats it.
     pub(crate) start_time: std::time::SystemTime,
+    /// Only inspect argv for non-UTF-8 data after a byte-valued assignment.
+    pub(crate) has_byte_scalars: bool,
 }
 
 impl BuiltinState {
@@ -49,6 +51,7 @@ impl BuiltinState {
             hashed: Default::default(),
             reaped: Default::default(),
             start_time,
+            has_byte_scalars: false,
         }
     }
 }
@@ -207,7 +210,13 @@ pub fn is_enabled_builtin(name: &str, state: &ShellState) -> bool {
 }
 
 pub fn run_builtin(name: &str, args: &[String], state: &mut ShellState) -> i32 {
-    run_builtin_in_pipeline(name, args, state, ValuePipeStage::default())
+    run_builtin_in_pipeline(
+        name,
+        args,
+        state,
+        ValuePipeStage::default(),
+        &crate::expand::EMPTY_BYTE_ARGS,
+    )
 }
 
 pub(crate) fn runs_value_adapter(name: &str) -> bool {
@@ -362,6 +371,7 @@ pub(crate) fn run_builtin_in_pipeline(
     args: &[String],
     state: &mut ShellState,
     stage: ValuePipeStage<'_>,
+    raw: &crate::expand::ByteArgs,
 ) -> i32 {
     match name {
         "agent" => builtin_agent(args, state),
@@ -369,8 +379,8 @@ pub(crate) fn run_builtin_in_pipeline(
         "exit" => builtin_exit(args, state),
         "export" => builtin_export(args, state),
         "unset" => builtin_unset(args, state),
-        "echo" => builtin_echo(args),
-        "printf" => builtin_printf(args, state),
+        "echo" => builtin_echo(args, raw),
+        "printf" => builtin_printf(args, state, raw),
         "pwd" => builtin_pwd(args, state),
         "alias" => builtin_alias(args, state),
         "unalias" => builtin_unalias(args, state),
@@ -390,7 +400,7 @@ pub(crate) fn run_builtin_in_pipeline(
         "continue" => builtin_loop_control("continue", args, state),
         "shift" => builtin_shift(args, state),
         "let" => builtin_let(args, state),
-        "exec" => builtin_exec(args, state),
+        "exec" => builtin_exec(args, state, raw),
         "help" => builtin_help(args, state),
         "history" => builtin_history(state),
         "context" => crate::execution_context::run_args(args),
@@ -515,7 +525,7 @@ pub(crate) fn run_builtin_in_pipeline(
             // structured builtin shadows; genuine shell builtins stay builtins.
             let program = command_system_program(cmd_name, default_path);
             if is_enabled_builtin(cmd_name, state) && program.is_none() {
-                return run_builtin_in_pipeline(cmd_name, &args[1..], state, stage);
+                return run_builtin_in_pipeline(cmd_name, &args[1..], state, stage, raw);
             }
             // A prefix assignment can change PATH after early pipeline
             // preparation classified `command NAME` as a builtin.
@@ -546,7 +556,7 @@ pub(crate) fn run_builtin_in_pipeline(
             }
             let cmd_name = &args[0];
             if is_enabled_builtin(cmd_name, state) {
-                run_builtin_in_pipeline(cmd_name, &args[1..], state, stage)
+                run_builtin_in_pipeline(cmd_name, &args[1..], state, stage, raw)
             } else {
                 eprintln!("jsh: builtin: {}: not a shell builtin", cmd_name);
                 1
@@ -1164,7 +1174,7 @@ pub(crate) fn standalone_builtin(
     match name {
         "true" | ":" => Some(0),
         "false" => Some(1),
-        "echo" => Some(builtin_echo(args)),
+        "echo" => Some(builtin_echo(args, &crate::expand::EMPTY_BYTE_ARGS)),
         "printf"
             if args
                 .first()
@@ -1176,7 +1186,7 @@ pub(crate) fn standalone_builtin(
     }
 }
 
-fn builtin_echo(args: &[String]) -> i32 {
+fn builtin_echo(args: &[String], raw: &crate::expand::ByteArgs) -> i32 {
     use std::io::Write;
     let mut newline = true;
     let mut interpret_escapes = false;
@@ -1209,14 +1219,18 @@ fn builtin_echo(args: &[String]) -> i32 {
             if i > 0 {
                 output.write_all(b" ")?;
             }
+            let bytes = raw.bytes(args.len() - start - i, arg);
             if interpret_escapes {
-                stopped =
-                    crate::printf::escaped(&mut output, arg, crate::printf::EscapeMode::Echo)?;
+                stopped = crate::printf::escaped_bytes(
+                    &mut output,
+                    bytes,
+                    crate::printf::EscapeMode::Echo,
+                )?;
                 if stopped {
                     break;
                 }
             } else {
-                output.write_all(arg.as_bytes())?;
+                output.write_all(bytes)?;
             }
         }
         if newline && !stopped {
@@ -3532,7 +3546,7 @@ fn assign_target(target: &str, value: &str, state: &mut ShellState) -> bool {
     }
 }
 
-fn builtin_printf(args: &[String], state: &mut ShellState) -> i32 {
+fn builtin_printf(args: &[String], state: &mut ShellState, raw: &crate::expand::ByteArgs) -> i32 {
     let mut target: Option<String> = None;
     let mut args = args;
     while let Some(option) = args.first() {
@@ -3585,7 +3599,8 @@ fn builtin_printf(args: &[String], state: &mut ShellState) -> i32 {
         }
         Ok(())
     };
-    let context = printf_context(start, Some(&mut store_count));
+    let mut context = printf_context(start, Some(&mut store_count));
+    context.raw = raw;
     if let Some(name) = target {
         let report = |message| eprintln!("jsh: printf: {message}");
         let mut buffer = BoundedBuffer {
@@ -3613,6 +3628,9 @@ fn builtin_printf(args: &[String], state: &mut ShellState) -> i32 {
             state.expose_printf_target(base);
         }
         return if assign_target(&name, &value, state) {
+            if matches!(value, std::borrow::Cow::Owned(_)) && !name.contains('[') {
+                state.preserve_printf_bytes(&name, &value, &bytes[..len]);
+            }
             status
         } else {
             1
@@ -3627,6 +3645,7 @@ fn printf_context<'a>(
     store_count: Option<crate::printf::StoreCount<'a>>,
 ) -> crate::printf::Context<'a> {
     crate::printf::Context {
+        raw: &crate::expand::EMPTY_BYTE_ARGS,
         store_count,
         shell_start: start
             .duration_since(std::time::UNIX_EPOCH)
@@ -3744,8 +3763,9 @@ fn builtin_shift(args: &[String], state: &mut ShellState) -> i32 {
     0
 }
 
-fn builtin_exec(args: &[String], state: &mut ShellState) -> i32 {
+fn builtin_exec(args: &[String], state: &mut ShellState, raw: &crate::expand::ByteArgs) -> i32 {
     use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::process::CommandExt;
     let mut index = 0;
     let mut clear_environment = false;
@@ -3791,7 +3811,13 @@ fn builtin_exec(args: &[String], state: &mut ShellState) -> i32 {
         return 0;
     };
     let mut command = std::process::Command::new(program);
-    command.args(&args[index + 1..]);
+    let operands = &args[index + 1..];
+    command.args(
+        operands
+            .iter()
+            .enumerate()
+            .map(|(i, text)| std::ffi::OsStr::from_bytes(raw.bytes(operands.len() - i, text))),
+    );
     let name = arg0.as_deref().unwrap_or(program);
     if login {
         command.arg0(format!("-{name}"));

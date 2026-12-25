@@ -1813,6 +1813,22 @@ fn execute_assignment(assign: &Assignment, state: &mut ShellState) -> Option<Str
     if state.expansion_error.is_some() {
         return None;
     }
+    // Snapshot a plain scalar copy before assignment, including `x=$x`.
+    // The usual assignment still checks attributes, scopes and namerefs.
+    let original =
+        if state.builtin_state.has_byte_scalars && assign.index.is_none() && !assign.append {
+            let parts = match assign.value.as_slice() {
+                [WordPart::DoubleQuoted(parts)] => parts.as_slice(),
+                parts => parts,
+            };
+            if let [WordPart::Variable(name)] = parts {
+                state.raw_scalar_bytes(name).map(<[_]>::to_vec)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
     let (trace, result) = if let Some(ref index) = assign.index {
         // Bash expands the value before the subscript. An indexed array then
         // evaluates the expanded subscript as arithmetic.
@@ -1838,6 +1854,8 @@ fn execute_assignment(assign: &Assignment, state: &mut ShellState) -> Option<Str
     };
     if let Err((message, kind)) = result {
         state.raise_expansion_error(message, kind);
+    } else if let Some(bytes) = original {
+        state.preserve_printf_bytes(&assign.name, &value, &bytes);
     }
     trace
 }
@@ -2602,6 +2620,7 @@ fn execute_simple_body(
     // parser only ever produces a bare `[[` head word for that construct.
     let conditional = is_conditional_command(&cmd.words);
     let mut compound_args = Vec::new();
+    let mut raw = crate::expand::ByteArgs::default();
     let mut expanded = if conditional {
         crate::expand::expand_conditional_words(&cmd.words, state)
     } else if is_declaration_command(&cmd.words) {
@@ -2610,7 +2629,7 @@ fn execute_simple_body(
         compound_args = compound;
         words
     } else {
-        expand_words(&cmd.words, state)
+        crate::expand::expand_argv(&cmd.words, state, &mut raw)
     };
     if let Some(code) = report_expansion_error(state) {
         return code;
@@ -2724,8 +2743,11 @@ fn execute_simple_body(
 
     execute_expanded_simple(
         cmd,
-        &expanded,
-        &compound_args,
+        ExpandedArgs {
+            words: &expanded,
+            compound: &compound_args,
+            raw: &raw,
+        },
         state,
         fork_external,
         value_stage,
@@ -2733,10 +2755,16 @@ fn execute_simple_body(
     )
 }
 
+#[derive(Clone, Copy)]
+struct ExpandedArgs<'a> {
+    words: &'a [String],
+    compound: &'a [usize],
+    raw: &'a crate::expand::ByteArgs,
+}
+
 fn execute_expanded_simple(
     cmd: &SimpleCommand,
-    expanded: &[String],
-    compound_args: &[usize],
+    argv: ExpandedArgs<'_>,
     state: &mut ShellState,
     fork_external: bool,
     value_stage: ValuePipeStage<'_>,
@@ -2744,6 +2772,11 @@ fn execute_expanded_simple(
 ) -> i32 {
     use crate::shadowing::{CommandRoute, InputOrigin};
 
+    let ExpandedArgs {
+        words: expanded,
+        compound: compound_args,
+        raw,
+    } = argv;
     let (cmd_name, args) = (&expanded[0], &expanded[1..]);
     let stdin_origin = match crate::shadowing::stdin_origin() {
         InputOrigin::Values | InputOrigin::Deferred if value_stage.input_pipe_replaced() => {
@@ -2768,8 +2801,7 @@ fn execute_expanded_simple(
                 start_foreground_child(state, launch);
                 child_exit(execute_expanded_simple(
                     cmd,
-                    expanded,
-                    compound_args,
+                    argv,
                     state,
                     false,
                     value_stage,
@@ -2875,7 +2907,7 @@ fn execute_expanded_simple(
                     value_stage.byte_output();
                 }
                 with_call_redirect(&cmd.redirects, state, |state| {
-                    builtins::run_builtin_in_pipeline(cmd_name, args, state, value_stage)
+                    builtins::run_builtin_in_pipeline(cmd_name, args, state, value_stage, raw)
                 })
             };
             // A builtin that assigns (read, printf -v, getopts, ...) fails
@@ -2936,12 +2968,24 @@ fn execute_expanded_simple(
                 cmd_name
             };
             let c_cmd = CString::new(name.as_str()).unwrap_or_default();
+            // A container or remote-entry adapter may have rebuilt argv.
+            // Only map bytes back onto the original command's operands.
             let c_args: Vec<CString> = expanded
                 .iter()
-                .map(|s| CString::new(s.as_str()).unwrap_or_default())
+                .enumerate()
+                .map(|(i, s)| {
+                    let bytes = if i != 0 && upgraded.is_none() {
+                        raw.bytes(expanded.len() - i, s)
+                    } else {
+                        s.as_bytes()
+                    };
+                    CString::new(bytes).unwrap_or_default()
+                })
                 .collect();
 
+            let restore = signal::prepare_exec();
             let _ = execvp(&c_cmd, &c_args);
+            drop(restore);
             let (msg, code) = exec_error_info(cmd_name);
             if Errno::last() == Errno::ENOENT {
                 if let Some(code) = command_not_found_handler(expanded, state) {
@@ -3129,7 +3173,9 @@ pub fn spawn_external(argv: &[String], state: &mut ShellState) -> i32 {
                 .map(|s| CString::new(s.as_str()).unwrap_or_default())
                 .collect();
 
+            let restore = signal::prepare_exec();
             let _ = execvp(&c_cmd, &c_args);
+            drop(restore);
             let (msg, code) = exec_error_info(cmd_name);
             shell_error(&format!("{}: {}", cmd_name, msg));
             child_exit(code);

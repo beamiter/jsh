@@ -2921,13 +2921,13 @@ impl ShellState {
                 if outer_var.attrs.contains(VarAttrs::EXPORT) {
                     var.attrs.insert(VarAttrs::EXPORT);
                 }
-                if outer.temporary {
-                    if matches!(
+                if outer.temporary
+                    && matches!(
                         outer_var.value,
                         VarValue::Scalar(_) | VarValue::ByteScalar { .. }
-                    ) {
-                        var.value = outer_var.value.clone();
-                    }
+                    )
+                {
+                    var.value = outer_var.value.clone();
                 }
             }
             None => {}

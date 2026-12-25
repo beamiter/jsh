@@ -45,6 +45,7 @@ pub(crate) type StoreCount<'a> = &'a mut dyn FnMut(&str, usize) -> Result<(), St
 
 /// What a printf call needs from the shell beyond its arguments.
 pub(crate) struct Context<'a> {
+    pub(crate) raw: &'a crate::expand::ByteArgs,
     /// Bash %n writes to a shell variable. Never pass a user-provided
     /// pointer or the %n conversion to libc.
     pub(crate) store_count: Option<StoreCount<'a>>,
@@ -444,62 +445,66 @@ fn escape(
     Ok(false)
 }
 
-pub(crate) fn escaped(output: &mut impl Write, value: &str, mode: EscapeMode) -> io::Result<bool> {
-    let mut chars = value.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            if escape(output, &mut chars, mode)? {
-                return Ok(true);
+pub(crate) fn escaped_bytes(
+    output: &mut impl Write,
+    value: &[u8],
+    mode: EscapeMode,
+) -> io::Result<bool> {
+    for chunk in value.utf8_chunks() {
+        let mut chars = chunk.valid().chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                if escape(output, &mut chars, mode)? {
+                    return Ok(true);
+                }
+            } else {
+                output.write_all(ch.encode_utf8(&mut [0u8; 4]).as_bytes())?;
             }
-        } else {
-            output.write_all(ch.encode_utf8(&mut [0u8; 4]).as_bytes())?;
         }
+        output.write_all(chunk.invalid())?;
     }
     Ok(false)
 }
 
-/// Bash's `printf %q` (and `${var@Q}`-style) quoting: the shortest form that
-/// reads back as `text`. Empty is `''`; text with a non-printable character
-/// uses `$'...'` with C escapes; anything else gets a backslash before each
-/// character the shell treats specially.
-pub(crate) fn shell_quote(text: &str) -> String {
-    if text.is_empty() {
-        return "''".to_string();
-    }
-    quote_with_tail(text, &[])
-}
-
-/// A byte precision can cut a UTF-8 character. Bash quotes those trailing
-/// bytes as octal escapes inside the same ANSI-C quoted string.
-fn quote_with_tail(text: &str, tail: &[u8]) -> String {
-    if !tail.is_empty() || text.chars().any(char::is_control) {
+/// A byte precision may cut a UTF-8 character. Quote all invalid
+/// spans as octal escapes inside the same ANSI-C quoted string.
+fn quote_bytes(bytes: &[u8]) -> String {
+    let Some(text) = std::str::from_utf8(bytes)
+        .ok()
+        .filter(|s| !s.chars().any(char::is_control))
+    else {
         let mut out = String::from("$'");
-        for c in text.chars() {
-            match c {
-                '\u{1b}' => out.push_str("\\E"),
-                '\u{07}' => out.push_str("\\a"),
-                '\u{0b}' => out.push_str("\\v"),
-                '\u{08}' => out.push_str("\\b"),
-                '\u{0c}' => out.push_str("\\f"),
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                '\\' => out.push_str("\\\\"),
-                '\'' => out.push_str("\\'"),
-                c if c.is_control() => {
-                    // Each byte of the character as a three-digit octal escape.
-                    for byte in c.encode_utf8(&mut [0u8; 4]).bytes() {
-                        out.push_str(&format!("\\{byte:03o}"));
+        for chunk in bytes.utf8_chunks() {
+            for c in chunk.valid().chars() {
+                match c {
+                    '\u{1b}' => out.push_str("\\E"),
+                    '\u{07}' => out.push_str("\\a"),
+                    '\u{0b}' => out.push_str("\\v"),
+                    '\u{08}' => out.push_str("\\b"),
+                    '\u{0c}' => out.push_str("\\f"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    '\\' => out.push_str("\\\\"),
+                    '\'' => out.push_str("\\'"),
+                    c if c.is_control() => {
+                        // Each byte of the character as a three-digit octal escape.
+                        for byte in c.encode_utf8(&mut [0u8; 4]).bytes() {
+                            out.push_str(&format!("\\{byte:03o}"));
+                        }
                     }
+                    c => out.push(c),
                 }
-                c => out.push(c),
             }
-        }
-        for byte in tail {
-            out.push_str(&format!("\\{byte:03o}"));
+            for byte in chunk.invalid() {
+                out.push_str(&format!("\\{byte:03o}"));
+            }
         }
         out.push('\'');
         return out;
+    };
+    if text.is_empty() {
+        return "''".to_string();
     }
     let mut out = String::with_capacity(text.len() + 8);
     let mut previous: Option<char> = None;
@@ -679,8 +684,16 @@ pub(crate) fn write_printf(
     mut context: Context<'_>,
     mut diagnostic: impl FnMut(String),
 ) -> Result<i32, Error> {
-    if let Some(runs) = StringRuns::parse(format, args.len()) {
-        return runs.write(output, args.iter());
+    if context.raw.is_empty() {
+        if let Some(runs) = StringRuns::parse(format, args.len()) {
+            return runs.write(output, args.iter());
+        }
+    } else {
+        let bytes = context.raw.bytes(args.len() + 1, format);
+        if !bytes.iter().any(|b| matches!(*b, b'%' | b'\\')) {
+            output.write_all(bytes)?;
+            return Ok(0);
+        }
     }
     let mut index = 0;
     let mut status = 0;
@@ -708,9 +721,11 @@ pub(crate) fn write_printf(
                         diagnostic(format!("{bad}: invalid number"));
                     })?;
                     let missing = index >= args.len();
+                    let remaining = args.len().saturating_sub(index);
                     let value = argument(args, &mut index);
+                    let bytes = context.raw.bytes(remaining, value);
                     match conversion {
-                        's' => text(output, value.as_bytes(), &spec)?,
+                        's' => text(output, bytes, &spec)?,
                         'n' if value.is_empty() => {}
                         'n' => {
                             if !crate::environment::is_valid_identifier(value) {
@@ -722,18 +737,10 @@ pub(crate) fn write_printf(
                             };
                             store(value, output.bytes).map_err(Error::Format)?;
                         }
-                        'q' => text(output, shell_quote(value).as_bytes(), &spec)?,
+                        'q' => text(output, quote_bytes(bytes).as_bytes(), &spec)?,
                         'Q' => {
-                            let end = spec.precision.unwrap_or(value.len()).min(value.len());
-                            let boundary = value.floor_char_boundary(end);
-                            let quoted = if boundary == end {
-                                shell_quote(&value[..end])
-                            } else {
-                                quote_with_tail(
-                                    &value[..boundary],
-                                    &value.as_bytes()[boundary..end],
-                                )
-                            };
+                            let end = spec.precision.unwrap_or(bytes.len()).min(bytes.len());
+                            let quoted = quote_bytes(&bytes[..end]);
                             text(
                                 output,
                                 quoted.as_bytes(),
@@ -774,7 +781,7 @@ pub(crate) fn write_printf(
                         'c' => {
                             // Bash %c emits one byte, even in a multibyte locale.
                             // A missing or empty operand produces a NUL.
-                            let byte = value.as_bytes().first().copied().unwrap_or(0);
+                            let byte = bytes.first().copied().unwrap_or(0);
                             text(
                                 output,
                                 &[byte],
@@ -785,9 +792,9 @@ pub(crate) fn write_printf(
                             )?;
                         }
                         'b' => {
-                            let mut bytes = Vec::new();
-                            let stop = escaped(&mut bytes, value, EscapeMode::Argument)?;
-                            text(output, &bytes, &spec)?;
+                            let mut decoded = Vec::new();
+                            let stop = escaped_bytes(&mut decoded, bytes, EscapeMode::Argument)?;
+                            text(output, &decoded, &spec)?;
                             if stop {
                                 return Ok(status);
                             }
@@ -837,6 +844,7 @@ mod tests {
     const CONTEXT: Context<'static> = Context {
         shell_start: 0,
         store_count: None,
+        raw: &crate::expand::EMPTY_BYTE_ARGS,
     };
 
     #[test]
@@ -887,7 +895,7 @@ mod tests {
             ("日本", "日本"),
         ];
         for (input, expected) in cases {
-            assert_eq!(shell_quote(input), expected, "{input:?}");
+            assert_eq!(quote_bytes(input.as_bytes()), expected, "{input:?}");
         }
         assert_eq!(
             render("[%10q][%-6q][%.3q]", &["a b", "x", "abcdef"]).0,

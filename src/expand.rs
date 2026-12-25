@@ -6,6 +6,8 @@ use crate::parser::lexer::matching_subscript_end;
 use crate::value::Value;
 use crate::variables::{IndexedArray, VarAttrs, VarValue};
 
+mod byte_args;
+pub(crate) use byte_args::{expand_argv, ByteArgs, EMPTY_BYTE_ARGS};
 mod param;
 pub(crate) use param::nocasematch;
 

@@ -950,6 +950,14 @@ fn quoted_positionals_and_regular_dispatch_agree_across_input_modes() {
     let path = path.to_str().unwrap();
     for source in [
         "# comment only",
+        r#"printf '<%s>\n' 'first item' ''"#,
+        "printf '<%s>\n' 'first item' ''",
+        r#"echo 'a; b' "c d" '雪' '$(false)' '#'"#,
+        r#"echo hello"$1" end"#,
+        r#"echo "$LINENO" "$#" "$1""#,
+        r#"echo before > /dev/null"#,
+        r#"echo 'valid'; if"#,
+        r#"echo 'incomplete"#,
         r#"printf '<%s>\n' "$#" "$@""#,
         r#"printf -- '<%s>\n' "$@""#,
         r#"echo "$@""#,
