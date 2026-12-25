@@ -12,13 +12,15 @@ const MAX_FIELD: usize = 1_048_576;
 #[derive(Debug)]
 pub(crate) enum Error {
     Format(String),
+    /// A bad or missing conversion still assigns the formatted prefix to -v.
+    Conversion(String),
     Io(io::Error),
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Format(message) => f.write_str(message),
+            Self::Format(message) | Self::Conversion(message) => f.write_str(message),
             Self::Io(error) => error.fmt(f),
         }
     }
@@ -39,7 +41,7 @@ struct Spec {
     time_format: Option<String>,
 }
 
-pub(crate) type StoreCount<'a> = &'a mut dyn FnMut(&str, usize);
+pub(crate) type StoreCount<'a> = &'a mut dyn FnMut(&str, usize) -> Result<(), String>;
 
 /// What a printf call needs from the shell beyond its arguments.
 pub(crate) struct Context<'a> {
@@ -155,7 +157,7 @@ fn parse_spec(
     }
     let conversion = chars
         .next()
-        .ok_or_else(|| Error::Format("incomplete format conversion".into()))?;
+        .ok_or_else(|| Error::Conversion("incomplete format conversion".into()))?;
     if conversion == 'Q' {
         // In Bash 5.2, only decimal digits after the dot truncate the
         // unquoted input. A star consumes an argument, and a bare dot
@@ -187,7 +189,7 @@ fn parse_spec(
             | 'g'
             | 'G'
     ) {
-        return Err(Error::Format(format!(
+        return Err(Error::Conversion(format!(
             "invalid format conversion: %{conversion}"
         )));
     }
@@ -680,7 +682,7 @@ pub(crate) fn write_printf(
                             let Some(store) = &mut context.store_count else {
                                 return Err(Error::Format("missing shell state for %n".into()));
                             };
-                            store(value, output.bytes);
+                            store(value, output.bytes).map_err(Error::Format)?;
                         }
                         'q' => text(output, shell_quote(value).as_bytes(), &spec)?,
                         'Q' => {

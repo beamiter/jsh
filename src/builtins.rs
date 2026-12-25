@@ -3573,11 +3573,16 @@ fn builtin_printf(args: &[String], state: &mut ShellState) -> i32 {
     };
     let start = state.builtin_state.start_time;
     let mut store_count = |name: &str, count: usize| {
-        // Bash diagnoses a readonly destination but continues printing
-        // with the status of the format operation.
+        // Bash continues past a readonly destination unless errexit is
+        // enabled, in which case even an enclosing conditional unwinds.
         if let Err((message, _)) = state.try_assign_scalar(name, &count.to_string(), false) {
+            if state.shell_opts.errexit {
+                state.abort_program(crate::environment::AbortKind::Fatal);
+                return Err(message);
+            }
             eprintln!("jsh: {message}");
         }
+        Ok(())
     };
     let context = printf_context(start, Some(&mut store_count));
     if let Some(name) = target {
@@ -3586,22 +3591,27 @@ fn builtin_printf(args: &[String], state: &mut ShellState) -> i32 {
             bytes: Vec::new(),
             limit: MAX_PRINTF_VAR_BYTES,
         };
-        return match crate::printf::write_printf(&mut buffer, format, &args[1..], context, report) {
-            Ok(status) => {
-                // A shell variable ends at the first NUL. Keep stdout binary-safe.
-                let bytes = &buffer.bytes;
-                let len = memchr::memchr(0, bytes).unwrap_or(bytes.len());
-                let value = String::from_utf8_lossy(&bytes[..len]);
-                if assign_target(&name, &value, state) {
-                    status
-                } else {
+        let status =
+            match crate::printf::write_printf(&mut buffer, format, &args[1..], context, report) {
+                Ok(status) => status,
+                Err(crate::printf::Error::Conversion(message)) => {
+                    report(message);
                     1
                 }
-            }
-            Err(error) => {
-                eprintln!("jsh: printf: {error}");
-                1
-            }
+                // Keep the destination intact on output limits and fatal errors.
+                Err(error) => {
+                    eprintln!("jsh: printf: {error}");
+                    return 1;
+                }
+            };
+        // A shell variable ends at the first NUL. Keep stdout binary-safe.
+        let bytes = &buffer.bytes;
+        let len = memchr::memchr(0, bytes).unwrap_or(bytes.len());
+        let value = String::from_utf8_lossy(&bytes[..len]);
+        return if assign_target(&name, &value, state) {
+            status
+        } else {
+            1
         };
     }
 

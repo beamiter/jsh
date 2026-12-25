@@ -286,3 +286,34 @@ fn bad_dynamic_fields_keep_numeric_prefix_and_continue() {
         matches_bash("printf", args);
     }
 }
+
+#[test]
+fn variable_receives_output_before_a_bad_conversion_but_not_on_limit_failure() {
+    for script in [
+        r#"v=old; printf -v v 'x%n%!' a; echo "$?:$a:$v""#,
+        r#"v=old; printf -v v 'abc%'; echo "$?:$v""#,
+        r#"v=old; printf -v v 'abc%*' 2; echo "$?:$v""#,
+        r#"v=old; printf -v v '%!'; echo "$?:$v""#,
+        r#"v=old; printf -v v 'abc\0def%!'; echo "$?:$v""#,
+    ] {
+        matches_bash(script, &[]);
+    }
+    let limited = run(
+        env!("CARGO_BIN_EXE_jsh"),
+        r#"v=old; printf -v v 'abc%1048577s' x; echo "$?:$v""#,
+        &[],
+    );
+    assert_eq!(limited.stdout, b"1:old\n");
+    assert!(!limited.stderr.is_empty());
+}
+
+#[test]
+fn readonly_count_under_errexit_stops_before_more_output_or_assignment() {
+    for script in [
+        r#"set -e; readonly n=x; printf 'abc%n.tail' n; echo unexpected"#,
+        r#"set -e; readonly n=x; trap 'echo ERR' ERR; trap 'echo EXIT-$?' EXIT; if printf 'abc%n.tail' n; then echo unexpected; fi; echo after"#,
+        r#"set -e; readonly n=x; v=old; trap 'echo EXIT-$?-$v' EXIT; printf -v v 'abc%n.tail' n || echo fallback; echo after"#,
+    ] {
+        matches_bash(script, &[]);
+    }
+}
