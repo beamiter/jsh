@@ -26,6 +26,8 @@ pub(crate) struct RecordReader {
     input_remaining: u64,
 }
 
+const STREAM_WINDOW: usize = 64 * 1024;
+
 enum ReadAhead {
     None,
     SingleRecord,
@@ -113,7 +115,7 @@ impl RecordReader {
             // small first block to raw records and byte-at-a-time decoding.
             ReadAhead::SingleRecord if self.buffer.capacity() == 0 => 256,
             ReadAhead::SingleRecord => 4096,
-            ReadAhead::Stream => 64 * 1024,
+            ReadAhead::Stream => STREAM_WINDOW,
         }
         .min(max_bytes)
         .min(usize::try_from(self.input_remaining).unwrap_or(usize::MAX));
@@ -121,9 +123,17 @@ impl RecordReader {
             return Ok(false);
         }
         let old_len = self.buffer.len();
+        // Keep room for a short split record. Otherwise even one leftover
+        // byte doubles the allocation on the next full read. This changes
+        // only the initial reservation, never the request passed to read.
+        let reserve = if chunk == STREAM_WINDOW && self.buffer.capacity() == 0 {
+            (chunk + 4096).min(max_bytes)
+        } else {
+            chunk
+        };
         // A pipe can return only a few bytes of a full-size request.
         // Do not zero the entire window or expose its unwritten tail.
-        self.buffer.reserve(chunk);
+        self.buffer.reserve(reserve);
         loop {
             if let Some(status) = crate::signal::pending_status() {
                 return Err(RecordReadError::Signal(status));
@@ -582,6 +592,32 @@ mod tests {
         ));
         assert_eq!(reader.next_record_bounded(b'\n', 1).unwrap().unwrap(), b"x");
         assert!(reader.next_record_bounded(b'\n', 0).unwrap().is_none());
+    }
+
+    #[test]
+    fn short_split_records_reuse_storage_without_shrinking_the_next_read() {
+        use super::STREAM_WINDOW;
+
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&vec![b'x'; STREAM_WINDOW - 4]).unwrap();
+        file.write_all(b"\npartial\n").unwrap();
+        file.write_all(&vec![b'y'; STREAM_WINDOW]).unwrap();
+        file.rewind().unwrap();
+
+        let mut reader = RecordReader::new(file.as_raw_fd(), true, usize::MAX);
+        reader.next_record_slice(b'\n').unwrap().unwrap();
+        assert_eq!(reader.buffer(), b"par");
+        let capacity = reader.buffer.capacity();
+        assert_eq!(
+            reader.next_record_slice(b'\n').unwrap().unwrap(),
+            b"partial\n"
+        );
+        assert_eq!(reader.buffer.capacity(), capacity);
+        assert_eq!(reader.buffer().len(), STREAM_WINDOW - b"tial\n".len());
+        assert_eq!(
+            reader.next_record_slice(b'\n').unwrap().unwrap().len(),
+            STREAM_WINDOW
+        );
     }
 
     #[test]
