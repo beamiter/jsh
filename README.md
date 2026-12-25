@@ -610,14 +610,14 @@ jsh -euo pipefail -c 'printf "%s\n" "$1" | tr a-z A-Z' task ready
 
 A fresh CLI process can skip environment import for empty input or a single
 `echo`, ordinary `printf`, `:`, `true` or `false`. Jsh checks the entire
-command string, script or standard input first. For a single builtin with
-literal arguments separated by spaces or tabs, it can skip constructing a
-syntax tree. This includes a leading shebang, one final newline or semicolon,
-single-quoted words and simple double-quoted text. Mixed quoting, escapes
-in double quotes, expansions and operators use the regular parser.
-After parsing, arguments eligible for standalone execution include
-individually quoted positional parameters such as `"$0"`, `"$1"`, `"$#"`
-and `"$@"`. A final `"$@"` can reuse the argument strings. Commands that
+command string, script or standard input first. It can also skip building
+a syntax tree for a single builtin with words separated by spaces or tabs.
+This covers a shebang, literal words, individually quoted arguments, one
+optional trailing semicolon and trailing blank lines. A whole double-quoted
+argument can be `"$0"`, `"$#"` or a supplied `"$1"` through `"$9"`.
+A final `"$@"` reuses the argument strings. Mixed words, missing parameters,
+double-quote escapes and operators still go through the parser, which can
+also recognize some standalone commands. Commands that
 need shell state, including `printf -v` and `printf %n`, use normal dispatch.
 The same applies to other expansions, redirects, assignments, shell option
 changes and supervised Workspace commands. Syntax checks of a bare script
@@ -647,6 +647,10 @@ keeps its PID. `-c` clears the replacement's environment, `-a` sets its argument
 zero, and `-l` prefixes that argument with `-`. With no command, successful
 `exec` redirections remain active in the shell. Failed process replacement
 terminates a noninteractive shell unless `shopt -s execfail` is enabled.
+Subshells still exit on failure. When a failed `exec` ends the shell,
+an explicit path such as `./missing` discards its `EXIT` trap while
+a missing bare command retains it. A bare command found through `PATH`
+that cannot run may still invoke `EXIT` where Bash would skip it.
 
 `{name}>file`, `{name}<file` and `{name}>&N` open a descriptor numbered 10 or
 higher and store its number in `name` (an array element such as
@@ -735,7 +739,12 @@ formatting uses `f64`. String precision counts bytes. As in Bash,
 `%c` writes just the first byte, even for a multibyte character. A scalar
 assigned by `printf -v` retains incomplete UTF-8 for direct use in
 `printf '%s' "$x"`, `echo`, plain copies like `y=$x`, exported values and
-external arguments. Arrays, complex expansions and other text operations
+external arguments. A format assembled from a quoted scalar also keeps
+these bytes alongside conversions, escapes and `%(...)T`. For numeric
+operands starting with a single or double quote, `C` and `POSIX` locales
+use the following byte. A UTF-8 locale uses the following character
+or its first byte if decoding fails. Arrays, complex expansions and
+other text operations
 can still replace invalid bytes. Use a pipe or file for arbitrary binary
 data. Output is streamed, and write failures return a failure status.
 `echo -e` shares
@@ -769,6 +778,9 @@ One `read` collects at most 256 MiB. Each `mapfile` or `readarray` call
 stores at most 256 MiB of text and at most 8,388,608 records on 64-bit
 systems. The record limit also applies to empty lines. These commands
 require a writable indexed array and check the target before reading.
+When filling an empty array sequentially, `mapfile` can validate complete
+records in the current buffer together. Use `-n COUNT` with a positive
+count to leave subsequent records available to the next reader.
 With `read -a`, the check takes place after reading the line.
 For sequential reads of a seekable regular file,
 `read` can read blocks and rewind unused bytes before assigning variables.
@@ -839,7 +851,9 @@ With job control off, background programs and pipelines start with
 `INT` and `QUIT` ignored. For `true && program &` the background job
 is the entire AND list. As in Bash 5.2, `program` runs in the foreground
 of that job with default interrupt and quit actions unless an inherited
-or explicit ignore applies. In a background shell group, `trap - INT`
+or explicit ignore applies. As in Bash 5.2, an explicit `exec` in a
+background job also removes the job's temporary `INT` and `QUIT` ignores.
+In a background shell group, `trap - INT`
 restores the default interrupt action and `trap - QUIT` keeps quit ignored.
 Bash's `trap -p INT` in such a group can also expose an implicit ignore
 and affect descendants. Jsh does not emulate that side effect.
@@ -1659,8 +1673,11 @@ cargo bench --bench bench_streaming
 ```
 
 The streaming benchmark compares individual operations on identical generated
-inputs. The [shuffled record and startup measurements](docs/PERFORMANCE_UNORDERED_2026-12-25.md)
-cover the latest scanner on fixed, rotating and shuffled fields.
+inputs. The [rotating fields and startup report](docs/PERFORMANCE_ROTATION_2026-12-25.md)
+compares numeric queries, full array output and five launch cases. It
+includes the raw observations and shows how each batch affects P99.
+The [shuffled record and startup measurements](docs/PERFORMANCE_UNORDERED_2026-12-25.md)
+cover the earlier scanner on fixed, rotating and shuffled fields.
 The [single-command startup and NDJSON report](docs/PERFORMANCE_SCRIPTS_2026-12-25.md)
 includes launch-order checks, comparisons with two earlier builds and
 instructions for repeating the measurements. See the
@@ -1782,8 +1799,10 @@ python3 scripts/check_startup_options.py --jsh target/debug/jsh
 python3 scripts/bash_compat_gate.py --jsh target/debug/jsh
 ```
 
-For a deeper Linux check, add the byte and background launch probes
-below. The numeric checks independently verify the sum or input error.
+For a deeper Linux check, add the 471-case `printf` comparison
+(including byte-valued scalars) and 40 background signal probes below.
+The signal comparison targets Bash 5.2, including on Bash 5.3 hosts.
+The numeric checks independently verify the sum or input error.
 Add `--shuffled` to `check_numeric_rows.py` to exercise unordered records.
 Pass `--baseline` for an additional byte comparison against an earlier
 release. The script startup comparison requires that reference and
@@ -1795,6 +1814,13 @@ python3 scripts/check_background_signals.py --jsh target/release/jsh
 python3 scripts/check_numeric_rows.py --jsh target/release/jsh --baseline /path/to/old/jsh
 python3 scripts/check_literal_startup.py --jsh target/release/jsh --baseline /path/to/old/jsh
 ```
+
+To inspect known differences in `exec` failure handling on Linux, run
+`python3 scripts/check_exec_failures.py --jsh target/release/jsh`.
+The script uses a private `PATH` and returns 1 when differences remain.
+Add `--verbose` to inspect the output and status of individual cases.
+The comparison uses the installed Bash version. A missing interpreter
+can produce a different status under Bash 5.3.
 
 On minimal hosts that lack an external `last`, set `JSH_BASH_PROBE_PATH`
 to a complete search path including its installation directory. Both shells

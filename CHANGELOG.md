@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### 2026-12-25 — rotating JSON fields, positional arguments and background exec
+
+- Reuse the checked bytes around a numeric field independently for each
+  recurring layout. Return to field parsing when another value changes.
+  Batch consecutive NDJSON rows rejected by a column filter up to the
+  first match or the first record that requires normal line parsing.
+- Validate complete `mapfile` records together in an existing read buffer.
+  Keep bounded reads, callback timing and partially assigned arrays on errors.
+- Skip syntax tree construction for single builtins with complete quoted
+  positional arguments. Accept trailing blank lines and a final semicolon.
+- Keep original bytes in `printf` formats, width and precision operands
+  and quoted numbers. Honor `C` and `POSIX` character locale settings.
+- Drop the temporary background `QUIT` ignore when replacing a process.
+  Exit subshells on failed `exec` even under `execfail` and match Bash 5.2
+  for `EXIT` traps on failed explicit paths.
+- Publish [measurements for rotating fields, startup and array output](docs/PERFORMANCE_ROTATION_2026-12-25.md)
+  with paired intervals and the effect of omitting each batch.
+
 ### 2026-12-25 — single-command scripts, dynamic rows and Bash compatibility
 
 - Skip syntax tree construction for complete literal builtin scripts with

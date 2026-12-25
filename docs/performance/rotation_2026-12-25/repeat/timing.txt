@@ -1,0 +1,12 @@
+05:24:54 launch cpu=2
+05:24:59 identical cpu=2
+05:25:01 dynamic cpu=2
+05:25:09 identical cpu=0
+05:25:11 launch cpu=0
+05:25:16 dynamic cpu=0
+05:25:25 launch cpu=4
+05:25:30 identical cpu=4
+05:25:33 dynamic cpu=4
+05:25:41 identical cpu=3
+05:25:43 launch cpu=3
+05:25:48 dynamic cpu=3
