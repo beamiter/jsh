@@ -272,7 +272,7 @@ pub(super) fn expand_param(
             let items = match state.find_variable(&target).map(|v| &v.value) {
                 Some(VarValue::Indexed(a)) => a.indices().map(|i| i.to_string()).collect(),
                 Some(VarValue::Assoc(m)) => m.keys(),
-                Some(VarValue::Scalar(_)) => vec!["0".to_string()],
+                Some(VarValue::Scalar(_) | VarValue::ByteScalar { .. }) => vec!["0".to_string()],
                 _ => Vec::new(),
             };
             return ParamResult::List {
@@ -293,7 +293,7 @@ pub(super) fn expand_param(
             let count = match state.find_variable(&target).map(|v| &v.value) {
                 Some(VarValue::Indexed(a)) => a.len(),
                 Some(VarValue::Assoc(m)) => m.len(),
-                Some(VarValue::Scalar(_)) => 1,
+                Some(VarValue::Scalar(_) | VarValue::ByteScalar { .. }) => 1,
                 _ => 0,
             };
             return ParamResult::Scalar(count.to_string());
@@ -386,7 +386,9 @@ fn base_value(name: &str, subscript: Option<&str>, state: &mut ShellState) -> Re
                 false,
             ),
             Some(VarValue::Assoc(m)) => (m.values(), None, false),
-            Some(VarValue::Scalar(s)) => (vec![s.clone()], None, true),
+            Some(VarValue::Scalar(s) | VarValue::ByteScalar { text: s, .. }) => {
+                (vec![s.clone()], None, true)
+            }
             _ => (Vec::new(), Some(Vec::new()), false),
         };
         return Ok(Base::List(List {
@@ -446,7 +448,11 @@ fn element_value(name: &str, subscript: &str, state: &mut ShellState) -> Result<
                 None
             }
         },
-        Some(VarValue::Scalar(s)) if index == 0 || index == -1 => Some(s.clone()),
+        Some(VarValue::Scalar(s) | VarValue::ByteScalar { text: s, .. })
+            if index == 0 || index == -1 =>
+        {
+            Some(s.clone())
+        }
         Some(VarValue::Unset) | None if index == 0 => {
             // `${RANDOM[0]}` and friends: a dynamic scalar is element 0.
             state.var_value(name).map(|v| v.into_owned())
@@ -466,7 +472,9 @@ fn indirect_base(spec: &Spec<'_>, state: &mut ShellState) -> Result<Base, String
         if let Some(var) = state.find_variable(spec.name) {
             if var.attrs.contains(crate::variables::VarAttrs::NAMEREF) {
                 return Ok(match &var.value {
-                    VarValue::Scalar(target) => Base::Scalar(target.clone()),
+                    VarValue::Scalar(target) | VarValue::ByteScalar { text: target, .. } => {
+                        Base::Scalar(target.clone())
+                    }
                     _ => Base::Unset,
                 });
             }

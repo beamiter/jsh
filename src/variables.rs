@@ -18,7 +18,8 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
 use std::sync::{Mutex, MutexGuard};
 
 use crate::environment::{remove_env_checked, set_env_checked, AbortKind, ShellState};
@@ -492,6 +493,12 @@ pub enum VarValue {
     #[default]
     Unset,
     Scalar(String),
+    /// Formatted bytes that are not UTF-8. Keep a text view for shell
+    /// operations and the exact payload for byte-oriented output.
+    ByteScalar {
+        text: String,
+        bytes: Box<[u8]>,
+    },
     Indexed(IndexedArray),
     Assoc(AssocArray),
 }
@@ -542,7 +549,7 @@ impl Variable {
     /// treats `$arr` as `${arr[0]}` and `$assoc` as `${assoc[0]}`).
     pub fn scalar_value(&self) -> Option<&str> {
         match &self.value {
-            VarValue::Scalar(s) => Some(s),
+            VarValue::Scalar(s) | VarValue::ByteScalar { text: s, .. } => Some(s),
             VarValue::Indexed(a) => a.get(0),
             VarValue::Assoc(m) => m.get("0"),
             VarValue::Unset => None,
@@ -944,7 +951,11 @@ impl ShellState {
         for _ in 0..=MAX_NAMEREF_DEPTH {
             let target = match self.find_variable(&current) {
                 Some(var) if var.attrs.contains(VarAttrs::NAMEREF) => match &var.value {
-                    VarValue::Scalar(target) if !target.is_empty() => Some(target.clone()),
+                    VarValue::Scalar(target) | VarValue::ByteScalar { text: target, .. }
+                        if !target.is_empty() =>
+                    {
+                        Some(target.clone())
+                    }
                     _ => None,
                 },
                 _ => None,
@@ -980,6 +991,67 @@ impl ShellState {
         self.find_variable(&target.name)
     }
 
+    /// Attach the original bytes only to the scalar that actually received
+    /// this printf assignment. Storing them on the binding keeps ordinary
+    /// reassignment, unset and shadowing independent of the text view.
+    pub(crate) fn preserve_printf_bytes(&mut self, name: &str, text: &str, bytes: &[u8]) {
+        if bytes == text.as_bytes() || bytes.contains(&0) || std::str::from_utf8(bytes).is_ok() {
+            return;
+        }
+        let Ok(target) = self.resolve_nameref(name) else {
+            return;
+        };
+        let name = &target.name;
+        if target.subscript.is_some()
+            || self.is_dynamic_var(name)
+            || self.call_stack.dynamic_var(name).is_some()
+        {
+            return;
+        }
+        let Some(slot) = self.slot_of(name) else {
+            return;
+        };
+        let Some(var) = self.var_at_mut(slot, name) else {
+            return;
+        };
+        let VarValue::Scalar(stored) = &mut var.value else {
+            return;
+        };
+        if stored != text
+            || var.attrs.intersects(
+                VarAttrs::CASE
+                    .union(VarAttrs::INTEGER)
+                    .union(VarAttrs::NAMEREF)
+                    .union(VarAttrs::READONLY),
+            )
+        {
+            return;
+        }
+        var.value = VarValue::ByteScalar {
+            text: std::mem::take(stored),
+            bytes: bytes.into(),
+        };
+        self.builtin_state.has_byte_scalars = true;
+        self.sync_env(name);
+    }
+
+    pub(crate) fn raw_scalar_bytes(&self, name: &str) -> Option<&[u8]> {
+        let var = self.find_variable(name)?;
+        let var = if var.attrs.contains(VarAttrs::NAMEREF) {
+            let target = self.resolve_nameref(name).ok()?;
+            if target.subscript.is_some() {
+                return None;
+            }
+            self.find_variable(&target.name)?
+        } else {
+            var
+        };
+        match &var.value {
+            VarValue::ByteScalar { bytes, .. } => Some(bytes),
+            _ => None,
+        }
+    }
+
     // ------------------------------------------------------------------
     // Reading
     // ------------------------------------------------------------------
@@ -1012,7 +1084,9 @@ impl ShellState {
                     a.get(a.resolve(index)?)
                 }
                 VarValue::Assoc(m) => m.get(&subscript),
-                VarValue::Scalar(s) => (self.literal_index(&subscript)? == 0).then_some(s.as_str()),
+                VarValue::Scalar(s) | VarValue::ByteScalar { text: s, .. } => {
+                    (self.literal_index(&subscript)? == 0).then_some(s.as_str())
+                }
                 VarValue::Unset => None,
             },
         }
@@ -1081,7 +1155,9 @@ impl ShellState {
                 let i = self.literal_index(index)?;
                 a.get(a.resolve(i)?).map(str::to_string)
             }
-            VarValue::Scalar(s) => (self.literal_index(index)? == 0).then(|| s.clone()),
+            VarValue::Scalar(s) | VarValue::ByteScalar { text: s, .. } => {
+                (self.literal_index(index)? == 0).then(|| s.clone())
+            }
             VarValue::Unset => None,
         }
     }
@@ -1091,7 +1167,11 @@ impl ShellState {
         let target = self.resolve_nameref(name).ok()?;
         match &self.find_variable(&target.name)?.value {
             VarValue::Indexed(a) => a.get(a.resolve(index)?),
-            VarValue::Scalar(s) if index == 0 || index == -1 => Some(s),
+            VarValue::Scalar(s) | VarValue::ByteScalar { text: s, .. }
+                if index == 0 || index == -1 =>
+            {
+                Some(s)
+            }
             VarValue::Assoc(m) => m.get(&index.to_string()),
             _ => None,
         }
@@ -1193,7 +1273,7 @@ impl ShellState {
     /// innermost variable of that name that is set and exported. As in bash,
     /// a declared-but-unset or unexported variable does not hide an exported
     /// one further out, and arrays are never exported.
-    pub fn exported_value(&self, name: &str) -> Option<&str> {
+    fn exported_binding(&self, name: &str) -> Option<&VarValue> {
         let candidates = self
             .local_vars_stack
             .iter()
@@ -1202,13 +1282,17 @@ impl ShellState {
             .chain(self.globals.get(name));
         for var in candidates {
             if var.attrs.contains(VarAttrs::EXPORT) && var.is_set() {
-                return match &var.value {
-                    VarValue::Scalar(s) => Some(s),
-                    _ => None,
-                };
+                return Some(&var.value);
             }
         }
         None
+    }
+
+    pub fn exported_value(&self, name: &str) -> Option<&str> {
+        match self.exported_binding(name)? {
+            VarValue::Scalar(s) | VarValue::ByteScalar { text: s, .. } => Some(s),
+            _ => None,
+        }
     }
 
     /// Every exported `(name, value)`, sorted by name.
@@ -1219,8 +1303,9 @@ impl ShellState {
             .collect()
     }
 
-    fn sync_exported_scalar(name: &str, value: &str) {
-        if std::env::var_os(name).as_deref() != Some(std::ffi::OsStr::new(value)) {
+    fn sync_exported_scalar(name: &str, value: impl AsRef<OsStr>) {
+        let value = value.as_ref();
+        if std::env::var_os(name).as_deref() != Some(value) {
             set_env_checked(name, value);
             note_env_name(name);
         }
@@ -1230,9 +1315,12 @@ impl ShellState {
     /// shell's exported view of it. External commands inherit the process
     /// environment through `execvp`, so it has to be exact.
     pub(crate) fn sync_env(&self, name: &str) {
-        match self.exported_value(name) {
-            Some(value) => Self::sync_exported_scalar(name, value),
-            None => {
+        match self.exported_binding(name) {
+            Some(VarValue::Scalar(value)) => Self::sync_exported_scalar(name, value),
+            Some(VarValue::ByteScalar { bytes, .. }) => {
+                Self::sync_exported_scalar(name, OsStr::from_bytes(bytes))
+            }
+            _ => {
                 // Every assignment to an unexported variable lands here, and
                 // getenv locks and scans the whole environment: skip it for
                 // names the environment has never held.
@@ -1800,7 +1888,7 @@ impl ShellState {
             let array = self.find_variable(&name).map(|v| &v.value);
             match array {
                 Some(VarValue::Indexed(a)) => a.resolve(index),
-                Some(VarValue::Scalar(_)) => {
+                Some(VarValue::Scalar(_) | VarValue::ByteScalar { .. }) => {
                     if index >= 0 {
                         Some(index)
                     } else {
@@ -1837,7 +1925,9 @@ impl ShellState {
         let var = self.table_mut(slot).entry(name.clone()).or_default();
         let mut array = match std::mem::take(&mut var.value) {
             VarValue::Indexed(a) => a,
-            VarValue::Scalar(s) => IndexedArray::from_values(vec![s]),
+            VarValue::Scalar(s) | VarValue::ByteScalar { text: s, .. } => {
+                IndexedArray::from_values(vec![s])
+            }
             _ => IndexedArray::new(),
         };
         array.set(index, stored);
@@ -2045,7 +2135,9 @@ impl ShellState {
             ArrayKind::Indexed => {
                 let array = match original {
                     VarValue::Indexed(a) => a,
-                    VarValue::Scalar(s) => IndexedArray::from_values(vec![s]),
+                    VarValue::Scalar(s) | VarValue::ByteScalar { text: s, .. } => {
+                        IndexedArray::from_values(vec![s])
+                    }
                     _ => IndexedArray::new(),
                 };
                 match self.fill_indexed(name, attrs, array, elements) {
@@ -2171,7 +2263,9 @@ impl ShellState {
                     .map(|var| std::mem::take(&mut var.value))
                 {
                     Some(VarValue::Indexed(array)) => array,
-                    Some(VarValue::Scalar(value)) => IndexedArray::from_values(vec![value]),
+                    Some(VarValue::Scalar(value) | VarValue::ByteScalar { text: value, .. }) => {
+                        IndexedArray::from_values(vec![value])
+                    }
                     _ => IndexedArray::new(),
                 }
             } else {
@@ -2522,7 +2616,7 @@ impl ShellState {
                     m.remove(subscript);
                 }
             }
-            VarValue::Indexed(_) | VarValue::Scalar(_) => {
+            VarValue::Indexed(_) | VarValue::Scalar(_) | VarValue::ByteScalar { .. } => {
                 if subscript == "@" || subscript == "*" {
                     return self.unset_exact(name);
                 }
@@ -2542,7 +2636,7 @@ impl ShellState {
                         }
                         None => return Err(format!("{name}[{subscript}]: bad array subscript")),
                     },
-                    VarValue::Scalar(_) if raw == 0 || raw == -1 => {
+                    VarValue::Scalar(_) | VarValue::ByteScalar { .. } if raw == 0 || raw == -1 => {
                         return self.unset_exact(name);
                     }
                     _ => {}
@@ -2813,8 +2907,11 @@ impl ShellState {
                     var.attrs.insert(VarAttrs::EXPORT);
                 }
                 if outer.temporary {
-                    if let VarValue::Scalar(s) = &outer_var.value {
-                        var.value = VarValue::Scalar(s.clone());
+                    if matches!(
+                        outer_var.value,
+                        VarValue::Scalar(_) | VarValue::ByteScalar { .. }
+                    ) {
+                        var.value = outer_var.value.clone();
                     }
                 }
             }
@@ -3080,7 +3177,9 @@ pub fn declare_line(name: &str, var: &Variable) -> String {
     };
     match &var.value {
         VarValue::Unset => format!("declare {flags} {name}"),
-        VarValue::Scalar(s) => format!("declare {flags} {name}={}", double_quote_value(s)),
+        VarValue::Scalar(s) | VarValue::ByteScalar { text: s, .. } => {
+            format!("declare {flags} {name}={}", double_quote_value(s))
+        }
         array => format!("declare {flags} {name}={}", array_assignment_body(array)),
     }
 }
@@ -3243,6 +3342,48 @@ mod tests {
             statuses(&state),
             IndexedArray::from_values(vec!["7".into()])
         );
+    }
+
+    #[test]
+    fn printf_bytes_belong_to_the_actual_binding_not_its_text() {
+        let mut state = state();
+        let name = "jsh_byte_target";
+        let alias = "jsh_byte_ref";
+        let replacement = "\u{fffd}";
+        state.set_var(alias, name);
+        state.set_attrs(alias, VarAttrs::NAMEREF, VarAttrs::NONE);
+        state.set_var(alias, replacement);
+        state.preserve_printf_bytes(alias, replacement, b"\xff");
+        assert_eq!(state.raw_scalar_bytes(alias), Some(&b"\xff"[..]));
+        assert_eq!(state.raw_scalar_bytes(name), Some(&b"\xff"[..]));
+        assert_eq!(state.get_var(alias), Some(replacement));
+
+        state.push_local_scope();
+        state.declare_local(name).unwrap();
+        state.set_var(name, replacement);
+        assert_eq!(state.raw_scalar_bytes(alias), None);
+        state.preserve_printf_bytes(name, replacement, b"\xe4");
+        assert_eq!(state.raw_scalar_bytes(alias), Some(&b"\xe4"[..]));
+        state.pop_local_scope();
+        assert_eq!(state.raw_scalar_bytes(alias), Some(&b"\xff"[..]));
+        state.set_var(alias, replacement);
+        assert_eq!(state.raw_scalar_bytes(name), None);
+    }
+
+    #[test]
+    fn printf_bytes_skip_attribute_conversions_and_inapplicable_values() {
+        let mut state = state();
+        let name = "jsh_byte_converted";
+        state.set_attrs(name, VarAttrs::UPPER, VarAttrs::NONE);
+        state.set_var(name, "a\u{fffd}");
+        state.preserve_printf_bytes(name, "a\u{fffd}", b"a\xff");
+        assert_eq!(state.get_var(name), Some("A\u{fffd}"));
+        assert_eq!(state.raw_scalar_bytes(name), None);
+        state.set_attrs(name, VarAttrs::NONE, VarAttrs::UPPER);
+        for bytes in [&b"A\0\xff"[..], "A\u{fffd}".as_bytes()] {
+            state.preserve_printf_bytes(name, "A\u{fffd}", bytes);
+            assert_eq!(state.raw_scalar_bytes(name), None);
+        }
     }
 
     #[test]

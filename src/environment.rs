@@ -211,8 +211,9 @@ fn env_name_ok(name: &str) -> bool {
     !name.is_empty() && !name.contains('=') && !name.contains('\0')
 }
 
-pub(crate) fn set_env_checked(name: &str, value: &str) {
-    if env_name_ok(name) && !value.contains('\0') {
+pub(crate) fn set_env_checked(name: &str, value: impl AsRef<std::ffi::OsStr>) {
+    let value = value.as_ref();
+    if env_name_ok(name) && !value.as_encoded_bytes().contains(&0) {
         env::set_var(name, value);
     }
 }

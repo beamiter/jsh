@@ -417,7 +417,9 @@ fn list_variables(kind: DeclKind, opts: &DeclOptions, state: &ShellState) -> i32
 pub fn set_style_line(name: &str, var: &Variable) -> Option<String> {
     match &var.value {
         VarValue::Unset => None,
-        VarValue::Scalar(s) => Some(format!("{}={}", name, quote_for_set(s))),
+        VarValue::Scalar(s) | VarValue::ByteScalar { text: s, .. } => {
+            Some(format!("{}={}", name, quote_for_set(s)))
+        }
         array => Some(format!(
             "{}={}",
             name,
@@ -757,12 +759,12 @@ fn declare_one(
             on.contains(VarAttrs::ARRAY),
             on.contains(VarAttrs::ASSOC),
         ) {
-            (VarValue::Scalar(value), true, _) => {
+            (VarValue::Scalar(value) | VarValue::ByteScalar { text: value, .. }, true, _) => {
                 var.value = VarValue::Indexed(crate::variables::IndexedArray::from_values(vec![
                     std::mem::take(value),
                 ]));
             }
-            (VarValue::Scalar(value), _, true) => {
+            (VarValue::Scalar(value) | VarValue::ByteScalar { text: value, .. }, _, true) => {
                 let mut m = crate::variables::AssocArray::new();
                 m.insert("0".to_string(), std::mem::take(value));
                 var.value = VarValue::Assoc(m);

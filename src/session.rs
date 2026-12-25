@@ -1232,7 +1232,7 @@ impl SessionSnapshot {
                 continue;
             }
             match &var.value {
-                VarValue::Scalar(value) => {
+                VarValue::Scalar(value) | VarValue::ByteScalar { text: value, .. } => {
                     if !should_persist_env(name, value) {
                         continue;
                     }
