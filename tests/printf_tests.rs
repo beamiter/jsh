@@ -250,3 +250,39 @@ fn printf_reports_closed_stdout_and_keeps_format_error_prefix() {
         matches_bash("printf '%9000s' x >/dev/full", &[]);
     }
 }
+
+#[test]
+fn count_conversion_stores_bytes_per_pass_in_shell_variables() {
+    for script in [
+        r#"printf 'é\0中\n%s%n|%q%n.' abc a 'x y' b; echo "|$?:$a:$b""#,
+        r#"printf 'hi%n:%s%n.' a b c d e f; echo "|$?:$a:$c:$d:$f""#,
+        r#"printf 'hi%4n:%s%*n.' a b 10 c; echo "|$?:$a:$c""#,
+        r#"printf 'abc%nz' ''; printf 'x%n.'; printf '|%s\n' "$?""#,
+        r#"printf '%b%n' 'a\0b' a; echo "|$?:$a""#,
+        r#"printf -v x 'a\0b%n' n; echo "|$?:$x:$n""#,
+        r#"printf -v x 'abc%nz' x; echo "|$?:$x""#,
+        r#"x=old; printf -v x 'abc%nz' 'bad!'; echo "|$?:$x""#,
+        r#"readonly z=z; printf 'abc%nz' z; echo "|$?:$z""#,
+        r#"a=(ab xy); printf 'abc%nz' a; echo "|$?:${a[*]}""#,
+        r#"a=(ab xy); printf 'abc%nz' 'a[1]'; echo "|$?:${a[*]}""#,
+        r#"f() { local n; printf '123%n' n; echo "$n"; }; n=outer; f; echo "$n""#,
+        r#"printf 'abc%n' n >&-; echo "|$?:$n""#,
+        r#"printf '%9000s%n' abc n >/dev/null; echo "$n""#,
+        r#"printf '%%n\n%s%04n' abc count"#,
+        r#"printf 'abc%n' count"#,
+    ] {
+        matches_bash(script, &[]);
+    }
+}
+
+#[test]
+fn bad_dynamic_fields_keep_numeric_prefix_and_continue() {
+    for args in [
+        &["[%*s][%s]", "6x", "abc", "tail"][..],
+        &["[%.*s][%s]", "bad", "abc", "tail"],
+        &["[%*.*s]", "-6x", "2x", "abc"],
+        &["[%.*s]", "2x", "abc", "1", "xyz"],
+    ] {
+        matches_bash("printf", args);
+    }
+}

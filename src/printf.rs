@@ -40,8 +40,10 @@ struct Spec {
 }
 
 /// What a printf call needs from the shell beyond its arguments.
-#[derive(Clone, Copy)]
-pub(crate) struct Context {
+pub(crate) struct Context<'a> {
+    /// Bash %n writes to a shell variable. Never pass a user-provided
+    /// pointer or the %n conversion to libc.
+    pub(crate) store_count: Option<&'a mut dyn FnMut(&str, usize)>,
     /// Seconds since the epoch when the shell started: `%(fmt)T` with `-2`.
     pub(crate) shell_start: i64,
 }
@@ -65,10 +67,27 @@ fn field(chars: &mut Peekable<Chars<'_>>) -> Result<usize, Error> {
     Ok(value)
 }
 
-fn star(args: &[String], index: &mut usize) -> Result<i64, Error> {
+/// A possible count conversion requires normal shell dispatch. Conservative
+/// for %%n or escaped formats, but a plain newline escape stays lightweight.
+pub(crate) fn may_store_count(format: &str) -> bool {
+    format.match_indices('n').any(|(i, _)| {
+        format[..i]
+            .trim_end_matches(|ch: char| ch.is_ascii_digit() || "-+ #.*".contains(ch))
+            .ends_with('%')
+    })
+}
+
+fn star(args: &[String], index: &mut usize, invalid: &mut impl FnMut(&str)) -> Result<i64, Error> {
     let value = argument(args, index);
     match parse_number(value, 'd') {
-        (Numeric::Signed(n), NumberStatus::Valid) if n.unsigned_abs() <= MAX_FIELD as u64 => Ok(n),
+        (Numeric::Signed(n), status) if n.unsigned_abs() <= MAX_FIELD as u64 => {
+            if matches!(status, NumberStatus::Invalid) {
+                // Bash reports the error but uses the numeric prefix and
+                // continues formatting, including subsequent arguments.
+                invalid(value);
+            }
+            Ok(n)
+        }
         _ => Err(Error::Format(format!(
             "invalid field width or precision: {value:?}"
         ))),
@@ -79,6 +98,7 @@ fn parse_spec(
     chars: &mut Peekable<Chars<'_>>,
     args: &[String],
     index: &mut usize,
+    mut invalid: impl FnMut(&str),
 ) -> Result<(Spec, char), Error> {
     let mut spec = Spec::default();
     while let Some(&flag @ ('-' | '+' | ' ' | '#' | '0')) = chars.peek() {
@@ -89,7 +109,7 @@ fn parse_spec(
     }
     if chars.peek() == Some(&'*') {
         chars.next();
-        let width = star(args, index)?;
+        let width = star(args, index, &mut invalid)?;
         if width < 0 && !spec.flags.contains('-') {
             spec.flags.push('-');
         }
@@ -104,7 +124,7 @@ fn parse_spec(
         spec.precision = if chars.peek() == Some(&'*') {
             chars.next();
             dynamic_precision = true;
-            let precision = star(args, index)?;
+            let precision = star(args, index, &mut invalid)?;
             (precision >= 0).then_some(precision as usize)
         } else {
             bare_dot = !chars.peek().is_some_and(char::is_ascii_digit);
@@ -149,6 +169,7 @@ fn parse_spec(
     if !matches!(
         conversion,
         's' | 'b'
+            | 'n'
             | 'c'
             | 'q'
             | 'd'
@@ -571,11 +592,36 @@ fn string_runs(format: &str) -> Option<Vec<Vec<u8>>> {
     Some(runs)
 }
 
+/// Count emitted bytes (including NULs) before buffering or assigning -v.
+/// The count starts over each time printf reuses its format.
+struct CountingWriter<'a, W> {
+    sink: &'a mut W,
+    bytes: usize,
+}
+
+impl<W: Write> Write for CountingWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.sink.write(buf)?;
+        self.bytes = self.bytes.saturating_add(n);
+        Ok(n)
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.sink.write_all(buf)?;
+        self.bytes = self.bytes.saturating_add(buf.len());
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.sink.flush()
+    }
+}
+
 pub(crate) fn write_printf(
     output: &mut impl Write,
     format: &str,
     args: &[String],
-    context: Context,
+    mut context: Context<'_>,
     mut diagnostic: impl FnMut(String),
 ) -> Result<i32, Error> {
     // Limit the scratch space for literal runs, and keep short calls
@@ -598,6 +644,10 @@ pub(crate) fn write_printf(
     let mut status = 0;
     loop {
         let start = index;
+        let output = &mut CountingWriter {
+            sink: &mut *output,
+            bytes: 0,
+        };
         let mut chars = format.chars().peekable();
         while let Some(ch) = chars.next() {
             match ch {
@@ -611,11 +661,25 @@ pub(crate) fn write_printf(
                     output.write_all(b"%")?;
                 }
                 '%' => {
-                    let (spec, conversion) = parse_spec(&mut chars, args, &mut index)?;
+                    let (spec, conversion) = parse_spec(&mut chars, args, &mut index, |bad| {
+                        status = 1;
+                        diagnostic(format!("{bad}: invalid number"));
+                    })?;
                     let missing = index >= args.len();
                     let value = argument(args, &mut index);
                     match conversion {
                         's' => text(output, value.as_bytes(), &spec)?,
+                        'n' if value.is_empty() => {}
+                        'n' => {
+                            if !crate::environment::is_valid_identifier(value) {
+                                diagnostic(format!("`{value}': not a valid identifier"));
+                                return Ok(1);
+                            }
+                            let Some(store) = &mut context.store_count else {
+                                return Err(Error::Format("missing shell state for %n".into()));
+                            };
+                            store(value, output.bytes);
+                        }
                         'q' => text(output, shell_quote(value).as_bytes(), &spec)?,
                         'Q' => {
                             let end = spec.precision.unwrap_or(value.len()).min(value.len());
@@ -729,7 +793,10 @@ mod tests {
         }
     }
 
-    const CONTEXT: Context = Context { shell_start: 0 };
+    const CONTEXT: Context<'static> = Context {
+        shell_start: 0,
+        store_count: None,
+    };
 
     #[test]
     fn output_errors_are_propagated_for_text_numbers_and_escapes() {

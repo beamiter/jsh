@@ -1165,8 +1165,12 @@ pub(crate) fn standalone_builtin(
         "true" | ":" => Some(0),
         "false" => Some(1),
         "echo" => Some(builtin_echo(args)),
-        "printf" if args.first().is_some_and(|f| !f.starts_with('-')) => {
-            Some(printf_stdout(args, printf_context(start)))
+        "printf"
+            if args
+                .first()
+                .is_some_and(|f| !f.starts_with('-') && !crate::printf::may_store_count(f)) =>
+        {
+            Some(printf_stdout(args, printf_context(start, None)))
         }
         _ => None,
     }
@@ -3567,7 +3571,15 @@ fn builtin_printf(args: &[String], state: &mut ShellState) -> i32 {
         eprintln!("jsh: printf: usage: printf [-v var] format [arguments]");
         return 2;
     };
-    let context = printf_context(state.builtin_state.start_time);
+    let start = state.builtin_state.start_time;
+    let mut store_count = |name: &str, count: usize| {
+        // Bash diagnoses a readonly destination but continues printing
+        // with the status of the format operation.
+        if let Err((message, _)) = state.try_assign_scalar(name, &count.to_string(), false) {
+            eprintln!("jsh: {message}");
+        }
+    };
+    let context = printf_context(start, Some(&mut store_count));
     if let Some(name) = target {
         let report = |message| eprintln!("jsh: printf: {message}");
         let mut buffer = BoundedBuffer {
@@ -3596,15 +3608,19 @@ fn builtin_printf(args: &[String], state: &mut ShellState) -> i32 {
     printf_stdout(args, context)
 }
 
-fn printf_context(start: std::time::SystemTime) -> crate::printf::Context {
+fn printf_context<'a>(
+    start: std::time::SystemTime,
+    store_count: Option<&'a mut dyn FnMut(&str, usize)>,
+) -> crate::printf::Context<'a> {
     crate::printf::Context {
+        store_count,
         shell_start: start
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs() as i64),
     }
 }
 
-fn printf_stdout(args: &[String], context: crate::printf::Context) -> i32 {
+fn printf_stdout(args: &[String], context: crate::printf::Context<'_>) -> i32 {
     use std::io::Write;
     let report = |message| eprintln!("jsh: printf: {message}");
     // Like echo, bypass Rust's closed-descriptor sink so >&- reports EBADF.
