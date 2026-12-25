@@ -189,10 +189,17 @@ fn exec_error_info(_cmd_name: &str) -> (&'static str, i32) {
     }
 }
 
-/// One foreground builtin with constant arguments needs no mutable shell
-/// state in a fresh process. Inspect only the parser's AST. In particular,
-/// even an argument ignored by the builtin can have expansion side effects.
-pub(crate) fn try_standalone(commands: &[CompleteCommand]) -> Option<i32> {
+/// A foreground builtin with literal or quoted positional arguments needs
+/// no mutable shell state in a fresh process. Inspect the entire AST: even
+/// an argument ignored by the builtin can have expansion side effects.
+pub(crate) fn try_standalone(
+    commands: &[CompleteCommand],
+    arg0: &str,
+    positional: &[String],
+) -> Option<i32> {
+    if commands.is_empty() {
+        return Some(signal::take_pending_status().unwrap_or(0));
+    }
     let [command] = commands else { return None };
     let pipeline = &command.list.first;
     let [Command::Simple(simple)] = pipeline.commands.as_slice() else {
@@ -217,6 +224,24 @@ pub(crate) fn try_standalone(commands: &[CompleteCommand]) -> Option<i32> {
     }
     let mut args = Vec::with_capacity(words.len());
     for word in words {
+        // Match only a complete quoted parameter. Mixed words, unquoted
+        // text, operators and subscripts all need normal expansion.
+        if let [WordPart::DoubleQuoted(parts)] = word.as_slice() {
+            if let [WordPart::Variable(name)] = parts.as_slice() {
+                match name.as_str() {
+                    "@" => args.extend_from_slice(positional),
+                    "#" => args.push(positional.len().to_string()),
+                    index if index.as_bytes().first().is_some_and(u8::is_ascii_digit) => {
+                        match index.parse::<usize>().ok()? {
+                            0 => args.push(arg0.to_owned()),
+                            n => args.push(positional.get(n - 1)?.clone()),
+                        }
+                    }
+                    _ => return None,
+                }
+                continue;
+            }
+        }
         let mut arg = String::new();
         append_literal_text(word, &mut arg)?;
         args.push(arg);

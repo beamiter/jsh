@@ -75,11 +75,6 @@ fn prepare_noninteractive() {
     signal::install_noninteractive_signals();
 }
 
-fn noninteractive_state(arg0: String, args: Vec<String>) -> ShellState {
-    prepare_noninteractive();
-    initial_state(arg0, args)
-}
-
 fn initial_state(arg0: String, args: Vec<String>) -> ShellState {
     let mut state = ShellState::with_invocation(false, arg0, args);
     // Like bash, every shell process — `-c`, a script, stdin — is one level
@@ -169,50 +164,110 @@ pub fn run_command(command: &str, arg0: &str, args: &[String]) -> i32 {
     run_command_owned(command, arg0.to_owned(), args.to_vec())
 }
 
-pub(crate) fn run_command_owned(command: &str, arg0: String, args: Vec<String>) -> i32 {
-    let mut state = noninteractive_state(arg0, args);
-    state.command_string = true;
-    let status = execute_text(command, &mut state);
-    finish_noninteractive(state, status)
+fn run_command_owned(command: &str, arg0: String, args: Vec<String>) -> i32 {
+    run_source(Source::Command(command), arg0, args, None)
 }
 
-/// CLI only. Library callers retain process-environment updates and a
-/// supervised command always follows the normal journal lifecycle.
 pub(crate) fn run_cli_command(
     command: &str,
     arg0: String,
     args: Vec<String>,
     options: &StartupOptions,
 ) -> i32 {
+    run_source(Source::Command(command), arg0, args, Some(options))
+}
+
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Command(&'a str),
+    Script(&'a Path),
+    Stdin,
+}
+
+impl Source<'_> {
+    fn parse(self) -> Result<Program, ProgramReadError> {
+        let content;
+        let source = match self {
+            Self::Command(command) => command,
+            // The lexer treats a shebang as a comment. Keep it to preserve
+            // the script's LINENO and BASH_LINENO positions.
+            Self::Script(path) => {
+                content = read_script_interruptibly(path)?;
+                &content
+            }
+            Self::Stdin => {
+                content = read_noninteractive_stdin()?;
+                &content
+            }
+        };
+        Ok(parser::parse::Parser::new(source).parse_program())
+    }
+}
+
+/// Only a fresh CLI process can skip environment updates. Library and
+/// supervised calls, startup flags and SHLVL warnings take the full path
+/// before reading input, even if the read will fail or block.
+fn run_source(
+    source: Source<'_>,
+    arg0: String,
+    args: Vec<String>,
+    cli: Option<&StartupOptions>,
+) -> i32 {
     prepare_noninteractive();
-    let program = parser::parse::Parser::new(command).parse_program();
-    if let Ok(commands) = &program {
-        // A high inherited SHLVL emits a startup warning even for a
-        // constant command. Leave it to increment_shlvl in that case.
-        if options.is_empty()
-            && !std::env::var("SHLVL")
-                .is_ok_and(|s| s.trim().parse::<i64>().is_ok_and(|n| n >= 999))
-        {
-            if let Some(status) = executor::try_standalone(commands) {
+    let parsed = if cli.is_some_and(StartupOptions::is_empty)
+        && !std::env::var("SHLVL").is_ok_and(|s| s.trim().parse::<i64>().is_ok_and(|n| n >= 999))
+    {
+        let parsed = source.parse();
+        if let Ok(Ok(commands)) = &parsed {
+            if let Some(status) = executor::try_standalone(commands, &arg0, &args) {
                 return status;
             }
         }
-    }
-    run_parsed_command(program, arg0, args, options)
+        Some(parsed)
+    } else {
+        None
+    };
+    run_with_state(source, parsed, arg0, args, cli)
 }
 
 // Keep the large ShellState stack frame off the standalone path.
 #[inline(never)]
-fn run_parsed_command(
-    program: Program,
+fn run_with_state(
+    source: Source<'_>,
+    parsed: Option<Result<Program, ProgramReadError>>,
     arg0: String,
     args: Vec<String>,
-    options: &StartupOptions,
+    cli: Option<&StartupOptions>,
 ) -> i32 {
     let mut state = initial_state(arg0, args);
-    options.apply(&mut state);
-    state.command_string = true;
-    let status = execute_parsed(program, &mut state);
+    if let Some(options) = cli {
+        options.apply(&mut state);
+    }
+    match source {
+        Source::Command(_) => state.command_string = true,
+        Source::Stdin => state.stdin_input = true,
+        // The resolved path is BASH_SOURCE[0] in the main frame. Keep
+        // the invocation spelling in $0, including for scripts on PATH.
+        Source::Script(path) => state.push_call_frame(crate::callstack::CallFrame::main_script(
+            &path.to_string_lossy(),
+        )),
+    }
+    let status = match parsed.unwrap_or_else(|| source.parse()) {
+        Ok(program) => execute_parsed(program, &mut state),
+        Err(ProgramReadError::Signaled(status)) => status,
+        Err(ProgramReadError::Io(error)) if matches!(source, Source::Script(_)) => {
+            eprintln!("jsh: {}: {}", state.arg0, error);
+            if error.kind() == std::io::ErrorKind::NotFound {
+                127
+            } else {
+                126
+            }
+        }
+        Err(ProgramReadError::Io(error)) => {
+            eprintln!("jsh: stdin: {}", error);
+            1
+        }
+    };
     finish_noninteractive(state, status)
 }
 
@@ -303,67 +358,30 @@ fn resolve_script_in(path: &Path, search_path: Option<&str>) -> PathBuf {
 
 /// Execute a script file without loading startup files, history, or sessions.
 pub fn run_script(path: &Path, args: &[String]) -> i32 {
-    run_script_owned(path, args.to_vec(), &StartupOptions::default())
+    run_script_owned(path, args.to_vec(), None)
 }
 
-pub(crate) fn run_script_owned(path: &Path, args: Vec<String>, options: &StartupOptions) -> i32 {
+pub(crate) fn run_script_owned(
+    path: &Path,
+    args: Vec<String>,
+    cli: Option<&StartupOptions>,
+) -> i32 {
     let arg0 = path.to_string_lossy().into_owned();
     let script_path = resolve_script_path(path);
-    let mut state = noninteractive_state(arg0, args);
-    options.apply(&mut state);
-    // Bash exposes the running script as `${BASH_SOURCE[0]}` whether it was
-    // sourced or executed; jsh only set it while sourcing. With it unset,
-    // `SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"` — the idiom
-    // nearly every setup script opens with — saw `dirname ""`, resolved to the
-    // *caller's* cwd, and silently read files from the wrong directory. The
-    // script is bash's `main` frame, under every function it calls.
-    state.push_call_frame(crate::callstack::CallFrame::main_script(
-        &script_path.to_string_lossy(),
-    ));
-    let status = match read_script_interruptibly(&script_path) {
-        // The lexer already treats a shebang as a comment. Keeping that
-        // line preserves the script's LINENO and BASH_LINENO positions.
-        Ok(content) => execute_text(&content, &mut state),
-        Err(ProgramReadError::Signaled(status)) => {
-            state.last_exit_code = status;
-            status
-        }
-        Err(ProgramReadError::Io(e)) => {
-            eprintln!("jsh: {}: {}", path.display(), e);
-            let code = if e.kind() == std::io::ErrorKind::NotFound {
-                127
-            } else {
-                126
-            };
-            state.last_exit_code = code;
-            code
-        }
-    };
-    finish_noninteractive(state, status)
+    run_source(Source::Script(&script_path), arg0, args, cli)
 }
 
 /// Read and execute standard input without loading or writing user state.
 pub fn run_stdin(arg0: &str, args: &[String]) -> i32 {
-    run_stdin_owned(arg0.to_owned(), args.to_vec(), &StartupOptions::default())
+    run_stdin_owned(arg0.to_owned(), args.to_vec(), None)
 }
 
-pub(crate) fn run_stdin_owned(arg0: String, args: Vec<String>, options: &StartupOptions) -> i32 {
-    let mut state = noninteractive_state(arg0, args);
-    options.apply(&mut state);
-    state.stdin_input = true;
-    let status = match read_noninteractive_stdin() {
-        Ok(source) => execute_text(&source, &mut state),
-        Err(ProgramReadError::Signaled(status)) => {
-            state.last_exit_code = status;
-            status
-        }
-        Err(ProgramReadError::Io(error)) => {
-            eprintln!("jsh: stdin: {}", error);
-            state.last_exit_code = 1;
-            1
-        }
-    };
-    finish_noninteractive(state, status)
+pub(crate) fn run_stdin_owned(
+    arg0: String,
+    args: Vec<String>,
+    cli: Option<&StartupOptions>,
+) -> i32 {
+    run_source(Source::Stdin, arg0, args, cli)
 }
 
 /// Run non-interactive modes (-c command, script file) without creating

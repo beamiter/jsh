@@ -435,7 +435,7 @@ pub struct ShellState {
     pub assignment_failure_fatal: bool,
     /// The shell is running a `-c` command string.
     pub command_string: bool,
-    /// The main input is standard input (the s in Bash's $-).
+    /// Standard input was requested (the s in Bash's $-, even with -c).
     pub stdin_input: bool,
     /// Nesting depth for contexts where Bash ignores `errexit` (the tested
     /// operands of `&&`, `||`, `!`, and shell-condition command lists).
@@ -814,7 +814,8 @@ impl ShellState {
         }
         if self.command_string {
             flags.push('c');
-        } else if self.stdin_input {
+        }
+        if self.stdin_input {
             flags.push('s');
         }
         flags

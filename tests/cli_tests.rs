@@ -802,3 +802,131 @@ fn option_letters_distinguish_invocation_modes_and_survive_set() {
     let script = jsh().arg("-eu").arg(path).output().unwrap();
     assert_eq!(script.stdout, b"ehuB\n");
 }
+
+#[test]
+fn short_input_selectors_accept_startup_options_until_the_first_operand() {
+    let script = r#"printf '<%s>\n' "$-" "$#" "$@"; false; echo reached"#;
+    for args in [
+        &["-s", "-e", "--", "-u", "--", "two words"][..],
+        &["-se", "-", "-u", "--", "two words"],
+        &["-es", "-s", "--", "-u", "--", "two words"],
+    ] {
+        let out = run_stdin(args, script);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
+        assert_eq!(out.stdout, b"<ehBs>\n<3>\n<-u>\n<-->\n<two words>\n");
+        assert!(out.stderr.is_empty(), "{args:?}: {out:?}");
+    }
+    let out = run_stdin(&["-s", "-e", "+e", "arg", "-e", "--"], script);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"<hBs>\n<3>\n<arg>\n<-e>\n<-->\nreached\n");
+
+    let script = r#"printf '<%s>\n' "$-" "$0" "$@"; false | true; echo unreachable"#;
+    for flags in [
+        &["-c", "-e", "-o", "pipefail", "--"][..],
+        &["-eco", "pipefail", "-"],
+        &["-o", "pipefail", "-c", "-ec"],
+    ] {
+        let out = jsh()
+            .args(flags)
+            .args([script, "-u", "-e", "--"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{flags:?}: {out:?}");
+        assert_eq!(out.stdout, b"<ehBc>\n<-u>\n<-e>\n<-->\n");
+        assert!(out.stderr.is_empty(), "{flags:?}: {out:?}");
+    }
+    for flags in [&["-cs"][..], &["-sc"], &["-c", "-s"], &["-s", "-c"]] {
+        let out = jsh()
+            .args(flags)
+            .args(["--", "echo \"$-:$0:$1\"", "--", "-e"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{flags:?}: {out:?}");
+        assert_eq!(out.stdout, b"hBcs:--:-e\n");
+    }
+}
+
+#[test]
+fn option_boundaries_protect_literals_syntax_checks_and_workspace_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = "echo touched > marker";
+    for flags in [
+        &["-c", "-n", "--", marker][..],
+        &["-c", "-o", "noexec", marker],
+    ] {
+        let out = jsh().current_dir(dir.path()).args(flags).output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    }
+    for flags in [
+        &["-c", "--"][..],
+        &["-s", "-z"],
+        &["-c", "-eo", "bogus", marker],
+    ] {
+        let out = jsh().current_dir(dir.path()).args(flags).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{flags:?}: {out:?}");
+    }
+    // An option-like literal must not shift a positional into executable code.
+    let ordinary = jsh()
+        .current_dir(dir.path())
+        .env("PATH", "")
+        .args(["--command", "--", marker])
+        .output()
+        .unwrap();
+    assert_eq!(ordinary.status.code(), Some(127), "{ordinary:?}");
+    let supervised = workspace_command(dir.path())
+        .env("PATH", "")
+        .args(["-c", "--", marker])
+        .output()
+        .unwrap();
+    assert_eq!(supervised.status.code(), Some(127), "{supervised:?}");
+    assert!(!dir.path().join("marker").exists());
+    let stdin = run_stdin(&["--stdin", "-e", "arg"], "echo \"$-:$1:$2\"");
+    assert_eq!(stdin.stdout, b"hBs:-e:arg\n");
+}
+
+#[test]
+fn quoted_positionals_and_regular_dispatch_agree_across_input_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("probe");
+    let path = path.to_str().unwrap();
+    for source in [
+        "# comment only",
+        r#"printf '<%s>\n' "$#" "$@""#,
+        r#"printf '<%s>\n' "$0" "$1" "$2" "$3" "${10}" "$@""#,
+        r#"echo "$@" "$@" "$#""#,
+        r#"echo "$1" "${10}" "${999:-fallback}""#,
+        r#"echo "$@" "$1$2" "pre${3}post""#,
+        r#"printf '%s\n' "$@"; if"#,
+        r#"false "$@""#,
+    ] {
+        for args in [
+            &[][..],
+            &["", "a b", "*", "--", "-e", "6", "7", "8", "9", "中"],
+        ] {
+            let command = |code: &str| {
+                jsh()
+                    .args(["-c", "--", code, "--"])
+                    .args(args)
+                    .output()
+                    .unwrap()
+            };
+            let stdin = |code: &str| run_stdin(&[&["-s", "--"][..], args].concat(), code);
+            let script = |code: &str| {
+                std::fs::write(path, format!("#!/usr/bin/env jsh\n{code}\n")).unwrap();
+                jsh().arg(path).args(args).output().unwrap()
+            };
+            let regular = format!(":; {source}");
+            assert_eq!(command(source), command(&regular), "command {source}");
+            assert_eq!(stdin(source), stdin(&regular), "stdin {source}");
+            assert_eq!(script(source), script(&regular), "script {source}");
+        }
+    }
+    std::fs::write(path, ":").unwrap();
+    for args in [["-s"].as_slice(), &[path]] {
+        let out = jsh().env("SHLVL", "999").args(args).output().unwrap();
+        assert!(
+            text(&out.stderr).contains("shell level (1000) too high"),
+            "{out:?}"
+        );
+    }
+}

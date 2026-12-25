@@ -76,15 +76,21 @@ impl std::error::Error for CliError {}
 /// an unsupported mode merely because `set` can remember it would mislead
 /// scripts that rely on that mode at startup.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct StartupOptions(Vec<(&'static str, bool)>);
+pub struct StartupOptions {
+    changes: Vec<(&'static str, bool)>,
+    // Bash's -s and -c may both be set. The command string wins, but
+    // both flags remain visible to scripts through $-.
+    stdin: bool,
+}
 
 impl StartupOptions {
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.changes.is_empty() && !self.stdin
     }
 
     pub(crate) fn apply(&self, state: &mut crate::environment::ShellState) {
-        for &(name, enabled) in &self.0 {
+        state.stdin_input |= self.stdin;
+        for &(name, enabled) in &self.changes {
             crate::builtins::apply_shell_option(state, name, enabled);
         }
     }
@@ -95,12 +101,16 @@ impl StartupOptions {
         index: &mut usize,
         option: &str,
         noexec: &mut bool,
-    ) -> Result<Option<&'static str>, CliError> {
+    ) -> Result<bool, CliError> {
         let enable = option.starts_with('-');
-        let mut input = None;
+        let mut command = false;
         for flag in option[1..].chars() {
-            if enable && matches!(flag, 'c' | 's') && input.is_none() {
-                input = Some(if flag == 'c' { "-c" } else { "-s" });
+            if enable && flag == 'c' {
+                command = true;
+                continue;
+            }
+            if enable && flag == 's' {
+                self.stdin = true;
                 continue;
             }
             if enable && flag == 'n' {
@@ -124,7 +134,7 @@ impl StartupOptions {
             };
             match name {
                 "allexport" | "errexit" | "errtrace" | "functrace" | "noclobber" | "noglob"
-                | "nounset" | "xtrace" | "pipefail" => self.0.push((name, enable)),
+                | "nounset" | "xtrace" | "pipefail" => self.changes.push((name, enable)),
                 "noexec" if enable => *noexec = true,
                 _ => {
                     return Err(CliError::new(format!(
@@ -133,7 +143,7 @@ impl StartupOptions {
                 }
             }
         }
-        Ok(input)
+        Ok(command)
     }
 }
 
@@ -161,7 +171,7 @@ pub const HELP: &str = concat!(
     "  doctor ...             Diagnose startup, persistence, helpers, and AI\n",
     "  -h, --help             Print this help\n",
     "  -V, --version          Print version information\n",
-    "      --                 Stop parsing options\n\n",
+    "      --                 Stop parsing options, e.g. -s -- -e or -c -- COMMAND\n\n",
     "With no SCRIPT, jsh is interactive when stdin is a terminal and otherwise\n",
     "executes commands read from stdin. Unknown options are errors.\n",
 );
@@ -171,7 +181,7 @@ pub fn version() -> String {
 }
 
 pub fn parse_env() -> Result<ParseResult, CliError> {
-    let mut parsed = parse_args(std::env::args_os().collect())?;
+    let mut parsed = parse_args(std::env::args_os().collect(), false)?;
     if let ParseResult::Run(invocation) = &mut parsed {
         invocation.inherit_session();
     }
@@ -206,7 +216,7 @@ pub fn entrypoint() -> i32 {
             return status;
         }
     }
-    let parsed = parse_args(args);
+    let parsed = parse_args(args, workspace.is_some());
     if workspace.is_some()
         && !matches!(
             &parsed,
@@ -293,14 +303,16 @@ fn run_with_workspace(
             Some(binding) => crate::shell::run_workspace_command(&command, arg0, args, binding),
             None => crate::shell::run_cli_command(&command, arg0, args, options),
         },
-        Input::Script { path, args } => crate::shell::run_script_owned(&path, args, options),
-        Input::Stdin { args } => crate::shell::run_stdin_owned("jsh".to_owned(), args, options),
+        Input::Script { path, args } => crate::shell::run_script_owned(&path, args, Some(options)),
+        Input::Stdin { args } => {
+            crate::shell::run_stdin_owned("jsh".to_owned(), args, Some(options))
+        }
         Input::Auto if std::io::stdin().is_terminal() => run_interactive(invocation),
         Input::Auto if invocation.interactive => {
             eprintln!("jsh: option '-i/--interactive' requires a terminal");
             2
         }
-        Input::Auto => crate::shell::run_stdin_owned("jsh".to_owned(), Vec::new(), options),
+        Input::Auto => crate::shell::run_stdin_owned("jsh".to_owned(), Vec::new(), Some(options)),
     }
 }
 
@@ -380,10 +392,10 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString>,
 {
-    parse_args(args.into_iter().map(Into::into).collect())
+    parse_args(args.into_iter().map(Into::into).collect(), false)
 }
 
-fn parse_args(args: Vec<OsString>) -> Result<ParseResult, CliError> {
+fn parse_args(args: Vec<OsString>, supervised: bool) -> Result<ParseResult, CliError> {
     // `context` is a process-level query action, not a script path. Keep the
     // recognition deliberately before ordinary option/script parsing so the
     // shell never attempts to open a file literally named `context`.
@@ -400,228 +412,196 @@ fn parse_args(args: Vec<OsString>) -> Result<ParseResult, CliError> {
     let mut rcfile = None;
     let mut session_id = None;
     let mut index = 1usize;
-    let mut options = true;
+    let mut command = false;
+    let mut inline_command = None;
     let mut shell_options = StartupOptions::default();
 
-    while index < args.len() {
-        let raw = &args[index];
-        let text = raw.to_str();
-
-        if options {
-            // Normalize clustered flags before choosing the input. Stop at
-            // the command, script or stdin marker. All remaining words belong
-            // to that input, including ones beginning with a minus sign.
-            let text = match text {
-                Some(option)
-                    if option.len() > 1
-                        && ((option.starts_with('-')
-                            && !option.starts_with("--")
-                            && !matches!(option, "-h" | "-V" | "-i" | "-n" | "-c" | "-s"))
-                            || (option.starts_with('+')
-                                && option[1..].chars().all(|c| "aefuxCETo".contains(c)))) =>
-                {
-                    match shell_options.parse_flags(&args, &mut index, option, &mut noexec)? {
-                        Some(mode) => Some(mode),
-                        None => {
-                            index += 1;
-                            continue;
-                        }
-                    }
-                }
-                _ => text,
-            };
-            match text {
-                Some("--") => {
-                    options = false;
-                    index += 1;
-                    continue;
-                }
-                Some("-h" | "--help") => return Ok(ParseResult::Help),
-                Some("-V" | "--version") => return Ok(ParseResult::Version),
-                Some("-n" | "--noexec" | "--check") => {
-                    noexec = true;
-                    index += 1;
-                    continue;
-                }
-                Some("-i" | "--interactive") => {
-                    interactive = true;
-                    index += 1;
-                    continue;
-                }
-                Some("--norc") => {
-                    no_config = true;
-                    index += 1;
-                    continue;
-                }
-                Some("--rcfile") => {
-                    if rcfile.is_some() {
-                        return Err(CliError::new(
-                            "option '--rcfile' may only be specified once",
-                        ));
-                    }
-                    let value = args
-                        .get(index + 1)
-                        .ok_or_else(|| CliError::new("option '--rcfile' requires a file"))?;
-                    if value.is_empty() {
-                        return Err(CliError::new("option '--rcfile' requires a file"));
-                    }
-                    rcfile = Some(PathBuf::from(value));
-                    index += 2;
-                    continue;
-                }
-                Some("--session") => {
-                    if session_id.is_some() {
-                        return Err(CliError::new(
-                            "option '--session' may only be specified once",
-                        ));
-                    }
-                    let value =
-                        required_utf8(&args, index + 1, "option '--session' requires an ID")?;
-                    if !valid_session_id(&value) {
-                        return Err(CliError::new(
-                            "session ID must be 1-128 ASCII letters, digits, '-' or '_'",
-                        ));
-                    }
-                    session_id = Some(value);
-                    index += 2;
-                    continue;
-                }
-                Some(option) if option.starts_with("--rcfile=") => {
-                    if rcfile.is_some() {
-                        return Err(CliError::new(
-                            "option '--rcfile' may only be specified once",
-                        ));
-                    }
-                    let value = &option["--rcfile=".len()..];
-                    if value.is_empty() {
-                        return Err(CliError::new("option '--rcfile' requires a file"));
-                    }
-                    rcfile = Some(PathBuf::from(value));
-                    index += 1;
-                    continue;
-                }
-                Some(option) if option.starts_with("--session=") => {
-                    if session_id.is_some() {
-                        return Err(CliError::new(
-                            "option '--session' may only be specified once",
-                        ));
-                    }
-                    let value = &option["--session=".len()..];
-                    if !valid_session_id(value) {
-                        return Err(CliError::new(
-                            "session ID must be 1-128 ASCII letters, digits, '-' or '_'",
-                        ));
-                    }
-                    session_id = Some(value.to_string());
-                    index += 1;
-                    continue;
-                }
-                Some(option)
-                    if matches!(option, "-c" | "--command") || option.starts_with("--command=") =>
-                {
-                    let inline_command = option.strip_prefix("--command=").map(str::to_owned);
-                    let mut argv = args.into_iter();
-                    let program = argv.next().unwrap_or_default();
-                    let mut trailing = argv.skip(index).map(utf8_arg);
-                    let command = match inline_command {
-                        Some(command) => command,
-                        None => trailing.next().transpose()?.ok_or_else(|| {
-                            CliError::new("option '-c/--command' requires a command string")
-                        })?,
-                    };
-                    let arg0 = trailing.next().transpose()?.unwrap_or_else(|| {
-                        std::path::Path::new(&program)
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .filter(|name| !name.is_empty())
-                            .unwrap_or("jsh")
-                            .to_owned()
-                    });
-                    return finish(
-                        Input::Command {
-                            command,
-                            arg0,
-                            args: trailing.collect::<Result<_, _>>()?,
-                        },
-                        noexec,
-                        interactive,
-                        no_config,
-                        rcfile,
-                        session_id,
-                        shell_options,
-                    );
-                }
-                Some("-s" | "--stdin") => {
-                    index += 1;
-                    if args.get(index).and_then(|s| s.to_str()) == Some("--") {
-                        index += 1;
-                    }
-                    return finish(
-                        Input::Stdin {
-                            args: utf8_args(args, index)?,
-                        },
-                        noexec,
-                        interactive,
-                        no_config,
-                        rcfile,
-                        session_id,
-                        shell_options,
-                    );
-                }
-                Some("-") => {
-                    return finish(
-                        Input::Stdin {
-                            args: utf8_args(args, index + 1)?,
-                        },
-                        noexec,
-                        interactive,
-                        no_config,
-                        rcfile,
-                        session_id,
-                        shell_options,
-                    );
-                }
-                Some(option) if option.starts_with('-') => {
-                    return Err(CliError::new(format!("unknown option '{option}'")));
-                }
-                _ => {}
+    // Short -c and -s select the input but do not end option parsing.
+    // The first operand or an explicit terminator fixes the boundary.
+    while let Some(raw) = args.get(index) {
+        if !matches!(raw.as_encoded_bytes().first(), Some(b'-' | b'+')) {
+            break;
+        }
+        let Some(option) = raw.to_str() else { break };
+        match option {
+            "--" => {
+                index += 1;
+                break;
             }
+            "-" | "+" if command || shell_options.stdin => {
+                index += 1;
+                break;
+            }
+            "-" => break,
+            _ if (command || shell_options.stdin) && option.starts_with("--") => {
+                return Err(CliError::new(format!("unknown option '{option}'")));
+            }
+            "-h" | "--help" => return Ok(ParseResult::Help),
+            "-V" | "--version" => return Ok(ParseResult::Version),
+            "-n" | "--noexec" | "--check" => {
+                noexec = true;
+                index += 1;
+                continue;
+            }
+            "-i" | "--interactive" => {
+                interactive = true;
+                index += 1;
+                continue;
+            }
+            "--norc" => {
+                no_config = true;
+                index += 1;
+                continue;
+            }
+            "--rcfile" => {
+                if rcfile.is_some() {
+                    return Err(CliError::new(
+                        "option '--rcfile' may only be specified once",
+                    ));
+                }
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| CliError::new("option '--rcfile' requires a file"))?;
+                if value.is_empty() {
+                    return Err(CliError::new("option '--rcfile' requires a file"));
+                }
+                rcfile = Some(PathBuf::from(value));
+                index += 2;
+                continue;
+            }
+            "--session" => {
+                if session_id.is_some() {
+                    return Err(CliError::new(
+                        "option '--session' may only be specified once",
+                    ));
+                }
+                let value = required_utf8(&args, index + 1, "option '--session' requires an ID")?;
+                if !valid_session_id(&value) {
+                    return Err(CliError::new(
+                        "session ID must be 1-128 ASCII letters, digits, '-' or '_'",
+                    ));
+                }
+                session_id = Some(value);
+                index += 2;
+                continue;
+            }
+            _ if option.starts_with("--rcfile=") => {
+                if rcfile.is_some() {
+                    return Err(CliError::new(
+                        "option '--rcfile' may only be specified once",
+                    ));
+                }
+                let value = &option["--rcfile=".len()..];
+                if value.is_empty() {
+                    return Err(CliError::new("option '--rcfile' requires a file"));
+                }
+                rcfile = Some(PathBuf::from(value));
+                index += 1;
+                continue;
+            }
+            _ if option.starts_with("--session=") => {
+                if session_id.is_some() {
+                    return Err(CliError::new(
+                        "option '--session' may only be specified once",
+                    ));
+                }
+                let value = &option["--session=".len()..];
+                if !valid_session_id(value) {
+                    return Err(CliError::new(
+                        "session ID must be 1-128 ASCII letters, digits, '-' or '_'",
+                    ));
+                }
+                session_id = Some(value.to_string());
+                index += 1;
+                continue;
+            }
+            "--command" => {
+                command = true;
+                index += 1;
+                break;
+            }
+            _ if option.starts_with("--command=") => {
+                command = true;
+                inline_command = Some(option["--command=".len()..].to_owned());
+                index += 1;
+                break;
+            }
+            "--stdin" => {
+                shell_options.stdin = true;
+                index += 1;
+                if args.get(index).is_some_and(|arg| arg == "--") {
+                    index += 1;
+                }
+                break;
+            }
+            _ if option.starts_with("--") => {
+                return Err(CliError::new(format!("unknown option '{option}'")));
+            }
+            _ if option.starts_with('+')
+                && (option.len() == 1 || !option[1..].chars().all(|c| "aefuxCETo".contains(c))) =>
+            {
+                break;
+            }
+            "-c" => command = true,
+            "-s" => shell_options.stdin = true,
+            _ => command |= shell_options.parse_flags(&args, &mut index, option, &mut noexec)?,
         }
-
-        if text == Some("-") {
-            return finish(
-                Input::Stdin {
-                    args: utf8_args(args, index + 1)?,
-                },
-                noexec,
-                interactive,
-                no_config,
-                rcfile,
-                session_id,
-                shell_options,
-            );
+        index += 1;
+        // A Workspace supervisor binds the exact word following -c. Never
+        // reinterpret that word as a flag and run a positional as code.
+        if supervised && (command || shell_options.stdin) {
+            break;
         }
-
-        return finish(
-            Input::Script {
-                path: PathBuf::from(raw),
-                args: utf8_args(args, index + 1)?,
-            },
-            noexec,
-            interactive,
-            no_config,
-            rcfile,
-            session_id,
-            shell_options,
-        );
     }
 
-    finish(
-        if noexec {
-            Input::Stdin { args: Vec::new() }
+    let input = if command {
+        let mut argv = args.into_iter();
+        let program = argv.next().unwrap_or_default();
+        let mut trailing = argv.skip(index - 1).map(utf8_arg);
+        let command = match inline_command {
+            Some(command) => command,
+            None => trailing
+                .next()
+                .transpose()?
+                .ok_or_else(|| CliError::new("option '-c/--command' requires a command string"))?,
+        };
+        let arg0 = trailing.next().transpose()?.unwrap_or_else(|| {
+            std::path::Path::new(&program)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| !name.is_empty())
+                .unwrap_or("jsh")
+                .to_owned()
+        });
+        Input::Command {
+            command,
+            arg0,
+            args: trailing.collect::<Result<_, _>>()?,
+        }
+    } else if shell_options.stdin {
+        // Stdin alone is fully represented by Input::Stdin.
+        shell_options.stdin = false;
+        Input::Stdin {
+            args: utf8_args(args, index)?,
+        }
+    } else if let Some(path) = args.get(index) {
+        if path == "-" {
+            Input::Stdin {
+                args: utf8_args(args, index + 1)?,
+            }
         } else {
-            Input::Auto
-        },
+            Input::Script {
+                path: PathBuf::from(path),
+                args: utf8_args(args, index + 1)?,
+            }
+        }
+    } else if noexec {
+        Input::Stdin { args: Vec::new() }
+    } else {
+        Input::Auto
+    };
+    finish(
+        input,
         noexec,
         interactive,
         no_config,
