@@ -88,6 +88,9 @@ fn numeric_bases_and_character_constants_match_bash() {
 fn format_and_argument_escapes_preserve_bytes() {
     matches_bash("printf", &[r"\101|\0101|\x41|\u4e2d|\U0001f642|\xff"]);
     matches_bash("printf", &["%b", r"\1\01\001\0001\x41\u4e2d\xff"]);
+    matches_bash("printf", &[r#"\?\"\'\%s\%%"#, "x"]);
+    matches_bash("printf", &["%b", r#"\?\"\'\%s\%%"#]);
+    matches_bash("echo", &["-ne", r#"\?\"\'\%s\%%"#]);
     matches_bash("printf", &[r"a\cb"]);
     matches_bash("printf", &["%bTAIL%s", r"a\cb", "unreachable"]);
 }
@@ -202,6 +205,7 @@ fn repeated_string_fields_keep_all_bytes_and_fill_missing_values() {
     let values = &["x", "y", "ø", " \n", "", "a%b", "中", "\\n", "z"];
     for format in [
         r"%s\n",
+        r#"\?\"\'\%s\%%"#,
         r"%s\0",
         r"[%%:%s]:%s\\\xFF\n",
         r"\u2192%s%s%s%s\000",

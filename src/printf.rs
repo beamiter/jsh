@@ -325,6 +325,12 @@ fn escape(
     chars: &mut Peekable<Chars<'_>>,
     mode: EscapeMode,
 ) -> io::Result<bool> {
+    // In a format, a slash before '%' is literal. Leave the percent
+    // for the conversion parser, including when it starts a '%%' pair.
+    if mode == EscapeMode::Format && chars.peek() == Some(&'%') {
+        output.write_all(b"\\")?;
+        return Ok(false);
+    }
     let Some(ch) = chars.next() else {
         output.write_all(b"\\")?;
         return Ok(false);
@@ -339,6 +345,7 @@ fn escape(
         't' => Some(b'\t'),
         'v' => Some(11),
         '\\' => Some(b'\\'),
+        '?' | '"' | '\'' if mode == EscapeMode::Format => Some(ch as u8),
         'c' if mode != EscapeMode::Format => return Ok(true),
         _ => None,
     };
