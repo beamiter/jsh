@@ -106,9 +106,9 @@ impl<'a> LayoutSequence<'a> {
     #[inline]
     fn indexed(&mut self, bytes: &[u8]) -> Option<(Option<NumericValue>, usize)> {
         for &i in &self.order[..self.count as usize] {
-            let layout = self.slots[i as usize].as_ref().unwrap();
+            let layout = self.slots[i as usize].as_mut().unwrap();
             if consume_prefix(bytes, layout.keys[0]).is_some() {
-                if let Some(row) = layout.scan(bytes) {
+                if let Some(row) = layout.repeated(bytes) {
                     self.misses = 0;
                     return Some(row);
                 }
@@ -126,8 +126,8 @@ impl<'a> LayoutSequence<'a> {
         if self.count != 0 {
             return self.indexed(bytes);
         }
-        if let Some(layout) = &self.slots[self.next] {
-            if let Some(row) = layout.scan(bytes) {
+        if let Some(layout) = &mut self.slots[self.next] {
+            if let Some(row) = layout.repeated(bytes) {
                 self.next += 1;
                 if self.next == self.learned {
                     self.next = 0;
@@ -147,6 +147,11 @@ impl<'a> LayoutSequence<'a> {
         if layout.len == 0 {
             self.disabled = true;
         } else {
+            // Reuse the validated field-run decoder. This second scan
+            // happens at most once per slot, never per prediction.
+            if layout.selected != usize::MAX {
+                plain::FieldRun::first(bytes, name, &mut layout.fixed)?;
+            }
             *slot = Some(layout);
             self.learned += 1;
             self.next = 0;
@@ -163,6 +168,7 @@ struct NumberLayout<'a> {
     keys: [&'a [u8]; COLUMNS],
     len: usize,
     selected: usize,
+    fixed: Option<plain::FieldRun<'a>>,
 }
 
 impl<'a> NumberLayout<'a> {
@@ -186,6 +192,19 @@ impl<'a> NumberLayout<'a> {
             self.len = count;
         }
         Some((last.and_then(plain::Cell::number), used))
+    }
+
+    // A rotating layout can still have just one changing field. Drop
+    // this shortcut if another field changes within the same layout,
+    // but keep it when the sequence predicts the wrong layout.
+    #[inline]
+    fn repeated(&mut self, bytes: &[u8]) -> Option<(Option<NumericValue>, usize)> {
+        if let Some((cell, used)) = self.fixed.as_ref().and_then(|run| run.next(bytes)) {
+            return Some((cell.number(), used));
+        }
+        let row = self.scan(bytes)?;
+        self.fixed = None;
+        Some(row)
     }
 
     /// Each key includes the preceding opening brace or comma and the
@@ -504,6 +523,36 @@ mod tests {
         }
         assert!(sequence.disabled);
         assert_eq!(sequence.learned, sequence.slots.len());
+    }
+
+    #[test]
+    fn rotating_field_runs_validate_the_last_value_and_both_sides() {
+        let first: &[u8] = br#"{"n":0,"n":1,"ok":true}"#;
+        let second: &[u8] = br#"{"ok":false,"n":2}"#;
+        let mut sequence = LayoutSequence::default();
+        for row in [first, second] {
+            sequence.scan("n", row).unwrap();
+        }
+        let changed = br#"{"n":0,"n":-12345,"ok":true},{}"#;
+        let (sample, used) = sequence.scan("n", changed).unwrap();
+        assert!(matches!(sample, Some(NumericValue::Int(-12345))));
+        assert_eq!(&changed[used..], b",{}");
+        sequence.scan("n", second).unwrap();
+        assert!(sequence.slots[0].as_ref().unwrap().fixed.is_some());
+        for row in [
+            br#"{"n":01,"n":3,"ok":true}"#.as_slice(),
+            br#"{"n":0,"n":03,"ok":true}"#,
+            br#"{"n":0,"n":3,"ok":tru}"#,
+            br#"{"n":0,"n":3,"ok":true"#,
+        ] {
+            assert!(sequence.scan("n", row).is_none());
+        }
+        let other = br#"{"n":9,"n":42,"ok":false}"#;
+        let (sample, used) = sequence.scan("n", other).unwrap();
+        assert!(matches!(sample, Some(NumericValue::Int(42))));
+        assert_eq!(used, other.len());
+        assert!(sequence.slots[0].as_ref().unwrap().fixed.is_none());
+        assert!(sequence.slots[1].as_ref().unwrap().fixed.is_some());
     }
 
     #[test]
