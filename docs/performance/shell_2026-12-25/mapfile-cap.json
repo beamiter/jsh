@@ -1,0 +1,14 @@
+{
+  "prev": {
+    "elapsed_seconds": 2.6,
+    "user_seconds": 0.48,
+    "system_seconds": 2.1,
+    "peak_rss_kib": 559700
+  },
+  "new": {
+    "elapsed_seconds": 0.38,
+    "user_seconds": 0.24,
+    "system_seconds": 0.13,
+    "peak_rss_kib": 203480
+  }
+}

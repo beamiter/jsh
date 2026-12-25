@@ -16,7 +16,8 @@
 - Use Alt-Y after Ctrl-Y to cycle through up to ten recent cuts. Undo
   restores the line before the initial yank.
 - Expand the stable Bash 5.2 gate to 42 cases and check 1,288 startup
-  combinations against Bash.
+  combinations against Bash. The [performance report](docs/PERFORMANCE_2026-12-25.md)
+  includes raw samples, controls and paired startup intervals.
 
 ### 2026-12-23 — startup, compact queries and array loading
 

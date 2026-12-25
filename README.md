@@ -1586,7 +1586,9 @@ cargo bench --bench bench_streaming
 ```
 
 The streaming benchmark compares individual operations on identical generated
-inputs. The [startup, compact query and mapfile follow-up](docs/PERFORMANCE_SHELL_2026-12-23.md)
+inputs. The [NDJSON, array and launch report](docs/PERFORMANCE_2026-12-25.md)
+checks changing fields, array memory use and P99 uncertainty across runs.
+The [startup, compact query and mapfile follow-up](docs/PERFORMANCE_SHELL_2026-12-23.md)
 includes startup distributions, wall and CPU time, and repeat measurements.
 The [histogram, UTF-8 and input report](docs/PERFORMANCE_2026-12-23.md)
 compares field projections, shell reads and history search, including

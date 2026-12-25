@@ -152,7 +152,15 @@ python3 scripts/bench_startup.py --binary old /path/to/old/jsh \
   --case literal_printf --case short_script --output startup.json
 ```
 
-每个版本都会启动独立进程。脚本同时记录带超时轮询和阻塞等待两种结果，便于判断 Python 等待子进程退出的方式对 P95 的影响。同时记录子进程的 CPU 时间。详见[启动、紧凑 JSON 和 mapfile 复测](PERFORMANCE_SHELL_2026-12-23.md)。
+每个版本都会启动独立进程。脚本同时记录带超时轮询和阻塞等待两种结果，便于判断 Python 等待子进程退出的方式对 P95 的影响。同时记录子进程的 CPU 时间。可以加上 `--case positional_printf --case literal_script` 测量带位置参数的命令和单命令脚本。最新结果与分析方法见[启动、NDJSON 与数组性能报告](PERFORMANCE_2026-12-25.md)。
+
+在仓库目录运行下面的命令，可以用报告里的原始数据复算简单启动的中位数、P95、P99 和 P99 变化的 95% 区间。
+
+```sh
+d=docs/performance/shell_2026-12-25
+python3 scripts/summarize_startup.py "$d/launch-3.json" "$d/launch-4.json" \
+  "$d/repeat-4.json" "$d/repeat-3.json"
+```
 
 ## 启动时启用 Bash 常用选项
 
