@@ -15,7 +15,7 @@ impl NumberProjection<'_> {
         let mut run: Option<plain::FieldRun<'a>> = None;
         let mut layout = NumberLayout::default();
         let mut sequence = LayoutSequence::default();
-        let mut integers = IntegerRows::new();
+        let mut integers = IntegerRows::default();
         move |bytes| {
             let Some(name) = self.field() else {
                 return self.plain_object(bytes);
@@ -26,14 +26,14 @@ impl NumberProjection<'_> {
             // After the first repeated record, a learned integer window
             // validates both fixed and changing unselected fields.
             if integers.budget != 0 && (layout.len != 0 || run.is_some()) {
-                if let Some((number, used)) = integers.scan(bytes) {
+                if let Some(([number], used)) = integers.scan(bytes) {
                     return Some((Some(NumericValue::Int(number)), used));
                 }
             }
             if let Some(fixed) = &run {
                 if let Some((cell, used)) = fixed.next(bytes) {
                     if integers.budget != 0 {
-                        integers.observe(bytes, name);
+                        integers.observe(bytes, [name]);
                     }
                     return Some((cell.number(), used));
                 }
@@ -43,7 +43,7 @@ impl NumberProjection<'_> {
             if layout.len != 0 {
                 if let Some(row) = layout.scan(bytes) {
                     if integers.budget != 0 {
-                        integers.observe(bytes, name);
+                        integers.observe(bytes, [name]);
                     }
                     return Some(row);
                 }
@@ -154,7 +154,7 @@ impl<'a> LayoutSequence<'a> {
             if layout.selected != usize::MAX {
                 // Allow occasional changes in integer width, while bounding
                 // work per position even on a constantly changing stream.
-                layout.integer = IntegerRow::learn(bytes, name);
+                layout.integer = IntegerRow::learn(bytes, [name]);
                 layout.relearn = 8;
             }
             *slot = Some(layout);
@@ -174,7 +174,7 @@ struct NumberLayout<'a> {
     len: usize,
     selected: usize,
     fixed: Option<plain::FieldRun<'a>>,
-    integer: Option<IntegerRow>,
+    integer: Option<IntegerRow<1>>,
     relearn: u8,
 }
 
@@ -210,7 +210,7 @@ impl<'a> NumberLayout<'a> {
     // when this position really did match the incoming record.
     #[inline]
     fn repeated(&mut self, name: &str, bytes: &[u8]) -> Option<(Option<NumericValue>, usize)> {
-        if let Some((value, used)) = self.integer.as_ref().and_then(|row| row.scan(bytes)) {
+        if let Some(([value], used)) = self.integer.as_ref().and_then(|row| row.scan(bytes)) {
             return Some((Some(NumericValue::Int(value)), used));
         }
         let row = if let Some((cell, used)) = self.fixed.as_ref().and_then(|run| run.next(bytes)) {
@@ -223,7 +223,7 @@ impl<'a> NumberLayout<'a> {
         if self.integer.is_some() {
             self.integer = if self.relearn > 0 {
                 self.relearn -= 1;
-                IntegerRow::learn(bytes, name)
+                IntegerRow::learn(bytes, [name])
             } else {
                 None
             };
@@ -265,25 +265,42 @@ const WINDOW: usize = 96;
 /// For short records with a stable layout, learn the permitted range of
 /// each byte. Exact bytes have width zero. This lets the compiler compare
 /// a whole row in parallel, without skipping validation of ignored fields.
-struct IntegerRow {
+struct IntegerRow<const N: usize> {
     lower: [u8; WINDOW],
     width: [u8; WINDOW],
     used: usize,
-    digits: std::ops::Range<usize>,
+    fields: [Digits; N],
+}
+
+#[derive(Clone, Copy, Default)]
+struct Digits {
+    start: usize,
+    end: usize,
     negative: bool,
 }
 
-impl IntegerRow {
+impl<const N: usize> IntegerRow<N> {
     #[inline(never)]
-    fn learn(bytes: &[u8], name: &str) -> Option<Self> {
+    fn learn(bytes: &[u8], names: [&str; N]) -> Option<Self> {
         let input = bytes.first_chunk::<WINDOW>()?;
         let mut lower = *input;
         let mut width = [0; WINDOW];
-        let mut selected = None;
+        let mut fields = [Digits::default(); N];
         let used = plain::scan_fields(input, plain::plain_string, |key, cell, span| {
-            if key == name.as_bytes() {
-                // The final occurrence determines both the type and the value.
-                selected = matches!(cell, plain::Cell::Int(_)).then_some(span.clone());
+            if let Some(i) = names.iter().position(|name| name.as_bytes() == key) {
+                // Re-evaluate the type and width at every occurrence. A
+                // duplicate can invalidate either side of a comparison.
+                let negative = input[span.start] == b'-';
+                let start = span.start + usize::from(negative);
+                fields[i] = if matches!(cell, plain::Cell::Int(_)) && span.end - start <= 18 {
+                    Digits {
+                        start,
+                        end: span.end,
+                        negative,
+                    }
+                } else {
+                    Digits::default()
+                };
             }
             match cell {
                 plain::Cell::Int(_) => {
@@ -315,11 +332,7 @@ impl IntegerRow {
                 _ => {}
             }
         })?;
-        let mut digits = selected?;
-        let negative = input[digits.start] == b'-';
-        digits.start += usize::from(negative);
-        // All possible substitutions must fit in i64, including all nines.
-        if digits.len() > 18 {
+        if fields.iter().any(|field| field.end == 0) {
             return None;
         }
         // Bytes after the closing brace belong to the caller, which still
@@ -329,13 +342,12 @@ impl IntegerRow {
             lower,
             width,
             used,
-            digits,
-            negative,
+            fields,
         })
     }
 
     #[inline]
-    fn scan(&self, bytes: &[u8]) -> Option<(i64, usize)> {
+    fn scan(&self, bytes: &[u8]) -> Option<([i64; N], usize)> {
         let input = bytes.first_chunk::<WINDOW>()?;
         // Every learned interval lies within 0..=255, so bytes below its
         // lower bound wrap above the allowed width. Use fixed-size loops
@@ -353,11 +365,18 @@ impl IntegerRow {
         if !valid {
             return None;
         }
+        Some((self.fields.map(|field| field.decode(input)), self.used))
+    }
+}
+
+impl Digits {
+    #[inline]
+    fn decode(self, input: &[u8; WINDOW]) -> i64 {
         // The learned range has at most 18 digits, all checked above.
         // Decode groups of four to shorten the chain of multiplications.
         // Subtract the ASCII offset for all four positions together.
         let mut number = 0i64;
-        let (chunks, tail) = input[self.digits.clone()].as_chunks::<4>();
+        let (chunks, tail) = input[self.start..self.end].as_chunks::<4>();
         for &[a, b, c, d] in chunks {
             let group = i64::from(a) * 1000 + i64::from(b) * 100 + i64::from(c) * 10 + i64::from(d)
                 - 1111 * i64::from(b'0');
@@ -366,7 +385,11 @@ impl IntegerRow {
         for &digit in tail {
             number = number * 10 + i64::from(digit - b'0');
         }
-        Some((if self.negative { -number } else { number }, self.used))
+        if self.negative {
+            -number
+        } else {
+            number
+        }
     }
 }
 
@@ -376,15 +399,15 @@ const LEARN_COST: usize = 32;
 // Zero disables predictions. Keep the fourth observation usable until a miss.
 const INITIAL_BUDGET: usize = 4 * LEARN_COST + 1;
 
-struct IntegerRows {
-    slots: [Option<IntegerRow>; 2],
+pub(super) struct IntegerRows<const N: usize> {
+    slots: [Option<IntegerRow<N>>; 2],
     next: usize,
     last: usize,
     budget: usize,
 }
 
-impl IntegerRows {
-    fn new() -> Self {
+impl<const N: usize> Default for IntegerRows<N> {
+    fn default() -> Self {
         Self {
             slots: [None, None],
             next: 0,
@@ -392,9 +415,29 @@ impl IntegerRows {
             budget: INITIAL_BUDGET,
         }
     }
+}
+
+impl<const N: usize> IntegerRows<N> {
+    /// A column projection can survive many refills. Short tails must
+    /// go to normal framing without consuming the learning budget.
+    #[inline]
+    pub(super) fn project<'a>(
+        &mut self,
+        bytes: &[u8],
+        names: impl FnOnce() -> [&'a str; N],
+    ) -> Option<([i64; N], usize)> {
+        if self.budget == 0 || bytes.len() < WINDOW {
+            return None;
+        }
+        let hit = self.scan(bytes);
+        if hit.is_none() {
+            self.observe(bytes, names());
+        }
+        hit
+    }
 
     #[inline]
-    fn scan(&mut self, bytes: &[u8]) -> Option<(i64, usize)> {
+    fn scan(&mut self, bytes: &[u8]) -> Option<([i64; N], usize)> {
         // Adjacent rows often have the same width. Prefer the previous
         // hit without moving templates or changing replacement order.
         let hit = self.slots[self.last].as_ref()?.scan(bytes).or_else(|| {
@@ -407,13 +450,13 @@ impl IntegerRows {
     }
 
     #[inline(never)]
-    fn observe(&mut self, bytes: &[u8], name: &str) {
+    fn observe(&mut self, bytes: &[u8], names: [&str; N]) {
         if self.budget <= LEARN_COST {
             self.budget = 0;
             return;
         }
         self.budget -= LEARN_COST;
-        if let Some(row) = IntegerRow::learn(bytes, name) {
+        if let Some(row) = IntegerRow::learn(bytes, names) {
             self.slots[self.next] = Some(row);
             self.next ^= 1;
         } else {
@@ -442,7 +485,7 @@ mod tests {
         ];
         for &row in rows {
             let mut bytes = padded(row);
-            let shape = IntegerRow::learn(&bytes, "n").unwrap();
+            let shape = IntegerRow::learn(&bytes, ["n"]).unwrap();
             assert_eq!(shape.scan(&bytes).unwrap().1, row.len());
             assert!(shape.scan(&bytes[..WINDOW - 1]).is_none());
             // Any accepted one-byte mutation must be a complete object with
@@ -451,7 +494,7 @@ mod tests {
                 let original = bytes[i];
                 for byte in 0..=255 {
                     bytes[i] = byte;
-                    if let Some((n, used)) = shape.scan(&bytes) {
+                    if let Some(([n], used)) = shape.scan(&bytes) {
                         assert_eq!(used, row.len());
                         assert!(
                             matches!(
@@ -468,12 +511,49 @@ mod tests {
     }
 
     #[test]
+    fn paired_windows_validate_both_final_fields_and_ignore_short_tails() {
+        let row = r#"{"a": true, "b": 7, "tag": "华东", "a": -19, "b": 503}"#.as_bytes();
+        let mut sample = padded(row);
+        let mut rows = IntegerRows::default();
+        let names = || ["b", "a"];
+        assert!(rows.project(&sample, names).is_none());
+        for _ in 0..10 {
+            assert!(rows.project(row, names).is_none());
+        }
+        assert_eq!(rows.project(&sample, names), Some(([503, -19], row.len())));
+        let shape = rows.slots[0].as_ref().unwrap();
+        for i in 0..row.len() {
+            for byte in 0..=255 {
+                sample[i] = byte;
+                if let Some((values, end)) = shape.scan(&sample) {
+                    assert_eq!(end, row.len());
+                    for (field, value) in names().into_iter().zip(values) {
+                        assert!(matches!(
+                            plain::object(&sample, Some(field)),
+                            Some((Some(plain::Cell::Int(n)), used)) if n == value && used == end
+                        ));
+                    }
+                }
+            }
+            sample[i] = row[i];
+        }
+        for invalid in [
+            br#"{"a":7,"b":9,"b":"1"}"#.as_slice(),
+            br#"{"a":7,"b":9,"a":null}"#,
+            br#"{"a":7,"b":1000000000000000000}"#,
+            br#"{"a":7,"c":1}"#,
+        ] {
+            assert!(IntegerRow::learn(&padded(invalid), names()).is_none());
+        }
+    }
+
+    #[test]
     fn integer_rows_respect_last_key_and_stop_learning_on_churn() {
         let sample = padded(br#"{"n":0,"n":-12,"tag":"run-1"}"#);
-        let mut rows = IntegerRows::new();
-        rows.observe(&sample, "n");
+        let mut rows = IntegerRows::default();
+        rows.observe(&sample, ["n"]);
         let changed = br#"{"n":5,"n":-97,"tag":"abc-9"}"#;
-        assert_eq!(rows.scan(&padded(changed)), Some((-97, changed.len())));
+        assert_eq!(rows.scan(&padded(changed)), Some(([-97], changed.len())));
         for bad in [
             br#"{"n":0,"n":-01,"tag":"run-1"}"#.as_slice(),
             br#"{"n":0,"n":-12,"tag":"ru\-1"}"#,
@@ -490,29 +570,29 @@ mod tests {
             br#"{"n":1000000000000000000}"#,
             br#"{"n":123,"other":"bad\q"}"#,
         ] {
-            assert!(IntegerRow::learn(&padded(row), "n").is_none());
+            assert!(IntegerRow::learn(&padded(row), ["n"]).is_none());
         }
         for i in 1..16 {
             let row = format!(r#"{{"n":1,"tag":"{}"}}"#, "x".repeat(i));
             let buffer = padded(row.as_bytes());
             assert!(rows.scan(&buffer).is_none());
-            rows.observe(&buffer, "n");
+            rows.observe(&buffer, ["n"]);
         }
         assert_eq!(rows.budget, 0);
     }
 
     #[test]
     fn integer_slots_follow_width_changes_and_keep_last_duplicate() {
-        let mut slots = IntegerRows::new();
+        let mut slots = IntegerRows::default();
         for width in 1..=18 {
             let digits = &"987654321012345678"[..width];
             let text = format!(r#"{{"n":5,"n":-{digits}}}"#);
             let row = padded(text.as_bytes());
-            slots.observe(&row, "n");
+            slots.observe(&row, ["n"]);
             for _ in 0..LEARN_COST {
                 assert_eq!(
                     slots.scan(&row),
-                    Some((-digits.parse::<i64>().unwrap(), text.len()))
+                    Some(([-digits.parse::<i64>().unwrap()], text.len()))
                 );
             }
         }

@@ -14,7 +14,10 @@ type Pending<'a> = [Option<plain::Cell<'a>>; SMALL_COLUMNS];
 /// hint per position, including keys ignored by this particular projection.
 /// Never retain slices from a reader's input buffer across refills.
 #[derive(Default)]
-pub(crate) struct JsonKeyCache([CachedKey; 16]);
+pub(crate) struct JsonKeyCache {
+    keys: [CachedKey; 16],
+    integers: super::numeric::IntegerRows<2>,
+}
 
 #[derive(Default)]
 struct CachedKey {
@@ -138,7 +141,20 @@ impl JsonFields<'_> {
         if self.columns.len() > SMALL_COLUMNS {
             return None;
         }
-        let mut entries = keys.0.iter_mut();
+        // A two-column filter and projection often read two integers.
+        // Keep the same pending cells and predicate logic on a hit. Any
+        // mismatch, including a type change, rechecks the original bytes.
+        if self.required.is_some() && self.columns.len() == 2 {
+            if let Some(([a, b], used)) = keys.integers.project(bytes, || {
+                let mut names = self.columns.keys();
+                [names.next().unwrap(), names.next().unwrap()]
+            }) {
+                pending[0] = Some(plain::Cell::Int(a));
+                pending[1] = Some(plain::Cell::Int(b));
+                return Some(used);
+            }
+        }
+        let mut entries = keys.keys.iter_mut();
         plain::scan_prefixed(
             bytes,
             |text, first| self.column(text, first, entries.next()),
