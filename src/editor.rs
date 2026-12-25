@@ -3216,7 +3216,12 @@ impl Editor {
             WordCase::Lower => word.to_lowercase(),
             WordCase::Capitalize => {
                 let first = word.graphemes(true).next().unwrap();
-                first.to_uppercase() + &word[first.len()..].to_lowercase()
+                // Greek final sigma needs the preceding letter for context.
+                // Lowercasing can also change the first cluster's byte length.
+                let mut result = word.to_lowercase();
+                let prefix_len = result.graphemes(true).next().unwrap().len();
+                result.replace_range(..prefix_len, &first.to_uppercase());
+                result
             }
         };
         // Unicode case conversion can change both byte and grapheme counts.
@@ -4408,6 +4413,25 @@ mod tests {
                     "{key:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn alt_c_keeps_final_sigma_context_and_handles_case_expansion() {
+        let (_dir, mut editor, mut state, mut history) = vi_test_editor("", 0);
+        let capitalize = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT);
+        for (input, expected) in [
+            ("ΟΣ", "Ος"),
+            ("ßETA", "SSeta"),
+            ("İST", "İst"),
+            ("e\u{301}COLE", "E\u{301}cole"),
+        ] {
+            editor.buffer = format!("{input}!");
+            editor.cursor = 0;
+            editor
+                .handle_emacs_key(capitalize, &mut state, &mut history)
+                .unwrap();
+            assert_eq!(editor.buffer.split_at(editor.cursor), (expected, "!"));
         }
     }
 
