@@ -62,6 +62,10 @@ COMMANDS = (
     'printf "<%s>" "$0" "$#" "$@" \t; \n\t\n', 'echo "$@"\n\n',
     'printf "<%s>" "$@" tail', 'echo "$1"suffix', 'echo pre"$@"',
     'printf "<%s>" "$10" "${1}" "$*"', 'echo "$@" >side', 'echo "$1";\nfalse',
+    r'printf "\t<%s>\n\x41" "$@"', '\n \t\nprintf "%s\\n" "$1";\n\n',
+    r'printf "%s\\n" x', r'printf "%s\" x', r'printf "say \"hi\"\n"',
+    r'printf "\$1\n"', r'printf "%s$1\n" x', r'printf "\n$(echo hi)"',
+    'printf "a\\\nb"', r'printf "%n\n" n', r'printf "%s" "\n"',
 )
 
 

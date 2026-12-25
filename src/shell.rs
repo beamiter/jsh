@@ -220,7 +220,7 @@ fn simple_builtin<'a>(
     // trim a newline before the semicolon (a separate empty command).
     let text = text.trim_end_matches([' ', '\t', '\n']);
     let text = text.strip_suffix(';').unwrap_or(text);
-    let text = text.trim_start_matches([' ', '\t']);
+    let text = text.trim_start_matches([' ', '\t', '\n']);
     // Reject other programs after looking at most one builtin name ahead.
     let end = text
         .as_bytes()
@@ -243,6 +243,7 @@ fn simple_builtin<'a>(
                 append_positionals: false,
             });
         };
+        let printf_format = name == "printf" && args.is_empty();
         let word;
         if matches!(first, b'\'' | b'"') {
             let (body, tail) = rest[1..].split_once(char::from(first))?;
@@ -250,7 +251,21 @@ fn simple_builtin<'a>(
                 return None;
             }
             rest = tail;
-            word = if first == b'"' && body.contains(['\\', '$', '`']) {
+            // In a double-quoted format, \n and similar escapes reach
+            // printf intact. A final backslash may escape the quote
+            // found above, so the parser must decide where that word ends.
+            let literal = match first {
+                b'\'' => true,
+                _ if printf_format => {
+                    !body.ends_with('\\')
+                        && !body.contains("\\\\")
+                        && !body.contains(['$', '`', '\r', '\n'])
+                }
+                _ => !body.contains(['\\', '$', '`']),
+            };
+            word = if literal {
+                body
+            } else {
                 // Unbraced indices have exactly one digit. Leave missing
                 // arguments, mixed words and all operators to expansion.
                 match body.as_bytes() {
@@ -269,8 +284,6 @@ fn simple_builtin<'a>(
                     [b'$', digit @ b'1'..=b'9'] => positional.get(usize::from(*digit - b'1'))?,
                     _ => return None,
                 }
-            } else {
-                body
             };
         } else {
             let end = rest.find([' ', '\t']).unwrap_or(rest.len());
@@ -279,10 +292,7 @@ fn simple_builtin<'a>(
                 return None;
             }
         }
-        if name == "printf"
-            && args.is_empty()
-            && (word.starts_with('-') || crate::printf::may_store_count(word))
-        {
+        if printf_format && (word.starts_with('-') || crate::printf::may_store_count(word)) {
             return None;
         }
         args.push(word.to_owned());
@@ -1068,6 +1078,34 @@ mod tests {
             "echo 'x'\\\n",
         ] {
             assert!(simple_builtin(source, "", &[]).is_none(), "{source:?}");
+        }
+    }
+
+    #[test]
+    fn simple_printf_preserves_only_literal_format_escapes() {
+        let command = simple_builtin(
+            "#!/usr/bin/env jsh\n \n\tprintf \"<%s>\\n\\t\\x41\" \"$@\";\n",
+            "",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(command.args, [r"<%s>\n\t\x41"]);
+        assert!(command.append_positionals);
+        for text in [
+            r#"printf "%s\\n" x"#,
+            r#"printf "bad\" x"#,
+            r#"printf "say \"hi\"\n""#,
+            r#"printf "\$1\n""#,
+            r#"printf "$1\n""#,
+            r#"printf "\n$(echo hello)""#,
+            "printf \"\\n`echo x`\"",
+            "printf \"a\\\nb\"",
+            "printf \"a\nb\"",
+            r#"printf "%n\n" name"#,
+            r#"printf "%s" "\n""#,
+            r#"echo "\n""#,
+        ] {
+            assert!(simple_builtin(text, "", &[]).is_none(), "{text:?}");
         }
     }
 
