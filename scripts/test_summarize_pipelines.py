@@ -1,12 +1,16 @@
 """Verify paired pipeline summaries on uneven runs and malformed reports."""
 
+import contextlib
+import io
 import json
 import random
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
+import bench_value_pipelines as bench
 from summarize_pipelines import summarize
 
 
@@ -26,6 +30,64 @@ def report(first, count):
         "binary_sha256": {"baseline": "a" * 64, "candidate": "b" * 64},
         "rows": 300000, "samples_per_binary": count, "cases": {"sum": case},
     }
+
+
+class PairOrderTests(unittest.TestCase):
+    def test_reproducible_balanced_blocks_and_tails(self):
+        for count in range(1, 32):
+            first = bench.paired_first(0, "sum", count)
+            self.assertEqual(first, bench.paired_first(0, "sum", count))
+            self.assertEqual(len(first), count)
+            for i in range(0, count, 4):
+                block = first[i:i + 4]
+                self.assertLessEqual(abs(block.count("baseline") - block.count("candidate")), 1)
+        self.assertNotEqual(first, bench.paired_first(1, "sum", count))
+        self.assertNotEqual(first, bench.paired_first(0, "count", count))
+
+    def run_case(self, *options):
+        with tempfile.TemporaryDirectory() as root:
+            result = Path(root, "out.json")
+            peer = [] if "--nushell" in options else ["--baseline", __file__]
+            args = [
+                "bench", *peer, "--candidate", bench.__file__,
+                "--case", "text_count", "--samples", "9", "--warmups", "1",
+                "--rows", "8", "--output", str(result), *options,
+            ]
+            with (
+                mock.patch("sys.argv", args),
+                mock.patch.object(bench, "GNU_TIME", Path(__file__)),
+                mock.patch.object(bench, "measure", return_value=(2, 3, 1)) as measure,
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                bench.main()
+            order = [
+                "baseline" if call.args[1][0] == str(Path(__file__).resolve()) else "candidate"
+                for call in measure.call_args_list
+            ]
+            return json.loads(result.read_text()), order
+
+    def test_report_matches_measured_order_without_warmups(self):
+        data, order = self.run_case("--order-seed", "0")
+        self.assertEqual(data["order_seed"], 0)
+        self.assertEqual(data["cases"]["text_count"]["first_build"], order[2::2])
+        self.assertEqual(order[2::2], bench.paired_first(0, "text_count", 9))
+        self.assertEqual(len(order), 20)
+        self.assertTrue(all(a != b for a, b in zip(order[::2], order[1::2])))
+
+    def test_unseeded_reports_keep_alternating_order(self):
+        data, order = self.run_case()
+        self.assertNotIn("order_seed", data)
+        self.assertNotIn("first_build", data["cases"]["text_count"])
+        self.assertEqual(order, ["candidate", "baseline", "baseline", "candidate"] * 5)
+
+    def test_unsupported_modes_are_rejected(self):
+        for args in [
+            ("--references",), ("--nushell",), ("--startup-samples", "2"),
+            ("--case", "json_percentiles"),
+        ]:
+            with self.subTest(args=args), self.assertRaises(SystemExit) as err:
+                self.run_case("--order-seed", "1", *args)
+            self.assertEqual(err.exception.code, 2)
 
 
 class PipelineTests(unittest.TestCase):

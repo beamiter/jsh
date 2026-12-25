@@ -632,6 +632,21 @@ def rotated_order(labels: list[str], run: int) -> list[str]:
     return labels[shift:] + labels[:shift]
 
 
+def paired_first(seed: int, name: str, samples: int) -> list[str]:
+    """Balance first runs within blocks, independently of other workloads."""
+    rng = random.Random(f"{seed}:{name}")
+    labels = ["baseline", "candidate"]
+    first = []
+    for start in range(0, samples, 4):
+        size = min(4, samples - start)
+        block = labels * (size // 2)
+        if size % 2:
+            block.append(rng.choice(labels))
+        rng.shuffle(block)
+        first.extend(block)
+    return first
+
+
 def child_cpu_ms() -> float:
     """CPU consumed by waited children, including any timer and descendants."""
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -757,6 +772,10 @@ def main() -> None:
     parser.add_argument("--warmups", type=int, default=1)
     parser.add_argument("--samples", type=int, default=6)
     parser.add_argument(
+        "--order-seed", type=int, metavar="N",
+        help="randomize which build runs first, balanced per four measured pairs",
+    )
+    parser.add_argument(
         "--startup-samples",
         type=int,
         default=0,
@@ -769,6 +788,8 @@ def main() -> None:
     parser.add_argument("--references", action="store_true", help="also measure local Bash and jq")
     parser.add_argument("--output", type=Path, help="write JSON here instead of stdout")
     args = parser.parse_args()
+    if args.order_seed is not None and (not args.baseline or args.references or args.startup_samples):
+        parser.error("--order-seed requires --baseline without --references or --startup-samples")
     if args.startup_args < 0 or (args.startup_args and not args.startup_samples):
         parser.error("--startup-args requires a nonnegative count and --startup-samples")
     if args.nushell and (args.references or args.startup_samples or args.baseline_ref != "local"):
@@ -792,13 +813,18 @@ def main() -> None:
         "system": f"{platform.system()} {platform.machine()}",
         "cpu_affinity_count": len(os.sched_getaffinity(0)),
         "cpu_affinity": sorted(os.sched_getaffinity(0)),
-        "method": "Alternate fresh processes. Wall and child CPU times include GNU time. Peak RSS uses %M. Verify SHA-256 after every run.",
+        "method": (
+            "Alternate fresh processes. " if args.order_seed is None else
+            "Alternate warmups, then randomize first build in balanced blocks of four pairs. "
+        ) + "Wall and child CPU times include GNU time. Peak RSS uses %M. Verify SHA-256 after every run.",
         "binary_sha256": {label: file_digest(path) for label, path in binaries.items()},
         "rows": args.rows,
         "warmups_per_binary": args.warmups,
         "samples_per_binary": args.samples,
         "cases": cases,
     }
+    if args.order_seed is not None:
+        report["order_seed"] = args.order_seed
     with tempfile.TemporaryDirectory(prefix="jsh-pipelines-") as root:
         work = Path(root)
         workloads = fixtures(work, args.rows)
@@ -1032,6 +1058,8 @@ def main() -> None:
                 )
             workloads = {name: workloads[name] for name in args.case}
             comparisons = {k: v for k, v in comparisons.items() if k in workloads}
+        if args.order_seed is not None and not existing.issuperset(workloads):
+            parser.error("--order-seed requires both builds for every selected workload")
         tools, paths = {}, {}
         for program in sorted({argv[0] for argv in comparisons.values()}):
             location = shutil.which(program)
@@ -1081,8 +1109,15 @@ def main() -> None:
                         **direct_startup(work, expanded, args.startup_samples),
                     }
             samples = {key: [] for key in commands}
+            first = None
+            if args.order_seed is not None:
+                first = paired_first(args.order_seed, name, args.samples)
             for run in range(-args.warmups, args.samples):
-                for key in rotated_order(list(commands), run):
+                if first is not None and run >= 0:
+                    order = [first[run], "candidate" if first[run] == "baseline" else "baseline"]
+                else:
+                    order = rotated_order(list(commands), run)
+                for key in order:
                     argv, source = commands[key]
                     sample = measure(work, argv, source, case)
                     if run >= 0:
@@ -1097,6 +1132,8 @@ def main() -> None:
                 "output_sha256": case.expected,
                 **{key: summarize(data) for key, data in samples.items()},
             }
+            if first is not None:
+                cases[name]["first_build"] = first
     text = json.dumps(report, indent=2) + "\n"
     if args.output:
         args.output.write_text(text, encoding="utf-8")
