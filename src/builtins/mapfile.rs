@@ -3,6 +3,7 @@
 
 use crate::environment::ShellState;
 use crate::stream::{RecordReadError, RecordReader};
+use crate::variables::IndexedArray;
 use nix::libc;
 use std::os::fd::RawFd;
 
@@ -47,6 +48,44 @@ fn read_record(reader: &mut RecordReader, delimiter: u8) -> Result<Option<&[u8]>
             Err(1)
         }
     }
+}
+
+/// Consume only complete records already in the reader. Validate text and
+/// check for embedded NULs once per block. The partial tail may end inside
+/// a UTF-8 character, so leave it to the ordinary record reader.
+fn load_buffered(
+    reader: &mut RecordReader,
+    array: &mut IndexedArray,
+    delimiter: u8,
+    trim: bool,
+    stored: &mut usize,
+    stored_bytes: &mut usize,
+) -> bool {
+    let input = reader.buffer();
+    let Some(last) = memchr::memrchr(delimiter, input) else {
+        return true;
+    };
+    let block = &input[..=last];
+    // Conservative upper bounds let the ordinary path handle either limit
+    // exactly, preserving the prefix assigned before an error.
+    if block.len() > MAX_MAPFILE_RECORDS - *stored
+        || block.len() > MAX_MAPFILE_BYTES - *stored_bytes
+        || (delimiter != 0 && memchr::memchr(0, block).is_some())
+    {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(block) else {
+        return false;
+    };
+    let remove = usize::from(trim || delimiter == 0);
+    array.extend_dense(
+        text.split_inclusive(delimiter as char)
+            .map(|record| record[..record.len() - remove].to_owned()),
+    );
+    *stored_bytes += block.len() - remove * (array.len() - *stored);
+    *stored = array.len();
+    reader.consume(last + 1);
+    true
 }
 
 pub(super) fn builtin_mapfile(name: &str, args: &[String], state: &mut ShellState) -> i32 {
@@ -172,7 +211,19 @@ pub(super) fn builtin_mapfile(name: &str, args: &[String], state: &mut ShellStat
     let mut stored_bytes = 0usize;
     // The same reader drives bulk and incremental assignment. On an error
     // keep the records already consumed, including on the bulk path.
-    let mut next_line = |reader: &mut RecordReader| {
+    let mut batch = max_records.is_none() && delimiter.is_ascii();
+    let mut next_line = |reader: &mut RecordReader, bulk: Option<&mut IndexedArray>| {
+        if let Some(target) = bulk.filter(|_| batch) {
+            // Do not repeatedly scan the same block after falling back.
+            batch = load_buffered(
+                reader,
+                target,
+                delimiter,
+                trim,
+                &mut stored,
+                &mut stored_bytes,
+            );
+        }
         if max_records.is_some_and(|max| stored >= max) {
             return None;
         }
@@ -211,14 +262,24 @@ pub(super) fn builtin_mapfile(name: &str, args: &[String], state: &mut ShellStat
         stored += 1;
         Some((index, stored, line.into_owned()))
     };
-    if callback.is_none() {
-        let records = std::iter::from_fn(|| next_line(&mut reader))
-            .map(|(index, _, line)| (i64::from(index), line));
-        if state.try_load_records(&array, records) {
-            return status;
-        }
+    if callback.is_none()
+        && state.try_load_records(&array, |target| {
+            // Only a nonzero origin can wrap back to zero under the record cap.
+            if origin != 0 {
+                target.load_sparse(
+                    std::iter::from_fn(|| next_line(&mut reader, None))
+                        .map(|(index, _, line)| (i64::from(index), line)),
+                );
+            } else {
+                while let Some((index, _, line)) = next_line(&mut reader, Some(target)) {
+                    target.set(i64::from(index), line);
+                }
+            }
+        })
+    {
+        return status;
     }
-    while let Some((next_index, stored, line)) = next_line(&mut reader) {
+    while let Some((next_index, stored, line)) = next_line(&mut reader, None) {
         // The callback sees the index about to be assigned and the line,
         // before the assignment, exactly as bash evaluates it.
         if let Some(callback) = &callback {

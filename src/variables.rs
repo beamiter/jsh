@@ -222,6 +222,18 @@ impl IndexedArray {
         }
     }
 
+    /// Append consecutive records to an array being filled from index zero.
+    pub(crate) fn extend_dense(&mut self, values: impl Iterator<Item = String>) {
+        debug_assert!(self.holes == 0 && self.sparse.is_empty());
+        self.slots.extend(values.map(Some));
+    }
+
+    /// Bulk-build a nonzero mapfile origin without one tree lookup per entry.
+    pub(crate) fn load_sparse(&mut self, records: impl Iterator<Item = (i64, String)>) {
+        debug_assert!(self.is_empty());
+        self.sparse = records.collect();
+    }
+
     pub fn len(&self) -> usize {
         self.slots.len() - self.holes + self.sparse.len()
     }
@@ -1976,19 +1988,12 @@ impl ShellState {
     pub(crate) fn try_load_records(
         &mut self,
         name: &str,
-        records: impl Iterator<Item = (i64, String)>,
+        load: impl FnOnce(&mut IndexedArray),
     ) -> bool {
         let Some(array) = self.plain_record_array(name).filter(|a| a.is_empty()) else {
             return false;
         };
-        // Plain mapfile starts at zero. Its record cap is below u32::MAX,
-        // so only a nonzero -O origin can wrap back to zero.
-        let mut records = records.peekable();
-        if matches!(records.peek(), Some((0, _))) {
-            array.slots = records.map(|(_, line)| Some(line)).collect();
-        } else {
-            array.sparse = records.collect();
-        }
+        load(array);
         self.sync_env(name);
         true
     }

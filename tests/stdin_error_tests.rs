@@ -161,6 +161,29 @@ fn mapfile_bulk_and_incremental_reads_replace_malformed_text_after_trimming() {
 }
 
 #[test]
+fn mapfile_buffered_records_leave_split_unicode_and_binary_tails_intact() {
+    use std::io::Seek;
+
+    // The first byte of the three-byte character ends a 64 KiB read.
+    let mut input = b"first\n\n".to_vec();
+    input.resize(64 * 1024 - 1, b'x');
+    input.extend_from_slice("中\n".as_bytes());
+    input.extend_from_slice(b"after\nshort\0ignored\nlast\xff");
+    let mut expected = input[..input.len() - b"short\0ignored\nlast\xff".len()].to_vec();
+    expected.extend_from_slice("short\nlast�\n".as_bytes());
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&input).unwrap();
+    file.rewind().unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_jsh"))
+        .args(["-c", r#"mapfile -t a && printf '%s\n' "${a[@]}""#])
+        .stdin(file)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{:?}", result.stderr);
+    assert_eq!(result.stdout, expected);
+}
+
+#[test]
 fn mapfile_keeps_complete_records_before_an_input_error() {
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
