@@ -145,14 +145,54 @@ fn printf_option_separator_and_missing_format_match_bash() {
 }
 
 #[test]
-fn character_conversion_preserves_a_complete_unicode_character() {
-    let output = run(
-        env!("CARGO_BIN_EXE_jsh"),
-        "printf",
-        &["%c:%c", "中文", "🙂ok"],
-    );
-    assert!(output.status.success());
-    assert_eq!(output.stdout, "中:🙂".as_bytes());
+fn character_conversion_emits_one_byte_even_in_multibyte_locales() {
+    matches_bash("printf", &["%c:%c", "中文", "🙂ok"]);
+    matches_bash("printf", &["[%3.0c][%-3c][%c][%c]", "é", "中", ""]);
+    matches_bash(r#"printf '%c%n|' '你好' n; echo "$?:$n""#, &[]);
+}
+
+#[test]
+fn binary_operands_apply_to_integer_fields_and_dynamic_widths() {
+    // The host Bash may be linked to pre-C23 strto* functions that do
+    // not accept 0b. Assert the C23 results independently of that ABI.
+    for (args, expected, status) in [
+        (
+            vec!["%d:%i:%x:%u", "-0b101", " +0B010", "0b1101", "-0b1"],
+            "-5:2:d:18446744073709551615",
+            0,
+        ),
+        (vec!["[%*.*s]", "0b11", "0B1", "1234"], "[  1]", 0),
+        (vec!["[%*.*f]", "0b11", "0B1", "1234"], "[1234.0]", 0),
+        (vec!["%d:%d:%d", "-0b01012", "0b-1", "0b"], "-5:0:0", 1),
+        (vec!["%f", "0b11"], "0.000000", 1),
+    ] {
+        let out = run(env!("CARGO_BIN_EXE_jsh"), "printf", &args);
+        assert_eq!(out.status.code(), Some(status), "{args:?}");
+        assert_eq!(out.stdout, expected.as_bytes(), "{args:?}");
+        assert_eq!(out.stderr.is_empty(), status == 0, "{args:?}");
+    }
+}
+
+#[test]
+fn printf_writes_through_its_own_temporary_target_only() {
+    for script in [
+        r#"n=before; n=prefix printf 'abc%n!' n; echo "$?:$n""#,
+        r#"n=before; n=prefix printf -v v 'abc%n!' n; echo "$?:$n:$v""#,
+        r#"n=before; n=prefix printf -v n 'abc%n!' n; echo "$?:$n""#,
+        r#"n=before; n=prefix command printf 'xy%n' n; echo "$n""#,
+        r#"n=before; n=prefix builtin printf -v n 'abc'; echo "$n""#,
+        r#"n=(a b); n=x printf 'abc%n' n; echo "${n[*]}""#,
+        r#"n=(a b); n=x printf -v 'n[1]' k; echo "${n[*]}""#,
+        r#"n=before; declare -n ref=n; n=prefix printf 'abc%n' ref; echo "$n""#,
+        r#"n=before; f(){ local n=local; n=prefix printf 'abc%n' n; echo "$n"; }; f; echo "$n""#,
+        r#"n=before; f(){ printf 'abc%n' n; echo "$n"; }; n=prefix f; echo "$n""#,
+        r#"n=before; n=prefix eval 'printf "abc%n" n; echo "$n"'; echo "$n""#,
+        r#"n=before; n=prefix eval 'n=other printf "abc%n" n; echo "$n"'; echo "$n""#,
+        r#"n=before; n=prefix printf -v 'x[n]' 'abc%n!' n; echo "$n:${x[3]}""#,
+        r#"n=before; n=prefix read n <<< 'value'; echo "$n""#,
+    ] {
+        matches_bash(script, &[]);
+    }
 }
 
 // jsh targets Bash 5.2: newer host Bash releases may make range warnings

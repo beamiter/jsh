@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Audit printf against the installed Bash, including all known differences.
+"""Audit printf against the installed Bash, including version-sensitive behavior.
 
 Bash 5.2 builds can differ on binary numeric inputs such as 0b11. Temporary
-assignments, incomplete UTF-8 in -v and whole-character %c are also probes.
+assignments, incomplete UTF-8 in -v and byte counts for %c are also probes.
 A difference exits 1, including intentional behavior. Setup errors exit 2.
 """
 
