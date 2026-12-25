@@ -357,6 +357,41 @@ fn quoted_numeric_operands_follow_the_character_locale() {
 }
 
 #[test]
+fn shell_quoting_honors_the_character_locale_and_byte_precision() {
+    for setup in [
+        "LC_ALL=C",
+        "LC_ALL=POSIX",
+        "LC_ALL= LC_CTYPE=C LANG=C.UTF-8",
+        "LC_ALL=C.UTF-8 LC_CTYPE=C",
+        "unset LC_ALL; LC_CTYPE=C;",
+    ] {
+        let script = format!(
+            r#"{setup} printf -v x '[%q][%q][%q]%n' '雪 雪' $'\t中\n' "a'b😀" n; printf '%s:%s:%q' "$x" "$n" '雪 雪'"#
+        );
+        matches_bash(&script, &[]);
+    }
+    // A standalone invocation must consult the inherited locale too.
+    let actual = Command::new(env!("CARGO_BIN_EXE_jsh"))
+        .args([
+            "--norc",
+            "-c",
+            r#"printf '[%Q][%.4Q][%.4q][%q]' '雪' '12雪' '12雪' '雪 雪'"#,
+        ])
+        .env_clear()
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
+    assert!(
+        actual.status.success() && actual.stderr.is_empty(),
+        "{actual:?}"
+    );
+    assert_eq!(
+        actual.stdout,
+        br"[$'\351\233\252'][$'12\351\233'][$'12][$'\351\233\252 \351\233\252']"
+    );
+}
+
+#[test]
 fn printf_reports_closed_stdout_and_keeps_format_error_prefix() {
     for script in [
         "printf '%s' x >&-",

@@ -42,6 +42,22 @@ fn read_record(reader: &mut RecordReader, delimiter: u8) -> Result<Option<&[u8]>
     }
 }
 
+/// Return the length and count of at most `limit` complete buffered records.
+/// The vectorized count handles whole blocks while skipping. For a short
+/// request, stop at the requested delimiter without scanning the rest.
+fn buffered_prefix(input: &[u8], delimiter: u8, limit: usize) -> (usize, usize) {
+    if limit >= 64 {
+        let count = memchr::memchr_iter(delimiter, input).count();
+        if count <= limit {
+            let len = memchr::memrchr(delimiter, input).map_or(0, |last| last + 1);
+            return (len, count);
+        }
+    }
+    memchr::memchr_iter(delimiter, input)
+        .take(limit)
+        .fold((0, 0), |(_, count), end| (end + 1, count + 1))
+}
+
 /// Consume only complete records already in the reader. Validate text and
 /// check for embedded NULs once per block. The partial tail may end inside
 /// a UTF-8 character, so leave it to the ordinary record reader.
@@ -50,14 +66,21 @@ fn load_buffered(
     array: &mut PackedRecords,
     delimiter: u8,
     trim: bool,
+    max_records: Option<usize>,
     stored: &mut usize,
     stored_bytes: &mut usize,
 ) -> bool {
     let input = reader.buffer();
-    let Some(last) = memchr::memrchr(delimiter, input) else {
-        return true;
+    let remaining = max_records.unwrap_or(usize::MAX) - *stored;
+    let len = if remaining < input.len() {
+        buffered_prefix(input, delimiter, remaining).0
+    } else {
+        memchr::memrchr(delimiter, input).map_or(0, |last| last + 1)
     };
-    let block = &input[..=last];
+    if len == 0 {
+        return true;
+    }
+    let block = &input[..len];
     // Conservative upper bounds let the ordinary path handle either limit
     // exactly, preserving the prefix assigned before an error.
     if block.len() > MAX_MAPFILE_RECORDS - *stored
@@ -73,7 +96,7 @@ fn load_buffered(
     array.push_block(text, delimiter);
     *stored_bytes += block.len() - remove * (array.len() - *stored);
     *stored = array.len();
-    reader.consume(last + 1);
+    reader.consume(len);
     true
 }
 
@@ -188,11 +211,17 @@ pub(super) fn builtin_mapfile(name: &str, args: &[String], state: &mut ShellStat
     let origin = origin.unwrap_or(0);
     let read_ahead = callback.is_none() && max_records.is_none();
     let mut reader = RecordReader::new(fd, read_ahead, MAX_MAPFILE_BYTES);
-    for _ in 0..skip {
+    while skip != 0 {
         match read_record(&mut reader, delimiter) {
             Ok(Some(_)) => {}
             Ok(None) => return 0,
             Err(code) => return code,
+        }
+        skip -= 1;
+        if skip != 0 && !reader.buffer().is_empty() {
+            let (bytes, records) = buffered_prefix(reader.buffer(), delimiter, skip);
+            reader.consume(bytes);
+            skip -= records;
         }
     }
     let mut status = 0;
@@ -200,7 +229,7 @@ pub(super) fn builtin_mapfile(name: &str, args: &[String], state: &mut ShellStat
     let mut stored_bytes = 0usize;
     // The same reader drives bulk and incremental assignment. On an error
     // keep the records already consumed, including on the bulk path.
-    let mut batch = max_records.is_none() && delimiter.is_ascii();
+    let mut batch = delimiter.is_ascii();
     // Dense loads consume all their records here so split, counted and
     // unterminated records can also be copied directly from the reader.
     let mut next_line = |reader: &mut RecordReader, mut bulk: Option<&mut PackedRecords>| loop {
@@ -211,6 +240,7 @@ pub(super) fn builtin_mapfile(name: &str, args: &[String], state: &mut ShellStat
                 target,
                 delimiter,
                 trim,
+                max_records,
                 &mut stored,
                 &mut stored_bytes,
             );

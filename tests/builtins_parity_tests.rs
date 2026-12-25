@@ -1171,6 +1171,46 @@ fn mapfile_bulk_reads_keep_boundaries_and_sparse_indices() {
 }
 
 #[test]
+fn counted_mapfile_crosses_buffers_and_returns_unused_file_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    // A 64 KiB input window ends inside a multibyte character on row 7282.
+    let rows: String = (1..=24_000).map(|i| format!("{i:05}雪\n")).collect();
+    std::fs::write(dir.path().join("rows"), rows).unwrap();
+    let (stdout, code) = run_in(
+        dir.path(),
+        "/usr/bin:/bin",
+        r#"
+            {
+                mapfile -ts 8143 -n 8547 a
+                read -r next
+                printf "%s:%s:%s:%s\n" "${#a[@]}" "${a[0]}" "${a[-1]}" "$next"
+                readarray -ts 1000 -n 7000 b
+                printf "%s:%s:%s\n" "${#b[@]}" "${b[0]}" "${b[-1]}"
+            } <rows
+        "#,
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        stdout,
+        "8547:08144雪:16690雪:16691雪\n6309:17692雪:24000雪\n"
+    );
+
+    check(&[(
+        r#"
+            printf 'one\0\0雪\000three\0\0four\000rest' >f
+            {
+                mapfile -d '' -s2 -n3 a
+                read -r -d '' next
+                mapfile -d '' -n1 b
+                printf '<%s>' "${a[@]}" "$next" "${b[@]}"
+            } <f
+        "#,
+        "<雪><three><><four><rest>",
+        0,
+    )]);
+}
+
+#[test]
 fn mapfile_accepts_signed_zero_but_rejects_trailing_line_breaks() {
     check(&[
         (

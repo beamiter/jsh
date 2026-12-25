@@ -2,6 +2,7 @@
 //! libc's printf family; shell text is always written as data, never as a C
 //! printf format. (`%(fmt)T` hands `fmt` to strftime, which has no varargs and
 //! so cannot read or write memory it was not given.)
+use std::borrow::Cow;
 use std::ffi::CString;
 use std::io::{self, Write};
 
@@ -549,12 +550,20 @@ pub(crate) fn escaped_bytes(
     Ok(false)
 }
 
-/// A byte precision may cut a UTF-8 character. Quote all invalid
-/// spans as octal escapes inside the same ANSI-C quoted string.
-fn quote_bytes(bytes: &[u8]) -> String {
+fn quote_octal(out: &mut String, byte: u8) {
+    out.push('\\');
+    for shift in [6, 3, 0] {
+        out.push(char::from(b'0' + ((byte >> shift) & 7)));
+    }
+}
+
+/// A byte precision may cut a UTF-8 character. Quote all invalid spans as
+/// octal escapes inside the same ANSI-C quoted string. In a C/POSIX locale
+/// every non-ASCII byte needs this treatment, even in a valid UTF-8 scalar.
+fn quote_bytes(bytes: &[u8], single_byte: bool) -> Cow<'_, str> {
     let Some(text) = std::str::from_utf8(bytes)
         .ok()
-        .filter(|s| !s.chars().any(char::is_control))
+        .filter(|s| (!single_byte || s.is_ascii()) && !s.chars().any(char::is_control))
     else {
         let mut out = String::from("$'");
         for chunk in bytes.utf8_chunks() {
@@ -570,28 +579,30 @@ fn quote_bytes(bytes: &[u8]) -> String {
                     '\t' => out.push_str("\\t"),
                     '\\' => out.push_str("\\\\"),
                     '\'' => out.push_str("\\'"),
-                    c if c.is_control() => {
+                    c if c.is_control() || (single_byte && !c.is_ascii()) => {
                         // Each byte of the character as a three-digit octal escape.
                         for byte in c.encode_utf8(&mut [0u8; 4]).bytes() {
-                            out.push_str(&format!("\\{byte:03o}"));
+                            quote_octal(&mut out, byte);
                         }
                     }
                     c => out.push(c),
                 }
             }
             for byte in chunk.invalid() {
-                out.push_str(&format!("\\{byte:03o}"));
+                quote_octal(&mut out, *byte);
             }
         }
         out.push('\'');
-        return out;
+        return Cow::Owned(out);
     };
     if text.is_empty() {
-        return "''".to_string();
+        return Cow::Borrowed("''");
     }
-    let mut out = String::with_capacity(text.len() + 8);
+    // Plain arguments can be printed directly without copying.
+    let mut out = String::new();
+    let mut start = 0;
     let mut previous: Option<char> = None;
-    for c in text.chars() {
+    for (offset, c) in text.char_indices() {
         let special = matches!(
             c,
             ' ' | '!'
@@ -619,12 +630,17 @@ fn quote_bytes(bytes: &[u8]) -> String {
             // A tilde expands at the start of a word and after `:` or `=`.
             || (c == '~' && matches!(previous, None | Some(':' | '=')));
         if special {
+            out.push_str(&text[start..offset]);
             out.push('\\');
+            start = offset;
         }
-        out.push(c);
         previous = Some(c);
     }
-    out
+    if out.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    out.push_str(&text[start..]);
+    Cow::Owned(out)
 }
 
 /// strftime `format` for the local time at `seconds` since the epoch, as bash's
@@ -848,18 +864,19 @@ pub(crate) fn write_printf(
                             };
                             store(value, output.bytes).map_err(Error::Format)?;
                         }
-                        'q' => text(output, quote_bytes(bytes).as_bytes(), &spec)?,
-                        'Q' => {
-                            let end = spec.precision.unwrap_or(bytes.len()).min(bytes.len());
-                            let quoted = quote_bytes(&bytes[..end]);
-                            text(
-                                output,
-                                quoted.as_bytes(),
-                                &Spec {
-                                    precision: None,
-                                    ..spec
-                                },
-                            )?;
+                        'q' | 'Q' => {
+                            // %Q limits the input bytes, %q limits the quoted output.
+                            let mut spec = spec;
+                            let bytes = if conversion == 'Q' {
+                                let end = spec.precision.take().unwrap_or(bytes.len());
+                                &bytes[..end.min(bytes.len())]
+                            } else {
+                                bytes
+                            };
+                            let single_byte = *context
+                                .byte_locale
+                                .get_or_insert_with(|| byte_locale(|k| std::env::var(k).ok()));
+                            text(output, quote_bytes(bytes, single_byte).as_bytes(), &spec)?;
                         }
                         'T' => {
                             // -1 (or no argument) is now; -2 is when the shell
@@ -1010,7 +1027,7 @@ mod tests {
             ("日本", "日本"),
         ];
         for (input, expected) in cases {
-            assert_eq!(quote_bytes(input.as_bytes()), expected, "{input:?}");
+            assert_eq!(quote_bytes(input.as_bytes(), false), expected, "{input:?}");
         }
         assert_eq!(
             render("[%10q][%-6q][%.3q]", &["a b", "x", "abcdef"]).0,

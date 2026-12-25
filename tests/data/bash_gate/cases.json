@@ -253,5 +253,22 @@
     "name": "printf_partial_width",
     "script": "printf '[%*.*s]\\n' -6x 3x abcdef bad 2 hello 2>/dev/null; echo \"$?\"",
     "files": []
+  },
+  {
+    "name": "function_compound_bodies",
+    "script": "n=3; function child (n=9; echo \"$n\"); function increment (( n += 2 )); is_text() [[ \"$1\" == txt* ]]; child; increment; echo \"$n\"; is_text txt1 && echo yes; is_text bin || echo no",
+    "files": []
+  },
+  {
+    "name": "printf_byte_locale",
+    "script": "printf '<%q> <%.3Q> <%.7q>\\n' 'é中' 'é中' 'é中'",
+    "files": []
+  },
+  {
+    "name": "mapfile_skip_limit_resume",
+    "script": "printf '%s\\n' skip '' 'two words' next > data; { mapfile -t -s 1 -n 2 rows; read -r tail; printf '<%s>\\n' \"${#rows[@]}\" \"${rows[@]}\" \"$tail\"; } < data",
+    "files": [
+      "data"
+    ]
   }
 ]

@@ -540,7 +540,7 @@ def references(cases: dict[str, Case], n: int) -> dict[str, list[str]]:
             for name in (
                 "startup", "arithmetic_loop", "function_loop", "function_dispatch",
                 "assignment_loop", "prefix_loop", "prefix_read", "read_wide", "array_presence",
-                "mapfile_lines", "mapfile_load",
+                "mapfile_lines", "mapfile_load", "mapfile_counted", "mapfile_skip",
             )
             if name in cases
         },
@@ -937,12 +937,15 @@ def main() -> None:
                     'for ((i=0;i<2048;i++)); do if [[ -v a[i] ]]; then echo "$i"; fi; done',
                     digest(b"".join(b"%d\n" % i for i in range(0, 2048, 2))),
                 )
-            if args.case and {"mapfile_lines", "mapfile_load"}.intersection(args.case):
+            if args.case and {
+                "mapfile_lines", "mapfile_load", "mapfile_counted", "mapfile_skip"
+            }.intersection(args.case):
                 # Verify every stored element, including whitespace and backslashes.
                 path = work / "mapfile.txt"
+                row = b"  %d\tline\\value  \n"
                 with path.open("wb") as stream:
                     for i in range(args.rows):
-                        stream.write(b"  %d\tline\\value  \n" % i)
+                        stream.write(row % i)
                 workloads["mapfile_lines"] = Case(
                     r'''mapfile -t rows || exit 1; printf '%s\n' "${rows[@]}"''',
                     file_digest(path),
@@ -951,9 +954,22 @@ def main() -> None:
                 # Isolate array construction from expanding and printing all rows.
                 workloads["mapfile_load"] = Case(
                     r'''mapfile -t rows || exit 1; printf '%s\n' "${#rows[@]}" "${rows[0]}" "${rows[-1]}"''',
-                    digest(b"%d\n  0\tline\\value  \n  %d\tline\\value  \n" % (args.rows, args.rows - 1)),
+                    digest(b"%d\n" % args.rows + row % 0 + row % (args.rows - 1)),
                     path.name,
                 )
+                # Separate the costs of loading and skipping. Check that the
+                # next reader starts at the final row in both cases.
+                for name, skip in (("mapfile_counted", 1), ("mapfile_skip", args.rows - 2)):
+                    count = args.rows - skip - 1
+                    workloads[name] = Case(
+                        f"mapfile -t -s {skip} -n {count} rows || exit 1; "
+                        "IFS= read -r next || exit 1; "
+                        r'''printf '%s\n' "${#rows[@]}" "${rows[0]}" "${rows[-1]}" "$next"''',
+                        digest(
+                            b"%d\n" % count + row % skip + row % (args.rows - 2) + row % (args.rows - 1)
+                        ),
+                        path.name,
+                    )
             if args.case and "prefix_read" in args.case:
                 (work / "fields.txt").write_bytes(b"alpha,bravo\n" * 20000)
                 workloads["prefix_read"] = Case(
