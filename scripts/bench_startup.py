@@ -21,43 +21,54 @@ from bench_value_pipelines import direct_startup, environment, file_digest
 
 CASES = (
     "simple", "literal_printf", "positional_printf", "literal_script",
-    "short_script", "arguments", "check_file", "run_file",
+    "short_script", "arguments", "many_positionals", "check_file", "run_file",
 )
 
-EXPECTED_STDOUT = {
-    "literal_printf": b"first item=07\nsecond=23\n",
-    "positional_printf": b"<bench>\n<4>\n<first item>\n<>\n<-e>\n<*>\n",
-    "literal_script": b"<first item>\n<>\n",
-}
+METHODS = {"timed": 10, "blocking": None}
 
 
-def invocation(case: str, directory: Path) -> list[str]:
+def invocation(case: str, directory: Path) -> tuple[list[str], bytes]:
     if case == "simple":
-        return ["-c", "true"]
+        return ["-c", "true"], b""
     if case == "literal_printf":
-        return ["-c", r"""printf '%s=%02d\n' 'first item' 7 second 23"""]
+        command = r'''printf '%s=%02d\n' 'first item' 7 second 23'''
+        return ["-c", command], b"first item=07\nsecond=23\n"
     if case == "positional_printf":
-        return [
-            "-c", r'''printf '<%s>\n' "$0" "$#" "$@"''',
-            "bench", "first item", "", "-e", "*",
+        command = r'''printf '<%s>\n' "$0" "$#" "$@"'''
+        argv = ["-c", command, "bench", "first item", "", "-e", "*"]
+        return argv, b"<bench>\n<4>\n<first item>\n<>\n<-e>\n<*>\n"
+    if case == "many_positionals":
+        # 4,096 short fields keep argv below Linux's 128 KiB minimum limit
+        # even with pointer overhead. NUL framing preserves empty arguments
+        # and embedded newlines. Build and verify the bytes outside the timer.
+        fields = [
+            value
+            for i in range(512)
+            for value in (
+                f"item {i}", "", f"-{i}", f"*?[{i}]", f"$name{i}",
+                f"{i}'\"\\", f"line\n{i}", f"中\t{i}%s",
+            )
         ]
+        expected = b"".join(value.encode("utf-8") + b"\0" for value in fields)
+        return ["-c", r'''printf '%s\0' "$@"''', "bench", *fields], expected
     if case == "literal_script":
         # Keep the file independent of positional expansion to measure the
         # cost of reading and launching a single constant builtin.
         source = directory / "literal.jsh"
         source.write_bytes(b"#!/usr/bin/env jsh\nprintf '<%s>\\n' 'first item' ''\n")
-        return [source.name]
+        return [source.name], b"<first item>\n<>\n"
     if case == "short_script":
-        return ["-c", 'n=21; ((n *= 2)); test "$n" -eq 42']
+        return ["-c", 'n=21; ((n *= 2)); test "$n" -eq 42'], b""
     if case == "arguments":
-        return ["-c", 'test "$#" -eq 8192', "bench", *(["x" * 24] * 8192)]
+        return ["-c", 'test "$#" -eq 8192', "bench", *(["x" * 24] * 8192)], b""
     # Each statement consumes its operands. Verify the result on execution,
     # and use the exact same bytes for the syntax check.
     source = directory / "commands.jsh"
     source.write_text(
         "n=0\n" + "((n += 1))\n" * 10000 + 'test "$n" -eq 10000\n', encoding="utf-8"
     )
-    return ["-n", source.name] if case == "check_file" else [source.name]
+    argv = ["-n", source.name] if case == "check_file" else [source.name]
+    return argv, b""
 
 
 def deadline(_signal, _frame):
@@ -71,6 +82,7 @@ def main() -> None:
     )
     parser.add_argument("--samples", type=int, default=1000)
     parser.add_argument("--case", choices=CASES, action="append")
+    parser.add_argument("--method", choices=METHODS, help="run just one wait method (default: both)")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     binaries = {label: Path(path).resolve() for label, path in args.binary}
@@ -99,11 +111,12 @@ def main() -> None:
             if (check.returncode, check.stdout, check.stderr) != (23, b"ready", b""):
                 parser.error(f"{binary} did not pass the startup sanity check")
         for case in args.case or ["simple"]:
-            argv = invocation(case, Path(tmp))
+            argv, expected = invocation(case, Path(tmp))
             commands = {k: ([str(v), "--norc", *argv], None) for k, v in binaries.items()}
             cases[case] = {}
-            expected = EXPECTED_STDOUT.get(case, b"")
-            for method, timeout in [("timed", 10), ("blocking", None)]:
+            for method, timeout in METHODS.items():
+                if args.method and args.method != method:
+                    continue
                 signal.alarm(30 + args.samples * len(commands))
                 try:
                     result = direct_startup(
