@@ -76,7 +76,14 @@ impl<'a> Cursor<'a> {
     }
 
     fn literal(&mut self) -> &'a [u8] {
-        let n = memchr::memchr2(b'%', b'\\', self.0).unwrap_or(self.0.len());
+        // Tiny prefixes and suffixes are common around a single field.
+        // Keep them local instead of dispatching the vector search.
+        let n = if self.0.len() < 16 {
+            self.0.iter().position(|b| matches!(b, b'%' | b'\\'))
+        } else {
+            memchr::memchr2(b'%', b'\\', self.0)
+        }
+        .unwrap_or(self.0.len());
         let (bytes, tail) = self.0.split_at(n);
         self.0 = tail;
         bytes
@@ -778,6 +785,14 @@ pub(crate) fn write_printf(
                 '%' if chars.peek() == Some('%') => {
                     chars.next();
                     output.write_all(b"%")?;
+                }
+                // Plain strings have no flags, padding or precision.
+                // Keep the same byte view and counter for a later %n.
+                '%' if chars.peek() == Some('s') => {
+                    chars.next();
+                    let remaining = args.len().saturating_sub(index);
+                    let value = argument(args, &mut index);
+                    output.write_all(context.raw.bytes(remaining, value))?;
                 }
                 '%' => {
                     let (spec, conversion) =
