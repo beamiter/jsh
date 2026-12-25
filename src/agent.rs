@@ -3477,6 +3477,25 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    fn is_orphaned_zombie(stat: &[u8]) -> bool {
+        // /proc/PID/stat has "pid (comm) state ppid ...". The name can
+        // contain spaces, parentheses and even non-UTF-8 bytes.
+        stat.iter()
+            .rposition(|&byte| byte == b')')
+            .is_some_and(|end| stat[end + 1..].starts_with(b" Z 1 "))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_zombie_adopted_by_init_counts_as_an_exited_writer() {
+        assert!(is_orphaned_zombie(b"42 (a) b (c)\xff) Z 1 42 42"));
+        assert!(!is_orphaned_zombie(b"42 (a) Z 1 b) S 1 42 42"));
+        assert!(!is_orphaned_zombie(b"42 (yes) R 1 42 42"));
+        assert!(!is_orphaned_zombie(b"42 (yes) Z 10 42 42"));
+        assert!(!is_orphaned_zombie(b"42 (yes)"));
+    }
+
     #[test]
     fn continuously_writing_detached_descendant_cannot_pin_capture() {
         let mut state = ShellState::new(false);
@@ -3516,6 +3535,16 @@ mod tests {
         while Instant::now() < deadline {
             alive = unsafe { nix::libc::kill(background_pid, 0) } == 0;
             if !alive {
+                break;
+            }
+            // kill(pid, 0) still succeeds for an exited orphan if a
+            // container's PID 1 never reaps it. Keep probing live writers
+            // and retain the signal-only check when procfs is unavailable.
+            #[cfg(target_os = "linux")]
+            if std::fs::read(format!("/proc/{background_pid}/stat"))
+                .is_ok_and(|stat| is_orphaned_zombie(&stat))
+            {
+                alive = false;
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
