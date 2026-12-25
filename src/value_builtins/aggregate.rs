@@ -343,6 +343,10 @@ impl StreamProjection {
 }
 
 impl JsonReduction {
+    pub(super) fn is_numeric(&self) -> bool {
+        matches!(self.0, Reduction::Numeric(_))
+    }
+
     /// A named fold still needs its own lookup inside each projected cell.
     pub(crate) fn reads_cells(&self) -> bool {
         matches!(

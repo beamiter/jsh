@@ -202,19 +202,13 @@ impl ReadTarget for ReduceRows {
         mut parser: LineParser,
         mut source: impl FnMut(&mut LineParser) -> Option<Value> + Send + 'static,
     ) -> ReadReduction {
-        if !matches!(
-            parser.format,
-            LineFormat::Json {
-                projection: Some(RowProjection::Reduce(_)),
-                ..
-            }
-        ) {
+        // A filtered numeric fold and a histogram both project a cell.
+        // Only the reducer knows whether that cell can go to a number sink.
+        // Slices and other lazy consumers use StreamRows instead.
+        if !self.reducer.is_numeric() {
             return self.accept(line_rows(parser, source));
         }
 
-        // Only a full numeric reduction may consume multiple lines at once.
-        // Slices still use the ordinary lazy iterator, even with a numeric
-        // projection, so they can leave the next line unread.
         parser.fold = Some(Box::new(self.reducer));
         Box::new(move || {
             while let Some(row) = source(&mut parser) {
@@ -646,6 +640,35 @@ impl LineParser {
         }
     }
 
+    /// Keep the layout scanner's per-buffer scratch space off the stack
+    /// of lazy readers and filtered reductions.
+    #[inline(never)]
+    fn buffered_numbers(
+        numbers: &StreamProjection,
+        fold: &mut super::JsonReduction,
+        bytes: &[u8],
+        line_number: &mut usize,
+    ) -> usize {
+        let visitor = numbers.visitor();
+        let mut scan = visitor.buffered_objects();
+        let mut push = fold.number_sink();
+        let mut rest = bytes;
+        let mut rows = 0;
+        while let Some((number, used)) = scan(rest) {
+            let Some(len) = Self::line_length(rest, used) else {
+                break;
+            };
+            push(number);
+            rows += 1;
+            rest = &rest[len..];
+            if rest.is_empty() || crate::signal::pending_status().is_some() {
+                break;
+            }
+        }
+        *line_number += rows;
+        bytes.len() - rest.len()
+    }
+
     /// Fold a run of complete compact records directly from a single
     /// bounded buffer. Stop before the first unsupported row, including
     /// split CRLF and trailing junk, so normal line framing can resume.
@@ -661,34 +684,12 @@ impl LineParser {
         else {
             return None;
         };
-        if let Some(fold) = &mut self.fold {
-            let RowProjection::Reduce(numbers) = plan else {
-                unreachable!("numeric stream projection")
-            };
-            let visitor = numbers.visitor();
-            let mut scan = visitor.buffered_objects();
-            let mut push = fold.number_sink();
-            let mut rest = bytes;
-            let mut rows = 0;
-            while let Some((number, used)) = scan(rest) {
-                let Some(len) = Self::line_length(rest, used) else {
-                    break;
-                };
-                push(number);
-                rows += 1;
-                rest = &rest[len..];
-                if rest.is_empty() || crate::signal::pending_status().is_some() {
-                    break;
-                }
-            }
-            self.line_number += rows;
-            let consumed = bytes.len() - rest.len();
+        if let (RowProjection::Reduce(numbers), Some(fold)) = (&*plan, &mut self.fold) {
+            let consumed = Self::buffered_numbers(numbers, fold, bytes, &mut self.line_number);
             return (consumed != 0).then_some((None, consumed));
         }
-        // A projected where can skip many rows before the next value.
-        // Consume the rejected prefix in one step, stopping at the first
-        // match so a lazy consumer never reads past the item it requested.
         if let RowProjection::Columns(columns) = plan {
+            let mut push = self.fold.as_mut().map(|fold| fold.number_sink());
             let mut rest = bytes;
             while let Some((value, used)) = columns.compact_prefix(rest) {
                 let Some(len) = Self::line_length(rest, used) else {
@@ -696,8 +697,16 @@ impl LineParser {
                 };
                 self.line_number += 1;
                 rest = &rest[len..];
-                if value.is_some() || rest.is_empty() || crate::signal::pending_status().is_some() {
-                    return Some((value, bytes.len() - rest.len()));
+                if let Some(value) = value {
+                    let Some(push) = &mut push else {
+                        // Lazy readers must stop at the first match.
+                        return Some((Some(value), bytes.len() - rest.len()));
+                    };
+                    // A matching null counts as a row. A rejection never does.
+                    push(value.as_number());
+                }
+                if rest.is_empty() || crate::signal::pending_status().is_some() {
+                    break;
                 }
             }
             // Leave a split line or unsupported record for normal framing
@@ -726,7 +735,7 @@ impl LineParser {
         let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
         match &mut self.format {
             LineFormat::Json {
-                projection: Some(plan @ (RowProjection::Columns(_) | RowProjection::Filter(_))),
+                projection: Some(plan),
                 ..
             } => {
                 if let Some((value, used)) = plan.compact_prefix(bytes) {
@@ -1341,6 +1350,40 @@ mod reader_tests {
             );
             assert!(parser.buffered_projection(tail.as_bytes()).is_none());
             assert_eq!(parser.line_number, before + 2);
+        }
+    }
+
+    #[test]
+    fn filtered_folds_consume_multiple_matches_but_leave_a_partial_line_uncommitted() {
+        use crate::value_builtins::{FieldComparison, JsonReduction};
+
+        let prefix = concat!(
+            "{\"status\": 503, \"ms\": 7}\r\n",
+            "{\"status\": 200, \"ms\": 99}\n",
+            "{\"status\": 500, \"ms\": null}\n",
+            "{\"ms\": 3, \"status\": 501}\n",
+            "{\"status\": 502}\n",
+            "{\"ms\": 100}\n",
+        );
+        let input = format!("{prefix}{{\"status\": 503, \"ms\": 11}}\r");
+        for (name, args, expected) in [
+            ("math", vec!["sum".into(), "ms".into()], 10),
+            ("count", vec![], 4),
+        ] {
+            let filter = FieldComparison::new("status", "-ge", "500").unwrap();
+            let mut reducer = JsonReduction::new(name, &args).unwrap();
+            let mut parser = LineParser::new(LineFormat::Json {
+                strict: true,
+                projection: reducer.stream_projection(Some(filter)),
+            });
+            parser.fold = Some(Box::new(reducer));
+            assert_eq!(
+                parser.buffered_projection(input.as_bytes()),
+                Some((None, prefix.len()))
+            );
+            assert_eq!(parser.line_number, 6);
+            let result = parser.fold.unwrap().finish_standalone().unwrap();
+            assert_eq!(result.into_values().unwrap(), [Value::Int(expected)]);
         }
     }
 
