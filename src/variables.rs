@@ -189,37 +189,71 @@ impl VarAttrs {
     }
 }
 
-/// An unmodified mapfile result. The builtin caps the total UTF-8 payload
-/// at 256 MiB, so one 32-bit end offset suffices even for empty records.
+/// Upper bound on the UTF-8 payload stored by a single mapfile invocation.
+pub(crate) const MAX_MAPFILE_BYTES: usize = 256 * 1024 * 1024;
+/// Even empty records require indices and can later become owned strings.
+pub(crate) const MAX_MAPFILE_RECORDS: usize = MAX_MAPFILE_BYTES / size_of::<(i64, String)>();
+
+/// An unmodified mapfile result. One 32-bit end offset per record covers
+/// both the bounded payload and at most one separator byte per record.
 /// No record borrows the reader's refillable input buffer.
 #[derive(Debug, Default)]
 pub(crate) struct PackedRecords {
     text: String,
     ends: Vec<u32>,
+    // A trimmed ASCII delimiter stays in storage, outside the value.
+    // This lets complete, validated blocks be copied in a single pass.
+    separator: Option<u8>,
     // Preserve the public &String iterator for callers that require it.
     // Shell reads and printf can use slices without populating this cache.
     owned: std::sync::OnceLock<Vec<Option<String>>>,
 }
 
 impl PackedRecords {
+    pub(crate) fn new(delimiter: u8, trim: bool) -> Self {
+        Self {
+            separator: (delimiter.is_ascii() && (trim || delimiter == 0)).then_some(delimiter),
+            ..Self::default()
+        }
+    }
+
     fn reserve(&mut self, additional: usize) {
         // Grow to a power of two even when a very long record arrives
         // first. Otherwise the next append could double an almost-full
         // 256 MiB allocation.
         let end = self.text.len() + additional;
         if end > self.text.capacity() {
-            self.text
-                .reserve_exact(end.next_power_of_two() - self.text.len());
+            let capacity = end
+                .next_power_of_two()
+                .min(MAX_MAPFILE_BYTES + MAX_MAPFILE_RECORDS);
+            self.text.reserve_exact(capacity - self.text.len());
         }
     }
 
+    /// Append a validated block ending at a complete ASCII delimiter.
+    pub(crate) fn push_block(&mut self, text: &str, delimiter: u8) {
+        debug_assert!(delimiter.is_ascii() && text.as_bytes().last() == Some(&delimiter));
+        debug_assert!(self.separator.is_none_or(|byte| byte == delimiter));
+        let base = self.text.len();
+        self.reserve(text.len());
+        self.text.push_str(text);
+        self.ends.extend(
+            memchr::memchr_iter(delimiter, text.as_bytes())
+                .map(|offset| (base + offset + 1) as u32),
+        );
+    }
+
     pub(crate) fn push(&mut self, value: &str) {
-        self.reserve(value.len());
+        self.reserve(value.len() + self.separator.as_slice().len());
         self.text.push_str(value);
         self.finish_record();
     }
 
     fn finish_record(&mut self) {
+        // Individual reads also include the final unterminated record.
+        if let Some(separator) = self.separator {
+            self.text.push(char::from(separator));
+        }
         self.ends
             .push(u32::try_from(self.text.len()).expect("bounded mapfile input"));
     }
@@ -237,7 +271,7 @@ impl PackedRecords {
                 return None;
             }
         }
-        self.reserve(len);
+        self.reserve(len + self.separator.as_slice().len());
         for chunk in input.utf8_chunks() {
             self.text.push_str(chunk.valid());
             if !chunk.invalid().is_empty() {
@@ -259,7 +293,7 @@ impl PackedRecords {
         } else {
             self.ends[index - 1] as usize
         };
-        Some(&self.text[start..end])
+        Some(&self.text[start..end - self.separator.as_slice().len()])
     }
 
     fn values(&self) -> impl DoubleEndedIterator<Item = &str> + ExactSizeIterator {
@@ -313,6 +347,13 @@ impl IndexedArray {
             records: (!records.ends.is_empty()).then(|| Arc::new(records)),
             ..Self::default()
         }
+    }
+
+    /// Borrow the complete sequence when the requested suffix is already
+    /// present after every record, including the last one.
+    pub(crate) fn joined_records(&self, suffix: &[u8]) -> Option<&[u8]> {
+        let records = self.records.as_deref()?;
+        (suffix == records.separator.as_slice()).then_some(records.text.as_bytes())
     }
 
     fn unpack(&mut self) {
@@ -3370,6 +3411,32 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows.push_lossy(bytes, expected.len()), Some(expected.len()));
         assert_eq!(rows.get(1), Some(expected.as_ref()));
+    }
+
+    #[test]
+    fn packed_separators_are_visible_only_to_matching_output() {
+        let mut rows = PackedRecords::new(b':', true);
+        rows.push_block("雪::two:", b':');
+        assert_eq!(rows.push_lossy(b"\xff", 3), Some(3));
+        rows.push("last");
+        let mut array = IndexedArray::from_records(rows);
+        assert!(array.string_values().eq(["雪", "", "two", "�", "last"]));
+        assert_eq!(
+            array.joined_records(b":"),
+            Some("雪::two:�:last:".as_bytes())
+        );
+        assert!(array.joined_records(b"").is_none());
+        assert!(array.joined_records(b"::").is_none());
+        assert!(array.records.as_ref().unwrap().owned.get().is_none());
+
+        let original = array.clone();
+        assert_eq!(array.remove(1).as_deref(), Some(""));
+        assert!(array.joined_records(b":").is_none());
+        assert!(array.string_values().eq(["雪", "two", "�", "last"]));
+        assert_eq!(
+            original.joined_records(b":"),
+            Some("雪::two:�:last:".as_bytes())
+        );
     }
 
     #[test]

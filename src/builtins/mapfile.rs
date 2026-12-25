@@ -3,17 +3,9 @@
 
 use crate::environment::ShellState;
 use crate::stream::{RecordReadError, RecordReader};
-use crate::variables::{IndexedArray, PackedRecords};
+use crate::variables::{IndexedArray, PackedRecords, MAX_MAPFILE_BYTES, MAX_MAPFILE_RECORDS};
 use nix::libc;
 use std::os::fd::RawFd;
-
-/// Upper bound on the bytes one `mapfile` call stores. Input such as
-/// `/dev/zero` has no line ends at all; failing loudly beats exhausting memory.
-pub(super) const MAX_MAPFILE_BYTES: usize = 256 * 1024 * 1024;
-
-/// Even empty records need an index and can become owned strings. Give that storage
-/// its own budget so `mapfile -td ''` cannot grow without bound on NULs.
-const MAX_MAPFILE_RECORDS: usize = MAX_MAPFILE_BYTES / size_of::<(i64, String)>();
 
 /// Bash runs the `-C` callback every 5000 lines unless `-c` says otherwise.
 const DEFAULT_CALLBACK_QUANTUM: usize = 5000;
@@ -78,9 +70,7 @@ fn load_buffered(
         return false;
     };
     let remove = usize::from(trim || delimiter == 0);
-    for record in text.split_inclusive(delimiter as char) {
-        array.push(&record[..record.len() - remove]);
-    }
+    array.push_block(text, delimiter);
     *stored_bytes += block.len() - remove * (array.len() - *stored);
     *stored = array.len();
     reader.consume(last + 1);
@@ -285,7 +275,7 @@ pub(super) fn builtin_mapfile(name: &str, args: &[String], state: &mut ShellStat
                         .map(|(index, _, line)| (i64::from(index), line)),
                 );
             } else {
-                let mut records = PackedRecords::default();
+                let mut records = PackedRecords::new(delimiter, trim);
                 let row = next_line(&mut reader, Some(&mut records));
                 debug_assert!(row.is_none());
                 *target = IndexedArray::from_records(records);

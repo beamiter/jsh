@@ -161,11 +161,55 @@ fn mapfile_bulk_and_incremental_reads_replace_malformed_text_after_trimming() {
 }
 
 #[test]
+fn mapfile_printf_preserves_empty_rows_delimiters_and_the_last_argument() {
+    let cases: &[(&str, &[u8], &[u8])] = &[
+        // With no arguments printf still evaluates its format once.
+        (r#"mapfile -t a; printf '%s\n' "${a[@]}""#, b"", b"\n"),
+        (
+            r#"mapfile a; printf '%s' "${a[@]}""#,
+            b"a\n\nb\nc\nd\ne\nf\ng",
+            b"a\n\nb\nc\nd\ne\nf\ng",
+        ),
+        (
+            r#"mapfile -d '' a; printf '%s\0' "${a[@]}""#,
+            b"a\0\0b\0c\0d\0e\0f\0g",
+            b"a\0\0b\0c\0d\0e\0f\0g\0",
+        ),
+        (
+            r#"mapfile -td : a; printf '%s:' "${a[@]}"; printf '[%s]' "$_"; printf '%s,' "${a[@]}""#,
+            b"a::b:c:d:e:f:g",
+            b"a::b:c:d:e:f:g:[g]a,,b,c,d,e,f,g,",
+        ),
+        (
+            r#"mapfile -td : a; printf '%s:%s:' "${a[@]}"; unset 'a[1]'; printf '%s:' "${a[@]}""#,
+            b"a::b:c:d:e:f:g:h",
+            b"a::b:c:d:e:f:g:h::a:b:c:d:e:f:g:h:",
+        ),
+    ];
+    for &(script, input, expected) in cases {
+        let output = run_with_input(script, input);
+        assert!(output.status.success(), "{script}: {:?}", output.stderr);
+        assert_eq!(output.stdout, expected, "{script}");
+    }
+}
+
+#[test]
+fn mapfile_printf_reports_a_closed_output_descriptor() {
+    let output = run_with_input(
+        r#"mapfile -t a; { printf '%s\n' "${a[@]}"; } >&-; echo "$?""#,
+        b"a\nb\nc\nd\ne\nf\ng\nh\n",
+    );
+    assert_eq!(output.stdout, b"1\n");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("printf: write error"));
+}
+
+#[test]
 fn mapfile_buffered_records_leave_split_unicode_and_binary_tails_intact() {
     use std::io::Seek;
 
     // The first byte of the three-byte character ends a 64 KiB read.
-    let mut input = b"first\n\n".to_vec();
+    // Include enough records for borrowed array printing.
+    let mut input = b"first\n\n3\n4\n5\n6\n7\n8\n".to_vec();
     input.resize(64 * 1024 - 1, b'x');
     input.extend_from_slice("中\n".as_bytes());
     input.extend_from_slice(b"after\nshort\0ignored\nlast\xff");

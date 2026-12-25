@@ -713,6 +713,15 @@ impl StringRuns {
         Some(Self(runs))
     }
 
+    /// A single plain %s without a prefix repeats the same suffix after
+    /// every argument. Compare the decoded bytes, including escaped NULs.
+    pub(crate) fn single_suffix(&self) -> Option<&[u8]> {
+        match self.0.as_slice() {
+            [prefix, suffix] if prefix.is_empty() => Some(suffix),
+            _ => None,
+        }
+    }
+
     pub(crate) fn write<'a>(
         &self,
         output: &mut impl Write,

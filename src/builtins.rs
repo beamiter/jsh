@@ -3675,6 +3675,27 @@ pub(crate) fn printf_array(
     runs: &crate::printf::StringRuns,
     array: &crate::variables::IndexedArray,
 ) -> i32 {
+    if let Some(mut bytes) = runs.single_suffix().and_then(|s| array.joined_records(s)) {
+        // Already contiguous. Keep the usual stdout flush and error handling,
+        // but avoid copying each value and separator through the buffer.
+        return buffered_printf(std::io::BufWriter::with_capacity(0, StdoutFd), |output| {
+            use std::io::{ErrorKind, Write};
+            while !bytes.is_empty() {
+                // A full pipe can return a short write or EINTR. Check for
+                // cancellation before writing again in either case.
+                if let Some(status) = crate::signal::pending_status() {
+                    return Ok(status);
+                }
+                match output.write(&bytes[..bytes.len().min(64 * 1024)]) {
+                    Ok(0) => return Err(std::io::Error::from(ErrorKind::WriteZero).into()),
+                    Ok(n) => bytes = &bytes[n..],
+                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Ok(0)
+        });
+    }
     let output = if array.len() >= 4096 {
         std::io::BufWriter::with_capacity(64 * 1024, StdoutFd)
     } else {
