@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### 2026-12-25 — dynamic queries, array output and command traces
+
+- Check repeated integer NDJSON records and line endings together.
+  Resume the ordinary scanner on layout changes and partial records.
+- Copy complete `mapfile` blocks and write matching `printf` separators
+  directly, with checks for signals and partial writes.
+- Borrow short script contents and let `-euo pipefail` use single-command
+  dispatch when no shell state is needed. Add examples to `jsh --help`.
+- Keep short `-x` traces intact in shared pipes and preserve the command
+  status on trace write errors. Accept Bash 5.2 `printf` length modifiers.
+- Add [direct and GNU time measurements](docs/PERFORMANCE_TAILS_2026-12-25.md)
+  with a same-binary control and Linux scheduling counters.
+
 ### 2026-12-25 — numeric streams and Bash 5.3 exec
 
 - Run a single literal numeric stream query without importing shell

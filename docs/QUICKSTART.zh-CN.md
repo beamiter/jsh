@@ -166,22 +166,18 @@ python3 scripts/bench_startup.py --binary old /path/to/old/jsh \
 
 单次执行 `from-ndjson`、`from-csv` 或 `from-json --stream`，接可选的 `where` 字段比较和最终的 `math` 聚合、`count` 或 `length` 时，jsh 可以跳过导入环境变量。参数含变量展开、重定向或后续命令时，仍走完整执行流程。
 
-在仓库根目录运行以下命令可复算变化区间。区间以毫秒为单位，负数表示新版耗时更短。如果区间跨过零，现有样本还不足以判断快慢。
+[动态 NDJSON 与 mapfile 尾延迟复测](PERFORMANCE_TAILS_2026-12-25.md)对每项主负载用两种方法各跑了 4,096 对。直接启动时，30 万行动态 NDJSON 求和的 P95 缩短了 9.0%，P99 缩短了 4.8%。`mapfile -t` 读入并用 `printf` 完整输出 30 万行的 P95 缩短了 26.0%，P99 缩短了 49.8%。两种计时方式下，数组完整输出的 P99 与 P95 更接近了。动态查询的 P99 变化区间仍跨过零。峰值内存中位数分别减少 460 KiB、增加 412 KiB。
+
+在仓库根目录运行以下命令可复算变化区间。区间以毫秒为单位，负数表示耗时缩短或 P99 与 P95 的间距缩小。如果区间跨过零，现有样本还不足以判断方向。`direct` 直接启动 jsh，`wrapped` 另用 GNU time 记录峰值内存，`same` 用同一个新版程序做对照。`tmpfs` 把测试输入和输出放在内存文件系统里，单独复测。
 
 ```sh
-d=docs/performance/streaming_2026-12-25
-python3 scripts/summarize_startup.py --case literal_script "$d"/launch-*.json
-python3 scripts/summarize_startup.py --case literal_script "$d"/earlier-*.json
-python3 scripts/summarize_startup.py --case quoted_script "$d"/launch-*.json
-python3 scripts/summarize_pipelines.py "$d"/spaced-*.json
-python3 scripts/summarize_pipelines.py "$d"/dynamic-*.json
-python3 scripts/summarize_pipelines.py "$d"/shuffled-*.json
-python3 scripts/summarize_pipelines.py "$d"/main-*.json
-python3 scripts/summarize_pipelines.py "$d"/controls-*.json
-python3 scripts/summarize_pipelines.py "$d"/repeat/dynamic-*.json
-python3 scripts/summarize_pipelines.py "$d"/repeat/tail-*.json
-python3 scripts/summarize_pipelines.py "$d"/long/comparison-*.json
-python3 scripts/summarize_pipelines.py "$d"/long/identical-*.json
+d=docs/performance/tails_2026-12-25
+python3 scripts/summarize_startup.py --case literal_script "$d"/startup-*.json
+python3 scripts/summarize_startup.py --case strict_script "$d"/startup-*.json
+python3 scripts/summarize_startup.py --case strict_query "$d"/startup-*.json
+for name in direct wrapped same additional controls tmpfs; do
+  python3 scripts/summarize_pipelines.py "$d/$name"-*.json
+done
 ```
 
 ## 启动时启用 Bash 常用选项
@@ -204,6 +200,8 @@ printf '<%s>\n' 'first item' ''
 ```
 
 也可以把最后一行换成 `printf "<%s>\n" "$@"`，在终端运行 `jsh --argv0 worker -- ./demo.jsh 'first item' ''`。脚本读取 `./demo.jsh`，`$0` 是 `worker`，`$1` 和 `$2` 分别是带空格的字符串和空字符串。单命令脚本中的双引号格式可以保留传给 `printf` 的 `\n`。
+
+启用 `-euo pipefail` 后，符合上述条件的单命令脚本和只用字面量参数的数值流水线也能快速启动。使用 `-x` 会进入常规执行流程。多个命令同时向同一管道发送跟踪信息时，包含换行符在内不超过 `PIPE_BUF` 字节的整行不会被其他命令的跟踪信息打断，行与行的先后顺序可能变化。
 
 非交互模式会保留父进程传来的 `HUP`、`INT`、`QUIT`、`PIPE` 和 `TERM` 忽略设置。比如，Bash 把 jsh 作为后台任务启动时，`trap -p INT QUIT` 可以显示继承的忽略设置。显式执行 `trap - INT` 后，jsh 自身可再次被中断，子程序仍继承原来的忽略设置。
 
@@ -236,6 +234,8 @@ printf '[%.2Q]\n' 'a b'
 `printf -v name` 将输出写入变量，遇到第一个 NUL 字节就结束。`%c` 只输出首字节，`%.1s` 也可能截断多字节字符。普通标量可在 `printf '%s' "$name"`、`echo "$name"`、直接复制和外部命令参数中保留这些字节。数组和复杂展开仍可能替换非法 UTF-8。需要输出完整二进制内容时，直接重定向到文件或管道。
 
 整数、动态宽度和精度也可以采用二进制写法。例如 `printf '[%*d]' 0b100 0b101` 输出 `[   5]`。
+
+`printf` 接受长度修饰符 `h`、`l`、`L`、`j`、`z`、`t`。和 Bash 5.2 一样，`printf '%hhd' 65537` 仍输出 `65537`。`%lc` 和 `%ls` 沿用 `%c` 和 `%s` 的字节规则，与 Bash 5.3 的宽字符处理有差异。
 
 数值参数以单引号或双引号开头时，`printf` 取引号后第一个字符的数值。字符处理规则由 `LC_ALL`、`LC_CTYPE`、`LANG` 中第一个非空的设置决定。设置为 `C`、`POSIX` 或三者都为空时取首字节。UTF-8 环境下取 Unicode 码点，遇到不完整的字符则取首字节。下面两行分别输出 `195` 和 `233`。
 
@@ -289,6 +289,8 @@ printf '%s\n' "${#paths[@]}"
 ```
 
 用 `printf '%s\n' "${paths[@]}"` 输出大型索引数组时，jsh 可以按索引顺序直接读取已有字符串。空元素仍会输出一个换行。若文件名可能包含换行，改用 `printf '%s\0' "${paths[@]}"` 保留边界。
+
+向空数组连续写入时，`mapfile -t` 可以在元素内容之外保留原来的 ASCII 分隔符，每条记录最多额外占用一个字节。用相同分隔符输出时，`printf` 可以整块写入。末行没有换行时，`printf '%s\n'` 仍会补上换行。向已满的非阻塞管道写入可能失败，失败前写入的字节数会随分块位置而变化。
 
 `mapfile` 和 `readarray` 需要可写的索引数组。每次最多保存 256 MiB 的文本，64 位系统上最多保存 8,388,608 条记录，空记录也计入条数。超过限制会报错，已写入的元素会保留。每条记录只保存首个 NUL 之前的文本，无效 UTF-8 会替换为 `�`。
 

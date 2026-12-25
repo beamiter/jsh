@@ -628,9 +628,9 @@ can take the same shortcut when double quoting leaves the backslash intact.
 Mixed words, missing parameters, escaped quotes and operators still go
 through the parser. Commands that
 need shell state, including `printf -v` and `printf %n`, use normal dispatch.
-The same applies to other expansions, redirects, assignments, shell option
-changes and supervised Workspace commands. Syntax checks of a bare script
-name use the same current-directory and PATH search as execution.
+Other expansions, redirects, assignments and supervised Workspace commands
+also use normal dispatch. Syntax checks of a bare script name use the same
+current-directory and PATH search as execution.
 
 A fresh CLI can also run a complete numeric stream query without
 importing shell variables. For example, to total the duration of failed
@@ -646,6 +646,17 @@ an optional field comparison with `where`, and a final `math` reduction,
 signatures before taking this path. Use literal arguments. Variable
 expansion, redirection and additional commands use normal execution.
 A malformed line under `--strict` still fails the entire query.
+
+Both shortcuts work with `-e`, `-u` and `-o pipefail`, including combinations
+such as `jsh -euo pipefail ./report.jsh`. Other startup options, including
+`-x`, keep normal dispatch. Short scripts stay in a 512-byte buffer until
+EOF or until it fills. Further reads preserve the initial bytes, including
+UTF-8 sequences split across reads.
+
+With `-x`, Jsh writes the trace prefix, command and newline together.
+When stderr is a pipe, lines no longer than `PIPE_BUF` bytes remain intact
+even when several stages run at once. Their order can vary. A full trace
+destination no longer turns a successful command into a shell panic.
 
 CLI errors and syntax errors exit with status `2`. Command-not-found and
 missing-script failures use `127`; commands or scripts that cannot be
@@ -755,6 +766,12 @@ backslash and a space. With `%.2q` the space falls outside the two output
 bytes. `%(FORMAT)T` formats an epoch time with strftime in the local time zone
 (`TZ` is honored). Use `-1` or a missing argument for now, and `-2` for the
 shell's start time, including time spent waiting for input.
+
+Length modifiers `h`, `l`, `L`, `j`, `z` and `t` are accepted after width
+and precision. Jsh follows Bash 5.2 here. `printf '%hhd' 65537` prints
+`65537`, and `%lc` and `%ls` retain the byte behavior of `%c` and `%s`.
+Bash 5.3 handles wide characters differently. Its handling of empty
+dynamic fields and `%Q` dynamic precision also differs from Jsh.
 Use `printf --` before a format beginning with `-`.
 `printf -v NAME` (or `NAME[SUBSCRIPT]`) assigns up to the first NUL and
 limits formatted output to 64 MiB. Standard output retains embedded NULs.
@@ -819,9 +836,19 @@ systems. The record limit also applies to empty lines. These commands
 require a writable indexed array and check the target before reading.
 When filling an empty array sequentially, `mapfile` can validate complete
 records in the current buffer together. Dense loads without callbacks
-store the text and end offsets together. Indexing and printing the array
-can read those slices directly. Editing an element converts the records
-to individually owned strings. Use `-n COUNT` with a positive
+store the text and end offsets together. Jsh may keep a trimmed ASCII
+delimiter in storage, at most one extra byte per record outside the text
+limit. When `printf` repeats the same separator, Jsh can write whole
+blocks. For example, to pass lines through the array, run
+
+```sh
+jsh -c 'mapfile -t rows || exit 1; printf "%s\n" "${rows[@]}"' < input.txt
+```
+
+This command adds a newline to an unterminated final line. With no rows
+the `printf` format still runs once. Indexed reads exclude trimmed
+delimiters. Editing an element converts the records to individually
+owned strings. Use `-n COUNT` with a positive
 count to leave subsequent records available to the next reader.
 With `read -a`, the check takes place after reading the line.
 For sequential reads of a seekable regular file,
@@ -1716,7 +1743,9 @@ cargo bench --bench bench_streaming
 ```
 
 The streaming benchmark compares individual operations on identical generated
-inputs. The [streaming query report](docs/PERFORMANCE_STREAMING_2026-12-25.md)
+inputs. The [dynamic NDJSON and mapfile report](docs/PERFORMANCE_TAILS_2026-12-25.md)
+compares direct launches, GNU time and a same-binary control.
+The [streaming query report](docs/PERFORMANCE_STREAMING_2026-12-25.md)
 includes peak memory and two separate series of NDJSON tail measurements.
 The [NDJSON and array output report](docs/PERFORMANCE_NDJSON_2026-12-25.md)
 compares four latency-sensitive workloads, shuffled input and six startup
@@ -1767,9 +1796,12 @@ keeps the editor's wait for a possible LF after CR.
 
 Add `--blocking-wait` to the pipeline benchmark to wait for each child
 with a separate 120-second alarm. This avoids polling on Python versions
-that use it for timed waits. The summary script keeps the two methods
-separate. Add `--references` to include local Bash and jq commands. Add
-`--startup-samples 120` to time short invocations without GNU time.
+that use it for timed waits. To launch the shell directly without GNU
+time, use `--direct-wait`. This uses the same blocking wait and reports
+context switches and page faults in place of peak RSS. The summary script
+keeps all three methods separate. Add `--references` to include local
+Bash and jq commands. Add `--startup-samples 120` to time short
+invocations without GNU time.
 Pair it with `--startup-args 8192` to measure a second startup workload
 that checks the number of positional arguments.
 
@@ -1788,11 +1820,15 @@ for a command ending in a newline. Use `--case many_positionals`
 to check the output of 4,096 arguments, including empty and multiline values.
 Use `--case commented_script` for a script with header and trailing comments,
 or `--case stream_query` for a filtered sum over a three-record file.
+Use `--case strict_script` or `--case strict_query` for the literal script
+or the three-record query with `-euo pipefail`.
 Use `scripts/summarize_startup.py` and `scripts/summarize_pipelines.py` to pool
 paired reports from the same builds. The first estimates the change in P99
 launch latency. The second estimates changes in both P95 and P99 pipeline
-time. Use `--case ndjson_dynamic_file_sum` to read a named file, or
-`--case ndjson_irregular_layout_sum` for shuffled field layouts.
+time and in the gap between them. A narrower gap means the slowest
+percentiles are closer together. Use `--case ndjson_dynamic_file_sum`
+to read a named file or `--case ndjson_irregular_layout_sum` for
+shuffled field layouts.
 When comparing two builds, use `--order-seed 3301` to shuffle which
 build goes first, balanced every four measured pairs. The report records
 the resulting order for each workload.
@@ -1852,7 +1888,7 @@ python3 scripts/check_startup_options.py --jsh target/debug/jsh
 python3 scripts/bash_compat_gate.py --jsh target/debug/jsh
 ```
 
-For a deeper Linux check, add the 471-case `printf` comparison
+For a deeper Linux check, add the 500-case `printf` comparison
 (including byte-valued scalars) and 59 background and inherited signal probes below.
 The signal comparison targets Bash 5.2, including on Bash 5.3 hosts.
 The numeric checks independently verify the sum or input error.

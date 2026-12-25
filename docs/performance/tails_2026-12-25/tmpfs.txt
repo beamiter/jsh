@@ -1,0 +1,9 @@
+09:17:08 tmpfs 1 cpu=3
+09:17:39 tmpfs 2 cpu=4
+09:18:11 tmpfs 3 cpu=0
+09:18:42 tmpfs 4 cpu=2
+09:19:14 tmpfs 5 cpu=0
+09:19:49 tmpfs 6 cpu=2
+09:20:26 tmpfs 7 cpu=3
+09:21:04 tmpfs 8 cpu=4
+09:21:39 finished
