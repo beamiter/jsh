@@ -404,7 +404,7 @@ def histogram(indices: range) -> str:
 
 
 def filtered_metrics(directory: Path, n: int) -> dict[str, Case]:
-    """A selective query and a grouped query with unrelated columns."""
+    """Selective and unfiltered queries on records with several changing columns."""
     with (
         (directory / "requests.json").open("wb") as array,
         (directory / "requests.jsonl").open("wb") as lines,
@@ -437,6 +437,12 @@ def filtered_metrics(directory: Path, n: int) -> dict[str, Case]:
         ("ndjson", "from-ndjson --strict", "requests.jsonl"),
         ("csv", "from-csv", "requests.csv"),
     ):
+        # Service and region change on every row, before and after ms.
+        # Include every row in the numeric reduction.
+        if label in {"ndjson", "json"}:
+            queries[f"{label}_dynamic_sum"] = Case(
+                f"{reader} | math sum ms", number(n * (n - 1) // 2), source
+            )
         prefix = f"{reader} | where status -ge 500"
         queries[f"{label}_histogram"] = Case(
             f"{reader} | histogram service | to-json", all_services, source
@@ -748,7 +754,9 @@ def main() -> None:
             if args.case and any(name.endswith("_spaced_sum") for name in args.case):
                 workloads.update(spaced_metrics(work, args.rows))
             if args.case and any(
-                name.endswith(("_cross_sum", "_get_sum", "_filtered_groups", "_histogram"))
+                name.endswith((
+                    "_cross_sum", "_get_sum", "_filtered_groups", "_histogram", "_dynamic_sum"
+                ))
                 for name in args.case
             ):
                 workloads.update(filtered_metrics(work, args.rows))
@@ -835,6 +843,18 @@ def main() -> None:
                     out.write(b'{"\\u006e":%d,"v":true,"tag":"text"}]' % (args.rows - 1))
                 workloads["json_late_fallback"] = Case(
                     "from-json | math sum n", number(args.rows * (args.rows - 1) // 2), path.name
+                )
+            if args.case and "ndjson_varying_tag_sum" in args.case:
+                # Same length, keys, types and query as ndjson_stream_sum.
+                # Only the four bytes of the tag following n vary.
+                path = work / "varying-tag.jsonl"
+                with path.open("wb") as stream:
+                    for i in range(args.rows):
+                        stream.write(b'{"n":%d,"v":true,"tag":"%04d"}\n' % (i, i % 10_000))
+                workloads["ndjson_varying_tag_sum"] = Case(
+                    "from-ndjson --strict | math sum n",
+                    number(args.rows * (args.rows - 1) // 2),
+                    path.name,
                 )
             # Keep compact CRLF rows and rows needing the general decoder
             # separate. They exercise different framing and validation paths.
