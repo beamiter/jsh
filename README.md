@@ -241,6 +241,9 @@ With an immediately following `count`, `length` or numeric `math` reduction,
 requested number as each record arrives. Grouped summaries, histograms and
 field predicates can use different columns in the same pass. CSV readers find
 the columns once in the header. Unselected fields are still validated.
+For complete NDJSON reductions, Jsh can reuse the validated bytes around
+a changing numeric field within an input buffer. A different prefix or
+suffix returns the remaining records to the ordinary scanner.
 For a strict `get`, the first matching record can supply a spelling
 suggestion. If it lacks the requested field, `get` looks for another
 match to distinguish a singleton error from a null in a table. Use
@@ -551,10 +554,13 @@ Important options:
 - `-s, --stdin` reads a program from standard input.
 - `-a`, `-e`, `-f`, `-u`, `-x`, `-C`, `-E` and `-T` set the corresponding
   shell options before the first command. Use `+` to turn an option off.
-  The named forms include `-o pipefail` and `+o pipefail`. Put options
-  before the input selector or in the same cluster, as in `-euc` or
-  `-eus`. Jsh treats words following `-s` as positional arguments after
-  an optional `--`. The word after `-c` is the command string.
+  The named forms include `-o pipefail` and `+o pipefail`. Short options
+  can precede, follow or share a cluster with `-c` and `-s`. For example,
+  `-euc` and `-c -eu` both enable errexit and nounset. Use `--` to end
+  option parsing before the first operand, as in `-s -e -- -x`. With
+  `-cs` the command string wins and both mode letters appear in `$-`.
+  The long form `--command` takes the next word literally. After
+  `--stdin` and an optional `--`, all words are positional arguments.
 - `-n, --noexec, --check` parses input without executing it.
 - `-i, --interactive` requires an interactive terminal editor and cannot be
   combined with syntax-check mode or an explicit command, script, or stdin.
@@ -581,10 +587,12 @@ an unhandled failure, including a failure before the last pipeline stage.
 jsh -euo pipefail -c 'printf "%s\n" "$1" | tr a-z A-Z' task ready
 ```
 
-A single `-c` invocation of `echo`, ordinary `printf`, `:`, `true` or `false`
-with constant arguments can skip environment import. Jsh first parses the
-entire program. Expansions, redirects, assignments, shell options and
-supervised Workspace commands use normal dispatch. Syntax checks of a
+A fresh CLI process can skip environment import for empty input or a single
+`echo`, ordinary `printf`, `:`, `true` or `false`. Jsh parses the entire
+command string, script or standard input first. Arguments can be literals
+or individually quoted positional parameters such as `"$0"`, `"$1"`, `"$#"`
+and `"$@"`. Other expansions, redirects, assignments, shell option changes
+and supervised Workspace commands use normal dispatch. Syntax checks of a
 bare script name use the same current-directory and PATH search as execution.
 
 CLI errors and syntax errors exit with status `2`. Command-not-found and
@@ -666,16 +674,21 @@ evaluates each argument. `let NAME = EXPR`, with a bare `=`, remains jsh's
 typed binding.
 
 `printf` supports field flags, width and precision, dynamic `*` fields, and
-`%s`, `%b`, `%c`, `%q`, `%d`, `%i`, `%u`, `%o`, `%x`, `%X`, `%f`, `%F`, `%e`,
+`%s`, `%b`, `%c`, `%q`, `%Q`, `%d`, `%i`, `%u`, `%o`, `%x`, `%X`, `%f`, `%F`, `%e`,
 `%E`, `%g`, `%G` and `%(FORMAT)T`. Formats repeat over remaining arguments. `%b`
 decodes escapes; `\c` in a `%b` argument stops output. `%q` quotes its argument
 for reuse as shell input, as bash does (`''`, backslash escapes, or `$'...'` for
-control characters). `%(FORMAT)T` formats an epoch time with strftime in the
-local time zone (`TZ` is honored); `-1` or a missing argument is now and `-2` is
-when the shell started. Use `printf --` before a format beginning with `-`.
-`printf -v NAME` (or `NAME[SUBSCRIPT]`) assigns the output instead of printing
-it; that output is limited to 64 MiB. Width and precision are capped at
-1,048,576 per field; floating-point formatting uses `f64`. String precision
+control characters). Bash 5.2's `%Q` applies a literal precision to the input
+before quoting. For example, `printf '%.2Q' 'a b'` prints `a` followed by a
+backslash and a space. With `%.2q` the space falls outside the two output
+bytes. `%(FORMAT)T` formats an epoch time with strftime in the local time zone
+(`TZ` is honored). Use `-1` or a missing argument for now, and `-2` for the
+shell's start time, including time spent waiting for input.
+Use `printf --` before a format beginning with `-`.
+`printf -v NAME` (or `NAME[SUBSCRIPT]`) assigns up to the first NUL and
+limits formatted output to 64 MiB. Standard output retains embedded NULs.
+Width and precision are capped at 1,048,576 per field. Floating-point
+formatting uses `f64`. String precision
 counts bytes; `%c` preserves one complete Unicode character. Output is
 streamed, and write failures return a failure status. `echo -e` shares
 hexadecimal, octal and Unicode escapes and `\c` handling.
@@ -1652,9 +1665,9 @@ including nested defaults, empty arrays and custom field separators.
 The `read` comparison checks 52,200 combinations of input, field
 separators and destinations per input mode. The `mapfile` comparison
 includes 10,716 cases covering delimiters, numeric options, destination
-arrays and callbacks. Another 768 cases check startup flags, positional
+arrays and callbacks. Another 1,288 cases check startup flags, positional
 arguments and xtrace for command, script and stdin input. A separate
-36-case Linux gate checks stdout, stderr, status and selected files with
+42-case Linux gate checks stdout, stderr, status and selected files with
 no exceptions. Run the comparisons with
 
 ```sh

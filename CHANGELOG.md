@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### 2026-12-25 — NDJSON sums, shell arrays and command-line editing
+
+- Reduce complete NDJSON records directly in the read buffer. Verify
+  unchanged bytes around a selected field and fall back when records differ.
+- Store sequential indexed array elements contiguously, including those
+  read by `mapfile`. Keep large sparse indices and correctly resolve negative
+  subscripts even when the last index is the largest signed integer.
+- Parse Bash options after `-c` and `-s`. Avoid importing the environment for
+  more single-builtin programs and retain the shell start time during reads.
+- Add `printf %Q`, reuse repeated string formats, report closed output
+  descriptors and stop variable assignment at the first NUL.
+- Use Alt-Y after Ctrl-Y to cycle through up to ten recent cuts. Undo
+  restores the line before the initial yank.
+- Expand the stable Bash 5.2 gate to 42 cases and check 1,288 startup
+  combinations against Bash.
+
 ### 2026-12-23 — startup, compact queries and array loading
 
 - Apply Bash-style shell options such as `-euo pipefail` on startup and
