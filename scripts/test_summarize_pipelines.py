@@ -218,6 +218,9 @@ class PipelineTests(unittest.TestCase):
             candidate = sorted(i * 17 % 103 for i in baseline)
             changes["p95"].append(candidate[113] - baseline[113])
             changes["p99"].append(candidate[118] - baseline[118])
+        gaps = sorted(b - a for a, b in zip(changes["p95"], changes["p99"], strict=True))
+        self.assertEqual(case["p99_minus_p95_wall_delta_ms"], new[118] - new[113] - 5)
+        self.assertEqual(case["p99_minus_p95_wall_interval_95_ms"], [gaps[4], gaps[194]])
         for key, deltas in changes.items():
             deltas.sort()
             self.assertEqual(case[f"{key}_wall_interval_95_ms"], [deltas[4], deltas[194]])
@@ -241,6 +244,17 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result["p99_cpu_interval_95_ms"], [0, 12])
         self.assertEqual(result["results"]["candidate"]["cpu_ms"]["p99"], 42)
         self.assertEqual(result["results"]["baseline"]["cpu_ms"]["p99"], 30)
+
+    def test_constant_speedup_leaves_tail_gap_unchanged(self):
+        data = report(1, 200)
+        case = data["cases"]["sum"]
+        case["candidate"]["ms"] = [v - 1 for v in case["baseline"]["ms"]]
+        self.a.write_text(json.dumps(data))
+        self.args.files = [self.a]
+        result = summarize(self.args)["cases"]["sum"]
+        self.assertEqual(result["p99_wall_delta_ms"], -1)
+        self.assertEqual(result["p99_minus_p95_wall_delta_ms"], 0)
+        self.assertEqual(result["p99_minus_p95_wall_interval_95_ms"], [0, 0])
 
     def test_wait_methods_do_not_mix(self):
         data = report(21, 40)

@@ -7,7 +7,8 @@ Resample contiguous nonoverlapping blocks independently within each report.
 The block size must divide every report's sample count. Deltas are candidate
 minus baseline in ms. P50 is the median. P95, P99 and the two endpoints of
 the 95% bootstrap interval use nearest ranks. CPU percentiles and intervals
-use child CPU time with the same resampled rounds as wall time. Keep timed,
+use child CPU time with the same resampled rounds as wall time. The change
+in wall-time P99 minus P95 uses both ranks in each draw. Keep timed,
 blocking and direct waits separate. Reports predating wait_method used timed waits.
 """
 
@@ -116,6 +117,12 @@ def summarize(args):
                 case[f"{key}_{measure}_interval_95_ms"] = interval(
                     args, groups, samples["baseline"], samples["candidate"], percentile=percentile
                 )
+        case["p99_minus_p95_wall_delta_ms"] = round(
+            case["p99_wall_delta_ms"] - case["p95_wall_delta_ms"], 6
+        )
+        case["p99_minus_p95_wall_interval_95_ms"] = interval(
+            args, groups, walls["baseline"], walls["candidate"], percentile=99, subtract_percentile=95
+        )
     return {
         "wait_method": first_method,
         "rows": first_rows, "binary_sha256": first_builds, "samples_per_binary": total,

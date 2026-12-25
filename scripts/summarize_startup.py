@@ -59,15 +59,20 @@ def percentiles(samples):
     }
 
 
-def interval(args, groups, baseline, candidate, percentile=99):
+def interval(args, groups, baseline, candidate, percentile=99, *, subtract_percentile=None):
+    """Interval for the change in one rank or in the gap between two ranks.
+
+    A gap uses both ranks of the same resampled observations in each draw.
+    Subtracting the endpoints of separate intervals would lose that pairing.
+    """
     # Sort once. A block drawn k times contributes k copies of each sample.
     def index(values):
         blocks = ((value, i // args.block_size) for i, value in enumerate(values))
         return sorted(blocks, reverse=True)
 
-    def quantile(ranked, weights):
+    def quantile(ranked, weights, rank):
         # Skip n - ceil(n * percentile / 100) observations from the top.
-        skip = len(ranked) * (100 - percentile) // 100
+        skip = len(ranked) * (100 - rank) // 100
         for value, block in ranked:
             skip -= weights[block]
             if skip < 0:
@@ -81,7 +86,11 @@ def interval(args, groups, baseline, candidate, percentile=99):
         for group in groups:
             for block in rng.choices(group, k=len(group)):
                 weights[block] += 1
-        changes.append(quantile(new, weights) - quantile(old, weights))
+        delta = quantile(new, weights, percentile) - quantile(old, weights, percentile)
+        if subtract_percentile is not None:
+            delta -= (quantile(new, weights, subtract_percentile)
+                      - quantile(old, weights, subtract_percentile))
+        changes.append(delta)
     changes.sort()
     return [round(changes[(q * len(changes) - 1) // 40], 6) for q in (1, 39)]
 
