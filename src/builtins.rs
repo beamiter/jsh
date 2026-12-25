@@ -3672,7 +3672,7 @@ pub(crate) fn printf_array(
     } else {
         std::io::BufWriter::new(StdoutFd)
     };
-    buffered_printf(output, |output| runs.write(output, array.values()))
+    buffered_printf(output, |output| runs.write(output, array.string_values()))
 }
 
 fn buffered_printf(
@@ -3933,6 +3933,20 @@ fn builtin_exec(args: &[String], state: &mut ShellState, raw: &crate::expand::By
             .map(|old| (sig, old))
     })
     .collect();
+    if crate::signal::is_user_ignored(nix::libc::SIGPIPE) {
+        // Command resets SIGPIPE immediately before running pre_exec
+        // hooks, including for an in-place exec. Restore explicit and
+        // inherited ignores there. A failed exec restores saved below.
+        // SAFETY: only async-signal-safe signal(2) and errno access.
+        unsafe {
+            command.pre_exec(|| {
+                if nix::libc::signal(nix::libc::SIGPIPE, nix::libc::SIG_IGN) == nix::libc::SIG_ERR {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
     let error = command.exec();
     for (sig, old) in saved {
         let _ = unsafe { signal::sigaction(sig, &old) };

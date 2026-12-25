@@ -52,8 +52,6 @@ WAIT = r'''p=$!; wait "$p"; printf "wait=%s\n" "$?"'''
 
 
 def reset_signals():
-    # Rust ignores SIGPIPE before main, masking a real inherited PIPE ignore.
-    # Start with default PIPE and test an explicit trap in the running shell.
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     for sig in (
         signal.SIGINT, signal.SIGQUIT, signal.SIGHUP, signal.SIGTERM,
@@ -92,6 +90,29 @@ def audit(work: Path, bash: Path, jsh: Path) -> int:
         expected = run(bash, script, bash, child)
         for label, driver in (("bash", bash), ("jsh", jsh)):
             compare(f"{label}/launch/{name}", expected, run(driver, script, jsh, child))
+
+    # Use a real shell parent to cover both sides of the exec boundary.
+    for name, child in {
+        "entry": "trap -p PIPE; kill -PIPE $$; echo OK",
+        "catch": "trap 'echo BAD' PIPE; trap -p PIPE; kill -PIPE $$; echo OK",
+        "reset": "trap - PIPE; trap -p PIPE; kill -PIPE $$; echo OK",
+        "subshell": "(trap -p PIPE); echo parent",
+        "child": "/bin/sh -c 'kill -PIPE $$; echo OK'; echo child=$?",
+        "exec": "exec /bin/sh -c 'kill -PIPE $$; echo OK'",
+        "async": "/bin/sh -c 'kill -PIPE $$; echo OK' & " + WAIT,
+        "pipeline": "/bin/sh -c 'kill -PIPE $$; echo OK' | cat; echo parent",
+    }.items():
+        script = """trap '' PIPE; exec "$1" --norc -c "$2" """
+        expected = run(bash, script, bash, child)
+        for label, driver in (("bash", bash), ("jsh", jsh)):
+            compare(f"{label}/pipe/{name}", expected, run(driver, script, jsh, child))
+
+    for name, script in {
+        "default": "kill -PIPE $$; echo BAD",
+        "reset": "trap '' PIPE; trap - PIPE; kill -PIPE $$; echo BAD",
+        "caught": "trap 'echo hit' PIPE; kill -PIPE $$; trap - PIPE; kill -PIPE $$",
+    }.items():
+        compare(f"pipe/{name}", run(bash, script), run(jsh, script))
 
     for name, body in GROUPS.items():
         prefix = "trap '' INT QUIT; " if name == "both-reset" else ""

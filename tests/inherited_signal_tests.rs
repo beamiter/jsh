@@ -210,3 +210,33 @@ fn ignored_chld_preserves_wait_status_until_exec() {
         );
     }
 }
+
+#[test]
+fn pipe_distinguishes_inheritance_from_runtime_and_explicit_ignores() {
+    for script in [
+        "trap -p PIPE; trap 'echo caught' PIPE; trap -p PIPE; kill -PIPE $$; echo survived",
+        "trap - PIPE; trap -p PIPE; kill -PIPE $$; echo survived",
+        "(trap -p PIPE); /bin/sh -c 'kill -PIPE $$; echo child'; echo status=$?",
+        "/bin/sh -c 'kill -PIPE $$; echo child' | cat; echo parent",
+        "exec /bin/sh -c 'kill -PIPE $$; echo exec'",
+        "shopt -s execfail; exec ./missing 2>/dev/null; trap -p PIPE; kill -PIPE $$; echo after",
+    ] {
+        check(script, &[libc::SIGPIPE]);
+    }
+    check(
+        "trap '' PIPE; exec /bin/sh -c 'kill -PIPE $$; echo exec'",
+        &[],
+    );
+    for script in [
+        "kill -PIPE $$; echo unexpected",
+        "trap '' PIPE; trap - PIPE; kill -PIPE $$; echo unexpected",
+        "trap 'echo caught' PIPE; kill -PIPE $$; trap - PIPE; kill -PIPE $$; echo unexpected",
+    ] {
+        let expected = run("/bin/bash", script, &[]);
+        let actual = run(env!("CARGO_BIN_EXE_jsh"), script, &[]);
+        assert_eq!(expected.status.signal(), Some(libc::SIGPIPE), "{script}");
+        assert_eq!(actual.status, expected.status, "{script}");
+        assert_eq!(actual.stdout, expected.stdout, "{script}");
+        assert_eq!(actual.stderr, expected.stderr, "{script}");
+    }
+}

@@ -119,8 +119,20 @@ fn currently_ignored(number: i32) -> bool {
     }
 }
 
+static INHERITED_PIPE: AtomicBool = AtomicBool::new(false);
+
+/// Binary initializer, before the standard library sets its own ignore.
+#[doc(hidden)]
+pub extern "C" fn save_inherited_pipe() {
+    INHERITED_PIPE.store(currently_ignored(libc::SIGPIPE), Ordering::Relaxed);
+}
+
 pub(crate) fn capture_cli_ignores() {
-    let mut mask = 0;
+    let mut mask = if INHERITED_PIPE.load(Ordering::Relaxed) {
+        signal_bit(libc::SIGPIPE)
+    } else {
+        0
+    };
     for number in ENTRY_SIGNALS {
         if currently_ignored(number) {
             mask |= signal_bit(number);
@@ -135,8 +147,8 @@ pub(crate) fn ignored_on_entry(number: i32) -> bool {
 }
 
 /// Called before the first noninteractive trap can alter a disposition.
-/// Rust ignores PIPE before main, so it cannot establish an inherited
-/// ignore. A script can still explicitly catch, ignore and reset PIPE.
+/// PIPE was sampled before Rust startup. Never infer it from the runtime
+/// disposition or a temporary ignore installed by the shell.
 pub(crate) fn take_entry_ignores() -> Option<impl Iterator<Item = i32>> {
     if !CHECK_REMAINING.swap(false, Ordering::SeqCst) {
         return None;
@@ -543,7 +555,13 @@ fn install_handlers(interrupt_flags: SaFlags) {
         replace(Signal::SIGTSTP, &sa_ignore);
         replace(Signal::SIGTTIN, &sa_ignore);
         replace(Signal::SIGTTOU, &sa_ignore);
-        signal::sigaction(Signal::SIGPIPE, &sa_ignore).ok();
+        if capture && !ignored_on_entry(libc::SIGPIPE) {
+            // A noninteractive script and its trap resets use the default
+            // disposition unless its launcher explicitly ignored PIPE.
+            let _ = set_disposition(libc::SIGPIPE, libc::SIG_DFL, 0);
+        } else {
+            signal::sigaction(Signal::SIGPIPE, &sa_ignore).ok();
+        }
         // Handle SIGHUP to trigger graceful shutdown (save session, then exit).
         let sa_hup = SigAction::new(
             SigHandler::Handler(sighup_handler),
