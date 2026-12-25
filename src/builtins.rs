@@ -3829,13 +3829,14 @@ fn builtin_exec(args: &[String], state: &mut ShellState, raw: &crate::expand::By
     }
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
-    // Caught handlers reset at exec, but ignored job-control/SIGPIPE handlers
-    // do not. Give the replacement the same defaults as an ordinary child,
-    // and restore the exact prior dispositions if exec fails and we continue.
+    // Ignored dispositions survive exec. Bash 5.2 also drops the temporary
+    // INT and QUIT ignores of a background job here. Restore the exact
+    // prior dispositions if exec fails and we continue.
     use nix::sys::signal::{self, SaFlags, SigAction, SigHandler, SigSet, Signal};
     let default = SigAction::new(SigHandler::SigDfl, SaFlags::empty(), SigSet::empty());
     let saved: Vec<_> = [
         Signal::SIGINT,
+        Signal::SIGQUIT,
         Signal::SIGHUP,
         Signal::SIGTERM,
         Signal::SIGTSTP,
@@ -3870,14 +3871,14 @@ fn builtin_exec(args: &[String], state: &mut ShellState, raw: &crate::expand::By
         126
     };
     eprintln!("jsh: exec: {program}: {error}");
-    if !state.interactive
-        && !state
-            .shell_opts
-            .shopt_opts
-            .get("execfail")
-            .copied()
-            .unwrap_or(false)
-    {
+    // Bash always exits a subshell on exec failure, even with execfail.
+    let execfail = state
+        .shell_opts
+        .shopt_opts
+        .get("execfail")
+        .copied()
+        .unwrap_or(false);
+    if state.in_subshell || (!state.interactive && !execfail) {
         EXIT_CODE.store(status, std::sync::atomic::Ordering::SeqCst);
         EXIT_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
     }

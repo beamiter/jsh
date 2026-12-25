@@ -105,6 +105,41 @@ fn asynchronous_programs_ignore_int_and_quit_without_job_control() {
 }
 
 #[test]
+fn background_exec_only_preserves_explicit_and_inherited_ignores() {
+    // Bash 5.2 drops both temporary ignores at exec, even for a simple
+    // background command. Bash 5.3 keeps them, so pin the target behavior.
+    let exec = "exec /bin/bash --norc -c 'trap -p INT QUIT; echo child'";
+    for (template, ignored, traps) in [
+        ("EXEC", &[][..], ""),
+        ("true && EXEC", &[], ""),
+        ("trap 'echo parent' QUIT; false || EXEC", &[], ""),
+        ("{ EXEC; }", &[], ""),
+        (": | EXEC", &[], ""),
+        ("trap '' QUIT; EXEC", &[], "trap -- '' SIGQUIT\n"),
+        ("true && EXEC", &[libc::SIGINT], "trap -- '' SIGINT\n"),
+        ("true && EXEC", &[libc::SIGQUIT], "trap -- '' SIGQUIT\n"),
+    ] {
+        let script = format!("{} & wait $!; echo wait=$?", template.replace("EXEC", exec));
+        let actual = run(env!("CARGO_BIN_EXE_jsh"), &script, ignored);
+        let expected = format!("{traps}child\nwait=0\n");
+        assert!(actual.status.success(), "{script}: {actual:?}");
+        assert_eq!(actual.stdout, expected.as_bytes(), "{script}: {ignored:?}");
+        assert!(actual.stderr.is_empty(), "{script}: {actual:?}");
+    }
+}
+
+#[test]
+fn execfail_only_allows_the_parent_shell_to_continue() {
+    for script in [
+        "shopt -s execfail; { exec /jsh-no-exec-861f725a 2>/dev/null; echo unexpected; } & wait $!; echo wait=$?",
+        "shopt -s execfail; (exec /jsh-no-exec-861f725a 2>/dev/null; echo unexpected); echo status=$?",
+        "shopt -s execfail; trap '' QUIT; exec /jsh-no-exec-861f725a 2>/dev/null; echo status=$?; trap -p QUIT",
+    ] {
+        check(script, &[]);
+    }
+}
+
+#[test]
 fn explicit_resets_in_asynchronous_groups_distinguish_int_and_quit() {
     for script in [
         r#"{ trap - INT; kill -INT "$BASHPID"; echo unexpected; } & wait $!; echo wait=$?"#,

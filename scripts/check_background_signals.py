@@ -107,8 +107,32 @@ def audit(work: Path, bash: Path, jsh: Path) -> int:
         "other-ignores": """trap '' XFSZ USR1; "$1" --norc -c 'trap -p XFSZ USR1' & """ + WAIT,
         "chld": "trap '' CHLD; /bin/sh -c 'exit 7' & " + WAIT,
         "pipe": "trap -p PIPE; trap 'echo caught' PIPE; kill -PIPE $$; trap - PIPE; trap -p PIPE",
+        "execfail": "shopt -s execfail; { exec ./missing 2>/dev/null; echo unexpected; } & " + WAIT,
     }.items():
         compare(name, run(bash, script, bash), run(jsh, script, jsh))
+
+    # Bash 5.3 preserves temporary asynchronous INT/QUIT ignores across
+    # exec. Compare directly on 5.2 and pin its results on other hosts.
+    bash52 = run(bash, 'echo "${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}"')[1] == b"5.2\n"
+    replacement = '''exec "$1" --norc -c 'trap -p INT QUIT; echo child' & '''
+    for name, prefix, expected in (
+        ("direct", "", b""),
+        ("and", "true && ", b""),
+        ("pipeline", ": | ", b""),
+        ("caught", "trap 'echo caught' QUIT; ", b""),
+        ("ignored", "trap '' QUIT; ", b"trap -- '' SIGQUIT\n"),
+    ):
+        script = prefix + replacement + WAIT
+        result = run(bash, script, bash) if bash52 else (0, expected + b"child\nwait=0\n", b"")
+        compare(f"exec/{name}", result, run(jsh, script, jsh))
+
+    # Suppress the PID-dependent wait diagnostic, keeping the exit status.
+    script = (
+        "true && exec /bin/sh -c 'kill -QUIT $$; echo unexpected' & "
+        'wait "$!" 2>/dev/null; echo wait=$?'
+    )
+    result = run(bash, script) if bash52 else (0, b"wait=131\n", b"")
+    compare("exec/quit", result, run(jsh, script))
 
     print(f"total={total} matched={total - failures} differences={failures}")
     return int(bool(failures))
