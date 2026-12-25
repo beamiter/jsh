@@ -96,3 +96,80 @@ fn exec_resolves_before_clearing_the_environment_and_preserves_argv_zero() {
     check(dir, "tools", "unset PATH; exec local-tool", 0, "local\n");
     check(dir, "tools", "PATH= exec local-tool", 0, "local\n");
 }
+
+#[test]
+fn kernel_format_errors_distinguish_binary_data_from_plain_scripts() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    for data in ["\x7fELFbad", "echo unexpected\0more\n"] {
+        fixture(dir, "bad", data, 0o755);
+        check(dir, ".", "exec bad 2>/dev/null", 126, "");
+        check(
+            dir,
+            ".",
+            "shopt -s execfail; trap 'echo exit=$?' EXIT; exec bad 2>/dev/null; echo after=$?",
+            0,
+            "after=126\nexit=0\n",
+        );
+    }
+}
+
+#[test]
+fn plain_script_uses_jsh_with_the_resolved_path_and_original_operands() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let name = "-plain file";
+    fixture(
+        dir,
+        name,
+        r#"[[ $1 == 'first item' ]] || exit 99
+printf '<%s><%s><%s><%s><%s><%s>\n' "$0" "$#" "$1" "$2" "$3" "$MARK"
+exit 13
+"#,
+        0o755,
+    );
+    for (flags, mark) in [("", "present"), ("-c", "")] {
+        let script = format!("exec {flags} -- '-plain file' 'first item' '' --");
+        let output = format!(
+            "<{}><3><first item><><--><{mark}>\n",
+            dir.join(name).display()
+        );
+        check(dir, ".", &script, 13, &output);
+    }
+}
+
+#[test]
+fn unreadable_scripts_are_fatal_even_with_execfail_but_native_code_can_run() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fixture(dir, "empty", "", 0o111);
+    // Root and callers with permission overrides can still read this file.
+    if fs::File::open(dir.join("empty")).is_err() {
+        check(
+            dir,
+            ".",
+            "shopt -s execfail; trap 'echo unexpected' EXIT; exec empty 2>/dev/null; echo survived",
+            126,
+            "",
+        );
+    }
+    let native = dir.join("native");
+    fs::copy("/bin/true", &native).unwrap();
+    fs::set_permissions(native, fs::Permissions::from_mode(0o111)).unwrap();
+    check(dir, ".", "exec native", 0, "");
+}
+
+#[test]
+fn plain_script_does_not_lose_non_utf8_operands() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fixture(dir, "plain", r#"printf '%s' "$1""#, 0o755);
+    let result = Command::new(env!("CARGO_BIN_EXE_jsh"))
+        .args(["--norc", "-c", r#"printf -v x '\xff'; exec ./plain "$x""#])
+        .current_dir(dir)
+        .env_clear()
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"\xff");
+}

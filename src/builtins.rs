@@ -3797,7 +3797,52 @@ fn exec_target<'a>(program: &'a str, path: Option<&str>) -> Option<std::borrow::
     denied.map(Cow::Owned)
 }
 
-fn finish_failed_exec(state: &mut ShellState, status: i32, attempted: bool) -> i32 {
+// Use execv, never execvp: the latter silently replaces the shell with
+// /bin/sh on ENOEXEC, bypassing both execfail and Jsh script handling.
+fn exec_image(
+    path: &std::ffi::CStr,
+    argv: &[std::ffi::CString],
+    clear: bool,
+) -> std::io::Result<std::convert::Infallible> {
+    if clear {
+        nix::unistd::execve(path, argv, &[] as &[std::ffi::CString])
+    } else {
+        nix::unistd::execv(path, argv)
+    }
+    .map_err(Into::into)
+}
+
+fn exec_script(
+    target: &Path,
+    argv: Vec<std::ffi::CString>,
+    clear: bool,
+) -> std::io::Result<std::convert::Infallible> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    // Never relaunch an embedding application. Retain the prior /bin/sh
+    // fallback for byte arguments that Jsh's CLI would reject. Invoke the
+    // interpreter directly once, without another ENOEXEC fallback.
+    let cli = crate::signal::is_cli() && argv[1..].iter().all(|arg| arg.to_str().is_ok());
+    let interpreter = if !cli {
+        CString::from(c"/bin/sh")
+    } else if cfg!(target_os = "linux") {
+        CString::from(c"/proc/self/exe")
+    } else {
+        CString::new(std::env::current_exe()?.as_os_str().as_bytes())?
+    };
+    let script = CString::new(std::path::absolute(target)?.as_os_str().as_bytes())?;
+    let mut args = vec![interpreter.clone(), CString::from(c"--"), script];
+    args.extend(argv.into_iter().skip(1));
+    exec_image(&interpreter, &args, clear)
+}
+
+enum ExecFailure {
+    Lookup,
+    Attempted,
+    Unreadable,
+}
+
+fn finish_failed_exec(state: &mut ShellState, status: i32, failure: ExecFailure) -> i32 {
     // Bash always exits a subshell on exec failure, even with execfail.
     let execfail = state
         .shell_opts
@@ -3805,9 +3850,12 @@ fn finish_failed_exec(state: &mut ShellState, status: i32, attempted: bool) -> i
         .get("execfail")
         .copied()
         .unwrap_or(false);
-    if state.in_subshell || (!state.interactive && !execfail) {
+    if state.in_subshell
+        || (!state.interactive && !execfail)
+        || matches!(failure, ExecFailure::Unreadable)
+    {
         // A lookup failure occurs before Bash discards EXIT.
-        if attempted {
+        if !matches!(failure, ExecFailure::Lookup) {
             state.traps.remove("EXIT");
         }
         EXIT_CODE.store(status, std::sync::atomic::Ordering::SeqCst);
@@ -3817,9 +3865,8 @@ fn finish_failed_exec(state: &mut ShellState, status: i32, attempted: bool) -> i
 }
 
 fn builtin_exec(args: &[String], state: &mut ShellState, raw: &crate::expand::ByteArgs) -> i32 {
-    use std::io::Write;
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::process::CommandExt;
+    use std::ffi::CString;
+    use std::io::{Read, Write};
     let mut index = 0;
     let mut clear_environment = false;
     let mut login = false;
@@ -3871,34 +3918,26 @@ fn builtin_exec(args: &[String], state: &mut ShellState, raw: &crate::expand::By
             eprintln!("jsh: exec: {program}: not found");
             127
         };
-        return finish_failed_exec(state, status, false);
+        return finish_failed_exec(state, status, ExecFailure::Lookup);
     };
-    // libc would replace us with /bin/sh for an empty executable. Bash
-    // returns success to execfail's caller without replacing the shell.
-    if std::fs::metadata(target.as_ref()).is_ok_and(|m| m.is_file() && m.len() == 0)
-        && is_executable(&target)
-        && is_readable(&target)
-    {
-        eprintln!("jsh: exec: {target}: empty executable file");
-        return finish_failed_exec(state, 0, true);
-    }
-    let mut command = std::process::Command::new(target.as_ref());
     let operands = &args[index + 1..];
-    command.args(
+    let name = arg0.as_deref().unwrap_or(program);
+    let argv = std::iter::once(if login {
+        CString::new(format!("-{name}"))
+    } else {
+        CString::new(name)
+    })
+    .chain(
         operands
             .iter()
             .enumerate()
-            .map(|(i, text)| std::ffi::OsStr::from_bytes(raw.bytes(operands.len() - i, text))),
-    );
-    let name = arg0.as_deref().unwrap_or(program);
-    if login {
-        command.arg0(format!("-{name}"));
-    } else {
-        command.arg0(name);
-    }
-    if clear_environment {
-        command.env_clear();
-    }
+            .map(|(i, text)| CString::new(raw.bytes(operands.len() - i, text))),
+    )
+    .collect::<Result<Vec<_>, _>>();
+    let (Ok(executable), Ok(argv)) = (CString::new(target.as_bytes()), argv) else {
+        eprintln!("jsh: exec: unexpected NUL in argument");
+        return finish_failed_exec(state, 126, ExecFailure::Attempted);
+    };
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
     // Ignored dispositions survive exec. Bash 5.2 also drops the temporary
@@ -3933,31 +3972,50 @@ fn builtin_exec(args: &[String], state: &mut ShellState, raw: &crate::expand::By
             .map(|old| (sig, old))
     })
     .collect();
-    if crate::signal::is_user_ignored(nix::libc::SIGPIPE) {
-        // Command resets SIGPIPE immediately before running pre_exec
-        // hooks, including for an in-place exec. Restore explicit and
-        // inherited ignores there. A failed exec restores saved below.
-        // SAFETY: only async-signal-safe signal(2) and errno access.
-        unsafe {
-            command.pre_exec(|| {
-                if nix::libc::signal(nix::libc::SIGPIPE, nix::libc::SIG_IGN) == nix::libc::SIG_ERR {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
+    let Err(error) = exec_image(&executable, &argv, clear_environment);
+    let mut failure = ExecFailure::Attempted;
+    let (status, error) = if error.raw_os_error() == Some(nix::libc::ENOEXEC) {
+        // Bash samples up to 128 bytes after the kernel rejects the file.
+        // Do not require read permission on executable native programs.
+        let path = Path::new(target.as_ref());
+        let mut sample = [0u8; 128];
+        match crate::io_guard::open_regular_file_following(path)
+            .and_then(|mut file| file.read(&mut sample))
+        {
+            Err(error) => {
+                failure = ExecFailure::Unreadable;
+                (126, error)
+            }
+            Ok(0) => (0, std::io::Error::other("empty executable file")),
+            Ok(n)
+                if sample.starts_with(b"\x7fELF")
+                    || sample[..n]
+                        .iter()
+                        .take_while(|&&b| b != b'\n')
+                        .any(|&b| b == 0) =>
+            {
+                (126, std::io::Error::other("cannot execute binary file"))
+            }
+            Ok(_) => {
+                let Err(error) = exec_script(path, argv, clear_environment);
+                (126, error)
+            }
         }
-    }
-    let error = command.exec();
+    } else {
+        (
+            if error.kind() == std::io::ErrorKind::NotFound {
+                127
+            } else {
+                126
+            },
+            error,
+        )
+    };
     for (sig, old) in saved {
         let _ = unsafe { signal::sigaction(sig, &old) };
     }
-    let status = if error.kind() == std::io::ErrorKind::NotFound {
-        127
-    } else {
-        126
-    };
     eprintln!("jsh: exec: {program}: {error}");
-    finish_failed_exec(state, status, true)
+    finish_failed_exec(state, status, failure)
 }
 
 // ============================================================
