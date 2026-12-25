@@ -248,9 +248,11 @@ the sequence of up to eight keys and separators. This includes spaces
 and tabs around the punctuation. For interleaved records the scanner can
 learn up to eight positions in a repeating sequence of layouts. It
 checks one prediction per row and validates every changing value. A
-miss goes through normal field parsing. Unpredictable layouts exhaust
-the fixed budget and resume ordinary projection. NDJSON discards these
-predictions on each buffer refill.
+miss goes through normal field parsing. If the sequence fills and at
+least two distinct layouts have recurred, the scanner uses the first key
+to pick a candidate and checks the entire layout. After four consecutive
+misses it returns to ordinary projection. NDJSON discards these predictions
+on each buffer refill.
 
 For short flat objects with stable field order and widths, a numeric
 reduction can check several changing fields together. This applies to
@@ -1654,7 +1656,9 @@ cargo bench --bench bench_streaming
 ```
 
 The streaming benchmark compares individual operations on identical generated
-inputs. The [single-command startup and NDJSON report](docs/PERFORMANCE_SCRIPTS_2026-12-25.md)
+inputs. The [shuffled record and startup measurements](docs/PERFORMANCE_UNORDERED_2026-12-25.md)
+cover the latest scanner on fixed, rotating and shuffled fields.
+The [single-command startup and NDJSON report](docs/PERFORMANCE_SCRIPTS_2026-12-25.md)
 includes launch-order checks, comparisons with two earlier builds and
 instructions for repeating the measurements. See the
 [previous comparison across four CPUs](docs/PERFORMANCE_PREFIXES_2026-12-25.md)
@@ -1777,6 +1781,7 @@ python3 scripts/bash_compat_gate.py --jsh target/debug/jsh
 
 For a deeper Linux check, add the byte and background launch probes
 below. The numeric checks independently verify the sum or input error.
+Add `--shuffled` to `check_numeric_rows.py` to exercise unordered records.
 Pass `--baseline` for an additional byte comparison against an earlier
 release. The script startup comparison requires that reference and
 also checks redirection effects.

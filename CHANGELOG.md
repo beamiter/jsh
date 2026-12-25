@@ -8,7 +8,9 @@
   a shebang and individually quoted arguments. Keep full parsing for
   expansions, redirects, mixed word parts and trailing syntax.
 - Check bounded byte ranges in recurring short JSON and NDJSON records
-  during numeric reductions. Validate each row, including unused fields.
+  during numeric reductions. Reuse recurring layouts after field order
+  changes unpredictably. Validate each row, including unused fields. See
+  the [shuffled field measurements](docs/PERFORMANCE_UNORDERED_2026-12-25.md).
 - Match Bash's binary integer operands, byte-oriented `%c` and temporary
   targets for `printf -v` and `%n`. Preserve incomplete UTF-8 for direct
   scalar output, copies, exports and external arguments.

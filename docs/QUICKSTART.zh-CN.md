@@ -156,13 +156,16 @@ python3 scripts/bench_startup.py --binary old /path/to/old/jsh \
 
 [首轮测试](PERFORMANCE_LAYOUTS_2026-12-25.md)分别测量了 `mapfile` 加载与完整输出，也对同一程序做了两组计时，用来判断测量本身的波动。[上轮报告](PERFORMANCE_PREFIXES_2026-12-25.md)对比了四个逻辑 CPU 上的动态 NDJSON、规律轮换字段、随机打乱字段、数组输出与启动延迟。[单命令启动与动态 NDJSON 报告](PERFORMANCE_SCRIPTS_2026-12-25.md)同时比较了两个历史版本。启动和流水线测试均可用 `--order-seed` 指定种子，每四对测量中新旧版各先跑两次。
 
+[随机字段顺序复测](PERFORMANCE_UNORDERED_2026-12-25.md)使用加入乱序布局识别后的版本。遇到多种重复出现的字段顺序时，Jsh 先用首键选择一种可能的布局，再检查整个对象。连续四次失配后，会在当前缓冲区内停止尝试。重复键仍以最后一次为准。
+
 在仓库根目录运行以下命令可复算变化区间。区间以毫秒为单位，负数表示新版耗时更短。如果区间跨过零，现有样本还不足以判断快慢。
 
 ```sh
-d=docs/performance/scripts_2026-12-25
+d=docs/performance/unordered_2026-12-25
 python3 scripts/summarize_startup.py --case literal_script "$d"/launch-*.json
 python3 scripts/summarize_startup.py --case literal_script "$d"/earlier-*.json
 python3 scripts/summarize_pipelines.py "$d"/dynamic-*.json
+python3 scripts/summarize_pipelines.py "$d"/shuffled-*.json
 python3 scripts/summarize_pipelines.py "$d"/main-*.json
 python3 scripts/summarize_pipelines.py "$d"/controls-*.json
 ```
