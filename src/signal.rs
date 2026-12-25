@@ -119,11 +119,19 @@ fn currently_ignored(number: i32) -> bool {
     }
 }
 
+// Set only by the jsh executable. Embedders must never try to run
+// their own executable as a shell when a script lacks an interpreter.
+static CLI_BINARY: AtomicBool = AtomicBool::new(false);
 static INHERITED_PIPE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn is_cli() -> bool {
+    CLI_BINARY.load(Ordering::Relaxed)
+}
 
 /// Binary initializer, before the standard library sets its own ignore.
 #[doc(hidden)]
 pub extern "C" fn save_inherited_pipe() {
+    CLI_BINARY.store(true, Ordering::Relaxed);
     INHERITED_PIPE.store(currently_ignored(libc::SIGPIPE), Ordering::Relaxed);
 }
 
