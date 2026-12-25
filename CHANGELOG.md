@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### 2026-12-25 — interleaved records, array output and signal handling
+
+- Check a bounded sequence of JSON layouts when rows alternate between
+  several key orders. Validate every field and keep the last duplicate.
+- Account for numeric NDJSON rows per buffer. Read into spare capacity
+  without clearing bytes that a short read will never expose.
+- Stream quoted indexed arrays directly to string-only `printf` calls
+  when normal expansion would copy each element.
+- Recognize plain builtin invocations at startup. Retain inherited ignores
+  for INT, QUIT, HUP and TERM in noninteractive CLI commands.
+- Add `Alt+\` in Emacs and Vi insert modes to remove horizontal space
+  around the cursor without changing the kill ring.
+- Report paired P99 pipeline intervals alongside P95, with named-file
+  and irregular-layout controls. See the [measurements and instructions](docs/PERFORMANCE_LAYOUTS_2026-12-25.md).
+
 ### 2026-12-25 — startup latency, JSON field scans and shell editing
 
 - Recognize a single builtin after checking the end of input. Reuse final

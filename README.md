@@ -245,8 +245,12 @@ For complete NDJSON reductions, Jsh can reuse the validated bytes around
 a changing numeric field within an input buffer. When several values
 change, numeric reductions over NDJSON and JSON arrays can instead check
 the sequence of up to eight keys and separators. This includes spaces
-and tabs around the punctuation. The reader validates every changing
-value and resumes ordinary projection when the layout changes.
+and tabs around the punctuation. For interleaved records the scanner can
+learn up to eight positions in a repeating sequence of layouts. It
+checks one prediction per row and validates every changing value. A
+miss goes through normal field parsing. Unpredictable layouts exhaust
+the fixed budget and resume ordinary projection. NDJSON discards these
+predictions on each buffer refill.
 For a strict `get`, the first matching record can supply a spelling
 suggestion. If it lacks the requested field, `get` looks for another
 match to distinguish a singleton error from a null in a table. Use
@@ -594,10 +598,11 @@ jsh -euo pipefail -c 'printf "%s\n" "$1" | tr a-z A-Z' task ready
 ```
 
 A fresh CLI process can skip environment import for empty input or a single
-`echo`, ordinary `printf`, `:`, `true` or `false`. Jsh parses the entire
-command string, script or standard input first. A single ordinary builtin
-name can run once the strict lexer confirms the end of input, optionally
-after a single newline or semicolon. Arguments can be literals or
+`echo`, ordinary `printf`, `:`, `true` or `false`. Jsh checks the entire
+command string, script or standard input first. For a single builtin with
+plain words separated by spaces or tabs, it can skip constructing a syntax
+tree. One final newline or semicolon is allowed. Quoting and operators
+go through the normal lexer and parser. Arguments can be literals or
 individually quoted positional parameters such as `"$0"`, `"$1"`, `"$#"`
 and `"$@"`. A final `"$@"` can reuse the argument strings. Commands that
 need shell state, including `printf -v` and `printf %n`, use normal dispatch.
@@ -703,6 +708,12 @@ NULs. The count starts at zero each time the format repeats. For example,
 `printf -v line '[%s]%n' hello bytes` sets `line` to `[hello]` and `bytes` to
 `7`. A malformed `*` operand such as `6x` uses its numeric prefix, reports
 an error and continues formatting with a failing status.
+
+For a large indexed array, `printf '%s\n' "${rows[@]}"` can write
+directly from the stored strings. This also works with literal text
+and several plain `%s` conversions. A prefix assignment, redirection,
+xtrace or stateful format uses ordinary expansion.
+
 Width and precision are capped at 1,048,576 per field. Floating-point
 formatting uses `f64`. String precision
 counts bytes; `%c` preserves one complete Unicode character. Output is
@@ -793,6 +804,11 @@ commands, after a foreground command finishes, or when it interrupts `wait`
 (which then returns 128 plus the signal number); a trapped `INT`, `HUP` or
 `TERM` no longer terminates the shell. `trap '' SIG` ignores a signal in the
 shell and its children, and `trap - SIG` restores the previous disposition.
+Noninteractive CLI invocations respect inherited ignores for `HUP`, `INT`,
+`QUIT` and `TERM`. New traps for those ignored signals have no effect.
+As in Bash 5.2, an explicit `trap - INT` can make the shell itself
+interruptible again while `trap -p` and executed children still see the
+inherited ignore.
 Subshells and command substitutions reset caught signals and the `EXIT` trap
 but still show the parent's traps to `trap -p` until they set their own; a
 subshell runs its own `EXIT` trap when it ends. `ERR` fires after each failing
@@ -1417,8 +1433,9 @@ grapheme unless AI correction is available for a failed command.
 In Emacs and Vi insert modes, use Alt-U, Alt-L or Alt-C to uppercase,
 lowercase or capitalize from the cursor through the end of a word. Alt-T
 swaps two words on the current line and keeps the separator between them.
-At the end of a line this swaps the last two words. Each edit takes one
-undo step.
+At the end of a line this swaps the last two words. Press `Alt+\` to
+delete spaces and tabs on both sides of the cursor, keeping line breaks
+and the kill ring intact. Each edit takes one undo step.
 
 Bracketed pastes larger than 64 MiB or containing invalid UTF-8 are
 discarded through the end marker. The draft remains editable.
@@ -1607,7 +1624,10 @@ cargo bench --bench bench_streaming
 ```
 
 The streaming benchmark compares individual operations on identical generated
-inputs. The [startup and JSON tail latency report](docs/PERFORMANCE_TAIL_2026-12-25.md)
+inputs. The [interleaved records and array output report](docs/PERFORMANCE_LAYOUTS_2026-12-25.md)
+covers dynamic NDJSON, repeating and shuffled field order, printing large
+arrays and four batches of startup P99 measurements.
+The [startup and JSON tail latency report](docs/PERFORMANCE_TAIL_2026-12-25.md)
 includes per-CPU P99 launch times and P95 intervals for changing records,
 spaced queries and compact controls. The [NDJSON, array and launch report](docs/PERFORMANCE_2026-12-25.md)
 checks changing fields, array memory use and P99 uncertainty across runs.
@@ -1658,7 +1678,9 @@ for a command ending in a newline. Use `--case many_positionals`
 to check the output of 4,096 arguments, including empty and multiline values.
 Use `scripts/summarize_startup.py` and `scripts/summarize_pipelines.py` to pool
 paired reports from the same builds. The first estimates the change in P99
-launch latency and the second estimates the change in P95 pipeline time.
+launch latency. The second estimates changes in both P95 and P99 pipeline
+time. Use `--case ndjson_dynamic_file_sum` to read a named file, or
+`--case ndjson_irregular_layout_sum` for shuffled field layouts.
 
 With `nu` on PATH, run the separate 17-query Nushell comparison using
 

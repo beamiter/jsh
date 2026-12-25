@@ -152,19 +152,18 @@ python3 scripts/bench_startup.py --binary old /path/to/old/jsh \
   --case literal_printf --case short_script --output startup.json
 ```
 
-每个版本都会启动独立进程。脚本默认同时记录带超时轮询和阻塞等待两种结果，便于判断 Python 等待子进程退出的方式对 P95 的影响。同时记录子进程的 CPU 时间。可以加上 `--case positional_printf --case literal_script` 测量带位置参数的命令和单命令脚本。只测阻塞等待可以加 `--method blocking`。用 `--case many_positionals` 可验证 4,096 个参数的输出。上轮测试见[启动、NDJSON 与数组性能报告](PERFORMANCE_2026-12-25.md)。
+每个版本都会启动独立进程。脚本默认同时记录带超时轮询和阻塞等待两种结果，便于判断 Python 等待子进程退出的方式对 P95 的影响。同时记录子进程的 CPU 时间。可以加上 `--case positional_printf --case literal_script` 测量带位置参数的命令和单命令脚本。只测阻塞等待可以加 `--method blocking`。用 `--case many_positionals` 可验证 4,096 个参数的输出。早期测试见[启动、NDJSON 与数组性能报告](PERFORMANCE_2026-12-25.md)。
 
-最新的[启动与 JSON 尾延迟报告](PERFORMANCE_TAIL_2026-12-25.md)包含两个逻辑 CPU 的分组结果。下方命令用原始样本复算启动 P99 和查询 P95 的变化区间。区间以毫秒为单位，负数表示新版耗时更短。如果区间跨过零，现有样本还不足以判断快慢。
+[启动与 JSON 尾延迟报告](PERFORMANCE_TAIL_2026-12-25.md)记录了上轮回退。[本轮报告](PERFORMANCE_LAYOUTS_2026-12-25.md)对比了规律轮换和随机打乱字段顺序的开销，也分别测量了 `mapfile` 加载与完整输出。下方命令可复算启动、动态 NDJSON 和数组输出的 P99 变化区间。区间以毫秒为单位，负数表示新版耗时更短。如果区间跨过零，现有样本还不足以判断快慢。
 
 ```sh
-d=docs/performance/tail_2026-12-25
-python3 scripts/summarize_startup.py "$d/launch-3.json" "$d/launch-4.json" \
-  "$d/repeat-4.json" "$d/repeat-3.json"
-python3 scripts/summarize_pipelines.py --case json_spaced_sum \
-  "$d/queries-3.json" "$d/queries-4.json" "$d/more-4.json" "$d/more-3.json"
-python3 scripts/summarize_pipelines.py --case json_dynamic_sum --case ndjson_dynamic_sum \
-  "$d/queries-3.json" "$d/queries-4.json" "$d/more-4.json" "$d/more-3.json" \
-  "$d/followup-4.json" "$d/followup-3.json"
+d=docs/performance/layouts_2026-12-25
+python3 scripts/summarize_startup.py "$d"/launch-*.json
+python3 scripts/summarize_pipelines.py --case ndjson_dynamic_sum \
+  "$d/primary-1.json" "$d/dynamic-1.json" "$d/primary-2.json" "$d/dynamic-2.json" \
+  "$d/primary-3.json" "$d/dynamic-3.json" "$d/primary-4.json" "$d/dynamic-4.json"
+python3 scripts/summarize_pipelines.py --case mapfile_lines "$d"/primary-*.json
+python3 scripts/summarize_pipelines.py "$d"/layouts-*.json
 ```
 
 ## 启动时启用 Bash 常用选项
@@ -178,6 +177,8 @@ jsh -euo pipefail -c 'printf "%s\n" "$1" | tr a-z A-Z' task ready
 `-e` 让未处理的命令失败时停止执行，`-u` 检查未设置的变量，`-o pipefail` 让管道能反映前面阶段的失败。选项可以组合，也可以用 `+u`、`+o pipefail` 逐项关闭。例子里的 `task` 是 `$0`，`ready` 是 `$1`。省略 `task` 和后续参数时，`$0` 会保留启动命令里的路径。例如，`./jsh -c 'echo "$0"'` 会输出 `./jsh`。读取标准输入时，`$0` 也保留启动路径。
 
 短选项可以写在 `-c`、`-s` 前后，也可以合并。例如 `jsh -c -eu 'echo "$1"' task ready` 和 `jsh -euc 'echo "$1"' task ready` 都会输出 `ready`。用 `--` 结束选项解析。运行 `jsh -s -eu -- -x` 时，脚本从标准输入读取，`$1` 的值为 `-x`。只想检查语法可用 `jsh -n script.jsh`，脚本名不含斜杠时会先查当前目录，再查 `PATH`。
+
+非交互模式会保留父进程传来的 `HUP`、`INT`、`QUIT` 和 `TERM` 忽略设置。比如，Bash 把 jsh 作为后台任务启动时，`trap -p INT QUIT` 可以显示继承的忽略设置。显式执行 `trap - INT` 后，jsh 自身可再次被中断，子程序仍继承原来的忽略设置。
 
 ## 为命令参数加引号、统计输出字节
 
@@ -226,6 +227,8 @@ mapfile -d '' -t paths < <(printf '%s\0' 'first file' $'second\nfile')
 printf '%s\n' "${#paths[@]}"
 ```
 
+用 `printf '%s\n' "${paths[@]}"` 输出大型索引数组时，jsh 可以按索引顺序直接读取已有字符串。空元素仍会输出一个换行。若文件名可能包含换行，改用 `printf '%s\0' "${paths[@]}"` 保留边界。
+
 `mapfile` 和 `readarray` 需要可写的索引数组。每次最多保存 256 MiB 的文本，64 位系统上最多保存 8,388,608 条记录，空记录也计入条数。超过限制会报错，已写入的元素会保留。
 
 使用 `set -u` 时，可以先用 `-v` 判断变量是否存在。下面的测试会在变量未设置时跳过右侧的文件检查。
@@ -269,6 +272,7 @@ echo '{"items":[{"sku":"A7"}]}' | from-json | get items | flatten | select sku |
 - 剪切记录在新提示符下仍可使用。编辑器最多保留 10 条，合计不超过 1 MiB。如果最新一条超过 1 MiB，编辑器只保留这一条，内容完整。
 - 用 Ctrl-_ 撤销，Alt-_ 重做。Vi 普通模式使用 `u` 和 Ctrl-R。连续输入算一步。浏览历史会保留草稿的编辑记录，新提示符会重置撤销和重做记录。每个方向最多保存 128 步、1 MiB 文本，超大草稿可能无法恢复。
 - Ctrl-P 和 Ctrl-N 浏览历史命令。按 Alt-. 插入上一条命令的最后一个词，连按可改用更早的记录。比如上一条命令是 `echo 'a b'`，插入时会保留引号。也可以输入 `!^` 和 `!$` 引用上一条命令的第一个参数和最后一个词。
+- 在 Emacs 或 Vi 插入模式下，按 `Alt+\` 可删除光标两侧连续的空格和制表符。换行和剪切记录会保留，按 Ctrl-_ 可以一步撤销。
 - 在 Emacs 或 Vi 插入模式下，按 Alt-U、Alt-L、Alt-C 可以从光标处到词尾改成大写、小写或首字母大写。在行尾按 Alt-T 可交换最后两个词，中间的标点和空格会保留。每次操作都可以一步撤销。
 - Ctrl-T 交换同一行里的相邻字符，组合字符和表情会一起移动。Ctrl-F 向右移动一个字符。如果已启用 AI 且上一条命令失败，Ctrl-F 仍会请求修复建议。
 - 终端开启括号粘贴时，超过 64 MiB 或含无效 UTF-8 的粘贴会整段丢弃，正在编辑的草稿会保留。
