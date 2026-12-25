@@ -363,6 +363,39 @@ def grouped_summary(directory: Path, n: int, *, as_array: bool = False) -> Case:
     )
 
 
+def changing_layouts(directory: Path, n: int) -> dict[str, Case]:
+    """Sum ms over four rotating layouts, with identical rows in both formats.
+
+    Change key order, separator spacing and optional fields every row. Stick
+    to compact or single-space separators understood by both readers. In
+    two layouts the first ms is a decoy and the final occurrence must win.
+    """
+    layouts = (
+        b'{"service":"s0","status":200,"ms":%d,"region":"r0"}',
+        b'{"ms": %d, "trace": true, "status": 503, "service": "s1"}',
+        b'{"ms":-1,"status":200,"service":"s2","ms":%d,"region":"r2"}',
+        b'{"status": 503,"ms": -1, "trace": null,"service":"s3","ms": %d}',
+    )
+    with (
+        (directory / "changing.json").open("wb") as array,
+        (directory / "changing.jsonl").open("wb") as lines,
+    ):
+        array.write(b"[")
+        for i in range(n):
+            row = layouts[i % len(layouts)] % i
+            array.write((b"," if i else b"") + row)
+            lines.write(row + b"\n")
+        array.write(b"]\n")
+
+    expected = number(n * (n - 1) // 2)
+    return {
+        "json_changing_layout_sum": Case("from-json | math sum ms", expected, "changing.json"),
+        "ndjson_changing_layout_sum": Case(
+            "from-ndjson --strict | math sum ms", expected, "changing.jsonl"
+        ),
+    }
+
+
 def spaced_metrics(directory: Path, n: int) -> dict[str, Case]:
     """Flat UTF-8 records with the default JSON separators used by Python."""
     with (
@@ -751,6 +784,10 @@ def main() -> None:
                 args.case
             ):
                 workloads.update(floating_totals(work, args.rows))
+            if args.case and {"json_changing_layout_sum", "ndjson_changing_layout_sum"}.intersection(
+                args.case
+            ):
+                workloads.update(changing_layouts(work, args.rows))
             if args.case and any(name.endswith("_spaced_sum") for name in args.case):
                 workloads.update(spaced_metrics(work, args.rows))
             if args.case and any(
