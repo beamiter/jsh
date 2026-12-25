@@ -265,6 +265,11 @@ pub(crate) fn standalone_with_positionals(
     if args.is_empty() {
         return standalone_builtin(name, positional, start);
     }
+    // In printf FORMAT "$@", the values are already a contiguous slice.
+    // Do not allocate and move argv just to add the format at the front.
+    if let ("printf", [format]) = (name, args.as_slice()) {
+        return standalone_status(|| builtins::standalone_printf(format, positional, start));
+    }
     let prefix = args.len();
     args.append(positional);
     let status = standalone_builtin(name, &args, start);
@@ -279,10 +284,14 @@ pub(crate) fn standalone_builtin(
     args: &[String],
     start: std::time::SystemTime,
 ) -> Option<i32> {
+    standalone_status(|| builtins::standalone_builtin(name, args, start))
+}
+
+fn standalone_status(run: impl FnOnce() -> Option<i32>) -> Option<i32> {
     if let Some(code) = signal::take_pending_status() {
         return Some(code);
     }
-    let status = builtins::standalone_builtin(name, args, start)?;
+    let status = run()?;
     Some(signal::take_pending_status().unwrap_or(status))
 }
 

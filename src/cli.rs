@@ -636,14 +636,14 @@ fn parse_args(mut args: Vec<OsString>, supervised: bool) -> Result<ParseResult, 
         Input::Stdin {
             args: utf8_args(args, index)?,
         }
-    } else if let Some(path) = args.get(index) {
+    } else if let Some(path) = args.get_mut(index) {
         if path == "-" {
             Input::Stdin {
                 args: utf8_args(args, index + 1)?,
             }
         } else {
             Input::Script {
-                path: PathBuf::from(path),
+                path: PathBuf::from(std::mem::take(path)),
                 args: utf8_args(args, index + 1)?,
             }
         }

@@ -18,6 +18,7 @@ use nix::fcntl::{open, OFlag};
 use nix::libc;
 use nix::sys::stat::Mode;
 use nix::unistd::{getpgrp, getpid, setpgid, tcsetpgrp};
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -185,8 +186,7 @@ enum Source<'a> {
 }
 
 impl<'a> Source<'a> {
-    fn read(self) -> Result<std::borrow::Cow<'a, str>, ProgramReadError> {
-        use std::borrow::Cow;
+    fn read(self) -> Result<Cow<'a, str>, ProgramReadError> {
         match self {
             Self::Command(command) => Ok(Cow::Borrowed(command)),
             // The lexer treats a shebang as a comment. Keep it to preserve
@@ -205,22 +205,24 @@ struct SimpleBuiltin<'a> {
 
 /// Recognize a whole command of literals and complete, quoted positional
 /// parameters before constructing parser nodes.
-/// The initial comment often holds a script interpreter. Discard it only
-/// for this probe: a fallback must see the original source and line numbers.
+/// Skip the shebang and any other header comments only for this probe.
+/// A fallback must see the original source and line numbers.
 fn simple_builtin<'a>(
     text: &'a str,
     arg0: &str,
     positional: &[String],
 ) -> Option<SimpleBuiltin<'a>> {
-    let text = match text.strip_prefix("#!") {
-        Some(script) => script.split_once('\n')?.1,
-        None => text,
-    };
+    let mut text = text.trim_start_matches([' ', '\t', '\n']);
+    while let Some(comment) = text.strip_prefix('#') {
+        text = comment
+            .split_once('\n')?
+            .1
+            .trim_start_matches([' ', '\t', '\n']);
+    }
     // One optional semicolon may precede trailing blank lines. Do not
     // trim a newline before the semicolon (a separate empty command).
     let text = text.trim_end_matches([' ', '\t', '\n']);
     let text = text.strip_suffix(';').unwrap_or(text);
-    let text = text.trim_start_matches([' ', '\t', '\n']);
     // Reject other programs after looking at most one builtin name ahead.
     let end = text
         .as_bytes()
@@ -236,6 +238,10 @@ fn simple_builtin<'a>(
     let mut args = Vec::new();
     loop {
         rest = rest.trim_start_matches([' ', '\t']);
+        // Only a comment at a word boundary on the final line is safe.
+        if rest.starts_with('#') && !rest.contains('\n') {
+            rest = "";
+        }
         let Some(&first) = rest.as_bytes().first() else {
             return Some(SimpleBuiltin {
                 name,
@@ -468,24 +474,24 @@ pub(crate) fn run_workspace_command(
 /// relative or absolute path — is opened exactly as given, and a name that
 /// cannot be found anywhere is returned unchanged so the caller's diagnostic
 /// still quotes what the user typed.
-pub(crate) fn resolve_script_path(path: &Path) -> PathBuf {
+pub(crate) fn resolve_script_path(path: &Path) -> Cow<'_, Path> {
     resolve_script_in(path, || std::env::var("PATH").ok())
 }
 
 /// Delay copying PATH until a bare name needs a search. The callable also
 /// lets tests verify lookup behavior without changing the process environment.
-fn resolve_script_in(path: &Path, search_path: impl FnOnce() -> Option<String>) -> PathBuf {
+fn resolve_script_in(path: &Path, search_path: impl FnOnce() -> Option<String>) -> Cow<'_, Path> {
     if path.as_os_str().as_encoded_bytes().contains(&b'/') || path.is_file() {
-        return path.to_path_buf();
+        return Cow::Borrowed(path);
     }
     for dir in search_path().as_deref().unwrap_or("").split(':') {
         let dir = if dir.is_empty() { "." } else { dir };
         let candidate = Path::new(dir).join(path);
         if candidate.is_file() {
-            return candidate;
+            return Cow::Owned(candidate);
         }
     }
-    path.to_path_buf()
+    Cow::Borrowed(path)
 }
 
 /// Execute a script file without loading startup files, history, or sessions.
@@ -1073,10 +1079,35 @@ mod tests {
             "printf -v x hello",
             "printf '%s%n' text n",
             "echo 'broken",
-            "echo '(x)' # comment",
             "true;;",
             "echo 'abc'&&false",
             "echo 'x'\\\n",
+        ] {
+            assert!(simple_builtin(source, "", &[]).is_none(), "{source:?}");
+        }
+    }
+
+    #[test]
+    fn standalone_comments_must_end_before_another_command() {
+        let command = simple_builtin(
+            "#!/bin/jsh\n  # usage\n\n\t# notes\nprintf '%s' '#data' # trailing \n",
+            "",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(command.args, ["%s", "#data"]);
+        assert_eq!(
+            simple_builtin("echo '(x)' # comment", "", &[])
+                .unwrap()
+                .args,
+            ["(x)"]
+        );
+        for source in [
+            "echo x # trailing\nfalse",
+            "echo x#data",
+            "# header\necho x; false",
+            "echo x # suffix\n;",
+            "# header\ntrue # suffix\n> file",
         ] {
             assert!(simple_builtin(source, "", &[]).is_none(), "{source:?}");
         }
@@ -1165,7 +1196,8 @@ mod tests {
         assert!(local.is_file());
         for direct in [Path::new("./onpath.sh"), local] {
             assert_eq!(
-                resolve_script_in(direct, || panic!("unexpected PATH lookup for {direct:?}")),
+                resolve_script_in(direct, || panic!("unexpected PATH lookup for {direct:?}"))
+                    .as_ref(),
                 direct
             );
         }

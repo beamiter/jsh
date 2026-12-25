@@ -1175,15 +1175,23 @@ pub(crate) fn standalone_builtin(
         "true" | ":" => Some(0),
         "false" => Some(1),
         "echo" => Some(builtin_echo(args, &crate::expand::EMPTY_BYTE_ARGS)),
-        "printf"
-            if args
-                .first()
-                .is_some_and(|f| !f.starts_with('-') && !crate::printf::may_store_count(f)) =>
-        {
-            Some(printf_stdout(args, printf_context(start, None)))
+        "printf" => {
+            let (format, values) = args.split_first()?;
+            standalone_printf(format, values, start)
         }
         _ => None,
     }
+}
+
+pub(crate) fn standalone_printf(
+    format: &str,
+    values: &[String],
+    start: std::time::SystemTime,
+) -> Option<i32> {
+    if format.starts_with('-') || crate::printf::may_store_count(format) {
+        return None;
+    }
+    Some(printf_stdout(format, values, printf_context(start, None)))
 }
 
 fn builtin_echo(args: &[String], raw: &crate::expand::ByteArgs) -> i32 {
@@ -3639,7 +3647,7 @@ fn builtin_printf(args: &[String], state: &mut ShellState, raw: &crate::expand::
         };
     }
 
-    printf_stdout(args, context)
+    printf_stdout(format, &args[1..], context)
 }
 
 fn printf_context<'a>(
@@ -3656,10 +3664,10 @@ fn printf_context<'a>(
     }
 }
 
-fn printf_stdout(args: &[String], context: crate::printf::Context<'_>) -> i32 {
+fn printf_stdout(format: &str, args: &[String], context: crate::printf::Context<'_>) -> i32 {
     buffered_printf(std::io::BufWriter::new(StdoutFd), |output| {
         let report = |message| eprintln!("jsh: printf: {message}");
-        crate::printf::write_printf(output, &args[0], &args[1..], context, report)
+        crate::printf::write_printf(output, format, args, context, report)
     })
 }
 

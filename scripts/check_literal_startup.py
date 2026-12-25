@@ -34,6 +34,9 @@ PAYLOADS = (
 )
 
 COMMANDS = (
+    '# title\n# notes\necho yes # final', 'echo x # tail\nfalse', '# note\necho "$LINENO"',
+    'echo "#data" # end\n;', 'echo x#literal', "echo x # comment\n>side",
+    'printf "%s" "$@"', 'printf "$1" "$@"', 'printf "%n" "$@"',
     'true', 'false', ':', 'echo', 'printf', 'echo a b.c +d-e _X /path test=1',
     "printf '%s:%s\\n' 'first item' ''", 'echo "a b" \'c\' d "e" f', "echo ' '' '",
     "printf '' hello", "echo -e 'a\\tb' '\\x41'", "echo '-n' 'space here'", "printf '%s%n' n n",
