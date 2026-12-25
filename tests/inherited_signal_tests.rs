@@ -79,9 +79,28 @@ fn asynchronous_programs_ignore_int_and_quit_without_job_control() {
         "/bin/bash --norc -c 'trap -p INT QUIT' | cat & wait $!",
         "shopt -s lastpipe; : | /bin/bash --norc -c 'trap -p INT QUIT' & wait $!",
         "set -m; /bin/bash --norc -c 'trap -p INT QUIT' & wait $!; echo done",
-        "true && /bin/bash --norc -c 'trap -p INT QUIT' & wait $!",
     ] {
         check(script, &[]);
+    }
+
+    // The background job here is the AND list. In Bash 5.2, its foreground
+    // child starts with default INT and QUIT. Newer Bash versions can pass
+    // both ignores to the last command. Pin the 5.2 result, including a
+    // marker proving that the command ran and a real interrupt status.
+    for (script, expected) in [
+        (
+            "true && /bin/bash --norc -c 'trap -p INT QUIT; echo child' & wait $!; echo wait=$?",
+            "child\nwait=0\n",
+        ),
+        (
+            "true && /bin/sh -c 'kill -INT $$; echo survived' & wait $!; echo wait=$?",
+            "wait=130\n",
+        ),
+    ] {
+        let actual = run(env!("CARGO_BIN_EXE_jsh"), script, &[]);
+        assert!(actual.status.success(), "{script}: {actual:?}");
+        assert_eq!(actual.stdout, expected.as_bytes(), "{script}");
+        assert!(actual.stderr.is_empty(), "{script}: {actual:?}");
     }
 }
 

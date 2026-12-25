@@ -836,7 +836,10 @@ runtime sets `PIPE` to ignored before main, obscuring the launcher's
 original setting. Scripts can still set a `PIPE` trap explicitly.
 
 With job control off, background programs and pipelines start with
-`INT` and `QUIT` ignored. In a background shell group, `trap - INT`
+`INT` and `QUIT` ignored. For `true && program &` the background job
+is the entire AND list. As in Bash 5.2, `program` runs in the foreground
+of that job with default interrupt and quit actions unless an inherited
+or explicit ignore applies. In a background shell group, `trap - INT`
 restores the default interrupt action and `trap - QUIT` keeps quit ignored.
 Bash's `trap -p INT` in such a group can also expose an implicit ignore
 and affect descendants. Jsh does not emulate that side effect.
