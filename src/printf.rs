@@ -569,31 +569,60 @@ fn format_time(format: &str, seconds: i64) -> Result<Vec<u8>, Error> {
     }
 }
 
-/// Decode the literal runs of a repeated string format once. Only plain
-/// %s consumes an argument here. Defer every other conversion to the main
-/// parser before emitting anything, including when a later field is invalid.
-fn string_runs(format: &str) -> Option<Vec<Vec<u8>>> {
-    let mut runs = Vec::new();
-    let mut literal = Vec::new();
-    let mut chars = format.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\\' => {
-                escape(&mut literal, &mut chars, EscapeMode::Format).ok()?;
-            }
-            '%' => match chars.next()? {
-                '%' => literal.push(b'%'),
-                's' => runs.push(std::mem::take(&mut literal)),
-                _ => return None,
-            },
-            _ => literal.extend_from_slice(ch.encode_utf8(&mut [0u8; 4]).as_bytes()),
+/// Literal bytes before, between and after one or more plain %s fields.
+pub(crate) struct StringRuns(Vec<Vec<u8>>);
+
+impl StringRuns {
+    /// Validate every field before any output. Other conversions (especially
+    /// %n) need the normal argument snapshot and full printf parser.
+    pub(crate) fn parse(format: &str, argc: usize) -> Option<Self> {
+        // Bound scratch space and keep short calls allocation-free.
+        if argc < 8 || format.len() > 4096 {
+            return None;
         }
+        let mut runs = Vec::new();
+        let mut literal = Vec::new();
+        let mut chars = format.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => {
+                    escape(&mut literal, &mut chars, EscapeMode::Format).ok()?;
+                }
+                '%' => match chars.next()? {
+                    '%' => literal.push(b'%'),
+                    's' => runs.push(std::mem::take(&mut literal)),
+                    _ => return None,
+                },
+                _ => literal.extend_from_slice(ch.encode_utf8(&mut [0u8; 4]).as_bytes()),
+            }
+        }
+        if runs.is_empty() {
+            return None;
+        }
+        runs.push(literal);
+        Some(Self(runs))
     }
-    if runs.is_empty() {
-        return None;
+
+    pub(crate) fn write<'a>(
+        &self,
+        output: &mut impl Write,
+        values: impl Iterator<Item = &'a String>,
+    ) -> Result<i32, Error> {
+        let mut values = values.peekable();
+        while values.peek().is_some() {
+            if !self.0[0].is_empty() {
+                output.write_all(&self.0[0])?;
+            }
+            // Missing values in a partial last group are empty.
+            for suffix in &self.0[1..] {
+                if let Some(value) = values.next() {
+                    output.write_all(value.as_bytes())?;
+                }
+                output.write_all(suffix)?;
+            }
+        }
+        Ok(0)
     }
-    runs.push(literal);
-    Some(runs)
 }
 
 /// Count emitted bytes (including NULs) before buffering or assigning -v.
@@ -628,21 +657,8 @@ pub(crate) fn write_printf(
     mut context: Context<'_>,
     mut diagnostic: impl FnMut(String),
 ) -> Result<i32, Error> {
-    // Limit the scratch space for literal runs, and keep short calls
-    // allocation-free. Missing values in a partial last group are empty.
-    if args.len() >= 8 && format.len() <= 4096 {
-        if let Some(runs) = string_runs(format) {
-            for group in args.chunks(runs.len() - 1) {
-                output.write_all(&runs[0])?;
-                for (i, suffix) in runs[1..].iter().enumerate() {
-                    if let Some(value) = group.get(i) {
-                        output.write_all(value.as_bytes())?;
-                    }
-                    output.write_all(suffix)?;
-                }
-            }
-            return Ok(0);
-        }
+    if let Some(runs) = StringRuns::parse(format, args.len()) {
+        return runs.write(output, args.iter());
     }
     let mut index = 0;
     let mut status = 0;

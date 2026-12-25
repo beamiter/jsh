@@ -2500,6 +2500,55 @@ fn execute_null_command(
     }
 }
 
+/// A single quoted indexed array can be streamed without constructing argv
+/// when printf only reads strings. An assignment, redirect or dynamic format
+/// could mutate the array after expansion, so keep normal snapshots there.
+fn borrowed_printf_array<'a>(
+    cmd: &SimpleCommand,
+    state: &'a ShellState,
+) -> Option<(
+    crate::printf::StringRuns,
+    &'a crate::variables::IndexedArray,
+)> {
+    let [head, format, values] = cmd.words.as_slice() else {
+        return None;
+    };
+    if !matches!(head.as_slice(), [WordPart::Literal(name)] if name == "printf")
+        || !cmd.redirects.is_empty()
+        || !cmd.assignments.is_empty()
+        || state.shell_opts.xtrace
+        || state.expansion_error.is_some()
+        || state.functions.contains_key("printf")
+        || state.user_typed_fns.contains_key("printf")
+        || !builtins::is_enabled_builtin("printf", state)
+    {
+        return None;
+    }
+    let [WordPart::DoubleQuoted(parts)] = values.as_slice() else {
+        return None;
+    };
+    let [WordPart::Variable(body)] = parts.as_slice() else {
+        return None;
+    };
+    let array = crate::expand::quoted_indexed_array(body, state)?;
+    let format = match format.as_slice() {
+        [WordPart::SingleQuoted(text)] => text,
+        [WordPart::Literal(text)] if !state.shell_opts.extglob || !text.contains('(') => text,
+        [WordPart::DoubleQuoted(parts)] => match parts.as_slice() {
+            [WordPart::Literal(text)] => text,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if format.starts_with('-') {
+        return None;
+    }
+    Some((
+        crate::printf::StringRuns::parse(format, array.len())?,
+        array,
+    ))
+}
+
 fn execute_simple_body(
     cmd: &SimpleCommand,
     state: &mut ShellState,
@@ -2517,6 +2566,19 @@ fn execute_simple_body(
     // closure literal `{|x|...}` reaches build_value_from_words intact.
     if is_typed_let(&cmd.words) {
         return execute_typed_let(cmd, state);
+    }
+
+    if let Some((runs, array)) = borrowed_printf_array(cmd, state) {
+        // Aliases and DEBUG have already run. As for a normal byte builtin,
+        // notify the next pipeline stage before the first potentially blocking write.
+        *last_argument = array.values().next_back().cloned();
+        value_stage.byte_output();
+        let code = builtins::printf_array(&runs, array);
+        if !fork_external {
+            state.outer_pipeline_stage = false;
+        }
+        state.assignment_failed = false;
+        return finish_explicit_exit(state, code);
     }
 
     // Expand words. A `[[ ]]` conditional keeps one operand per word: the

@@ -3631,12 +3631,32 @@ fn printf_context<'a>(
 }
 
 fn printf_stdout(args: &[String], context: crate::printf::Context<'_>) -> i32 {
+    buffered_printf(std::io::BufWriter::new(StdoutFd), |output| {
+        let report = |message| eprintln!("jsh: printf: {message}");
+        crate::printf::write_printf(output, &args[0], &args[1..], context, report)
+    })
+}
+
+pub(crate) fn printf_array(
+    runs: &crate::printf::StringRuns,
+    array: &crate::variables::IndexedArray,
+) -> i32 {
+    let output = if array.len() >= 4096 {
+        std::io::BufWriter::with_capacity(64 * 1024, StdoutFd)
+    } else {
+        std::io::BufWriter::new(StdoutFd)
+    };
+    buffered_printf(output, |output| runs.write(output, array.values()))
+}
+
+fn buffered_printf(
+    mut output: std::io::BufWriter<StdoutFd>,
+    write: impl FnOnce(&mut std::io::BufWriter<StdoutFd>) -> Result<i32, crate::printf::Error>,
+) -> i32 {
     use std::io::Write;
-    let report = |message| eprintln!("jsh: printf: {message}");
     // Like echo, bypass Rust's closed-descriptor sink so >&- reports EBADF.
     let _ = std::io::stdout().flush();
-    let mut output = std::io::BufWriter::new(StdoutFd);
-    let result = crate::printf::write_printf(&mut output, &args[0], &args[1..], context, report);
+    let result = write(&mut output);
     // Preserve output before a bad conversion and report write failures without
     // a print!/stdout panic (including a closed downstream pipe).
     let result = match result {

@@ -317,3 +317,42 @@ fn readonly_count_under_errexit_stops_before_more_output_or_assignment() {
         matches_bash(script, &[]);
     }
 }
+
+#[test]
+fn quoted_indexed_printf_preserves_order_bytes_and_last_argument() {
+    for script in [
+        r#"a=('x y' '' '*' '?' '中' '%' '\n' '-x' 'last value'); printf '%s\n' "${a[@]}"; echo "$?:$_""#,
+        r#"a=(a b c d e f g h i); unset 'a[2]'; a[1000000]=tail; printf '[%%:%s]:%s\0' "${a[@]}"; echo "$_""#,
+        r#"a=(a b c d e f g ''); readonly -a a; declare -n ref=a; printf "<%s>" "${ref[@]}"; echo "|$_""#,
+        r#"a=(a b c d e f g h); trap 'a[2]=new' DEBUG; printf %s "${a[@]}""#,
+        r#"a=(a b c d e f g h); printf '%s\n' "${a[@]}" | cat"#,
+        r#"a=(); printf '<%s>' "${a[@]}"; echo "$_""#,
+    ] {
+        matches_bash(script, &[]);
+    }
+}
+
+#[test]
+fn quoted_indexed_printf_respects_dispatch_options_and_errors() {
+    for script in [
+        r#"a=(a b c d e f g h); printf() { echo "function:$#:$2"; }; printf '%s' "${a[@]}""#,
+        r#"a=(a b c d e f g h); set -x; printf '%s' "${a[@]}""#,
+        r#"a=(a b c d e f g h); a=tmp printf '%s' "${a[@]}""#,
+        r#"a=(a b c d e f g h); printf -v a '%s' "${a[@]}"; echo "$a""#,
+        r#"a=(a b c d e f g h); printf '%s%n' "${a[@]}"; echo "$b$d$f$h""#,
+        r#"a=(a b c d e f g h); printf '-%s' "${a[@]}""#,
+        r#"a=(a b c d e f g h); printf '%s%!' "${a[@]}""#,
+        r#"a=(a b c d e f g h); printf '%s' "${a[@]}" >/dev/null; echo "$?:$_""#,
+        r#"a=(a b c d e f g h); { printf '%s' "${a[@]}"; } >&-; echo "$?""#,
+    ] {
+        matches_bash(script, &[]);
+    }
+}
+
+#[test]
+fn mapfile_printf_streams_past_the_output_buffer() {
+    matches_bash(
+        r#"mapfile -t a < <(printf '  line %s \\*\n' {1..5000}); printf '%s\n' "${a[@]}""#,
+        &[],
+    );
+}

@@ -4,7 +4,7 @@ use crate::environment::{is_valid_identifier, AbortKind, ShellState};
 use crate::parser::ast::{InterpPart, PathSeg, ProcessSubKind, Word, WordPart};
 use crate::parser::lexer::matching_subscript_end;
 use crate::value::Value;
-use crate::variables::{VarAttrs, VarValue};
+use crate::variables::{IndexedArray, VarAttrs, VarValue};
 
 mod param;
 pub(crate) use param::nocasematch;
@@ -18,6 +18,21 @@ pub fn expand_word(word: &Word, state: &mut ShellState) -> Vec<String> {
     let mut out = Vec::new();
     expand_word_into(word, state, &mut out);
     out
+}
+
+/// The indexed values of a standalone quoted array expansion. Both normal
+/// argument expansion and read-only consumers must resolve the same namerefs.
+pub(crate) fn quoted_indexed_array<'a>(
+    body: &str,
+    state: &'a ShellState,
+) -> Option<&'a IndexedArray> {
+    let name = body
+        .strip_suffix("[@]")
+        .filter(|n| is_valid_identifier(n))?;
+    match &state.resolved_variable(name)?.value {
+        VarValue::Indexed(array) => Some(array),
+        _ => None,
+    }
 }
 
 fn expand_word_into(word: &Word, state: &mut ShellState, out: &mut Vec<String>) {
@@ -60,13 +75,9 @@ fn expand_word_into(word: &Word, state: &mut ShellState, out: &mut Vec<String>) 
                     out.extend_from_slice(&state.positional_params);
                     return;
                 }
-                if let Some(name) = body.strip_suffix("[@]").filter(|n| is_valid_identifier(n)) {
-                    if let Some(VarValue::Indexed(array)) =
-                        state.resolved_variable(name).map(|var| &var.value)
-                    {
-                        out.extend(array.values().cloned());
-                        return;
-                    }
+                if let Some(array) = quoted_indexed_array(body, state) {
+                    out.extend(array.values().cloned());
+                    return;
                 }
             }
         }
