@@ -549,7 +549,7 @@ impl ShellState {
             .next()
             .and_then(|name| name.into_string().ok())
             .unwrap_or_else(|| "jsh".to_string());
-        Self::with_invocation(interactive, arg0, Vec::new())
+        Self::with_invocation(interactive, arg0, Vec::new(), std::time::SystemTime::now())
     }
 
     /// Use an already parsed invocation without collecting the process argv again.
@@ -557,6 +557,7 @@ impl ShellState {
         interactive: bool,
         arg0: String,
         positional_params: Vec<String>,
+        start: std::time::SystemTime,
     ) -> Self {
         use crate::variables::{VarValue, Variable};
         let mut globals = crate::variables::inherited_variables(env::vars_os());
@@ -598,7 +599,12 @@ impl ShellState {
             globals,
             local_vars_stack: Vec::new(),
             expanding_prefix: None,
-            dynamic: crate::variables::DynamicVars::for_pid(shell_pid),
+            dynamic: crate::variables::DynamicVars::for_pid(
+                shell_pid,
+                start
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default(),
+            ),
             assignment_failed: false,
             shell_pid,
             aliases,
@@ -637,7 +643,7 @@ impl ShellState {
             last_failure_exempt: false,
             procsub_pids: Vec::new(),
             procsub_fds: Vec::new(),
-            builtin_state: Default::default(),
+            builtin_state: crate::builtins::BuiltinState::at_start(start),
             jobs: JobTable::new(),
             hooks: ShellHooks::default(),
             completion_specs: HashMap::new(),

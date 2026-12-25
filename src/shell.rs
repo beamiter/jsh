@@ -75,8 +75,8 @@ fn prepare_noninteractive() {
     signal::install_noninteractive_signals();
 }
 
-fn initial_state(arg0: String, args: Vec<String>) -> ShellState {
-    let mut state = ShellState::with_invocation(false, arg0, args);
+fn initial_state(arg0: String, args: Vec<String>, start: std::time::SystemTime) -> ShellState {
+    let mut state = ShellState::with_invocation(false, arg0, args, start);
     // Like bash, every shell process — `-c`, a script, stdin — is one level
     // deeper than the one that started it.
     state.increment_shlvl();
@@ -213,13 +213,16 @@ fn run_source(
     args: Vec<String>,
     cli: Option<&StartupOptions>,
 ) -> i32 {
+    // CLI fast paths may read a slow pipe before constructing ShellState.
+    // Both SECONDS and printf's -2 must refer to the start of that wait.
+    let start = std::time::SystemTime::now();
     prepare_noninteractive();
     let parsed = if cli.is_some_and(StartupOptions::is_empty)
         && !std::env::var("SHLVL").is_ok_and(|s| s.trim().parse::<i64>().is_ok_and(|n| n >= 999))
     {
         let parsed = source.parse();
         if let Ok(Ok(commands)) = &parsed {
-            if let Some(status) = executor::try_standalone(commands, &arg0, &args) {
+            if let Some(status) = executor::try_standalone(commands, &arg0, &args, start) {
                 return status;
             }
         }
@@ -227,7 +230,7 @@ fn run_source(
     } else {
         None
     };
-    run_with_state(source, parsed, arg0, args, cli)
+    run_with_state(source, parsed, arg0, args, cli, start)
 }
 
 // Keep the large ShellState stack frame off the standalone path.
@@ -238,8 +241,9 @@ fn run_with_state(
     arg0: String,
     args: Vec<String>,
     cli: Option<&StartupOptions>,
+    start: std::time::SystemTime,
 ) -> i32 {
-    let mut state = initial_state(arg0, args);
+    let mut state = initial_state(arg0, args, start);
     if let Some(options) = cli {
         options.apply(&mut state);
     }

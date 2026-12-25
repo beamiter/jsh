@@ -744,11 +744,10 @@ fn now_epoch() -> std::time::Duration {
 
 impl DynamicVars {
     pub fn new() -> Self {
-        Self::for_pid(std::process::id())
+        Self::for_pid(std::process::id(), now_epoch())
     }
 
-    pub(crate) fn for_pid(pid: u32) -> Self {
-        let now = now_epoch();
+    pub(crate) fn for_pid(pid: u32, now: std::time::Duration) -> Self {
         Self {
             random_seed: std::cell::Cell::new(Self::time_seed(pid, now)),
             random_last: std::cell::Cell::new(0),

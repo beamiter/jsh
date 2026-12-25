@@ -196,6 +196,7 @@ pub(crate) fn try_standalone(
     commands: &[CompleteCommand],
     arg0: &str,
     positional: &[String],
+    start: std::time::SystemTime,
 ) -> Option<i32> {
     if commands.is_empty() {
         return Some(signal::take_pending_status().unwrap_or(0));
@@ -249,7 +250,7 @@ pub(crate) fn try_standalone(
     if let Some(code) = signal::take_pending_status() {
         return Some(code);
     }
-    let status = builtins::standalone_builtin(name, &args)?;
+    let status = builtins::standalone_builtin(name, &args, start)?;
     Some(signal::take_pending_status().unwrap_or(status))
 }
 

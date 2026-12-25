@@ -37,12 +37,18 @@ impl BuiltinState {
 
 impl Default for BuiltinState {
     fn default() -> Self {
+        Self::at_start(std::time::SystemTime::now())
+    }
+}
+
+impl BuiltinState {
+    pub(crate) fn at_start(start_time: std::time::SystemTime) -> Self {
         Self {
             getopts: Default::default(),
             disabled: Default::default(),
             hashed: Default::default(),
             reaped: Default::default(),
-            start_time: std::time::SystemTime::now(),
+            start_time,
         }
     }
 }
@@ -1150,15 +1156,18 @@ fn builtin_unset(args: &[String], state: &mut ShellState) -> i32 {
 /// A freshly invoked shell can run these builtins without an environment
 /// snapshot. The caller has already ruled out expansion and redirections.
 /// Keep printf options (notably -v) in the ordinary stateful dispatcher.
-pub(crate) fn standalone_builtin(name: &str, args: &[String]) -> Option<i32> {
+pub(crate) fn standalone_builtin(
+    name: &str,
+    args: &[String],
+    start: std::time::SystemTime,
+) -> Option<i32> {
     match name {
         "true" | ":" => Some(0),
         "false" => Some(1),
         "echo" => Some(builtin_echo(args)),
-        "printf" if args.first().is_some_and(|f| !f.starts_with('-')) => Some(printf_stdout(
-            args,
-            printf_context(std::time::SystemTime::now()),
-        )),
+        "printf" if args.first().is_some_and(|f| !f.starts_with('-')) => {
+            Some(printf_stdout(args, printf_context(start)))
+        }
         _ => None,
     }
 }
