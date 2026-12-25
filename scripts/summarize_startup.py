@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Pool bench_startup.py samples and estimate the paired P99 wall-time change.
+"""Pool bench_startup.py samples and estimate paired P95 and P99 changes.
+
+Report the launch and wait time separately from the CPU consumed by the child.
 
 Pass files in the desired sampling order. Within each file the bootstrap
 resamples whole, nonoverlapping blocks of launch rounds with replacement,
@@ -103,14 +105,20 @@ def summarize(args):
         name: {"wall_ms": percentiles(walls[name]), "cpu_ms": percentiles(cpus[name])}
         for name in labels
     }
-    old, new = (summary[name]["wall_ms"]["p99"] for name in labels)
-    return {
+    report = {
         "case": args.case, "method": args.method, "samples_per_binary": len(walls[args.baseline]),
         "baseline": args.baseline, "candidate": args.candidate, "results": summary,
-        "p99_wall_delta_ms": round(new - old, 6),
-        "p99_wall_interval_95_ms": interval(args, groups, walls[args.baseline], walls[args.candidate]),
         "paired_bootstrap": {"seed": args.seed, "block_size": args.block_size, "draws": args.draws},
     }
+    for metric, samples in (("wall", walls), ("cpu", cpus)):
+        for rank in (95, 99):
+            old, new = (summary[name][f"{metric}_ms"][f"p{rank}"] for name in labels)
+            key = f"p{rank}_{metric}"
+            report[f"{key}_delta_ms"] = round(new - old, 6)
+            report[f"{key}_interval_95_ms"] = interval(
+                args, groups, samples[args.baseline], samples[args.candidate], rank
+            )
+    return report
 
 
 def main():

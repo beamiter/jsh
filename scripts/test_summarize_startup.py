@@ -53,6 +53,27 @@ class StartupTests(unittest.TestCase):
         )
         self.assertEqual(startup.interval(args, groups, old, old), [0, 0])
 
+    def test_startup_wall_and_cpu_tails_are_independent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "one.json")
+            args = SimpleNamespace(
+                baseline="old", candidate="new", case="simple", method="blocking",
+                seed=0, draws=100, block_size=100, files=[path],
+            )
+            results = {
+                "old": {"ms": [200] * 100, "cpu_ms": [100] * 100},
+                "new": {"ms": [180] * 95 + [250] * 5, "cpu_ms": [102] * 95 + [110] * 5},
+            }
+            path.write_text(json.dumps({
+                "binary_sha256": {"old": "a" * 64, "new": "b" * 64},
+                "cases": {"simple": {"blocking": {"samples_per_binary": 100, "results": results}}},
+            }))
+            report = startup.summarize(args)
+            for name, value in (("p95_wall", -20), ("p99_wall", 50),
+                                ("p95_cpu", 2), ("p99_cpu", 10)):
+                self.assertEqual(report[name + "_delta_ms"], value)
+                self.assertEqual(report[name + "_interval_95_ms"], [value, value])
+
     def test_pooling_checks_binaries_and_sample_counts(self):
         with tempfile.TemporaryDirectory() as directory:
             a, b = (Path(directory, name) for name in ("a", "b"))
