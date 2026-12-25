@@ -1305,6 +1305,41 @@ mod reader_tests {
     }
 
     #[test]
+    fn integer_runs_resume_the_same_fold_and_leave_bad_or_split_lines_unread() {
+        use crate::value_builtins::JsonReduction;
+
+        let row = "{\"n\":-1,\"n\":42}\r\n";
+        let prefix = format!(
+            "{}{{\"n\":0.25}}\n{{\"x\":2}}\n{{\"n\":null}}\n{{\"n\":\"-2\"}}\n{}",
+            row.repeat(16),
+            row.repeat(8)
+        );
+        for tail in [
+            "{\"n\":42}\r",
+            "{\"n\":42}",
+            "{\"n\":42}junk\n",
+            "{\"n\":42,\"x\":01}\n",
+        ] {
+            let mut sum = JsonReduction::new("math", &["sum".into(), "n".into()]).unwrap();
+            let mut parser = LineParser::new(LineFormat::Json {
+                strict: true,
+                projection: sum.stream_projection(None),
+            });
+            parser.fold = Some(Box::new(sum));
+            let input = format!("{prefix}{tail}");
+            assert_eq!(
+                parser.buffered_projection(input.as_bytes()),
+                Some((None, prefix.len()))
+            );
+            assert_eq!(parser.line_number, 28);
+            assert!(parser.buffered_projection(tail.as_bytes()).is_none());
+            assert_eq!(parser.line_number, 28);
+            let result = parser.fold.unwrap().finish_standalone().unwrap();
+            assert_eq!(result.into_values().unwrap(), [Value::Float(1006.25)]);
+        }
+    }
+
+    #[test]
     fn buffered_filter_consumes_a_rejected_line_without_emitting_a_number() {
         let filter = crate::value_builtins::FieldComparison::new("n", "-gt", "1").unwrap();
         let mut parser = LineParser::new(LineFormat::Json {

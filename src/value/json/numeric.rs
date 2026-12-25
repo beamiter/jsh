@@ -551,6 +551,61 @@ mod tests {
     }
 
     #[test]
+    fn integer_lines_require_complete_terminators_within_the_window() {
+        let field = NumberProjection::Field("n");
+        for ending in ["\n", "\r\n"] {
+            for len in [63, 64, 65, WINDOW - 1, WINDOW, WINDOW + 1] {
+                let prefix = r#"{"n":-1,"n":42"#;
+                let pad = " ".repeat(len - prefix.len() - 1 - ending.len());
+                let line = format!("{prefix}{pad}}}{ending}");
+                let input = line.repeat(5);
+                let mut seen = 0;
+                let rest = field.integer_lines(input.as_bytes(), |n| {
+                    assert_eq!(n, 42);
+                    seen += 1;
+                    seen < 2
+                });
+                let expected = if len <= WINDOW { 2 } else { 0 };
+                assert_eq!(seen, expected);
+                assert_eq!(rest, &input.as_bytes()[expected * len..]);
+                // A change to either byte of a learned CRLF or LF must fail,
+                // even if the next object and its own terminator are intact.
+                for i in len - ending.len()..len {
+                    let mut bytes = input.as_bytes().to_vec();
+                    bytes[2 * len + i] = b'x';
+                    let rest = field.integer_lines(&bytes, |_| true);
+                    assert_eq!(rest, &bytes[expected * len..]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn integer_lines_keep_final_fields_and_stop_before_unmatched_records() {
+        let a = "{\"n\":0,\"n\":42,\"t\":\"a\"}\n";
+        let b = "{\"n\":1,\"n\":-123,\"t\":\"bb\"}\r\n";
+        let prefix = format!("{a}{a}{b}{b}{a}{a}");
+        for other in [
+            r#"{"n":0,"n":01,"t":"a"}"#,
+            r#"{"n":0,"n":42,"t":"\q"}"#,
+            r#"{"n":0,"n":42,"n":null}"#,
+            r#"{"n":"42"}"#,
+            r#"{"n":9223372036854775808}"#,
+            r#"{"n":3.5}"#,
+            r#"{"x":42}"#,
+        ] {
+            let input = format!("{prefix}{other}\n{}", a.repeat(8));
+            let mut values = Vec::new();
+            let rest = NumberProjection::Field("n").integer_lines(input.as_bytes(), |n| {
+                values.push(n);
+                true
+            });
+            assert_eq!(values, [42, 42, -123, -123, 42, 42]);
+            assert_eq!(rest, &input.as_bytes()[prefix.len()..]);
+        }
+    }
+
+    #[test]
     fn integer_row_accepts_only_equivalent_validated_bytes() {
         let rows: &[&[u8]] = &[
             br#"{"tag":"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz","n":9876,"tail":true}"#,
