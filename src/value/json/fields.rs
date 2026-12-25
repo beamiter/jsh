@@ -18,8 +18,9 @@ pub(crate) struct JsonKeyCache([CachedKey; 16]);
 
 #[derive(Default)]
 struct CachedKey {
-    spelling: [u8; 16],
+    spelling: [u8; 24],
     len: u8,
+    defer: bool,
     slot: Option<u8>,
 }
 
@@ -80,27 +81,35 @@ impl JsonFields<'_> {
     fn column<'b>(
         self,
         text: &'b [u8],
+        first: bool,
         entry: Option<&mut CachedKey>,
     ) -> Option<(Option<u8>, &'b [u8])> {
         if let Some(key) = entry.as_deref() {
-            // Include the closing quote. A longer name sharing the
-            // same prefix must still go through full validation.
+            // Entries never move between positions. Position zero includes
+            // the opening brace, later positions include their leading comma.
+            // Quotes and colon must match. More spaces can follow the colon.
             if key.len != 0 {
                 if let Some(tail) = text.strip_prefix(&key.spelling[..key.len as usize]) {
-                    return Some((key.slot, tail));
+                    return Some((key.slot, plain::horizontal(tail)));
                 }
             }
         }
-        let (name, tail) = plain::plain_string(text)?;
+        let (name, tail) = plain::key_prefix(text, first, &mut plain::plain_string)?;
         let slot = self
             .columns
             .keys()
             .position(|k| k.as_bytes() == name)
             .map(|i| i as u8);
         if let Some(key) = entry {
-            if name.len() < key.spelling.len() {
-                key.spelling[..=name.len()].copy_from_slice(&text[..=name.len()]);
-                key.len = (name.len() + 1) as u8;
+            let used = text.len() - tail.len();
+            // Skip one replacement after each update. This avoids copying
+            // keys on every row when records alternate between layouts.
+            if key.defer {
+                key.defer = false;
+            } else if used <= key.spelling.len() {
+                key.defer = true;
+                key.spelling[..used].copy_from_slice(&text[..used]);
+                key.len = used as u8;
                 key.slot = slot;
             }
         }
@@ -118,9 +127,9 @@ impl JsonFields<'_> {
             return None;
         }
         let mut entries = keys.0.iter_mut();
-        plain::scan_fields(
+        plain::scan_prefixed(
             bytes,
-            |text| self.column(text, entries.next()),
+            |text, first| self.column(text, first, entries.next()),
             |slot, cell, _| {
                 if let Some(i) = slot {
                     pending[i as usize] = Some(cell);
@@ -309,5 +318,86 @@ impl<'de, P: Fn(&Value) -> bool, F: FnMut(&[Value])> Visitor<'de> for Rows<'_, P
             row.fill(Value::Null);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_fields_accept_mixed_horizontal_spaces_and_key_changes() {
+        let columns = [("status".to_owned(), false), ("ms".to_owned(), true)]
+            .into_iter()
+            .collect();
+        let fields = JsonFields {
+            columns: &columns,
+            required: Some(0),
+        };
+        let mut keys = JsonKeyCache::default();
+        let rows = [
+            (r#"{"status":503,"ms":1}"#, Some(1)),
+            ("{  \"status\"\t:\t503 ,\t\"ms\" :   2\t}", Some(2)),
+            (r#"{"status": 503, "ms": 3, "ms": 4}"#, Some(4)),
+            (r#"{"ms": 5, "status": 503, "status": 200}"#, None),
+            (r#"{"statusX": 503, "ms": 6}"#, None),
+            (r#"{"status":503, "ms":"7", "地区":"华东"}"#, Some(7)),
+        ];
+        for (row, expected) in rows.iter().cycle().take(48) {
+            let (value, used) = fields
+                .plain_cell(row.as_bytes(), &mut keys, Some(1), |cell| {
+                    matches!(cell, Value::Int(503))
+                })
+                .unwrap();
+            assert_eq!(used, row.len());
+            assert_eq!(value, expected.map(Value::Int), "{row}");
+        }
+        for row in [
+            "{\"status\":503,\n\"ms\": 1}",
+            "{\"status\":503,\r\"ms\": 1}",
+            "{\"status\":503,\x0c\"ms\":1}",
+            "{\"status\":503,\x0b\"ms\":1}",
+            r#"{"status":503, "ms" 1}"#,
+            r#"{"status":503  "ms":1}"#,
+            r#"{"status":503{ "ms":1}"#,
+            r#"{"status":503, "ms":1,}"#,
+        ] {
+            assert!(
+                fields
+                    .plain_cell(row.as_bytes(), &mut keys, Some(1), |_| true)
+                    .is_none(),
+                "{row}"
+            );
+        }
+    }
+
+    #[test]
+    fn cached_key_and_utf8_mutations_preserve_whole_row_validation() {
+        let columns = [("ms".to_owned(), true)].into_iter().collect();
+        let fields = JsonFields {
+            columns: &columns,
+            required: None,
+        };
+        let mut keys = JsonKeyCache::default();
+        let row = r#"{"地区": "É华东3", "ms": 71, "ms": 9}"#.as_bytes();
+        let mut changed = row.to_vec();
+        for index in 0..row.len() {
+            for byte in 0..=u8::MAX {
+                assert_eq!(
+                    fields.plain_cell(row, &mut keys, Some(0), |_| true),
+                    Some((Some(Value::Int(9)), row.len()))
+                );
+                changed[index] = byte;
+                if let Some((value, used)) =
+                    fields.plain_cell(&changed, &mut keys, Some(0), |_| true)
+                {
+                    let decoded: serde_json::Value =
+                        serde_json::from_slice(&changed[..used]).unwrap();
+                    let expected = decoded["ms"].as_i64().map_or(Value::Null, Value::Int);
+                    assert_eq!(value, Some(expected), "{index} {byte}");
+                }
+            }
+            changed[index] = row[index];
+        }
     }
 }

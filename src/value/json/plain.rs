@@ -70,36 +70,68 @@ pub(super) fn scan_object<'a>(
     scan_fields(bytes, plain_string, |key, cell, _| field(key, cell))
 }
 
-/// A projection may recognize a previously validated key and return its
-/// column index directly. Always check the colon and the full value here.
+/// Only horizontal JSON whitespace belongs within a single NDJSON line.
+#[inline]
+pub(super) fn horizontal(mut bytes: &[u8]) -> &[u8] {
+    if bytes.first().is_some_and(|b| *b > b' ') {
+        return bytes;
+    }
+    while let [b' ' | b'\t', tail @ ..] = bytes {
+        bytes = tail;
+    }
+    bytes
+}
+
+/// Parse a complete separator, key and colon, including optional spaces.
+#[inline]
+pub(super) fn key_prefix<'a, K>(
+    bytes: &'a [u8],
+    first: bool,
+    parse_key: &mut impl FnMut(&'a [u8]) -> Option<(K, &'a [u8])>,
+) -> Option<(K, &'a [u8])> {
+    let (delimiter, tail) = bytes.split_first()?;
+    let expected = if first { b'{' } else { b',' };
+    if *delimiter != expected {
+        return None;
+    }
+    let name = horizontal(tail).strip_prefix(b"\"")?;
+    let (key, tail) = parse_key(name)?;
+    let rest = horizontal(tail).strip_prefix(b":")?;
+    Some((key, horizontal(rest)))
+}
+
 #[inline]
 pub(super) fn scan_fields<'a, K>(
     bytes: &'a [u8],
     mut parse_key: impl FnMut(&'a [u8]) -> Option<(K, &'a [u8])>,
+    field: impl FnMut(K, Cell<'a>, std::ops::Range<usize>),
+) -> Option<usize> {
+    scan_prefixed(
+        bytes,
+        |rest, first| key_prefix(rest, first, &mut parse_key),
+        field,
+    )
+}
+
+/// A projection may replay an exact, previously validated key prefix.
+/// Always parse each value anew and check the final delimiter.
+#[inline]
+pub(super) fn scan_prefixed<'a, K>(
+    bytes: &'a [u8],
+    mut prefix: impl FnMut(&'a [u8], bool) -> Option<(K, &'a [u8])>,
     mut field: impl FnMut(K, Cell<'a>, std::ops::Range<usize>),
 ) -> Option<usize> {
-    let mut rest = bytes.strip_prefix(b"{\"")?;
+    let mut rest = bytes;
     loop {
-        let (key, tail) = parse_key(rest)?;
-        rest = tail.strip_prefix(b":")?;
-        // Accept the single space emitted by common JSON encoders. Never
-        // cross LF here, since this buffer may span several NDJSON rows.
-        if *rest.first()? == b' ' {
-            rest = &rest[1..];
+        let (key, input) = prefix(rest, bytes.len() == rest.len())?;
+        let start = bytes.len() - input.len();
+        let (value, tail) = plain_cell(input)?;
+        field(key, value, start..bytes.len() - tail.len());
+        let tail = horizontal(tail);
+        if tail.starts_with(b"}") {
+            return Some(bytes.len() - tail.len() + 1);
         }
-        let start = bytes.len() - rest.len();
-        let (value, tail) = plain_cell(rest)?;
         rest = tail;
-        field(key, value, start..bytes.len() - rest.len());
-        match rest.split_first()? {
-            (b',', tail) => {
-                rest = tail
-                    .strip_prefix(b"\"")
-                    .or_else(|| tail.strip_prefix(b" \""))?
-            }
-            (b'}', tail) => return Some(bytes.len() - tail.len()),
-            _ => return None,
-        }
     }
 }
 
@@ -142,7 +174,7 @@ pub(super) fn plain_cell(mut rest: &[u8]) -> Option<(Cell<'_>, &[u8])> {
 
 /// Borrow the validated bytes on either side of the last occurrence of a
 /// selected field. In a run of otherwise identical records, just that cell
-/// needs parsing. The suffix always starts with a comma or closing brace,
+/// needs parsing. After optional spaces the suffix starts with a comma or brace,
 /// so matching it also verifies the end of the variable-length cell.
 pub(super) struct FieldRun<'a> {
     before: &'a [u8],
@@ -272,7 +304,25 @@ pub(super) fn plain_string(text: &[u8]) -> Option<(&[u8], &[u8])> {
 }
 
 #[inline(never)]
-fn long_string(text: &[u8], start: usize) -> Option<(&[u8], &[u8])> {
+fn long_string(text: &[u8], mut start: usize) -> Option<(&[u8], &[u8])> {
+    // Common short UTF-8 strings can finish in a single pass. Restrict
+    // this to lead bytes for which every continuation byte in 80..BF is
+    // legal. Leave E0 (overlong), ED (surrogates), four-byte code points
+    // and any malformed sequences to the general validator below.
+    while start < SHORT_STRING_BYTES {
+        let byte = *text.get(start)?;
+        if !STRING_STOP[byte as usize] {
+            start += 1;
+        } else if byte == b'"' {
+            return Some((&text[..start], &text[start + 1..]));
+        } else {
+            start += match &text[start..] {
+                [0xc2..=0xdf, 0x80..=0xbf, ..] => 2,
+                [0xe1..=0xec | 0xee..=0xef, 0x80..=0xbf, 0x80..=0xbf, ..] => 3,
+                _ => break,
+            };
+        }
+    }
     let tail = text.get(start..)?;
     let end = memchr::memchr2(b'"', b'\\', tail)?;
     if tail[end] == b'\\' {
@@ -289,7 +339,7 @@ fn long_string(text: &[u8], start: usize) -> Option<(&[u8], &[u8])> {
         flags |= word | word.wrapping_sub(u64::from_ne_bytes([b' '; 8]));
     }
     if !flags.to_ne_bytes().is_ascii() || remainder.iter().any(|b| !(32..128).contains(b)) {
-        // The prefix is ASCII, so this suffix must begin on a code point.
+        // The prefix ends at a code point boundary.
         std::str::from_utf8(&tail[..end]).ok()?;
         if tail[..end].iter().any(|&byte| byte < b' ') {
             return None;
