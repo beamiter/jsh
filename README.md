@@ -596,9 +596,9 @@ jsh -euo pipefail -c 'printf "%s\n" "$1" | tr a-z A-Z' task ready
 A fresh CLI process can skip environment import for empty input or a single
 `echo`, ordinary `printf`, `:`, `true` or `false`. Jsh parses the entire
 command string, script or standard input first. A single ordinary builtin
-name needs just the strict lexer's confirmation of end of input. Arguments
-can be literals or individually quoted positional parameters such as
-`"$0"`, `"$1"`, `"$#"`
+name can run once the strict lexer confirms the end of input, optionally
+after a single newline or semicolon. Arguments can be literals or
+individually quoted positional parameters such as `"$0"`, `"$1"`, `"$#"`
 and `"$@"`. A final `"$@"` can reuse the argument strings. Commands that
 need shell state, including `printf -v` and `printf %n`, use normal dispatch.
 The same applies to other expansions, redirects, assignments, shell option
@@ -1607,7 +1607,9 @@ cargo bench --bench bench_streaming
 ```
 
 The streaming benchmark compares individual operations on identical generated
-inputs. The [NDJSON, array and launch report](docs/PERFORMANCE_2026-12-25.md)
+inputs. The [startup and JSON tail latency report](docs/PERFORMANCE_TAIL_2026-12-25.md)
+includes per-CPU P99 launch times and P95 intervals for changing records,
+spaced queries and compact controls. The [NDJSON, array and launch report](docs/PERFORMANCE_2026-12-25.md)
 checks changing fields, array memory use and P99 uncertainty across runs.
 The [startup, compact query and mapfile follow-up](docs/PERFORMANCE_SHELL_2026-12-23.md)
 includes startup distributions, wall and CPU time, and repeat measurements.
@@ -1698,7 +1700,10 @@ includes 10,716 cases covering delimiters, numeric options, destination
 arrays and callbacks. Another 1,288 cases check startup flags, positional
 arguments and xtrace for command, script and stdin input. A separate
 47-case Linux gate checks stdout, stderr, status and selected files with
-no exceptions. Run the comparisons with
+no exceptions. The optional `python3 scripts/check_printf.py --jsh target/debug/jsh`
+audit compares stdout bytes, exit status and the presence of diagnostics.
+It reports all differences, including whole-character `%c`, and exits with
+status 1 for any mismatch. Run the standard comparisons with
 
 ```sh
 cargo test --test bash_differential_tests -- --ignored

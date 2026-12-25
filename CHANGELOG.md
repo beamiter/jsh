@@ -16,6 +16,8 @@
   modes, with Unicode case conversion and single-step undo.
 - Raise the Linux Bash gate to 47 cases. Add a 4,096-argument startup
   benchmark, rotating JSON layouts and paired P95 pipeline intervals.
+  See the [startup and JSON measurements](docs/PERFORMANCE_TAIL_2026-12-25.md)
+  for raw data, confidence intervals and compatibility limits.
 
 ### 2026-12-25 — NDJSON sums, shell arrays and command-line editing
 
