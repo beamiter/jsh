@@ -20,7 +20,7 @@ from pathlib import Path
 from bench_value_pipelines import direct_startup, environment, file_digest
 
 CASES = (
-    "simple", "literal_printf", "positional_printf", "literal_script",
+    "simple", "terminated_builtin", "literal_printf", "positional_printf", "literal_script",
     "short_script", "arguments", "many_positionals", "check_file", "run_file",
 )
 
@@ -30,6 +30,8 @@ METHODS = {"timed": 10, "blocking": None}
 def invocation(case: str, directory: Path) -> tuple[list[str], bytes]:
     if case == "simple":
         return ["-c", "true"], b""
+    if case == "terminated_builtin":
+        return ["-c", "true\n"], b""
     if case == "literal_printf":
         command = r'''printf '%s=%02d\n' 'first item' 7 second 23'''
         return ["-c", command], b"first item=07\nsecond=23\n"
