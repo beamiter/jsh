@@ -85,10 +85,32 @@ impl<'a> NumberLayout<'a> {
             }
             rest = tail;
         }
-        let rest = rest.strip_prefix(b"}")?;
+        let rest = match rest {
+            [b'}', tail @ ..] => tail,
+            _ => plain::horizontal(rest).strip_prefix(b"}")?,
+        };
         Some((
             sample.and_then(plain::Cell::number),
             bytes.len() - rest.len(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_brace_accepts_horizontal_space_without_crossing_records() {
+        let mut layout = NumberLayout::default();
+        layout.start(br#"{"n":0,"ok":true}"#, "n").unwrap();
+        let row = b"{\"n\":2,\"ok\":false \t }\r\n";
+        let (sample, used) = layout.scan(row).unwrap();
+        assert!(matches!(sample, Some(NumericValue::Int(2))));
+        assert_eq!(&row[used..], b"\r\n");
+        for space in ['\n', '\r', '\x0b', '\x0c'] {
+            let row = format!("{{\"n\":2,\"ok\":false {space}}}");
+            assert!(layout.scan(row.as_bytes()).is_none());
+        }
     }
 }
