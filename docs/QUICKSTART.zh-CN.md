@@ -162,10 +162,14 @@ python3 scripts/bench_startup.py --binary old /path/to/old/jsh \
 
 [NDJSON 查询与数组输出复测](PERFORMANCE_NDJSON_2026-12-25.md)对带空格、动态字段、字段顺序轮换的 NDJSON 和 `mapfile` 完整输出各做了两轮比较，每轮各 1,024 对。两轮中数组完整输出的峰值内存中位数都从 21.8 MiB 降至 13.7 MiB。轮换字段的 P99 在主测中上升 4.9%，复测中下降 39.1%，仍有波动。对于 `where status -ge 500 | math sum ms` 这类查询，Jsh 可以一次校验两个整数字段。遇到字段变更、转义或不合预期的类型时，会重新解析当前记录。重复键仍以最后一次为准，未通过筛选的行也要接受格式检查。
 
+[流式查询内存与尾延迟复测](PERFORMANCE_STREAMING_2026-12-25.md)分别统计了两种等待进程退出的方式。字段轮换 NDJSON 的 P99 两轮分别下降 11.9% 和 11.7%，带空格 NDJSON 分别下降 21.1% 和 16.1%。动态查询两轮方向相反，追加 8,192 对后，P95 下降 9.3%，P99 下降 9.8%。这三类查询的耗时 P99 变化区间仍跨过零。单次查询的峰值内存中位数降到 6,334–6,418 KiB，低于前两版。
+
+单次执行 `from-ndjson`、`from-csv` 或 `from-json --stream`，接可选的 `where` 字段比较和最终的 `math` 聚合、`count` 或 `length` 时，jsh 可以跳过导入环境变量。参数含变量展开、重定向或后续命令时，仍走完整执行流程。
+
 在仓库根目录运行以下命令可复算变化区间。区间以毫秒为单位，负数表示新版耗时更短。如果区间跨过零，现有样本还不足以判断快慢。
 
 ```sh
-d=docs/performance/ndjson_2026-12-25
+d=docs/performance/streaming_2026-12-25
 python3 scripts/summarize_startup.py --case literal_script "$d"/launch-*.json
 python3 scripts/summarize_startup.py --case literal_script "$d"/earlier-*.json
 python3 scripts/summarize_startup.py --case quoted_script "$d"/launch-*.json
@@ -174,6 +178,10 @@ python3 scripts/summarize_pipelines.py "$d"/dynamic-*.json
 python3 scripts/summarize_pipelines.py "$d"/shuffled-*.json
 python3 scripts/summarize_pipelines.py "$d"/main-*.json
 python3 scripts/summarize_pipelines.py "$d"/controls-*.json
+python3 scripts/summarize_pipelines.py "$d"/repeat/dynamic-*.json
+python3 scripts/summarize_pipelines.py "$d"/repeat/tail-*.json
+python3 scripts/summarize_pipelines.py "$d"/long/comparison-*.json
+python3 scripts/summarize_pipelines.py "$d"/long/identical-*.json
 ```
 
 ## 启动时启用 Bash 常用选项
@@ -213,6 +221,8 @@ wait "$!"
 非交互脚本可以用 `shopt -s execfail` 在 `exec` 失败后继续运行。子 shell 即使开启该选项也会退出。如果失败导致退出，指定路径（如 `./missing`）时会跳过 `EXIT` 陷阱，仅给出命令名且在 `PATH` 中找不到时仍会执行它。
 
 `exec -c` 会先用当前 `PATH` 找到命令，再清空新程序的环境。找到可执行文件但解释器缺失时，会停止搜索。对于没有 `#!` 的可执行文本文件，命令行版通常用 jsh 运行，`exec -a worker ./job` 会把脚本里的 `$0` 设为 `worker`。内嵌调用和含非 UTF-8 参数的调用沿用 `/bin/sh`。
+
+在 Linux 上，如果脚本可读且可执行，但 `#!` 指定的解释器不存在，`exec` 默认按 Bash 5.3 返回 126。诊断中的 `^M` 表示解释器名末尾带有回车符，通常可以把脚本的换行改为 LF。需要 Bash 5.2 的返回值时，可运行 `JSH_EXEC_COMPAT=5.2 jsh -c 'exec ./job'`，这种情况会返回 127。命令本身不存在或符号链接失效时，两种模式都返回 127。运行 `help exec` 可以查看说明。
 
 ## 为命令参数加引号、统计输出字节
 

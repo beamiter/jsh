@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### 2026-12-25 — numeric streams and Bash 5.3 exec
+
+- Run a single literal numeric stream query without importing shell
+  state. Fold matching NDJSON rows in the input buffer. Reuse checked
+  integer layouts after an occasional missing or nonnumeric field.
+- Avoid copying the local script path and moving the positional list
+  for `printf FORMAT "$@"`. Recognize single builtins in commented scripts.
+- Return 126 for `exec` of a readable executable script with a missing interpreter
+  on Linux, matching Bash 5.3. Use `JSH_EXEC_COMPAT=5.2` to retain 127.
+  Show the interpreter name and make a trailing carriage return visible.
+- Add [paired measurements](docs/PERFORMANCE_STREAMING_2026-12-25.md)
+  of peak memory and tail latency using separate wait methods.
+
 ### 2026-12-25 — NDJSON queries, array output and process replacement
 
 - Validate two integer fields together in filtered JSON and NDJSON

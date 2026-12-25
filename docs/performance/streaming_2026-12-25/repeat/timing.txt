@@ -1,0 +1,16 @@
+08:09:24 launch cpu=2
+08:09:28 identical cpu=2
+08:09:30 dynamic cpu=2
+08:09:37 tail cpu=2
+08:10:15 identical cpu=0
+08:10:17 launch cpu=0
+08:10:21 dynamic cpu=0
+08:10:27 tail cpu=0
+08:11:02 launch cpu=4
+08:11:06 identical cpu=4
+08:11:08 dynamic cpu=4
+08:11:15 tail cpu=4
+08:11:50 identical cpu=3
+08:11:52 launch cpu=3
+08:11:56 dynamic cpu=3
+08:12:04 tail cpu=3

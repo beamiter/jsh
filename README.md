@@ -619,8 +619,9 @@ A fresh CLI process can skip environment import for empty input or a single
 `echo`, ordinary `printf`, `:`, `true` or `false`. Jsh checks the entire
 command string, script or standard input first. It can also skip building
 a syntax tree for a single builtin with words separated by spaces or tabs.
-This covers a shebang, literal words, individually quoted arguments, one
-optional trailing semicolon and trailing blank lines. A whole double-quoted
+This covers a shebang, header comments, literal words, individually quoted
+arguments, an optional trailing semicolon and trailing blank lines. A
+comment after the last argument can end the line. A whole double-quoted
 argument can be `"$0"`, `"$#"` or a supplied `"$1"` through `"$9"`.
 A final `"$@"` reuses the argument strings. Formats such as `printf "%s\n" "$@"`
 can take the same shortcut when double quoting leaves the backslash intact.
@@ -630,6 +631,21 @@ need shell state, including `printf -v` and `printf %n`, use normal dispatch.
 The same applies to other expansions, redirects, assignments, shell option
 changes and supervised Workspace commands. Syntax checks of a bare script
 name use the same current-directory and PATH search as execution.
+
+A fresh CLI can also run a complete numeric stream query without
+importing shell variables. For example, to total the duration of failed
+requests in a file, run
+
+```sh
+jsh -c 'from-ndjson --strict examples/pipelines/requests.jsonl | where status -ge 500 | math sum ms'
+```
+
+This applies to `from-ndjson`, `from-csv` and `from-json --stream`,
+an optional field comparison with `where`, and a final `math` reduction,
+`count` or `length`. Jsh parses the whole program and checks command
+signatures before taking this path. Use literal arguments. Variable
+expansion, redirection and additional commands use normal execution.
+A malformed line under `--strict` still fails the entire query.
 
 CLI errors and syntax errors exit with status `2`. Command-not-found and
 missing-script failures use `127`; commands or scripts that cannot be
@@ -659,6 +675,14 @@ Subshells still exit on failure. When a failed `exec` ends the shell,
 an explicit path such as `./missing` discards its `EXIT` trap while
 a missing bare command retains it. Jsh searches `PATH` before applying
 `-c`. Once it finds an executable, a missing interpreter stops the search.
+
+On Linux, `exec` returns 126 for a readable executable script whose `#!` line names
+a missing interpreter, matching Bash 5.3. This includes a Windows line
+ending that makes a carriage return part of the interpreter name.
+The diagnostic displays the carriage return as `^M`. Set
+`JSH_EXEC_COMPAT=5.2` to keep Bash 5.2's status of 127 for this case.
+This Jsh setting affects only the missing interpreter check in `exec`.
+A missing program or a dangling link still returns 127.
 
 If the kernel reports an unrecognized executable format, the CLI can
 run an executable text file without a shebang as a Jsh script. It keeps
@@ -1692,7 +1716,9 @@ cargo bench --bench bench_streaming
 ```
 
 The streaming benchmark compares individual operations on identical generated
-inputs. The [NDJSON and array output report](docs/PERFORMANCE_NDJSON_2026-12-25.md)
+inputs. The [streaming query report](docs/PERFORMANCE_STREAMING_2026-12-25.md)
+includes peak memory and two separate series of NDJSON tail measurements.
+The [NDJSON and array output report](docs/PERFORMANCE_NDJSON_2026-12-25.md)
 compares four latency-sensitive workloads, shuffled input and six startup
 cases. It includes an independent repeat for dynamic NDJSON and a
 same-binary startup control. The [rotating fields and startup report](docs/PERFORMANCE_ROTATION_2026-12-25.md)
@@ -1739,7 +1765,10 @@ exercises a command longer than the screen and a menu with 1,000 candidates.
 Use `--enter cr` or `--enter crlf` for a known terminal convention. The default
 keeps the editor's wait for a possible LF after CR.
 
-Add `--references` to include local Bash and jq commands. Add
+Add `--blocking-wait` to the pipeline benchmark to wait for each child
+with a separate 120-second alarm. This avoids polling on Python versions
+that use it for timed waits. The summary script keeps the two methods
+separate. Add `--references` to include local Bash and jq commands. Add
 `--startup-samples 120` to time short invocations without GNU time.
 Pair it with `--startup-args 8192` to measure a second startup workload
 that checks the number of positional arguments.
@@ -1757,6 +1786,8 @@ python3 scripts/bench_startup.py --binary old /path/to/old/jsh \
 Add `--method blocking` for just the blocking run. Use `--case terminated_builtin`
 for a command ending in a newline. Use `--case many_positionals`
 to check the output of 4,096 arguments, including empty and multiline values.
+Use `--case commented_script` for a script with header and trailing comments,
+or `--case stream_query` for a filtered sum over a three-record file.
 Use `scripts/summarize_startup.py` and `scripts/summarize_pipelines.py` to pool
 paired reports from the same builds. The first estimates the change in P99
 launch latency. The second estimates changes in both P95 and P99 pipeline
@@ -1835,14 +1866,16 @@ python3 scripts/check_printf.py --jsh target/release/jsh --byte-cases
 python3 scripts/check_background_signals.py --jsh target/release/jsh
 python3 scripts/check_numeric_rows.py --jsh target/release/jsh --baseline /path/to/old/jsh
 python3 scripts/check_literal_startup.py --jsh target/release/jsh --baseline /path/to/old/jsh
+python3 scripts/check_stream_startup.py --candidate target/release/jsh --baseline /path/to/old/jsh
 ```
 
 To compare 250 `exec` cases on Linux, run
 `python3 scripts/check_exec_failures.py --jsh target/release/jsh`.
 The script uses a private `PATH` and returns 1 when differences remain.
 Add `--verbose` to inspect the output and status of individual cases.
-The comparison uses the installed Bash version. A missing interpreter
-can produce a different status under Bash 5.3.
+The default comparison uses the installed Bash and Jsh's default status.
+Use `--bash /path/to/bash-5.3` for a specific reference. With Bash 5.2
+add `--exec-compat 5.2` to test the older exit status explicitly.
 
 On minimal hosts that lack an external `last`, set `JSH_BASH_PROBE_PATH`
 to a complete search path including its installation directory. Both shells
