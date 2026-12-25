@@ -202,6 +202,13 @@ pub(super) struct FieldRun<'a> {
 }
 
 impl<'a> FieldRun<'a> {
+    pub(super) fn new(row: &'a [u8], range: std::ops::Range<usize>) -> Self {
+        Self {
+            before: &row[..range.start],
+            after: &row[range.end..],
+        }
+    }
+
     pub(super) fn first(
         bytes: &'a [u8],
         name: &str,
@@ -214,10 +221,7 @@ impl<'a> FieldRun<'a> {
             }
         })?;
         let sample = last.and_then(|(cell, range)| {
-            *run = Some(Self {
-                before: &bytes[..range.start],
-                after: &bytes[range.end..used],
-            });
+            *run = Some(Self::new(&bytes[..used], range));
             cell.number()
         });
         Some((sample, used))
@@ -225,8 +229,8 @@ impl<'a> FieldRun<'a> {
 
     #[inline]
     pub(super) fn next<'b>(&self, bytes: &'b [u8]) -> Option<(Cell<'b>, usize)> {
-        let (cell, tail) = plain_cell(bytes.strip_prefix(self.before)?)?;
-        let rest = tail.strip_prefix(self.after)?;
+        let (cell, tail) = plain_cell(consume_prefix(bytes, self.before)?)?;
+        let rest = consume_prefix(tail, self.after)?;
         Some((cell, bytes.len() - rest.len()))
     }
 }

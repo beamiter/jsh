@@ -23,21 +23,24 @@ impl NumberProjection<'_> {
             if std::mem::take(&mut first) {
                 return plain::FieldRun::first(bytes, name, &mut run);
             }
+            // After the first repeated record, a learned integer window
+            // validates both fixed and changing unselected fields.
+            if integers.budget != 0 && (layout.len != 0 || run.is_some()) {
+                if let Some((number, used)) = integers.scan(bytes) {
+                    return Some((Some(NumericValue::Int(number)), used));
+                }
+            }
             if let Some(fixed) = &run {
                 if let Some((cell, used)) = fixed.next(bytes) {
+                    if integers.budget != 0 {
+                        integers.observe(bytes, name);
+                    }
                     return Some((cell.number(), used));
                 }
                 run = None;
                 return layout.start(bytes, name);
             }
             if layout.len != 0 {
-                // Only try fixed widths once the same key layout has
-                // repeated. A miss always rechecks the entire record.
-                if integers.budget != 0 {
-                    if let Some((number, used)) = integers.scan(bytes) {
-                        return Some((Some(NumericValue::Int(number)), used));
-                    }
-                }
                 if let Some(row) = layout.scan(bytes) {
                     if integers.budget != 0 {
                         integers.observe(bytes, name);
@@ -105,11 +108,11 @@ impl<'a> LayoutSequence<'a> {
     }
 
     #[inline]
-    fn indexed(&mut self, bytes: &[u8]) -> Option<(Option<NumericValue>, usize)> {
+    fn indexed(&mut self, name: &str, bytes: &[u8]) -> Option<(Option<NumericValue>, usize)> {
         for &i in &self.order[..self.count as usize] {
             let layout = self.slots[i as usize].as_mut().unwrap();
             if consume_prefix(bytes, layout.keys[0]).is_some() {
-                if let Some(row) = layout.repeated(bytes) {
+                if let Some(row) = layout.repeated(name, bytes) {
                     self.misses = 0;
                     return Some(row);
                 }
@@ -125,10 +128,10 @@ impl<'a> LayoutSequence<'a> {
     #[inline(never)]
     fn scan(&mut self, name: &str, bytes: &'a [u8]) -> Option<(Option<NumericValue>, usize)> {
         if self.count != 0 {
-            return self.indexed(bytes);
+            return self.indexed(name, bytes);
         }
         if let Some(layout) = &mut self.slots[self.next] {
-            if let Some(row) = layout.repeated(bytes) {
+            if let Some(row) = layout.repeated(name, bytes) {
                 self.next += 1;
                 if self.next == self.learned {
                     self.next = 0;
@@ -138,7 +141,7 @@ impl<'a> LayoutSequence<'a> {
         }
         let Some(slot) = self.slots.get_mut(self.learned) else {
             return if self.build_index() {
-                self.indexed(bytes)
+                self.indexed(name, bytes)
             } else {
                 None
             };
@@ -148,10 +151,11 @@ impl<'a> LayoutSequence<'a> {
         if layout.len == 0 {
             self.disabled = true;
         } else {
-            // Reuse the validated field-run decoder. This second scan
-            // happens at most once per slot, never per prediction.
             if layout.selected != usize::MAX {
-                plain::FieldRun::first(bytes, name, &mut layout.fixed)?;
+                // Allow occasional changes in integer width, while bounding
+                // work per position even on a constantly changing stream.
+                layout.integer = IntegerRow::learn(bytes, name);
+                layout.relearn = 8;
             }
             *slot = Some(layout);
             self.learned += 1;
@@ -170,6 +174,8 @@ struct NumberLayout<'a> {
     len: usize,
     selected: usize,
     fixed: Option<plain::FieldRun<'a>>,
+    integer: Option<IntegerRow>,
+    relearn: u8,
 }
 
 impl<'a> NumberLayout<'a> {
@@ -184,7 +190,7 @@ impl<'a> NumberLayout<'a> {
             }
             if key == name.as_bytes() {
                 self.selected = count;
-                last = Some(cell);
+                last = Some((cell, range.clone()));
             }
             count += 1;
             end = range.end;
@@ -192,19 +198,36 @@ impl<'a> NumberLayout<'a> {
         if count <= COLUMNS {
             self.len = count;
         }
-        Some((last.and_then(plain::Cell::number), used))
+        let sample = last.and_then(|(cell, range)| {
+            self.fixed = Some(plain::FieldRun::new(&bytes[..used], range));
+            cell.number()
+        });
+        Some((sample, used))
     }
 
-    // A rotating layout can still have just one changing field. Drop
-    // this shortcut if another field changes within the same layout,
-    // but keep it when the sequence predicts the wrong layout.
+    // Try the validated integer window first. Fall back to the fixed
+    // surroundings and then the keys. Only spend a relearning attempt
+    // when this position really did match the incoming record.
     #[inline]
-    fn repeated(&mut self, bytes: &[u8]) -> Option<(Option<NumericValue>, usize)> {
-        if let Some((cell, used)) = self.fixed.as_ref().and_then(|run| run.next(bytes)) {
-            return Some((cell.number(), used));
+    fn repeated(&mut self, name: &str, bytes: &[u8]) -> Option<(Option<NumericValue>, usize)> {
+        if let Some((value, used)) = self.integer.as_ref().and_then(|row| row.scan(bytes)) {
+            return Some((Some(NumericValue::Int(value)), used));
         }
-        let row = self.scan(bytes)?;
-        self.fixed = None;
+        let row = if let Some((cell, used)) = self.fixed.as_ref().and_then(|run| run.next(bytes)) {
+            (cell.number(), used)
+        } else {
+            let row = self.scan(bytes)?;
+            self.fixed = None;
+            row
+        };
+        if self.integer.is_some() {
+            self.integer = if self.relearn > 0 {
+                self.relearn -= 1;
+                IntegerRow::learn(bytes, name)
+            } else {
+                None
+            };
+        }
         Some(row)
     }
 
@@ -331,8 +354,16 @@ impl IntegerRow {
             return None;
         }
         // The learned range has at most 18 digits, all checked above.
+        // Decode groups of four to shorten the chain of multiplications.
+        // Subtract the ASCII offset for all four positions together.
         let mut number = 0i64;
-        for &digit in &input[self.digits.clone()] {
+        let (chunks, tail) = input[self.digits.clone()].as_chunks::<4>();
+        for &[a, b, c, d] in chunks {
+            let group = i64::from(a) * 1000 + i64::from(b) * 100 + i64::from(c) * 10 + i64::from(d)
+                - 1111 * i64::from(b'0');
+            number = number * 10_000 + group;
+        }
+        for &digit in tail {
             number = number * 10 + i64::from(digit - b'0');
         }
         Some((if self.negative { -number } else { number }, self.used))
@@ -348,6 +379,7 @@ const INITIAL_BUDGET: usize = 4 * LEARN_COST + 1;
 struct IntegerRows {
     slots: [Option<IntegerRow>; 2],
     next: usize,
+    last: usize,
     budget: usize,
 }
 
@@ -356,16 +388,20 @@ impl IntegerRows {
         Self {
             slots: [None, None],
             next: 0,
+            last: 0,
             budget: INITIAL_BUDGET,
         }
     }
 
     #[inline]
     fn scan(&mut self, bytes: &[u8]) -> Option<(i64, usize)> {
-        let hit = self.slots[0]
-            .as_ref()?
-            .scan(bytes)
-            .or_else(|| self.slots[1].as_ref()?.scan(bytes))?;
+        // Adjacent rows often have the same width. Prefer the previous
+        // hit without moving templates or changing replacement order.
+        let hit = self.slots[self.last].as_ref()?.scan(bytes).or_else(|| {
+            let row = self.slots[self.last ^ 1].as_ref()?.scan(bytes)?;
+            self.last ^= 1;
+            Some(row)
+        })?;
         self.budget = (self.budget + 1).min(INITIAL_BUDGET);
         Some(hit)
     }
@@ -463,6 +499,51 @@ mod tests {
             rows.observe(&buffer, "n");
         }
         assert_eq!(rows.budget, 0);
+    }
+
+    #[test]
+    fn integer_slots_follow_width_changes_and_keep_last_duplicate() {
+        let mut slots = IntegerRows::new();
+        for width in 1..=18 {
+            let digits = &"987654321012345678"[..width];
+            let text = format!(r#"{{"n":5,"n":-{digits}}}"#);
+            let row = padded(text.as_bytes());
+            slots.observe(&row, "n");
+            for _ in 0..LEARN_COST {
+                assert_eq!(
+                    slots.scan(&row),
+                    Some((-digits.parse::<i64>().unwrap(), text.len()))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rotating_integers_bound_relearning_and_validate_the_suffix() {
+        let rows: Vec<_> = (0..32)
+            .map(|i| {
+                let text = format!(
+                    r#"{{"n":0,"n":{},"ok":true}}"#,
+                    if i % 2 == 0 { 9 } else { 10 }
+                );
+                padded(text.as_bytes())
+            })
+            .collect();
+        let other = padded(br#"{"tag":"x","n":-1}"#);
+        let mut sequence = LayoutSequence::default();
+        for (i, row) in rows.iter().enumerate() {
+            let expected = if i % 2 == 0 { 9 } else { 10 };
+            assert!(
+                matches!(sequence.scan("n",row), Some((Some(NumericValue::Int(v)),_)) if v == expected)
+            );
+            assert!(sequence.scan("n", &other).is_some());
+        }
+        let slot = sequence.slots[0].as_ref().unwrap();
+        assert_eq!(slot.relearn, 0);
+        assert!(slot.integer.is_none());
+        assert!(sequence.slots[1].as_ref().unwrap().integer.is_some());
+        let bad = padded(br#"{"n":0,"n":11,"ok":truX}"#);
+        assert!(sequence.scan("n", &bad).is_none());
     }
 
     #[test]
