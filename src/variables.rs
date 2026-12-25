@@ -2846,11 +2846,26 @@ impl ShellState {
     /// command's temporary binding. Drop just that shadow, leaving the
     /// caller's attributes, other prefix bindings and namerefs in effect.
     pub(crate) fn expose_printf_target(&mut self, name: &str) {
-        if self.has_command_prefix
-            && self
-                .local_vars_stack
-                .last_mut()
-                .is_some_and(|scope| scope.temporary && scope.vars.remove(name).is_some())
+        if !self.has_command_prefix {
+            return;
+        }
+        // A function-local nameref writes to its referent in the caller,
+        // whereas a global nameref resolves through the temporary binding.
+        let local = self
+            .local_vars_stack
+            .iter()
+            .rev()
+            .find_map(|scope| scope.vars.get(name));
+        let target = if local.is_some_and(|var| var.attrs.contains(VarAttrs::NAMEREF)) {
+            self.resolve_nameref(name).ok()
+        } else {
+            None
+        };
+        let name = target.as_ref().map_or(name, |target| target.name.as_str());
+        if self
+            .local_vars_stack
+            .last_mut()
+            .is_some_and(|scope| scope.temporary && scope.vars.remove(name).is_some())
         {
             self.sync_env(name);
         }
