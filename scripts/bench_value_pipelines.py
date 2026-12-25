@@ -363,6 +363,14 @@ def grouped_summary(directory: Path, n: int, *, as_array: bool = False) -> Case:
     )
 
 
+CHANGING_LAYOUTS = (
+    b'{"service":"s0","status":200,"ms":%d,"region":"r0"}',
+    b'{"ms": %d, "trace": true, "status": 503, "service": "s1"}',
+    b'{"ms":-1,"status":200,"service":"s2","ms":%d,"region":"r2"}',
+    b'{"status": 503,"ms": -1, "trace": null,"service":"s3","ms": %d}',
+)
+
+
 def changing_layouts(directory: Path, n: int) -> dict[str, Case]:
     """Sum ms over four rotating layouts, with identical rows in both formats.
 
@@ -370,19 +378,13 @@ def changing_layouts(directory: Path, n: int) -> dict[str, Case]:
     to compact or single-space separators understood by both readers. In
     two layouts the first ms is a decoy and the final occurrence must win.
     """
-    layouts = (
-        b'{"service":"s0","status":200,"ms":%d,"region":"r0"}',
-        b'{"ms": %d, "trace": true, "status": 503, "service": "s1"}',
-        b'{"ms":-1,"status":200,"service":"s2","ms":%d,"region":"r2"}',
-        b'{"status": 503,"ms": -1, "trace": null,"service":"s3","ms": %d}',
-    )
     with (
         (directory / "changing.json").open("wb") as array,
         (directory / "changing.jsonl").open("wb") as lines,
     ):
         array.write(b"[")
         for i in range(n):
-            row = layouts[i % len(layouts)] % i
+            row = CHANGING_LAYOUTS[i % len(CHANGING_LAYOUTS)] % i
             array.write((b"," if i else b"") + row)
             lines.write(row + b"\n")
         array.write(b"]\n")
@@ -394,6 +396,23 @@ def changing_layouts(directory: Path, n: int) -> dict[str, Case]:
             "from-ndjson --strict | math sum ms", expected, "changing.jsonl"
         ),
     }
+
+
+def irregular_layouts(directory: Path, n: int) -> Case:
+    """Shuffle each group of four to preserve the rotating case's layout mix.
+
+    Each full group has two duplicate ms fields. The final value is always
+    the row number, so the expected sum is independent of the shuffle.
+    """
+    rng = random.Random(83022)
+    layouts = list(CHANGING_LAYOUTS)
+    with (directory / "irregular.jsonl").open("wb") as stream:
+        for i in range(n):
+            slot = i % len(layouts)
+            if slot == 0:
+                rng.shuffle(layouts)
+            stream.write(layouts[slot] % i + b"\n")
+    return Case("from-ndjson --strict | math sum ms", number(n * (n - 1) // 2), "irregular.jsonl")
 
 
 def spaced_metrics(directory: Path, n: int) -> dict[str, Case]:
@@ -475,6 +494,10 @@ def filtered_metrics(directory: Path, n: int) -> dict[str, Case]:
         if label in {"ndjson", "json"}:
             queries[f"{label}_dynamic_sum"] = Case(
                 f"{reader} | math sum ms", number(n * (n - 1) // 2), source
+            )
+        if label == "ndjson":
+            queries["ndjson_dynamic_file_sum"] = Case(
+                f"{reader} {source} | math sum ms", number(n * (n - 1) // 2)
             )
         prefix = f"{reader} | where status -ge 500"
         queries[f"{label}_histogram"] = Case(
@@ -788,11 +811,14 @@ def main() -> None:
                 args.case
             ):
                 workloads.update(changing_layouts(work, args.rows))
+            if args.case and "ndjson_irregular_layout_sum" in args.case:
+                workloads["ndjson_irregular_layout_sum"] = irregular_layouts(work, args.rows)
             if args.case and any(name.endswith("_spaced_sum") for name in args.case):
                 workloads.update(spaced_metrics(work, args.rows))
             if args.case and any(
                 name.endswith((
-                    "_cross_sum", "_get_sum", "_filtered_groups", "_histogram", "_dynamic_sum"
+                    "_cross_sum", "_get_sum", "_filtered_groups", "_histogram",
+                    "_dynamic_sum", "_dynamic_file_sum",
                 ))
                 for name in args.case
             ):
