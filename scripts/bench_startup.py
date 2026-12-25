@@ -21,7 +21,7 @@ from bench_value_pipelines import direct_startup, environment, file_digest, pair
 
 CASES = (
     "simple", "terminated_builtin", "literal_printf", "positional_printf", "literal_script",
-    "commented_script", "stream_query", "quoted_script", "short_script", "arguments", "many_positionals", "check_file", "run_file",
+    "commented_script", "strict_script", "strict_query", "stream_query", "quoted_script", "short_script", "arguments", "many_positionals", "check_file", "run_file",
 )
 
 METHODS = {"timed": 10, "blocking": None}
@@ -60,6 +60,9 @@ def invocation(case: str, directory: Path) -> tuple[list[str], bytes]:
             b"printf '<%s>\\n' 'first item' '' # preserve the empty argument\n"
         )
         return [source.name], b"<first item>\n<>\n"
+    if case in ("strict_script", "strict_query"):
+        argv, expected = invocation("literal_script" if case == "strict_script" else "stream_query", directory)
+        return ["-euo", "pipefail", *argv], expected
     if case == "stream_query":
         # Keep input tiny so process startup and query setup dominate.
         (directory / "batch.jsonl").write_bytes(

@@ -333,8 +333,7 @@ fn literal_stage(command: &Command) -> Option<(&str, Vec<String>)> {
             _ => return None,
         });
     }
-    crate::signature::SIGNATURES
-        .get(name.as_str())?
+    crate::signature::standalone_signature(name)?
         .validate_args(&args)
         .ok()?;
     Some((name, args))

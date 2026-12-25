@@ -89,56 +89,83 @@ enum ProgramReadError {
     Io(io::Error),
 }
 
-/// Read a complete noninteractive program, waking promptly for INT/HUP/TERM.
-/// Any bytes received before a terminating signal are intentionally discarded:
-/// a shell must never execute a truncated program.
-fn read_program_interruptibly(mut reader: impl Read) -> Result<String, ProgramReadError> {
-    read_program_interruptibly_with_limit(&mut reader, MAX_PROGRAM_BYTES)
-}
+// Keep short scripts in the caller's frame. An EOF is required even
+// after a short read, since files and pipes can return partial input.
+const SHORT_PROGRAM: usize = 512;
 
-fn read_program_interruptibly_with_limit(
-    mut reader: impl Read,
-    max_bytes: usize,
-) -> Result<String, ProgramReadError> {
-    let mut input = Vec::new();
-    let mut buffer = [0_u8; 8192];
-
+fn read_chunk(reader: &mut impl Read, buf: &mut [u8]) -> Result<usize, ProgramReadError> {
     loop {
         if let Some(status) = signal::take_pending_status() {
             return Err(ProgramReadError::Signaled(status));
         }
-        match reader.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(read) => {
-                if input.len().saturating_add(read) > max_bytes {
-                    return Err(ProgramReadError::Io(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("program exceeds the {max_bytes} byte limit"),
-                    )));
-                }
-                input.extend_from_slice(&buffer[..read]);
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+        match reader.read(buf) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(ProgramReadError::Io(error)),
+            Ok(n) => {
                 if let Some(status) = signal::take_pending_status() {
                     return Err(ProgramReadError::Signaled(status));
                 }
+                return Ok(n);
             }
-            Err(error) => return Err(ProgramReadError::Io(error)),
         }
     }
+}
 
-    if let Some(status) = signal::take_pending_status() {
-        return Err(ProgramReadError::Signaled(status));
+fn program_too_large(max_bytes: usize) -> ProgramReadError {
+    ProgramReadError::Io(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("program exceeds the {max_bytes} byte limit"),
+    ))
+}
+
+/// Read a complete noninteractive program. A short first read, partial
+/// UTF-8 sequence or interruption must never execute a truncated program.
+fn read_program(
+    mut reader: impl Read,
+    buf: &mut [u8; SHORT_PROGRAM],
+    max_bytes: usize,
+) -> Result<Cow<'_, str>, ProgramReadError> {
+    let mut len = 0;
+    while len < buf.len() {
+        let n = read_chunk(&mut reader, &mut buf[len..])?;
+        if n == 0 {
+            return std::str::from_utf8(&buf[..len])
+                .map(Cow::Borrowed)
+                .map_err(|e| ProgramReadError::Io(io::Error::new(io::ErrorKind::InvalidData, e)));
+        }
+        len += n;
+        if len > max_bytes {
+            return Err(program_too_large(max_bytes));
+        }
+    }
+    read_long_program(reader, buf, max_bytes).map(Cow::Owned)
+}
+
+// Only larger programs need a heap buffer and the larger read window.
+#[inline(never)]
+fn read_long_program(
+    mut reader: impl Read,
+    prefix: &[u8],
+    max_bytes: usize,
+) -> Result<String, ProgramReadError> {
+    let mut input = Vec::with_capacity(8192 + prefix.len());
+    input.extend_from_slice(prefix);
+    let mut buffer = [0_u8; 8192];
+    loop {
+        let n = read_chunk(&mut reader, &mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        if n > max_bytes - input.len() {
+            return Err(program_too_large(max_bytes));
+        }
+        input.extend_from_slice(&buffer[..n]);
     }
     String::from_utf8(input)
         .map_err(|error| ProgramReadError::Io(io::Error::new(io::ErrorKind::InvalidData, error)))
 }
 
-fn read_noninteractive_stdin() -> Result<String, ProgramReadError> {
-    read_program_interruptibly(io::stdin().lock())
-}
-
-fn read_script_interruptibly(path: &Path) -> Result<String, ProgramReadError> {
+fn open_script_interruptibly(path: &Path) -> Result<File, ProgramReadError> {
     let file = loop {
         if let Some(status) = signal::take_pending_status() {
             return Err(ProgramReadError::Signaled(status));
@@ -157,7 +184,7 @@ fn read_script_interruptibly(path: &Path) -> Result<String, ProgramReadError> {
             }
         }
     };
-    read_program_interruptibly(file)
+    Ok(file)
 }
 
 /// Execute a `-c` command without loading startup files, history, or sessions.
@@ -166,7 +193,7 @@ pub fn run_command(command: &str, arg0: &str, args: &[String]) -> i32 {
 }
 
 fn run_command_owned(command: &str, arg0: String, args: Vec<String>) -> i32 {
-    run_source(Source::Command(command), arg0, args, None)
+    run_source(Source::Command(command), Cow::Owned(arg0), args, None)
 }
 
 pub(crate) fn run_cli_command(
@@ -175,7 +202,12 @@ pub(crate) fn run_cli_command(
     args: Vec<String>,
     options: &StartupOptions,
 ) -> i32 {
-    run_source(Source::Command(command), arg0, args, Some(options))
+    run_source(
+        Source::Command(command),
+        Cow::Owned(arg0),
+        args,
+        Some(options),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -186,13 +218,18 @@ enum Source<'a> {
 }
 
 impl<'a> Source<'a> {
-    fn read(self) -> Result<Cow<'a, str>, ProgramReadError> {
-        match self {
+    fn read<'b>(
+        &'b self,
+        buf: &'b mut [u8; SHORT_PROGRAM],
+    ) -> Result<Cow<'b, str>, ProgramReadError> {
+        match *self {
             Self::Command(command) => Ok(Cow::Borrowed(command)),
             // The lexer treats a shebang as a comment. Keep it to preserve
             // the script's LINENO and BASH_LINENO positions.
-            Self::Script(path) => read_script_interruptibly(path).map(Cow::Owned),
-            Self::Stdin => read_noninteractive_stdin().map(Cow::Owned),
+            Self::Script(path) => {
+                read_program(open_script_interruptibly(path)?, buf, MAX_PROGRAM_BYTES)
+            }
+            Self::Stdin => read_program(io::stdin().lock(), buf, MAX_PROGRAM_BYTES),
         }
     }
 }
@@ -306,11 +343,11 @@ fn simple_builtin<'a>(
 }
 
 /// Only a fresh CLI process can skip environment updates. Library and
-/// supervised calls, startup flags and SHLVL warnings take the full path
+/// supervised calls, tracing and SHLVL warnings take the full path
 /// before reading input, even if the read will fail or block.
 fn run_source(
     source: Source<'_>,
-    arg0: String,
+    arg0: Cow<'_, str>,
     mut args: Vec<String>,
     cli: Option<&StartupOptions>,
 ) -> i32 {
@@ -318,10 +355,11 @@ fn run_source(
     // Both SECONDS and printf's -2 must refer to the start of that wait.
     let start = std::time::SystemTime::now();
     prepare_noninteractive();
-    let parsed = if cli.is_some_and(StartupOptions::is_empty)
+    let parsed = if cli.is_some_and(StartupOptions::allows_standalone)
         && !std::env::var("SHLVL").is_ok_and(|s| s.trim().parse::<i64>().is_ok_and(|n| n >= 999))
     {
-        let parsed = match source.read() {
+        let mut buf = [0; SHORT_PROGRAM];
+        let parsed = match source.read(&mut buf) {
             Ok(text) => {
                 if let Some(builtin) = simple_builtin(&text, &arg0, &args) {
                     let status = if builtin.append_positionals {
@@ -360,7 +398,7 @@ fn run_source(
     } else {
         None
     };
-    run_with_state(source, parsed, arg0, args, cli, start)
+    run_with_state(source, parsed, arg0.into_owned(), args, cli, start)
 }
 
 // Keep the large ShellState stack frame off the standalone path.
@@ -388,7 +426,7 @@ fn run_with_state(
     }
     let status = match parsed.unwrap_or_else(|| {
         source
-            .read()
+            .read(&mut [0; SHORT_PROGRAM])
             .map(|text| parser::parse::Parser::new(&text).parse_program())
     }) {
         Ok(program) => execute_parsed(program, &mut state),
@@ -505,7 +543,9 @@ pub(crate) fn run_script_owned(
     args: Vec<String>,
     cli: Option<&StartupOptions>,
 ) -> i32 {
-    let arg0 = name.unwrap_or_else(|| path.to_string_lossy().into_owned());
+    let arg0 = name
+        .map(Cow::Owned)
+        .unwrap_or_else(|| path.to_string_lossy());
     let script_path = resolve_script_path(path);
     run_source(Source::Script(&script_path), arg0, args, cli)
 }
@@ -520,7 +560,7 @@ pub(crate) fn run_stdin_owned(
     args: Vec<String>,
     cli: Option<&StartupOptions>,
 ) -> i32 {
-    run_source(Source::Stdin, arg0, args, cli)
+    run_source(Source::Stdin, Cow::Owned(arg0), args, cli)
 }
 
 /// Run non-interactive modes (-c command, script file) without creating
@@ -1012,7 +1052,8 @@ impl Shell {
     fn run_from_stdin(&mut self) -> i32 {
         // Non-interactive stdin commonly contains shell scripts and hook payloads
         // with multi-line function definitions. Parse the whole buffer at once.
-        let script = match read_noninteractive_stdin() {
+        let mut buf = [0; SHORT_PROGRAM];
+        let script = match Source::Stdin.read(&mut buf) {
             Ok(script) => script,
             Err(ProgramReadError::Signaled(status)) => {
                 self.state.last_exit_code = status;
@@ -1214,8 +1255,50 @@ mod tests {
     }
 
     #[test]
+    fn short_and_long_programs_require_eof_and_validate_all_bytes() {
+        for len in [
+            0,
+            1,
+            SHORT_PROGRAM - 1,
+            SHORT_PROGRAM,
+            SHORT_PROGRAM + 1,
+            8192,
+            16385,
+        ] {
+            let data = "x".repeat(len);
+            let mut buf = [0; SHORT_PROGRAM];
+            let Ok(script) = read_program(data.as_bytes(), &mut buf, len) else {
+                panic!("valid {len}-byte program rejected");
+            };
+            assert_eq!(script, data);
+            assert_eq!(matches!(script, Cow::Borrowed(_)), len < SHORT_PROGRAM);
+            if len > 0 {
+                assert!(matches!(
+                    read_program(data.as_bytes(), &mut buf, len - 1),
+                    Err(ProgramReadError::Io(_))
+                ));
+            }
+        }
+        let prefix = vec![b'x'; SHORT_PROGRAM - 1];
+        let mut buf = [0; SHORT_PROGRAM];
+        let split = prefix.as_slice().chain("中".as_bytes());
+        let Ok(code) = read_program(split, &mut buf, 1024) else {
+            panic!("split codepoint");
+        };
+        assert!(code.ends_with('中'));
+        for size in [1, SHORT_PROGRAM - 1, SHORT_PROGRAM + 1] {
+            let mut broken = vec![b'x'; size];
+            broken.push(0xff);
+            assert!(matches!(
+                read_program(&broken[..], &mut buf, 1024),
+                Err(ProgramReadError::Io(_))
+            ));
+        }
+    }
+
+    #[test]
     fn complete_program_reads_are_bounded_before_parsing() {
-        let error = read_program_interruptibly_with_limit(&b"12345"[..], 4).unwrap_err();
+        let error = read_program(&b"12345"[..], &mut [0; SHORT_PROGRAM], 4).unwrap_err();
         assert!(matches!(error, ProgramReadError::Io(_)));
     }
 

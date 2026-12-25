@@ -91,6 +91,17 @@ impl StartupOptions {
         self.changes.is_empty() && !self.stdin
     }
 
+    /// A standalone builtin or single numeric pipeline has one final
+    /// status, no following command, and no expansion of unset variables.
+    /// Keep the options intact for every other dispatch, including xtrace.
+    pub(crate) fn allows_standalone(&self) -> bool {
+        !self.stdin
+            && self
+                .changes
+                .iter()
+                .all(|(name, _)| matches!(*name, "errexit" | "nounset" | "pipefail"))
+    }
+
     pub(crate) fn apply(&self, state: &mut crate::environment::ShellState) {
         state.stdin_input |= self.stdin;
         for &(name, enabled) in &self.changes {
@@ -176,6 +187,10 @@ pub const HELP: &str = concat!(
     "  -h, --help             Print this help\n",
     "  -V, --version          Print version information\n",
     "      --                 Stop parsing options, e.g. -s -- -e or -c -- COMMAND\n\n",
+    "Examples:\n",
+    "  jsh -n ./job.jsh\n",
+    "  jsh -euo pipefail -c 'from-ndjson --strict | math sum ms' < requests.jsonl\n",
+    "  jsh -c 'help mapfile'\n\n",
     "With no SCRIPT, jsh is interactive when stdin is a terminal and otherwise\n",
     "executes commands read from stdin. Unknown options are errors.\n",
 );
@@ -722,6 +737,27 @@ fn valid_session_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_dispatch_is_distinct_from_an_empty_option_list() {
+        for (flags, eligible) in [
+            (&["-euo", "pipefail"][..], true),
+            (&["-o", "nounset", "+u"], true),
+            (&["-s"], false),
+            (&["-x"], false),
+            (&["-e", "-f"], false),
+        ] {
+            let args = std::iter::once("jsh")
+                .chain(flags.iter().copied())
+                .chain(["-c", "true"]);
+            let ParseResult::Run(run) = parse_from(args).unwrap() else {
+                panic!("expected execution");
+            };
+            // Supervised execution always checks is_empty.
+            assert!(!run.shell_options.is_empty());
+            assert_eq!(run.shell_options.allows_standalone(), eligible, "{flags:?}");
+        }
+    }
 
     fn run(args: &[&str]) -> Invocation {
         match parse_from(args).unwrap() {

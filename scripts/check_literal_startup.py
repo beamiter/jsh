@@ -95,6 +95,27 @@ def cases():
             for head in ("", HEADS[1], HEADS[2 + (i + j) % 3]):
                 yield "shebang" if head else "direct", mode, head + code, []
 
+    for n in (510, 511, 512, 513, 8191, 8192, 8193, 8704):
+        for suffix in ("中'\n", "z'; false\n", "x'\n# done", "ok'\nif true"):
+            for mode in MODES[1:]:
+                prefix = "printf '%s' '"
+                yield "read-boundary", mode, prefix + "x" * (n - len(prefix)) + suffix, []
+
+    strict = (
+        'echo "$0" "$1" "$@"', 'echo "$9"', 'echo "$missing"', 'echo "$-"',
+        'printf "%s\\n" "$@"', 'printf "%d\\n" bad', 'printf "%n" n', 'false',
+        'echo hi; false | true', 'true; echo "$9"', 'true X="$missing"',
+        'echo "$(echo sub)"', 'echo "$@" >side', 'true || echo "$9"',
+    )
+    for mode, code, flags in itertools.product(
+        MODES, strict, (["-eu"], ["-euo", "pipefail"], ["-x", "-u"], ["-u", "+u"])
+    ):
+        # Concurrent pipeline stages can trace in either order. The CLI
+        # integration test checks intact lines without imposing an order.
+        if "-x" in flags and "|" in code:
+            continue
+        yield "strict", mode, HEADS[1] + code, flags
+
     options = ("-x", "-n", "-e", "-u")
     samples = ("echo quoted", "printf '%s\\n' \"hi there\"", 'echo "$UNSET"', "false")
     for opt, code, mode in itertools.product(options, samples, MODES[:2]):

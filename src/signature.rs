@@ -1073,8 +1073,15 @@ pub fn check_value_type(v: &Value, kind: Type, param_name: &str) -> Result<(), S
     }
 }
 
+/// A single CLI query checks two or three stages and then exits. Avoid
+/// constructing the lookup table for other commands in that process.
+/// Search from the end to match the map's insertion semantics.
+pub(crate) fn standalone_signature(name: &str) -> Option<&'static Signature> {
+    SIGS.iter().rev().find(|sig| sig.name == name)
+}
+
 pub static SIGNATURES: Lazy<HashMap<&'static str, &'static Signature>> = Lazy::new(|| {
-    let mut m: HashMap<&'static str, &'static Signature> = HashMap::new();
+    let mut m: HashMap<&'static str, &'static Signature> = HashMap::with_capacity(SIGS.len());
     for s in SIGS {
         m.insert(s.name, s);
     }
@@ -1195,6 +1202,16 @@ fn render_hint<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_signatures_match_the_registry() {
+        for (&name, &expected) in SIGNATURES.iter() {
+            let actual = standalone_signature(name).unwrap();
+            assert_eq!(actual.name, expected.name);
+            assert_eq!(actual.render_help(), expected.render_help());
+        }
+        assert!(standalone_signature("not a pipeline stage").is_none());
+    }
 
     #[test]
     fn signature_has_input_output() {
