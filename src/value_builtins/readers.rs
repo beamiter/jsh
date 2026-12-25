@@ -685,6 +685,26 @@ impl LineParser {
             let consumed = bytes.len() - rest.len();
             return (consumed != 0).then_some((None, consumed));
         }
+        // A projected where can skip many rows before the next value.
+        // Consume the rejected prefix in one step, stopping at the first
+        // match so a lazy consumer never reads past the item it requested.
+        if let RowProjection::Columns(columns) = plan {
+            let mut rest = bytes;
+            while let Some((value, used)) = columns.compact_prefix(rest) {
+                let Some(len) = Self::line_length(rest, used) else {
+                    break;
+                };
+                self.line_number += 1;
+                rest = &rest[len..];
+                if value.is_some() || rest.is_empty() || crate::signal::pending_status().is_some() {
+                    return Some((value, bytes.len() - rest.len()));
+                }
+            }
+            // Leave a split line or unsupported record for normal framing
+            // and strict diagnostics, even when its predicate would fail.
+            let consumed = bytes.len() - rest.len();
+            return (consumed != 0).then_some((None, consumed));
+        }
         let (value, used) = plan.compact_prefix(bytes)?;
         let len = Self::line_length(bytes, used)?;
         self.line_number += 1;
@@ -1287,6 +1307,41 @@ mod reader_tests {
             Some((Some(Value::Int(2)), 8))
         );
         assert_eq!(parser.line_number, 2);
+    }
+
+    #[test]
+    fn buffered_columns_skip_rejections_but_stop_at_the_first_match_or_bad_line() {
+        use crate::value_builtins::{FieldComparison, JsonReduction};
+
+        let filter = FieldComparison::new("status", "-ge", "500").unwrap();
+        let mut sum = JsonReduction::new("math", &["sum".into(), "ms".into()]).unwrap();
+        let mut parser = LineParser::new(LineFormat::Json {
+            strict: true,
+            projection: sum.stream_projection(Some(filter)),
+        });
+        let rejected = "{\"ms\": 1}\r\n{\"status\": 503, \"status\": 200}\n";
+        let matched = "{\"status\": 503, \"ms\": 7}\r\n";
+        let input = format!("{rejected}{matched}{matched}");
+        assert_eq!(
+            parser.buffered_projection(input.as_bytes()),
+            Some((Some(Value::Int(7)), rejected.len() + matched.len()))
+        );
+        assert_eq!(parser.line_number, 3);
+
+        for tail in [
+            "{\"status\": 200}\r",
+            "{\"status\": 200}junk\n",
+            "{\"status\": 200, \"x\": 01}\n",
+        ] {
+            let input = format!("{rejected}{tail}");
+            let before = parser.line_number;
+            assert_eq!(
+                parser.buffered_projection(input.as_bytes()),
+                Some((None, rejected.len()))
+            );
+            assert!(parser.buffered_projection(tail.as_bytes()).is_none());
+            assert_eq!(parser.line_number, before + 2);
+        }
     }
 
     #[test]
