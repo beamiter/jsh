@@ -197,24 +197,62 @@ impl<'a> Source<'a> {
     }
 }
 
-/// With no quoting, operators, expansions or comments the entire program
-/// may consist of one builtin and plain words. Use the parser's literal
-/// alphabet and horizontal separators only. A single final newline or
-/// semicolon is permitted. Anything else must go through the strict lexer.
-fn plain_builtin(text: &str, start: std::time::SystemTime) -> Option<i32> {
+/// Recognize a whole, literal command before constructing parser nodes.
+/// The initial comment often holds a script interpreter. Discard it only
+/// for this probe: a fallback must see the original source and line numbers.
+fn literal_builtin(text: &str) -> Option<(&str, Vec<String>)> {
+    let text = match text.strip_prefix("#!") {
+        Some(script) => script.split_once('\n')?.1,
+        None => text,
+    };
     let text = text.strip_suffix([';', '\n']).unwrap_or(text);
-    let mut words = text.split([' ', '\t']).filter(|w| !w.is_empty());
-    let name = words.next()?;
+    let text = text.trim_start_matches([' ', '\t']);
+    // Reject other programs after looking at most one builtin name ahead.
+    let end = text
+        .as_bytes()
+        .iter()
+        .take(7)
+        .position(|b| matches!(b, b' ' | b'\t'))
+        .unwrap_or(text.len());
+    let (name, mut rest) = text.split_at(end);
     if !matches!(name, "true" | "false" | ":" | "echo" | "printf") {
         return None;
     }
-    // Validate the complete input before allocating or dispatching. Even
-    // arguments to true can contain command substitutions or syntax errors.
-    if !words.clone().all(parser::parse::is_plain_word) {
-        return None;
+
+    let mut args = Vec::new();
+    loop {
+        rest = rest.trim_start_matches([' ', '\t']);
+        let Some(&first) = rest.as_bytes().first() else {
+            return Some((name, args));
+        };
+        let word;
+        if matches!(first, b'\'' | b'"') {
+            let (body, tail) = rest[1..].split_once(char::from(first))?;
+            // Adjacent word parts, double-quote escapes and any possible
+            // expansion all belong to the regular parser.
+            if (!tail.is_empty() && !tail.starts_with([' ', '\t']))
+                || (first == b'"' && body.contains(['\\', '$', '`']))
+                || body.contains('\0')
+            {
+                return None;
+            }
+            word = body;
+            rest = tail;
+        } else {
+            let end = rest.find([' ', '\t']).unwrap_or(rest.len());
+            (word, rest) = rest.split_at(end);
+            if !parser::parse::is_plain_word(word) {
+                return None;
+            }
+        }
+        if name == "printf"
+            && args.is_empty()
+            && (word.starts_with('-') || crate::printf::may_store_count(word))
+        {
+            return None;
+        }
+        args.push(word.to_owned());
     }
-    let args: Vec<_> = words.map(str::to_owned).collect();
-    executor::standalone_builtin(name, &args, start)
 }
 
 /// Only a fresh CLI process can skip environment updates. Library and
@@ -235,8 +273,10 @@ fn run_source(
     {
         let parsed = match source.read() {
             Ok(text) => {
-                if let Some(status) = plain_builtin(&text, start) {
-                    return status;
+                if let Some((name, words)) = literal_builtin(&text) {
+                    if let Some(status) = executor::standalone_builtin(name, &words, start) {
+                        return status;
+                    }
                 }
                 let mut parser = parser::parse::Parser::new(&text);
                 if let Some(name) = parser.single_command_name() {
@@ -274,10 +314,6 @@ fn run_with_state(
     start: std::time::SystemTime,
 ) -> i32 {
     let mut state = initial_state(arg0, args, start);
-    for number in signal::entry_ignores() {
-        let key = crate::traps::TrapTarget::Signal(number).key();
-        state.traps.insert(key, String::new());
-    }
     if let Some(options) = cli {
         options.apply(&mut state);
     }
@@ -957,6 +993,35 @@ fn init_interactive_job_control() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_literals_require_a_complete_command() {
+        let (_, args) =
+            literal_builtin("#!/usr/bin/env jsh\nprintf '<%s>\\n' 'first item' ''\n").unwrap();
+        assert_eq!(args, ["<%s>\\n", "first item", ""]);
+        let (_, args) = literal_builtin("  echo\t\"雪 ❄\" 'x$y' hello;").unwrap();
+        assert_eq!(args, ["雪 ❄", "x$y", "hello"]);
+        for source in [
+            "#!jsh\necho 'ok'\nfalse\n",
+            "echo 'x'foo",
+            "echo 'x'&",
+            "echo ''>log",
+            "echo \"$x\"",
+            "echo \"x\\\"\"",
+            "echo \"`true`\"",
+            "echo $(true)",
+            "true '*'\n;",
+            "printf -v x hello",
+            "printf '%s%n' text n",
+            "echo 'broken",
+            "echo '(x)' # comment",
+            "true;;",
+            "echo 'abc'&&false",
+            "echo 'x'\\\n",
+        ] {
+            assert!(literal_builtin(source).is_none(), "{source:?}");
+        }
+    }
 
     #[test]
     fn a_single_use_program_does_not_populate_the_interactive_parse_cache() {

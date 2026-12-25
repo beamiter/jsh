@@ -96,31 +96,61 @@ static USER_IGNORED: AtomicU64 = AtomicU64::new(0);
 /// inherits ignored INT and QUIT. Do not confuse these with a script's
 /// own resettable ignores, or Rust's implicit SIGPIPE disposition.
 const ENTRY_SIGNALS: [i32; 4] = [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM];
+// install_handlers can collect these directly from sigaction's result.
+const REPLACED_SIGNALS: [i32; 5] = [
+    libc::SIGTSTP,
+    libc::SIGTTIN,
+    libc::SIGTTOU,
+    libc::SIGCHLD,
+    libc::SIGWINCH,
+];
 static ENTRY_IGNORED: AtomicU64 = AtomicU64::new(0);
+static CHECK_REMAINING: AtomicBool = AtomicBool::new(false);
+
+fn currently_ignored(number: i32) -> bool {
+    // SAFETY: a null action only queries the current disposition.
+    // Inspect the initialized output only on success.
+    let mut old = std::mem::MaybeUninit::<Disposition>::zeroed();
+    unsafe {
+        libc::sigaction(number, std::ptr::null(), old.as_mut_ptr()) == 0
+            && old.assume_init().sa_sigaction == libc::SIG_IGN
+    }
+}
 
 pub(crate) fn capture_cli_ignores() {
     let mut mask = 0;
     for number in ENTRY_SIGNALS {
-        // SAFETY: a null action only queries the current disposition.
-        // Inspect the initialized output only on success.
-        let mut old = std::mem::MaybeUninit::<Disposition>::zeroed();
-        let ignored = unsafe {
-            libc::sigaction(number, std::ptr::null(), old.as_mut_ptr()) == 0
-                && old.assume_init().sa_sigaction == libc::SIG_IGN
-        };
-        if ignored {
+        if currently_ignored(number) {
             mask |= signal_bit(number);
         }
     }
     ENTRY_IGNORED.store(mask, Ordering::SeqCst);
+    CHECK_REMAINING.store(true, Ordering::SeqCst);
 }
 
 pub(crate) fn ignored_on_entry(number: i32) -> bool {
     ENTRY_IGNORED.load(Ordering::SeqCst) & signal_bit(number) != 0
 }
 
-pub(crate) fn entry_ignores() -> impl Iterator<Item = i32> {
-    ENTRY_SIGNALS.into_iter().filter(|&n| ignored_on_entry(n))
+/// Called before the first noninteractive trap can alter a disposition.
+/// Rust ignores PIPE before main, so it cannot establish an inherited
+/// ignore. A script can still explicitly catch, ignore and reset PIPE.
+pub(crate) fn take_entry_ignores() -> Option<impl Iterator<Item = i32>> {
+    if !CHECK_REMAINING.swap(false, Ordering::SeqCst) {
+        return None;
+    }
+    let mut mask = ENTRY_IGNORED.load(Ordering::SeqCst);
+    for n in 1..=MAX_TRAP_SIGNAL {
+        if n != libc::SIGPIPE
+            && !ENTRY_SIGNALS.contains(&n)
+            && !REPLACED_SIGNALS.contains(&n)
+            && currently_ignored(n)
+        {
+            mask |= signal_bit(n);
+        }
+    }
+    ENTRY_IGNORED.store(mask, Ordering::SeqCst);
+    Some((1..=MAX_TRAP_SIGNAL).filter(move |&n| mask & signal_bit(n) != 0))
 }
 
 fn signal_bit(signal: i32) -> u64 {
@@ -473,10 +503,17 @@ fn install_handlers(interrupt_flags: SaFlags) {
     unsafe {
         let sa_ignore = SigAction::new(SigHandler::SigIgn, SaFlags::SA_RESTART, SigSet::empty());
 
-        // Shell ignores these (children will get default)
-        signal::sigaction(Signal::SIGTSTP, &sa_ignore).ok();
-        signal::sigaction(Signal::SIGTTIN, &sa_ignore).ok();
-        signal::sigaction(Signal::SIGTTOU, &sa_ignore).ok();
+        // Keep the entry actions we replace without extra startup queries.
+        let capture = CHECK_REMAINING.load(Ordering::SeqCst);
+        let replace = |sig: Signal, action: &SigAction| {
+            let previous = signal::sigaction(sig, action);
+            if capture && previous.is_ok_and(|old| matches!(old.handler(), SigHandler::SigIgn)) {
+                ENTRY_IGNORED.fetch_or(signal_bit(sig as i32), Ordering::SeqCst);
+            }
+        };
+        replace(Signal::SIGTSTP, &sa_ignore);
+        replace(Signal::SIGTTIN, &sa_ignore);
+        replace(Signal::SIGTTOU, &sa_ignore);
         signal::sigaction(Signal::SIGPIPE, &sa_ignore).ok();
         // Handle SIGHUP to trigger graceful shutdown (save session, then exit).
         let sa_hup = SigAction::new(
@@ -504,14 +541,14 @@ fn install_handlers(interrupt_flags: SaFlags) {
             SaFlags::SA_RESTART | SaFlags::SA_NOCLDSTOP,
             SigSet::empty(),
         );
-        signal::sigaction(Signal::SIGCHLD, &sa_chld).ok();
+        replace(Signal::SIGCHLD, &sa_chld);
 
         let sa_winch = SigAction::new(
             SigHandler::Handler(sigwinch_handler),
             SaFlags::SA_RESTART,
             SigSet::empty(),
         );
-        signal::sigaction(Signal::SIGWINCH, &sa_winch).ok();
+        replace(Signal::SIGWINCH, &sa_winch);
 
         let sa_int = SigAction::new(
             SigHandler::Handler(sigint_handler),
@@ -561,12 +598,23 @@ pub unsafe fn fork_for_reset() -> nix::Result<nix::unistd::ForkResult> {
 }
 
 pub fn reset_child_signals() {
-    let ignored = USER_IGNORED.load(Ordering::SeqCst) | ENTRY_IGNORED.load(Ordering::SeqCst);
+    reset_job_signals(false);
+}
+
+/// Without job control, asynchronous commands ignore INT and QUIT before
+/// restoring the signal mask. These are job-local dispositions, not traps
+/// inherited on shell entry or explicit ignores set by the script.
+pub(crate) fn reset_job_signals(asynchronous: bool) {
+    let mut ignored = USER_IGNORED.load(Ordering::SeqCst) | ENTRY_IGNORED.load(Ordering::SeqCst);
+    if asynchronous {
+        ignored |= signal_bit(libc::SIGINT) | signal_bit(libc::SIGQUIT);
+    }
     unsafe {
         let sa_default = SigAction::new(SigHandler::SigDfl, SaFlags::empty(), SigSet::empty());
         let sa_ignore = SigAction::new(SigHandler::SigIgn, SaFlags::empty(), SigSet::empty());
         for sig in [
             Signal::SIGINT,
+            Signal::SIGQUIT,
             Signal::SIGHUP,
             Signal::SIGTERM,
             Signal::SIGTSTP,

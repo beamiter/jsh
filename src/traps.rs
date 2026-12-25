@@ -319,6 +319,11 @@ pub fn builtin_trap(args: &[String], state: &mut ShellState) -> i32 {
         print_signal_list();
         return 0;
     }
+    if let Some(ignored) = signal::take_entry_ignores() {
+        for number in ignored {
+            state.traps.insert(signal_key(number), String::new());
+        }
+    }
     if print || args.is_empty() {
         return print_traps(state, args);
     }

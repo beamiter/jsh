@@ -606,6 +606,7 @@ fn execute_pipeline_in_context(
     state: &mut ShellState,
     has_connector: bool,
     value_stage: ValuePipeStage<'_>,
+    asynchronous: bool,
 ) -> i32 {
     // Keep the caller's process-substitution paths valid in a function,
     // but give consumers EOF before the next pipeline (including &&/||).
@@ -616,10 +617,10 @@ fn execute_pipeline_in_context(
     // suppression into nested commands if -e was on at entry.
     let code = if has_connector || (pipeline.negated && state.shell_opts.errexit) {
         with_errexit_suppressed(state, |state| {
-            execute_pipeline(pipeline, state, value_stage)
+            execute_pipeline(pipeline, state, value_stage, asynchronous)
         })
     } else {
-        execute_pipeline(pipeline, state, value_stage)
+        execute_pipeline(pipeline, state, value_stage, asynchronous)
     };
     state.trap_runtime.pipeline_negated = outer;
     state.procsub_fds.truncate(inherited_fds);
@@ -765,12 +766,13 @@ fn execute_complete_command_outcome(
         match unsafe { signal::fork_for_reset() } {
             Ok(ForkResult::Child) => {
                 traps::enter_subshell(state);
-                signal::reset_child_signals();
+                let unmonitored = !builtins::shell_option_enabled(state, "monitor");
+                signal::reset_job_signals(unmonitored);
                 let pid = nix::unistd::getpid();
                 state.job_pgid = Some(join_job(pid, state.job_pgid));
                 // With job control off, asynchronous lists read from /dev/null
                 // unless an explicit redirection or pipeline supplies their input.
-                if !builtins::shell_option_enabled(state, "monitor") {
+                if unmonitored {
                     if let Err(error) =
                         File::open("/dev/null").and_then(|file| redirect_file(file, &[0]))
                     {
@@ -786,7 +788,10 @@ fn execute_complete_command_outcome(
                     Some(simple) => {
                         execute_simple_with_mode(simple, state, false, ValuePipeStage::default())
                     }
-                    None => execute_and_or(&cmd.list, state, ValuePipeStage::default()).status,
+                    None => {
+                        execute_and_or(&cmd.list, state, ValuePipeStage::default(), unmonitored)
+                            .status
+                    }
                 };
                 exit_subshell(state, code);
             }
@@ -821,7 +826,7 @@ fn execute_complete_command_outcome(
         }
     }
 
-    let outcome = execute_and_or(&cmd.list, state, value_stage);
+    let outcome = execute_and_or(&cmd.list, state, value_stage, false);
     state.last_exit_code = outcome.status;
     state.last_failure_exempt = outcome.failure_exempt;
     outcome
@@ -843,9 +848,17 @@ fn execute_and_or(
     list: &AndOrList,
     state: &mut ShellState,
     value_stage: ValuePipeStage<'_>,
+    asynchronous: bool,
 ) -> CommandOutcome {
-    let mut code =
-        execute_pipeline_in_context(&list.first, state, !list.rest.is_empty(), value_stage);
+    let mut code = execute_pipeline_in_context(
+        &list.first,
+        state,
+        !list.rest.is_empty(),
+        value_stage,
+        // Only a directly backgrounded pipeline passes its job's ignores
+        // to the stage children. Commands inside && and || run in foreground.
+        asynchronous && list.rest.is_empty(),
+    );
     let mut inherited_exemption = state.last_failure_exempt;
     // `$?` is observable while expanding the next pipeline in the same
     // AND-OR list, not only after the complete command finishes.
@@ -872,6 +885,7 @@ fn execute_and_or(
                 state,
                 has_following_connector,
                 ValuePipeStage::default(),
+                false,
             );
             inherited_exemption = state.last_failure_exempt;
             state.last_exit_code = code;
@@ -1103,12 +1117,13 @@ fn execute_pipeline(
     pipeline: &Pipeline,
     state: &mut ShellState,
     value_stage: ValuePipeStage<'_>,
+    asynchronous: bool,
 ) -> i32 {
     let Some(format) = pipeline.timed else {
-        return execute_untimed_pipeline(pipeline, state, value_stage);
+        return execute_untimed_pipeline(pipeline, state, value_stage, asynchronous);
     };
     let start = TimeSample::now();
-    let code = execute_untimed_pipeline(pipeline, state, value_stage);
+    let code = execute_untimed_pipeline(pipeline, state, value_stage, asynchronous);
     report_time(format, &start, state);
     code
 }
@@ -1260,6 +1275,7 @@ fn execute_untimed_pipeline(
     pipeline: &Pipeline,
     state: &mut ShellState,
     value_stage: ValuePipeStage<'_>,
+    asynchronous: bool,
 ) -> i32 {
     state.last_failure_exempt = false;
     let cmds = &pipeline.commands;
@@ -1369,8 +1385,9 @@ fn execute_untimed_pipeline(
 
     // Bash `shopt -s lastpipe`: run the last stage in the current shell when
     // job control is not active (so side effects like `read` persist).
-    let use_lastpipe =
-        state.shell_opts.lastpipe && !builtins::shell_option_enabled(state, "monitor");
+    let use_lastpipe = !asynchronous
+        && state.shell_opts.lastpipe
+        && !builtins::shell_option_enabled(state, "monitor");
     // The shell keeps the terminal while the last stage runs in-process.
     let lastpipe_modes = (use_lastpipe && state.interactive)
         .then(capture_terminal_modes)
@@ -1518,7 +1535,7 @@ fn execute_untimed_pipeline(
                     && matches!(cmd, Command::Simple(simple) if !is_conditional(simple));
                 traps::enter_subshell(state);
                 state.outer_pipeline_stage = outer_pipeline_stage;
-                signal::reset_child_signals();
+                signal::reset_job_signals(asynchronous);
                 state.interactive = false;
                 // The parent already ran this stage's DEBUG trap.
                 state.trap_runtime.skip_next_debug = matches!(cmd, Command::Simple(_));
@@ -3662,7 +3679,7 @@ fn start_coprocess(name: &str, command: &Command, state: &mut ShellState) -> i32
     match unsafe { signal::fork_for_reset() } {
         Ok(ForkResult::Child) => {
             traps::enter_subshell(state);
-            signal::reset_child_signals();
+            signal::reset_job_signals(!builtins::shell_option_enabled(state, "monitor"));
             let pid = nix::unistd::getpid();
             setpgid(pid, pid).ok();
             state.interactive = false;
