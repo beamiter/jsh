@@ -7,7 +7,8 @@ Resample contiguous nonoverlapping blocks independently within each report.
 The block size must divide every report's sample count. Deltas are candidate
 minus baseline in ms. P50 is the median. P95, P99 and the two endpoints of
 the 95% bootstrap interval use nearest ranks. CPU percentiles summarize
-the recorded child CPU times separately from elapsed time.
+the recorded child CPU times separately from elapsed time. Keep timed and
+blocking waits separate. Reports predating wait_method used timed waits.
 """
 
 import argparse
@@ -58,13 +59,18 @@ def summarize(args):
                 raise ValueError("order_seed must be an integer")
             if not isinstance(report["cases"], dict) or not report["cases"]:
                 raise ValueError("expected a non-empty set of cases")
+            method = report.get("wait_method", "timed")
+            if method not in ("timed", "blocking"):
+                raise ValueError("invalid wait_method")
             if reports:
+                if method != first_method:
+                    raise ValueError("wait_method differs from the first report")
                 if builds != first_builds or rows != first_rows:
                     raise ValueError("binary digests or row count differ from the first report")
                 if not args.case and set(report["cases"]) != set(cases):
                     raise ValueError("different workloads, use --case to select shared cases")
             else:
-                first_builds, first_rows = builds, rows
+                first_builds, first_rows, first_method = builds, rows, method
             for name in args.case or report["cases"]:
                 case = report["cases"][name]
                 identity = case_identity(case)
@@ -104,6 +110,7 @@ def summarize(args):
                 args, groups, walls["baseline"], walls["candidate"], percentile=percentile
             )
     return {
+        "wait_method": first_method,
         "rows": first_rows, "binary_sha256": first_builds, "samples_per_binary": total,
         "paired_bootstrap": {"seed": args.seed, "block_size": args.block_size, "draws": args.draws},
         "cases": cases,

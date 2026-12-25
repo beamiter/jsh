@@ -145,6 +145,22 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result["results"]["candidate"]["cpu_ms"]["p99"], 42)
         self.assertEqual(result["results"]["baseline"]["cpu_ms"]["p99"], 30)
 
+    def test_wait_methods_do_not_mix(self):
+        data = report(21, 40)
+        for method in ("timed", "blocking", "invalid", None, False):
+            data["wait_method"] = method
+            self.b.write_text(json.dumps(data))
+            with self.subTest(method=method):
+                if method == "timed":
+                    self.assertEqual(summarize(self.args)["wait_method"], "timed")
+                else:
+                    with self.assertRaisesRegex(ValueError, "wait_method"):
+                        summarize(self.args)
+        self.args.files = [self.b]
+        data["wait_method"] = "blocking"
+        self.b.write_text(json.dumps(data))
+        self.assertEqual(summarize(self.args)["wait_method"], "blocking")
+
     def test_select_shared_workload(self):
         data = report(21, 40)
         data["cases"]["extra"] = data["cases"]["sum"]
