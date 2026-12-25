@@ -1651,7 +1651,8 @@ python3 scripts/bench_startup.py --binary old /path/to/old/jsh \
   --case short_script --output startup.json
 ```
 
-Add `--method blocking` for just the blocking run or `--case many_positionals`
+Add `--method blocking` for just the blocking run. Use `--case terminated_builtin`
+for a command ending in a newline. Use `--case many_positionals`
 to check the output of 4,096 arguments, including empty and multiline values.
 Use `scripts/summarize_startup.py` and `scripts/summarize_pipelines.py` to pool
 paired reports from the same builds. The first estimates the change in P99
