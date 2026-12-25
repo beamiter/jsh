@@ -190,8 +190,23 @@ impl VarAttrs {
 
 /// A bash indexed array. Bash arrays are sparse: `unset 'a[1]'` leaves a hole
 /// that `${!a[@]}` shows, and `a=([2]=x [5]=y)` has exactly two elements.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct IndexedArray(BTreeMap<i64, String>);
+#[derive(Debug, Clone, Default, Eq)]
+pub struct IndexedArray {
+    // Sequential appends stay contiguous. An interior unset leaves a hole,
+    // without having to move all later values into a tree. The last slot,
+    // when present, is always occupied.
+    slots: Vec<Option<String>>,
+    holes: usize,
+    // Only indices outside slots. A large subscript must never cause an
+    // allocation proportional to its value.
+    sparse: BTreeMap<i64, String>,
+}
+
+impl PartialEq for IndexedArray {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().eq(other.iter())
+    }
+}
 
 impl IndexedArray {
     pub fn new() -> Self {
@@ -200,37 +215,77 @@ impl IndexedArray {
 
     /// A dense array `[0]=values[0] [1]=values[1] ...`.
     pub fn from_values(values: Vec<String>) -> Self {
-        Self(
-            values
-                .into_iter()
-                .enumerate()
-                .map(|(i, v)| (i as i64, v))
-                .collect(),
-        )
+        Self {
+            slots: values.into_iter().map(Some).collect(),
+            ..Self::default()
+        }
     }
 
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.slots.len() - self.holes + self.sparse.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.len() == 0
     }
 
     pub fn get(&self, index: i64) -> Option<&str> {
-        self.0.get(&index).map(String::as_str)
+        match usize::try_from(index).ok().and_then(|i| self.slots.get(i)) {
+            Some(slot) => slot.as_deref(),
+            None => self.sparse.get(&index).map(String::as_str),
+        }
     }
 
     pub fn set(&mut self, index: i64, value: String) {
-        self.0.insert(index, value);
+        if index == self.slots.len() as i64 && self.sparse.is_empty() {
+            self.slots.push(Some(value));
+        } else if let Some(slot) = usize::try_from(index)
+            .ok()
+            .and_then(|i| self.slots.get_mut(i))
+        {
+            if slot.replace(value).is_none() {
+                self.holes -= 1;
+            }
+        } else {
+            self.sparse.insert(index, value);
+        }
     }
 
     pub fn remove(&mut self, index: i64) -> Option<String> {
-        self.0.remove(&index)
+        let Some(slot) = usize::try_from(index)
+            .ok()
+            .and_then(|i| self.slots.get_mut(i))
+        else {
+            return self.sparse.remove(&index);
+        };
+        let old = slot.take()?;
+        self.holes += 1;
+        while self.slots.last().is_some_and(Option::is_none) {
+            self.slots.pop();
+            self.holes -= 1;
+        }
+        // Release the backing vector when a mostly deleted array keeps
+        // just a few high indices alive.
+        if self.slots.len() >= 4096 && self.slots.len() - self.holes <= self.slots.len() / 8 {
+            let slots = std::mem::take(&mut self.slots);
+            self.holes = 0;
+            self.sparse.extend(
+                slots
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, value)| Some((i as i64, value?))),
+            );
+        } else if self.slots.capacity() > 4096 && self.slots.len() < self.slots.capacity() / 4 {
+            self.slots.shrink_to_fit();
+        }
+        Some(old)
     }
 
     pub fn max_index(&self) -> Option<i64> {
-        self.0.keys().next_back().copied()
+        match self.sparse.last_key_value() {
+            Some((&k, _)) if k >= 0 || self.slots.is_empty() => Some(k),
+            _ => self.slots.len().checked_sub(1).map(|i| i as i64),
+        }
     }
 
     /// The index `arr+=(x)` appends at: one past the highest set element.
@@ -248,27 +303,47 @@ impl IndexedArray {
         if index >= 0 {
             return Some(index);
         }
-        let end = self.max_index().map_or(0, |max| max.saturating_add(1));
-        let resolved = end.checked_add(index)?;
+        // Add the offset first so -1 still reaches i64::MAX.
+        let resolved = self.max_index()?.checked_add(index + 1)?;
         (resolved >= 0).then_some(resolved)
     }
 
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (i64, &String)> {
-        self.0.iter().map(|(i, v)| (*i, v))
+        let slots = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| Some((i as i64, slot.as_ref()?)));
+        self.sparse
+            .range(..0)
+            .map(|(&i, v)| (i, v))
+            .chain(slots)
+            .chain(self.sparse.range(0..).map(|(&i, v)| (i, v)))
     }
 
     pub fn values(&self) -> impl DoubleEndedIterator<Item = &String> {
-        self.0.values()
+        self.iter().map(|(_, value)| value)
+    }
+
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut String> {
+        // Used to rewrite dense shell-maintained arrays in index order.
+        debug_assert!(self.is_dense());
+        self.slots
+            .iter_mut()
+            .flatten()
+            .chain(self.sparse.values_mut())
     }
 
     pub fn indices(&self) -> impl DoubleEndedIterator<Item = i64> + '_ {
-        self.0.keys().copied()
+        self.iter().map(|(i, _)| i)
     }
 
     /// True when the indices are exactly `0..len` (no holes).
     pub fn is_dense(&self) -> bool {
-        self.max_index()
-            .is_none_or(|max| max as usize + 1 == self.len())
+        self.holes == 0
+            && (self.sparse.is_empty()
+                || (self.sparse.first_key_value().is_some_and(|(&i, _)| i >= 0)
+                    && self.max_index() == Some(self.len() as i64 - 1)))
     }
 }
 
@@ -542,16 +617,16 @@ impl CallArray {
         let VarValue::Indexed(array) = &mut var.value else {
             unreachable!()
         };
-        if array.0.first_key_value().is_some_and(|(&k, _)| k < 0) || !array.is_dense() {
-            array.0.clear();
+        if !array.is_dense() {
+            *array = IndexedArray::new();
         }
         while array.len() > frames.len() {
-            array.0.pop_last();
+            array.remove(array.len() as i64 - 1);
         }
         for i in array.len()..frames.len() {
             array.set(i as i64, String::new());
         }
-        for (text, frame) in array.0.values_mut().zip(frames.iter().rev()) {
+        for (text, frame) in array.values_mut().zip(frames.iter().rev()) {
             text.clear();
             write(text, frame);
         }
@@ -1807,8 +1882,8 @@ impl ShellState {
         }
     }
 
-    /// Without callbacks, mapfile can bulk-build a fresh tree in index
-    /// order. Do not start reading if assignment needs the ordinary path.
+    /// Load records in index order without resolving the variable per line.
+    /// Do not start reading if assignment needs the ordinary path.
     pub(crate) fn try_load_records(
         &mut self,
         name: &str,
@@ -1817,7 +1892,14 @@ impl ShellState {
         let Some(array) = self.plain_record_array(name).filter(|a| a.is_empty()) else {
             return false;
         };
-        array.0 = records.collect();
+        // Plain mapfile starts at zero. Its record cap is below u32::MAX,
+        // so only a nonzero -O origin can wrap back to zero.
+        let mut records = records.peekable();
+        if matches!(records.peek(), Some((0, _))) {
+            array.slots = records.map(|(_, line)| Some(line)).collect();
+        } else {
+            array.sparse = records.collect();
+        }
         self.sync_env(name);
         true
     }
@@ -1881,7 +1963,7 @@ impl ShellState {
         }) = self.globals.get_mut("PIPESTATUS")
         {
             if !attrs.contains(VarAttrs::EXPORT) && array.len() == codes.len() && array.is_dense() {
-                for (value, code) in array.0.values_mut().zip(codes) {
+                for (value, code) in array.values_mut().zip(codes) {
                     value.clear();
                     let _ = write!(value, "{code}");
                 }
@@ -3003,6 +3085,82 @@ mod tests {
         assert!(globals.is_empty());
         assert!(may_be_in_env(first));
         assert!(may_be_in_env(second));
+    }
+
+    #[test]
+    fn indexed_array_order_and_holes_match_an_ordered_map() {
+        let mut array = IndexedArray::new();
+        let mut reference = BTreeMap::new();
+        for i in 0..128 {
+            array.set(i, i.to_string());
+            reference.insert(i, i.to_string());
+        }
+        assert!(array.sparse.is_empty());
+        for index in [126, 125, 126, 127] {
+            assert_eq!(array.remove(index), reference.remove(&index));
+        }
+        assert_eq!(array.max_index(), Some(124));
+        assert!(array.is_dense());
+
+        let mut seed = 41u64;
+        for step in 0..2000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let index = match step % 113 {
+                0 => i64::MAX,
+                1 => i64::MIN,
+                2 => -1,
+                _ => (seed >> 32) as i64 % 200,
+            };
+            if seed & 2 != 0 {
+                array.set(index, step.to_string());
+                reference.insert(index, step.to_string());
+            } else {
+                assert_eq!(array.remove(index), reference.remove(&index));
+            }
+            assert_eq!(array.get(index), reference.get(&index).map(String::as_str));
+            assert_eq!(array.max_index(), reference.keys().next_back().copied());
+            assert_eq!(array.len(), reference.len());
+            assert!(array.iter().eq(reference.iter().map(|(&i, v)| (i, v))));
+            assert!(array.indices().rev().eq(reference.keys().rev().copied()));
+            assert!(array.values().rev().eq(reference.values().rev()));
+            assert_eq!(
+                array.is_dense(),
+                reference.keys().copied().eq(0..reference.len() as i64)
+            );
+        }
+    }
+
+    #[test]
+    fn mostly_deleted_arrays_release_slots_and_keep_their_remaining_keys() {
+        let mut array = IndexedArray::from_values((0..8192).map(|i| i.to_string()).collect());
+        array.set(i64::MAX, "tail".into());
+        for i in 0..8100 {
+            assert_eq!(array.remove(i), Some(i.to_string()));
+        }
+        assert_eq!(array.slots.capacity(), 0);
+        assert_eq!(array.len(), 93);
+        assert!(array.indices().eq((8100..8192).chain([i64::MAX])));
+        assert_eq!(array.get(8191), Some("8191"));
+        assert_eq!(array.get(i64::MAX), Some("tail"));
+    }
+
+    #[test]
+    fn indexed_array_equality_ignores_construction_order() {
+        let dense = IndexedArray::from_values(vec!["a".into(), "b".into(), "c".into()]);
+        let mut mixed = IndexedArray::new();
+        mixed.set(0, "a".into());
+        mixed.set(2, "c".into());
+        mixed.set(1, "b".into());
+        assert!(mixed.is_dense());
+        assert_eq!(mixed, dense);
+        mixed.set(i64::MAX, "last".into());
+        assert_eq!(mixed.resolve(-1), Some(i64::MAX));
+        assert_eq!(mixed.resolve(i64::MIN), Some(0));
+        assert_eq!(mixed.next_index(), None);
+        assert_eq!(mixed.slots.len(), 1);
+        assert_ne!(mixed, dense);
+        mixed.remove(i64::MAX);
+        assert_eq!(mixed, dense);
     }
 
     #[test]
