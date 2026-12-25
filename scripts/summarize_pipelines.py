@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Pool paired bench_value_pipelines.py reports and estimate P95 wall-time changes.
+
+By default all reports must cover the same cases. Use --case to select shared
+workloads. Preserve file order and pair both builds within each launch round.
+Resample contiguous nonoverlapping blocks independently within each report.
+The block size must divide every report's sample count. Deltas are candidate
+minus baseline in ms. P50 is the median. P95, P99 and the two endpoints of
+the 95% bootstrap interval use nearest ranks.
+"""
+
+import argparse
+import json
+import statistics
+from pathlib import Path
+
+from summarize_startup import check_digest, check_samples, interval, percentiles
+
+
+LABELS = ("baseline", "candidate")
+MEASURES = ("ms", "cpu_ms", "peak_rss_kib")
+
+
+def case_identity(case):
+    # Some benchmarks intentionally change the candidate invocation. Both
+    # command lines and their input paths must be stable across reports.
+    check_digest(case["output_sha256"], "output")
+    paths = ("stdin", "candidate_stdin", "saved")
+    fields = ("command", "candidate_command", *paths)
+    for key in fields:
+        value = case[key]
+        if value is None and key in paths:
+            continue
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"invalid {key}")
+    return {key: case[key] for key in (*fields, "output_sha256")}
+
+
+def summarize(args):
+    reports = []
+    groups = []
+    total = 0
+    cases = {}
+    for path in args.files:
+        try:
+            report = json.loads(path.read_text(encoding="utf-8"))
+            builds = {name: report["binary_sha256"][name] for name in LABELS}
+            for name, digest in builds.items():
+                check_digest(digest, name)
+            rows, count = report["rows"], report["samples_per_binary"]
+            if type(rows) is not int or rows <= 0:
+                raise ValueError("rows must be a positive integer")
+            if type(count) is not int or count <= 0 or count % args.block_size:
+                raise ValueError("samples_per_binary must be a positive multiple of --block-size")
+            if not isinstance(report["cases"], dict) or not report["cases"]:
+                raise ValueError("expected a non-empty set of cases")
+            if reports:
+                if builds != first_builds or rows != first_rows:
+                    raise ValueError("binary digests or row count differ from the first report")
+                if not args.case and set(report["cases"]) != set(cases):
+                    raise ValueError("different workloads, use --case to select shared cases")
+            else:
+                first_builds, first_rows = builds, rows
+            for name in args.case or report["cases"]:
+                case = report["cases"][name]
+                identity = case_identity(case)
+                if cases.setdefault(name, identity) != identity:
+                    raise ValueError(f"{name} command, input or output digest differs")
+                check_samples(case, LABELS, count, MEASURES)
+            reports.append(report["cases"])
+            groups.append(range(total // args.block_size, (total + count) // args.block_size))
+            total += count
+        except (KeyError, TypeError, ValueError, OverflowError, OSError) as exc:
+            raise ValueError(f"{path}: invalid pipeline report ({exc})") from exc
+
+    for name, case in cases.items():
+        walls = {}
+        results = {}
+        for label in LABELS:
+            runs = [report[name][label] for report in reports]
+            walls[label] = [x for run in runs for x in run["ms"]]
+            cpu = percentiles(x for run in runs for x in run["cpu_ms"])
+            results[label] = {
+                "wall_ms": percentiles(walls[label]),
+                "cpu_ms": {"p50": cpu["p50"], "p95": cpu["p95"]},
+                "median_peak_rss_kib": statistics.median(
+                    x for run in runs for x in run["peak_rss_kib"]
+                ),
+            }
+        old, new = (results[label]["wall_ms"]["p95"] for label in LABELS)
+        case["results"] = results
+        case["p95_wall_delta_ms"] = round(new - old, 6)
+        case["p95_wall_interval_95_ms"] = interval(
+            args, groups, walls["baseline"], walls["candidate"], percentile=95
+        )
+    return {
+        "rows": first_rows, "binary_sha256": first_builds, "samples_per_binary": total,
+        "paired_bootstrap": {"seed": args.seed, "block_size": args.block_size, "draws": args.draws},
+        "cases": cases,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--case", action="append", metavar="NAME", help="select a workload (repeatable)"
+    )
+    parser.add_argument("--block-size", type=int, default=4)
+    parser.add_argument("--seed", type=int, default=811934)
+    parser.add_argument("--draws", type=int, default=2000)
+    parser.add_argument("files", type=Path, nargs="+")
+    args = parser.parse_args()
+    if args.block_size < 1 or args.draws < 1:
+        parser.error("--block-size and --draws must be positive")
+    if len({path.resolve() for path in args.files}) != len(args.files):
+        parser.error("each pipeline report can be used only once")
+    try:
+        print(json.dumps(summarize(args), indent=2, allow_nan=False))
+    except ValueError as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()

@@ -17,6 +17,21 @@ import statistics
 from pathlib import Path
 
 
+def check_digest(value, name):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise ValueError(f"invalid SHA-256 for {name}")
+
+
+def check_samples(results, labels, count, keys):
+    for name in labels:
+        for key in keys:
+            values = results[name][key]
+            if not isinstance(values, list) or len(values) != count or not all(
+                type(x) in (int, float) and math.isfinite(x) and x >= 0 for x in values
+            ):
+                raise ValueError(f"expected {count} finite nonnegative {name}.{key} samples")
+
+
 def read_run(path, args, labels):
     try:
         report = json.loads(path.read_text(encoding="utf-8"))
@@ -26,14 +41,8 @@ def read_run(path, args, labels):
             raise ValueError("samples_per_binary must be a positive multiple of --block-size")
         digests = {name: report["binary_sha256"][name] for name in labels}
         for name, digest in digests.items():
-            if not re.fullmatch(r"[0-9a-f]{64}", digest):
-                raise ValueError(f"invalid SHA-256 for {name}")
-            for key in ("ms", "cpu_ms"):
-                values = run["results"][name][key]
-                if not isinstance(values, list) or len(values) != count or not all(
-                    type(x) in (int, float) and math.isfinite(x) and x >= 0 for x in values
-                ):
-                    raise ValueError(f"expected {count} finite nonnegative {name}.{key} samples")
+            check_digest(digest, name)
+        check_samples(run["results"], labels, count, ("ms", "cpu_ms"))
         return digests, count, run["results"]
     except (KeyError, TypeError, ValueError, OverflowError, OSError) as exc:
         raise ValueError(f"{path}: invalid startup report ({exc})") from exc
@@ -48,15 +57,15 @@ def percentiles(samples):
     }
 
 
-def interval(args, groups, baseline, candidate):
-    # Sort once. A block drawn k times contributes k copies of each launch.
+def interval(args, groups, baseline, candidate, percentile=99):
+    # Sort once. A block drawn k times contributes k copies of each sample.
     def index(values):
         blocks = ((value, i // args.block_size) for i, value in enumerate(values))
         return sorted(blocks, reverse=True)
 
-    def p99(ranked, weights):
-        # Nearest-rank P99 is the floor(n/100)+1 largest observation.
-        skip = len(ranked) // 100
+    def quantile(ranked, weights):
+        # Skip n - ceil(n * percentile / 100) observations from the top.
+        skip = len(ranked) * (100 - percentile) // 100
         for value, block in ranked:
             skip -= weights[block]
             if skip < 0:
@@ -70,7 +79,7 @@ def interval(args, groups, baseline, candidate):
         for group in groups:
             for block in rng.choices(group, k=len(group)):
                 weights[block] += 1
-        changes.append(p99(new, weights) - p99(old, weights))
+        changes.append(quantile(new, weights) - quantile(old, weights))
     changes.sort()
     return [round(changes[(q * len(changes) - 1) // 40], 6) for q in (1, 39)]
 
