@@ -240,7 +240,13 @@ pub fn catch_for_trap(signal: i32) -> std::io::Result<Disposition> {
 
 /// `trap '' SIG`: ignore the signal here and in every child.
 pub fn ignore_for_trap(signal: i32) -> std::io::Result<Disposition> {
-    let previous = set_disposition(signal, libc::SIG_IGN, 0)?;
+    // SIG_IGN for CHLD would cause the kernel to discard wait statuses.
+    let handler = if signal == libc::SIGCHLD {
+        libc::SIG_DFL
+    } else {
+        libc::SIG_IGN
+    };
+    let previous = set_disposition(signal, handler, 0)?;
     USER_IGNORED.fetch_or(signal_bit(signal), Ordering::SeqCst);
     // A signal that arrived while it was still caught must not run the trap
     // the user has just replaced.
@@ -597,6 +603,31 @@ pub unsafe fn fork_for_reset() -> nix::Result<nix::unistd::ForkResult> {
     forked
 }
 
+/// The shell needs wait statuses even if CHLD was ignored on entry.
+/// Pass the ignore through only when replacing the process image.
+#[must_use]
+pub(crate) struct ExecSignals(Option<Disposition>);
+
+pub(crate) fn prepare_exec() -> ExecSignals {
+    ExecSignals(if is_user_ignored(libc::SIGCHLD) {
+        set_disposition(libc::SIGCHLD, libc::SIG_IGN, 0).ok()
+    } else {
+        None
+    })
+}
+
+impl Drop for ExecSignals {
+    fn drop(&mut self) {
+        if let Some(previous) = &self.0 {
+            let error = nix::errno::Errno::last_raw();
+            // SAFETY: restore the exact action returned by sigaction if
+            // exec failed and command_not_found_handle can still run.
+            unsafe { libc::sigaction(libc::SIGCHLD, previous, std::ptr::null_mut()) };
+            nix::errno::Errno::set_raw(error);
+        }
+    }
+}
+
 pub fn reset_child_signals() {
     reset_job_signals(false);
 }
@@ -606,6 +637,8 @@ pub fn reset_child_signals() {
 /// inherited on shell entry or explicit ignores set by the script.
 pub(crate) fn reset_job_signals(asynchronous: bool) {
     let mut ignored = USER_IGNORED.load(Ordering::SeqCst) | ENTRY_IGNORED.load(Ordering::SeqCst);
+    // A subshell can still wait for children before its final exec.
+    ignored &= !signal_bit(libc::SIGCHLD);
     if asynchronous {
         ignored |= signal_bit(libc::SIGINT) | signal_bit(libc::SIGQUIT);
     }
@@ -622,6 +655,7 @@ pub(crate) fn reset_job_signals(asynchronous: bool) {
             Signal::SIGTTOU,
             Signal::SIGPIPE,
             Signal::SIGCHLD,
+            Signal::SIGWINCH,
         ] {
             let action = if ignored & signal_bit(sig as i32) != 0 {
                 &sa_ignore

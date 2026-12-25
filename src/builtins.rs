@@ -3817,6 +3817,7 @@ fn builtin_exec(args: &[String], state: &mut ShellState) -> i32 {
         Signal::SIGTTOU,
         Signal::SIGPIPE,
         Signal::SIGCHLD,
+        Signal::SIGWINCH,
     ]
     .into_iter()
     // `trap '' SIG` carries over to the new program, as in bash.
