@@ -1,6 +1,7 @@
 //! Reuse validated flat object layouts for numeric reductions within
 //! one NDJSON buffer or one JSON document. Never retain a reader's bytes
 //! across refills.
+use super::plain::consume_prefix;
 use super::{plain, NumberProjection, NumericValue};
 
 impl NumberProjection<'_> {
@@ -236,20 +237,6 @@ impl<'a> NumberLayout<'a> {
     }
 }
 
-/// Match the entire validated prefix, including separators. Two fixed-size
-/// comparisons cover short keys without calling a variable-length memcmp.
-/// The spans meet or overlap, so there is no unchecked gap in the middle.
-#[inline(always)]
-fn consume_prefix<'b>(rest: &'b [u8], key: &[u8]) -> Option<&'b [u8]> {
-    let actual = rest.get(..key.len())?;
-    let matched = match key.len() {
-        4..=8 => (actual[..4] == key[..4]) & (actual[key.len() - 4..] == key[key.len() - 4..]),
-        9..=16 => (actual[..8] == key[..8]) & (actual[key.len() - 8..] == key[key.len() - 8..]),
-        _ => actual == key,
-    };
-    matched.then_some(&rest[key.len()..])
-}
-
 const WINDOW: usize = 96;
 
 /// For short records with a stable layout, learn the permitted range of
@@ -328,10 +315,17 @@ impl IntegerRow {
     fn scan(&self, bytes: &[u8]) -> Option<(i64, usize)> {
         let input = bytes.first_chunk::<WINDOW>()?;
         // Every learned interval lies within 0..=255, so bytes below its
-        // lower bound wrap above the allowed width. Keep this loop branchless.
+        // lower bound wrap above the allowed width. Use fixed-size loops
+        // so the compiler can compare in parallel. Bytes past the object
+        // are unconstrained, so short rows need only the first 64 bytes.
         let mut valid = true;
-        for (i, &byte) in input.iter().enumerate() {
+        for (i, &byte) in input[..64].iter().enumerate() {
             valid &= byte.wrapping_sub(self.lower[i]) <= self.width[i];
+        }
+        if self.used > 64 {
+            for (i, &byte) in input[64..].iter().enumerate() {
+                valid &= byte.wrapping_sub(self.lower[64 + i]) <= self.width[64 + i];
+            }
         }
         if !valid {
             return None;
@@ -405,6 +399,7 @@ mod tests {
     #[test]
     fn integer_row_accepts_only_equivalent_validated_bytes() {
         let rows: &[&[u8]] = &[
+            br#"{"tag":"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz","n":9876,"tail":true}"#,
             br#"{"n":0,"ignored":-3,"s":"!#a[ ]"}"#,
             br#"{"n":123456789012345678,"v":-123456789012345678,"t":true}"#,
             r#"{"n":0, "tag":"华东12😀", "n":-21, "tail": -0.25 }"#.as_bytes(),
@@ -468,22 +463,6 @@ mod tests {
             rows.observe(&buffer, "n");
         }
         assert_eq!(rows.budget, 0);
-    }
-
-    #[test]
-    fn prefix_comparison_covers_every_byte_and_never_reads_past_input() {
-        let bytes: Vec<_> = (0..=64).collect();
-        for n in 0..=bytes.len() {
-            let key = &bytes[..n];
-            assert_eq!(consume_prefix(&bytes, key), Some(&bytes[n..]));
-            assert_eq!(consume_prefix(key, key), Some(&[][..]));
-            for i in 0..n {
-                assert_eq!(consume_prefix(&bytes[..i], key), None);
-                let mut changed = bytes.clone();
-                changed[i] ^= 0x80;
-                assert_eq!(consume_prefix(&changed, key), None);
-            }
-        }
     }
 
     #[test]

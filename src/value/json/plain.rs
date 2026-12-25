@@ -82,6 +82,20 @@ pub(super) fn horizontal(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
+/// Match the entire validated prefix, including separators. Two fixed-size
+/// comparisons cover short keys without calling a variable-length memcmp.
+/// The spans meet or overlap, so there is no unchecked gap in the middle.
+#[inline(always)]
+pub(super) fn consume_prefix<'b>(rest: &'b [u8], key: &[u8]) -> Option<&'b [u8]> {
+    let actual = rest.get(..key.len())?;
+    let matched = match key.len() {
+        4..=8 => (actual[..4] == key[..4]) & (actual[key.len() - 4..] == key[key.len() - 4..]),
+        9..=16 => (actual[..8] == key[..8]) & (actual[key.len() - 8..] == key[key.len() - 8..]),
+        _ => actual == key,
+    };
+    matched.then_some(&rest[key.len()..])
+}
+
 /// Parse a complete separator, key and colon, including optional spaces.
 #[inline]
 pub(super) fn key_prefix<'a, K>(
@@ -403,6 +417,22 @@ fn decimal(mut value: u64, fraction: &[u8]) -> Option<(f64, &[u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefix_comparison_covers_every_byte_and_never_reads_past_input() {
+        let bytes: Vec<_> = (0..=64).collect();
+        for n in 0..=bytes.len() {
+            let key = &bytes[..n];
+            assert_eq!(consume_prefix(&bytes, key), Some(&bytes[n..]));
+            assert_eq!(consume_prefix(key, key), Some(&[][..]));
+            for i in 0..n {
+                assert_eq!(consume_prefix(&bytes[..i], key), None);
+                let mut changed = bytes.clone();
+                changed[i] ^= 0x80;
+                assert_eq!(consume_prefix(&changed, key), None);
+            }
+        }
+    }
 
     #[test]
     fn short_decimals_match_the_full_decoder_bit_for_bit() {

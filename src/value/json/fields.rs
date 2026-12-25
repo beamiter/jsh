@@ -89,11 +89,23 @@ impl JsonFields<'_> {
             // the opening brace, later positions include their leading comma.
             // Quotes and colon must match. More spaces can follow the colon.
             if key.len != 0 {
-                if let Some(tail) = text.strip_prefix(&key.spelling[..key.len as usize]) {
+                if let Some(tail) = plain::consume_prefix(text, &key.spelling[..key.len as usize]) {
                     return Some((key.slot, plain::horizontal(tail)));
                 }
             }
         }
+        self.learn(text, first, entry)
+    }
+
+    // Keep full key decoding and cache replacement out of the loop
+    // for repeated layouts. A miss always validates the entire key.
+    #[inline(never)]
+    fn learn<'b>(
+        self,
+        text: &'b [u8],
+        first: bool,
+        entry: Option<&mut CachedKey>,
+    ) -> Option<(Option<u8>, &'b [u8])> {
         let (name, tail) = plain::key_prefix(text, first, &mut plain::plain_string)?;
         let slot = self
             .columns
@@ -367,6 +379,40 @@ mod tests {
                     .plain_cell(row.as_bytes(), &mut keys, Some(1), |_| true)
                     .is_none(),
                 "{row}"
+            );
+        }
+    }
+
+    #[test]
+    fn cached_prefix_boundaries_preserve_slots_and_reject_truncation() {
+        for len in [4, 8, 9, 16, 17, 24, 25] {
+            let name = "x".repeat(len - 4);
+            let columns = [(name.clone(), true)].into_iter().collect();
+            let fields = JsonFields {
+                columns: &columns,
+                required: None,
+            };
+            let mut keys = JsonKeyCache::default();
+            let row = format!(r#"{{"{name}":7}}"#);
+            let mut parse = |bytes: &[u8]| fields.plain_cell(bytes, &mut keys, Some(0), |_| true);
+            assert_eq!(
+                parse(row.as_bytes()),
+                Some((Some(Value::Int(7)), row.len()))
+            );
+            for end in 0..row.len() {
+                assert!(parse(&row.as_bytes()[..end]).is_none());
+            }
+            let changed = row.replace('x', "y");
+            if changed != row {
+                assert_eq!(
+                    parse(changed.as_bytes()),
+                    Some((Some(Value::Null), row.len()))
+                );
+            }
+            let spaced = format!(r#"{{"{name}":  9}}"#);
+            assert_eq!(
+                parse(spaced.as_bytes()),
+                Some((Some(Value::Int(9)), spaced.len()))
             );
         }
     }
