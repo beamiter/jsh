@@ -104,7 +104,7 @@ pub(super) fn scan_fields<'a, K>(
 }
 
 #[inline(always)]
-fn plain_cell(mut rest: &[u8]) -> Option<(Cell<'_>, &[u8])> {
+pub(super) fn plain_cell(mut rest: &[u8]) -> Option<(Cell<'_>, &[u8])> {
     let value = match *rest.first()? {
         b'"' => {
             let (text, tail) = plain_string(&rest[1..])?;
