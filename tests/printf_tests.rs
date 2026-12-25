@@ -289,6 +289,21 @@ fn printf_v_stops_at_first_nul_and_stdout_keeps_raw_bytes() {
 }
 
 #[test]
+fn printf_uses_original_bytes_in_formats_and_quoted_numbers() {
+    for script in [
+        r#"printf -v x '\xff'; printf "�:$x<%s>%n\\n" abc a d b; echo "$a/$b""#,
+        r#"printf -v x '%.2s' 雪; printf -v v "[$x]:%s:$x%%" "$x"; echo "$v""#,
+        r#"printf -v x '\xff'; printf "%($x)T" 0"#,
+        r#"printf -v x '\xff'; printf '%d:%f:%d' "'$x" "'$x" "'�""#,
+        r#"printf -v x '\xc3'; printf -v y '\xa9'; printf '%d' "'$x$y""#,
+        r#"printf -v x '\x80'; printf '%*.*s%n' "'$x" "'$x" xyz n; echo "$n""#,
+        r#"printf -v x '\xff'; printf "a\\$x\\u03c0%s$x" b"#,
+    ] {
+        matches_bash(script, &[]);
+    }
+}
+
+#[test]
 fn printf_reports_closed_stdout_and_keeps_format_error_prefix() {
     for script in [
         "printf '%s' x >&-",

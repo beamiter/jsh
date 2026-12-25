@@ -4,8 +4,6 @@
 //! so cannot read or write memory it was not given.)
 use std::ffi::CString;
 use std::io::{self, Write};
-use std::iter::Peekable;
-use std::str::Chars;
 
 const MAX_FIELD: usize = 1_048_576;
 
@@ -38,7 +36,7 @@ struct Spec {
     width: usize,
     precision: Option<usize>,
     /// The strftime format of a `%(fmt)T` conversion.
-    time_format: Option<String>,
+    time_format: Option<Vec<u8>>,
 }
 
 pub(crate) type StoreCount<'a> = &'a mut dyn FnMut(&str, usize) -> Result<(), String>;
@@ -59,7 +57,30 @@ fn argument<'a>(args: &'a [String], index: &mut usize) -> &'a str {
     value
 }
 
-fn field(chars: &mut Peekable<Chars<'_>>) -> Result<usize, Error> {
+/// Only ASCII bytes have syntax in a format or escape. Keep all other
+/// bytes intact, including incomplete UTF-8 and strftime literals.
+struct Cursor<'a>(&'a [u8]);
+
+impl<'a> Cursor<'a> {
+    fn peek(&self) -> Option<char> {
+        self.0.first().copied().map(char::from)
+    }
+
+    fn next(&mut self) -> Option<char> {
+        let (first, tail) = self.0.split_first()?;
+        self.0 = tail;
+        Some(char::from(*first))
+    }
+
+    fn literal(&mut self) -> &'a [u8] {
+        let n = memchr::memchr2(b'%', b'\\', self.0).unwrap_or(self.0.len());
+        let (bytes, tail) = self.0.split_at(n);
+        self.0 = tail;
+        bytes
+    }
+}
+
+fn field(chars: &mut Cursor<'_>) -> Result<usize, Error> {
     let mut value = 0usize;
     while let Some(digit) = chars.peek().and_then(|c| c.to_digit(10)) {
         chars.next();
@@ -82,9 +103,15 @@ pub(crate) fn may_store_count(format: &str) -> bool {
     })
 }
 
-fn star(args: &[String], index: &mut usize, invalid: &mut impl FnMut(&str)) -> Result<i64, Error> {
+fn star(
+    args: &[String],
+    raw: &crate::expand::ByteArgs,
+    index: &mut usize,
+    invalid: &mut impl FnMut(&str),
+) -> Result<i64, Error> {
+    let remaining = args.len().saturating_sub(*index);
     let value = argument(args, index);
-    match parse_number(value, 'd') {
+    match parse_number(value, raw.bytes(remaining, value), 'd') {
         (Numeric::Signed(n), status) if n.unsigned_abs() <= MAX_FIELD as u64 => {
             if matches!(status, NumberStatus::Invalid) {
                 // Bash reports the error but uses the numeric prefix and
@@ -100,21 +127,22 @@ fn star(args: &[String], index: &mut usize, invalid: &mut impl FnMut(&str)) -> R
 }
 
 fn parse_spec(
-    chars: &mut Peekable<Chars<'_>>,
+    chars: &mut Cursor<'_>,
     args: &[String],
+    raw: &crate::expand::ByteArgs,
     index: &mut usize,
     mut invalid: impl FnMut(&str),
 ) -> Result<(Spec, char), Error> {
     let mut spec = Spec::default();
-    while let Some(&flag @ ('-' | '+' | ' ' | '#' | '0')) = chars.peek() {
+    while let Some(flag @ ('-' | '+' | ' ' | '#' | '0')) = chars.peek() {
         chars.next();
         if !spec.flags.contains(flag) {
             spec.flags.push(flag);
         }
     }
-    if chars.peek() == Some(&'*') {
+    if chars.peek() == Some('*') {
         chars.next();
-        let width = star(args, index, &mut invalid)?;
+        let width = star(args, raw, index, &mut invalid)?;
         if width < 0 && !spec.flags.contains('-') {
             spec.flags.push('-');
         }
@@ -124,26 +152,26 @@ fn parse_spec(
     }
     let mut dynamic_precision = false;
     let mut bare_dot = false;
-    if chars.peek() == Some(&'.') {
+    if chars.peek() == Some('.') {
         chars.next();
-        spec.precision = if chars.peek() == Some(&'*') {
+        spec.precision = if chars.peek() == Some('*') {
             chars.next();
             dynamic_precision = true;
-            let precision = star(args, index, &mut invalid)?;
+            let precision = star(args, raw, index, &mut invalid)?;
             (precision >= 0).then_some(precision as usize)
         } else {
-            bare_dot = !chars.peek().is_some_and(char::is_ascii_digit);
+            bare_dot = !chars.peek().is_some_and(|ch| ch.is_ascii_digit());
             Some(field(chars)?)
         };
     }
-    if chars.peek() == Some(&'(') {
+    if chars.peek() == Some('(') {
         // `%(fmt)T`: the strftime format runs to the first `)`, as in bash.
         chars.next();
-        let mut time_format = String::new();
+        let mut time_format = Vec::new();
         loop {
             match chars.next() {
                 Some(')') => break,
-                Some(c) if time_format.len() < MAX_FIELD => time_format.push(c),
+                Some(c) if time_format.len() < MAX_FIELD => time_format.push(c as u8),
                 Some(_) => return Err(Error::Format("time format exceeds 1048576 bytes".into())),
                 None => return Err(Error::Format("missing `)' in time format".into())),
             }
@@ -246,7 +274,7 @@ fn binary_operand(value: &str) -> Option<String> {
     Some(format!("{sign}{bits}"))
 }
 
-fn parse_number(value: &str, conversion: char) -> (Numeric, NumberStatus) {
+fn parse_number(value: &str, bytes: &[u8], conversion: char) -> (Numeric, NumberStatus) {
     let float = matches!(conversion, 'f' | 'F' | 'e' | 'E' | 'g' | 'G');
     let signed = matches!(conversion, 'd' | 'i');
     let from_code = |n: u32| {
@@ -261,11 +289,19 @@ fn parse_number(value: &str, conversion: char) -> (Numeric, NumberStatus) {
     if value.is_empty() {
         return (from_code(0), NumberStatus::Valid);
     }
-    if let Some(value) = value.strip_prefix(['\'', '"']) {
-        return (
-            from_code(value.chars().next().map(u32::from).unwrap_or(0)),
-            NumberStatus::Valid,
-        );
+    if matches!(bytes.first(), Some(b'\'' | b'"')) {
+        // A quoted operand is the first character or, for an incomplete
+        // sequence, its first unsigned byte. Adjacent expansions may join
+        // into a valid character. Inspect at most one UTF-8 scalar.
+        let rest = &bytes[1..bytes.len().min(5)];
+        let code = rest.utf8_chunks().next().map_or(0, |chunk| {
+            chunk
+                .valid()
+                .chars()
+                .next()
+                .map_or(u32::from(rest[0]), u32::from)
+        });
+        return (from_code(code), NumberStatus::Valid);
     }
     // C23 strto* accepts 0b with base zero. Rust's libc bindings can
     // still call the older ABI. Pass signed binary digits with base 2 so
@@ -368,14 +404,10 @@ pub(crate) enum EscapeMode {
 
 /// Write a backslash escape after its initial slash. `%b` and echo recognize
 /// `\c`; only echo requires a leading zero for octal escapes.
-fn escape(
-    output: &mut impl Write,
-    chars: &mut Peekable<Chars<'_>>,
-    mode: EscapeMode,
-) -> io::Result<bool> {
+fn escape(output: &mut impl Write, chars: &mut Cursor<'_>, mode: EscapeMode) -> io::Result<bool> {
     // In a format, a slash before '%' is literal. Leave the percent
     // for the conversion parser, including when it starts a '%%' pair.
-    if mode == EscapeMode::Format && chars.peek() == Some(&'%') {
+    if mode == EscapeMode::Format && chars.peek() == Some('%') {
         output.write_all(b"\\")?;
         return Ok(false);
     }
@@ -440,7 +472,7 @@ fn escape(
             write!(output, "\\{ch}{digits}")?;
         }
     } else {
-        write!(output, "\\{ch}")?;
+        output.write_all(&[b'\\', ch as u8])?;
     }
     Ok(false)
 }
@@ -450,19 +482,15 @@ pub(crate) fn escaped_bytes(
     value: &[u8],
     mode: EscapeMode,
 ) -> io::Result<bool> {
-    for chunk in value.utf8_chunks() {
-        let mut chars = chunk.valid().chars().peekable();
-        while let Some(ch) = chars.next() {
-            if ch == '\\' {
-                if escape(output, &mut chars, mode)? {
-                    return Ok(true);
-                }
-            } else {
-                output.write_all(ch.encode_utf8(&mut [0u8; 4]).as_bytes())?;
-            }
+    let mut chars = Cursor(value);
+    while let Some(pos) = memchr::memchr(b'\\', chars.0) {
+        output.write_all(&chars.0[..pos])?;
+        chars.0 = &chars.0[pos + 1..];
+        if escape(output, &mut chars, mode)? {
+            return Ok(true);
         }
-        output.write_all(chunk.invalid())?;
     }
+    output.write_all(chars.0)?;
     Ok(false)
 }
 
@@ -547,8 +575,8 @@ fn quote_bytes(bytes: &[u8]) -> String {
 /// strftime `format` for the local time at `seconds` since the epoch, as bash's
 /// `%(fmt)T` does (an empty format means `%X`). TZ is re-read first so a
 /// `TZ=... printf` prefix assignment takes effect.
-fn format_time(format: &str, seconds: i64) -> Result<Vec<u8>, Error> {
-    let format = if format.is_empty() { "%X" } else { format };
+fn format_time(format: &[u8], seconds: i64) -> Result<Vec<u8>, Error> {
+    let format = if format.is_empty() { b"%X" } else { format };
     let c_format = CString::new(format)
         .map_err(|_| Error::Format("time format contains a NUL byte".into()))?;
     // Infer localtime_r's actual argument type, which varies by libc/ABI.
@@ -609,7 +637,7 @@ impl StringRuns {
         }
         let mut runs = Vec::new();
         let mut literal = Vec::new();
-        let mut chars = format.chars().peekable();
+        let mut chars = Cursor(format.as_bytes());
         while let Some(ch) = chars.next() {
             match ch {
                 '\\' => {
@@ -620,7 +648,7 @@ impl StringRuns {
                     's' => runs.push(std::mem::take(&mut literal)),
                     _ => return None,
                 },
-                _ => literal.extend_from_slice(ch.encode_utf8(&mut [0u8; 4]).as_bytes()),
+                _ => literal.push(ch as u8),
             }
         }
         if runs.is_empty() {
@@ -688,13 +716,8 @@ pub(crate) fn write_printf(
         if let Some(runs) = StringRuns::parse(format, args.len()) {
             return runs.write(output, args.iter());
         }
-    } else {
-        let bytes = context.raw.bytes(args.len() + 1, format);
-        if !bytes.iter().any(|b| matches!(*b, b'%' | b'\\')) {
-            output.write_all(bytes)?;
-            return Ok(0);
-        }
     }
+    let format = context.raw.bytes(args.len() + 1, format);
     let mut index = 0;
     let mut status = 0;
     loop {
@@ -703,23 +726,29 @@ pub(crate) fn write_printf(
             sink: &mut *output,
             bytes: 0,
         };
-        let mut chars = format.chars().peekable();
-        while let Some(ch) = chars.next() {
+        let mut chars = Cursor(format);
+        while let Some(ch) = chars.peek() {
+            if !matches!(ch, '%' | '\\') {
+                output.write_all(chars.literal())?;
+                continue;
+            }
+            chars.next();
             match ch {
                 '\\' => {
                     if escape(output, &mut chars, EscapeMode::Format)? {
                         return Ok(status);
                     }
                 }
-                '%' if chars.peek() == Some(&'%') => {
+                '%' if chars.peek() == Some('%') => {
                     chars.next();
                     output.write_all(b"%")?;
                 }
                 '%' => {
-                    let (spec, conversion) = parse_spec(&mut chars, args, &mut index, |bad| {
-                        status = 1;
-                        diagnostic(format!("{bad}: invalid number"));
-                    })?;
+                    let (spec, conversion) =
+                        parse_spec(&mut chars, args, context.raw, &mut index, |bad| {
+                            status = 1;
+                            diagnostic(format!("{bad}: invalid number"));
+                        })?;
                     let missing = index >= args.len();
                     let remaining = args.len().saturating_sub(index);
                     let value = argument(args, &mut index);
@@ -756,7 +785,7 @@ pub(crate) fn write_printf(
                             let seconds = if missing {
                                 -1
                             } else {
-                                match parse_number(value, 'd') {
+                                match parse_number(value, bytes, 'd') {
                                     (Numeric::Signed(n), NumberStatus::Valid) => n,
                                     _ => {
                                         status = 1;
@@ -772,8 +801,10 @@ pub(crate) fn write_printf(
                                 -2 => context.shell_start,
                                 other => other,
                             };
-                            let formatted =
-                                format_time(spec.time_format.as_deref().unwrap_or(""), seconds)?;
+                            let formatted = format_time(
+                                spec.time_format.as_deref().unwrap_or_default(),
+                                seconds,
+                            )?;
                             // Like %s: width pads, precision truncates; the `0`
                             // flag does not zero-pad.
                             text(output, &formatted, &spec)?;
@@ -800,7 +831,7 @@ pub(crate) fn write_printf(
                             }
                         }
                         _ => {
-                            let (number, number_status) = parse_number(value, conversion);
+                            let (number, number_status) = parse_number(value, bytes, conversion);
                             match number_status {
                                 NumberStatus::Invalid => {
                                     status = 1;
@@ -815,7 +846,7 @@ pub(crate) fn write_printf(
                         }
                     }
                 }
-                _ => output.write_all(ch.encode_utf8(&mut [0u8; 4]).as_bytes())?,
+                _ => unreachable!(),
             }
         }
         if index == start || index >= args.len() {
