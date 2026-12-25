@@ -103,12 +103,18 @@ fn field(chars: &mut Cursor<'_>) -> Result<usize, Error> {
     Ok(value)
 }
 
+fn length_modifier(ch: char) -> bool {
+    matches!(ch, 'h' | 'l' | 'L' | 'j' | 'z' | 't')
+}
+
 /// A possible count conversion requires normal shell dispatch. Conservative
 /// for %%n or escaped formats, but a plain newline escape stays lightweight.
 pub(crate) fn may_store_count(format: &str) -> bool {
     format.match_indices('n').any(|(i, _)| {
         format[..i]
-            .trim_end_matches(|ch: char| ch.is_ascii_digit() || "-+ #.*".contains(ch))
+            .trim_end_matches(|ch: char| {
+                ch.is_ascii_digit() || length_modifier(ch) || "-+ #.*".contains(ch)
+            })
             .ends_with('%')
     })
 }
@@ -178,6 +184,12 @@ fn parse_spec(
             bare_dot = !chars.peek().is_some_and(|ch| ch.is_ascii_digit());
             Some(field(chars)?)
         };
+    }
+    // Bash 5.2 consumes length modifiers without narrowing integers or
+    // changing the byte semantics of %s and %c. Never forward them to
+    // snprintf: numeric() selects the ABI for its own arguments.
+    while chars.peek().is_some_and(length_modifier) {
+        chars.next();
     }
     if chars.peek() == Some('(') {
         // `%(fmt)T`: the strftime format runs to the first `)`, as in bash.

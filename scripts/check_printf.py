@@ -64,6 +64,15 @@ STATE = (
     r'''printf 'abc%n!' IFS; echo "$?:$IFS"''',
     r'''printf 'abc%n!' OPTIND; echo "$?:$OPTIND"''',
     r'''printf 'abc%n!' LC_ALL; echo "$?:$LC_ALL"''',
+    r'''printf -v v '%300s%hhn:%03ld%zn' x a 7 b; echo "$?:$a:$b"''',
+    r'''printf -v v '%.*Ls%ln:%Lb%tn' 2 abc a '\t' b; echo "$?:$a:$b:$v"''',
+    r'''printf 'x%lld%hhn/' -42 n; echo "$?:$n"''',
+    r'''printf '%ltQ|%hq|%jc' 'a b' 'x y' az''',
+    r'''printf '%l(%Y)T' 0''',
+    r'''printf -v v 'ok%ll' 2; echo "$?:$v"''',
+    r'''printf -v v 'ok%j!' 2; echo "$?:$v"''',
+    r'''printf 'x%l3d' 3''',
+    r'''printf 'x%h%' 3''',
 )
 
 FIELDS = (
@@ -81,6 +90,10 @@ FORMATS = (
     ('[%s]%n|', ['abc', 'n', '-e', 'm', '', 'q', 'a b', 's']), ('%s%n%s', ['one', 'n', 'two words']),
     ('x%n:%s', ['abc', 'y', 'count', 'q']), ('%s%n%s', ['abc', 'n', 't', 'abc', 'n', 'x']),
     ('%s%n:%s', ['abc', 'n', '*', 'x y', 'n', '']), ('prefix:%n', ['']), ('abc%n', []),
+    ('%hhd:%hu:%lld', ['65537', '65537', '-42']),
+    ('%zu:%jd:%td', ['10000000000', '99', '-7']),
+    ('%#08llx:%.2Lf:%*.*ld', ['255', '1.25', '7', '4', '12']),
+    ('%lld%hhn', ['42', 'count']), ('%#llx%*.*zn', ['255', '4', '1', 'n']),
 )
 
 

@@ -156,6 +156,39 @@ fn character_conversion_emits_one_byte_even_in_multibyte_locales() {
 }
 
 #[test]
+fn length_modifiers_preserve_shell_numeric_ranges_and_count_targets() {
+    for script in [
+        "printf '%hhd:%hu:%lld:%zu:%jd:%td' 65537 65537 -42 10000000000 99 -7",
+        "printf '%#08llx:%.2Lf:%*.*ld' 255 1.25 7 4 12",
+        "printf '%l(%Y)T' 0",
+        "printf '%ltQ|%hq|%jc' 'a b' 'x y' az",
+        r#"printf -v v '%300s%hhn:%03ld%zn' x a 7 b; echo "$?:$a:$b""#,
+        r#"printf -v v '%.*Ls%ln:%Lb%tn' 2 abc a '\t' b; echo "$?:$a:$b:$v""#,
+        r#"printf -v v 'ok%ll' 2; echo "$?:$v""#,
+        "printf 'x%l3d' 3",
+        "printf 'x%j!' 3",
+        // A standalone %n with modifiers still needs shell state.
+        "printf '%lld%hhn' 42 count",
+    ] {
+        matches_bash(script, &[]);
+    }
+    matches_bash(r#"printf "$@""#, &["%#llx%*.*zn", "255", "4", "1", "n"]);
+}
+
+#[test]
+fn modified_strings_and_characters_count_bytes_like_bash_52() {
+    // Bash 5.3 adds wide-character handling to %lc and %ls.
+    let result = run(
+        env!("CARGO_BIN_EXE_jsh"),
+        r#"printf '%lc:%.2ls:%hhn' 雪 雪 n; echo "$n""#,
+        &[],
+    );
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"\xe9:\xe9\x9b:5\n");
+    assert!(result.stderr.is_empty(), "{result:?}");
+}
+
+#[test]
 fn binary_operands_apply_to_integer_fields_and_dynamic_widths() {
     // The host Bash may be linked to pre-C23 strto* functions that do
     // not accept 0b. Assert the C23 results independently of that ABI.
