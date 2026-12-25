@@ -7,6 +7,7 @@ Exit 1 on differences, 2 on setup errors.
 """
 
 import argparse
+import os
 import subprocess
 import sys
 import tempfile
@@ -58,6 +59,37 @@ SCRIPTS = {
 }
 
 
+def cases(work: Path):
+    for group, lookup, program in targets(work):
+        for name, script in SCRIPTS.items():
+            yield group, lookup, program, name, script
+
+    # A script without a shebang must retain Bash syntax, the selected $0,
+    # the original argument boundaries and the environment chosen by -c.
+    plain = work / "-plain script"
+    plain.write_bytes(b"""[[ $# == 0 || $1 == 'first item' ]] || exit 97
+printf '<%s>' "$0" "$#" "$@" "$HOME"
+exit 13
+""")
+    plain.chmod(0o755)
+    for flags in ("", "-l", "-c", "-a 'alias one'", "-a ''", "-a --", "-cla alias"):
+        script = f"""exec {flags} -- "$1" 'first item' '' --"""
+        yield "script-argv", "PATH", plain.name, flags or "ordinary", script
+    yield "script-argv", "relative", f"./{plain.name}", "no-args", 'exec "$1"'
+
+    # Exercise the ELF signature without relying on an embedded NUL.
+    (work / "bad-elf").write_bytes(b"\x7fELFbad")
+    (work / "bad-elf").chmod(0o755)
+    restricted = work / "execute-only"
+    restricted.write_bytes(b"echo readable; exit 19\n")
+    restricted.chmod(0o111)
+    # Root may still read mode 0111. Report which case the host exercised.
+    mode = "0111-readable" if os.access(restricted, os.R_OK) else "0111-denied"
+    for name in ("fatal", "continue"):
+        yield "bad-elf", "PATH", "bad-elf", name, SCRIPTS[name]
+        yield mode, "PATH", restricted.name, name, SCRIPTS[name]
+
+
 def check(work: Path, bash: Path, jsh: Path, verbose: bool) -> int:
     # PATH contains only the private working directory. In particular, bare
     # missing names can never resolve to a program installed on the host.
@@ -70,7 +102,7 @@ def check(work: Path, bash: Path, jsh: Path, verbose: bool) -> int:
         )
         return proc.returncode, proc.stdout, bool(proc.stderr)
 
-    fixtures = list(targets(work))
+    fixtures = list(cases(work))
     status, version, diagnostics = run(bash, 'echo "$BASH_VERSION"; exit 23', "")
     if status != 23 or not version.strip() or diagnostics:
         raise OSError(f"{bash} failed the Bash startup check")
@@ -81,17 +113,16 @@ def check(work: Path, bash: Path, jsh: Path, verbose: bool) -> int:
     print(f"reference=Bash {version.decode(errors='replace').strip()}")
 
     counts, failures, by_lookup = Counter(), Counter(), Counter()
-    for group, lookup, program in fixtures:
-        for name, script in SCRIPTS.items():
-            expected = run(bash, script, program)
-            actual = run(jsh, script, program)
-            counts[group] += 1
-            if actual != expected:
-                failures[group] += 1
-                by_lookup[lookup] += 1
-                if verbose:
-                    print(f"{group}/{lookup}/{name}")
-                    print(f"  (status, stdout, has_stderr) Bash={expected!r} jsh={actual!r}")
+    for group, lookup, program, name, script in fixtures:
+        expected = run(bash, script, program)
+        actual = run(jsh, script, program)
+        counts[group] += 1
+        if actual != expected:
+            failures[group] += 1
+            by_lookup[lookup] += 1
+            if verbose:
+                print(f"{group}/{lookup}/{name}")
+                print(f"  (status, stdout, has_stderr) Bash={expected!r} jsh={actual!r}")
 
     for group, count in counts.items():
         print(f"{group}: matched={count - failures[group]}/{count}")
