@@ -21,7 +21,7 @@ from bench_value_pipelines import direct_startup, environment, file_digest, pair
 
 CASES = (
     "simple", "terminated_builtin", "literal_printf", "positional_printf", "literal_script",
-    "short_script", "arguments", "many_positionals", "check_file", "run_file",
+    "quoted_script", "short_script", "arguments", "many_positionals", "check_file", "run_file",
 )
 
 METHODS = {"timed": 10, "blocking": None}
@@ -53,6 +53,11 @@ def invocation(case: str, directory: Path) -> tuple[list[str], bytes]:
         ]
         expected = b"".join(value.encode("utf-8") + b"\0" for value in fields)
         return ["-c", r'''printf '%s\0' "$@"''', "bench", *fields], expected
+    if case == "quoted_script":
+        # In double quotes the backslash before n reaches printf intact.
+        source = directory / "quoted.jsh"
+        source.write_bytes(b'#!/usr/bin/env jsh\nprintf "<%s>\\n" "$@"\n')
+        return [source.name, "first item", ""], b"<first item>\n<>\n"
     if case == "literal_script":
         # Keep the file independent of positional expansion to measure the
         # cost of reading and launching a single constant builtin.
