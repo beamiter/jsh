@@ -251,6 +251,15 @@ checks one prediction per row and validates every changing value. A
 miss goes through normal field parsing. Unpredictable layouts exhaust
 the fixed budget and resume ordinary projection. NDJSON discards these
 predictions on each buffer refill.
+
+For short flat objects with stable field order and widths, a numeric
+reduction can check several changing fields together. This applies to
+JSON arrays and NDJSON, for example `from-ndjson --strict | math sum ms`.
+It covers objects up to 96 bytes with at most eight fields and a selected
+integer of up to 18 digits. Each row must match the expected punctuation,
+key bytes and value ranges. A mismatch returns to field parsing. The last
+duplicate key still wins.
+
 For a strict `get`, the first matching record can supply a spelling
 suggestion. If it lacks the requested field, `get` looks for another
 match to distinguish a singleton error from a null in a table. Use
@@ -600,9 +609,11 @@ jsh -euo pipefail -c 'printf "%s\n" "$1" | tr a-z A-Z' task ready
 A fresh CLI process can skip environment import for empty input or a single
 `echo`, ordinary `printf`, `:`, `true` or `false`. Jsh checks the entire
 command string, script or standard input first. For a single builtin with
-plain words separated by spaces or tabs, it can skip constructing a syntax
-tree. One final newline or semicolon is allowed. Quoting and operators
-go through the normal lexer and parser. Arguments can be literals or
+literal arguments separated by spaces or tabs, it can skip constructing a
+syntax tree. This includes a leading shebang, one final newline or semicolon,
+single-quoted words and simple double-quoted text. Mixed quoting, escapes
+in double quotes, expansions and operators use the regular parser.
+After parsing, arguments eligible for standalone execution include
 individually quoted positional parameters such as `"$0"`, `"$1"`, `"$#"`
 and `"$@"`. A final `"$@"` can reuse the argument strings. Commands that
 need shell state, including `printf -v` and `printf %n`, use normal dispatch.
@@ -708,6 +719,9 @@ NULs. The count starts at zero each time the format repeats. For example,
 `printf -v line '[%s]%n' hello bytes` sets `line` to `[hello]` and `bytes` to
 `7`. A malformed `*` operand such as `6x` uses its numeric prefix, reports
 an error and continues formatting with a failing status.
+Integer operands, widths and precisions accept binary notation such as
+`0b101`. A direct temporary assignment like `n=tmp printf 'abc%n' n`
+leaves `n` set to `3`. The same rule applies to `printf -v`.
 
 For a large indexed array, `printf '%s\n' "${rows[@]}"` can write
 directly from the stored strings. This also works with literal text
@@ -715,9 +729,14 @@ and several plain `%s` conversions. A prefix assignment, redirection,
 xtrace or stateful format uses ordinary expansion.
 
 Width and precision are capped at 1,048,576 per field. Floating-point
-formatting uses `f64`. String precision
-counts bytes; `%c` preserves one complete Unicode character. Output is
-streamed, and write failures return a failure status. `echo -e` shares
+formatting uses `f64`. String precision counts bytes. As in Bash,
+`%c` writes just the first byte, even for a multibyte character. A scalar
+assigned by `printf -v` retains incomplete UTF-8 for direct use in
+`printf '%s' "$x"`, `echo`, plain copies like `y=$x`, exported values and
+external arguments. Arrays, complex expansions and other text operations
+can still replace invalid bytes. Use a pipe or file for arbitrary binary
+data. Output is streamed, and write failures return a failure status.
+`echo -e` shares
 hexadecimal, octal and Unicode escapes and `\c` handling.
 
 ```sh
@@ -808,7 +827,18 @@ Noninteractive CLI invocations respect inherited ignores for `HUP`, `INT`,
 `QUIT` and `TERM`. New traps for those ignored signals have no effect.
 As in Bash 5.2, an explicit `trap - INT` can make the shell itself
 interruptible again while `trap -p` and executed children still see the
-inherited ignore.
+inherited ignore. Jsh discovers other inherited ignores such as `XFSZ`
+when a script first uses traps. An ignored `CHLD` reaches external commands
+at exec time so the shell can still collect child statuses. The Rust
+runtime sets `PIPE` to ignored before main, obscuring the launcher's
+original setting. Scripts can still set a `PIPE` trap explicitly.
+
+With job control off, background programs and pipelines start with
+`INT` and `QUIT` ignored. In a background shell group, `trap - INT`
+restores the default interrupt action and `trap - QUIT` keeps quit ignored.
+Bash's `trap -p INT` in such a group can also expose an implicit ignore
+and affect descendants. Jsh does not emulate that side effect.
+
 Subshells and command substitutions reset caught signals and the `EXIT` trap
 but still show the parent's traps to `trap -p` until they set their own; a
 subshell runs its own `EXIT` trap when it ends. `ERR` fires after each failing
@@ -1624,7 +1654,10 @@ cargo bench --bench bench_streaming
 ```
 
 The streaming benchmark compares individual operations on identical generated
-inputs. See the [final comparison across four CPUs](docs/PERFORMANCE_PREFIXES_2026-12-25.md)
+inputs. The [single-command startup and NDJSON report](docs/PERFORMANCE_SCRIPTS_2026-12-25.md)
+includes launch-order checks, comparisons with two earlier builds and
+instructions for repeating the measurements. See the
+[previous comparison across four CPUs](docs/PERFORMANCE_PREFIXES_2026-12-25.md)
 for numeric reductions, array output and startup. The
 [interleaved records and array output report](docs/PERFORMANCE_LAYOUTS_2026-12-25.md)
 covers the first round of dynamic NDJSON, shuffled field order, printing large
@@ -1729,7 +1762,7 @@ arguments and xtrace for command, script and stdin input. A separate
 47-case Linux gate checks stdout, stderr, status and selected files with
 no exceptions. The optional `python3 scripts/check_printf.py --jsh target/debug/jsh`
 audit compares stdout bytes, exit status and the presence of diagnostics.
-It reports all differences, including whole-character `%c`, and exits with
+It includes binary widths, byte counts and incomplete UTF-8, and exits with
 status 1 for any mismatch. Run the standard comparisons with
 
 ```sh

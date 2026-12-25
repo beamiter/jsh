@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### 2026-12-25 — single-command scripts, dynamic rows and Bash compatibility
+
+- Skip syntax tree construction for complete literal builtin scripts with
+  a shebang and individually quoted arguments. Keep full parsing for
+  expansions, redirects, mixed word parts and trailing syntax.
+- Check bounded byte ranges in recurring short JSON and NDJSON records
+  during numeric reductions. Validate each row, including unused fields.
+- Match Bash's binary integer operands, byte-oriented `%c` and temporary
+  targets for `printf -v` and `%n`. Preserve incomplete UTF-8 for direct
+  scalar output, copies, exports and external arguments.
+- Preserve ignored signals in background jobs and external commands.
+  Keep child statuses available for `wait` when `CHLD` was ignored.
+- Add seeded, balanced startup comparisons and a
+  [report with raw measurements](docs/PERFORMANCE_SCRIPTS_2026-12-25.md).
+
 ### 2026-12-25 — interleaved records, array output and signal handling
 
 - Check a bounded sequence of JSON layouts when rows alternate between

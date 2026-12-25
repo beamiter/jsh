@@ -149,18 +149,19 @@ from-ndjson --strict examples/pipelines/requests.jsonl | where ms -gt 20 | get m
 ```sh
 python3 scripts/bench_startup.py --binary old /path/to/old/jsh \
   --binary new target/release/jsh --samples 1000 --case simple \
-  --case literal_printf --case short_script --output startup.json
+  --case literal_script --case short_script --order-seed 4401 --output startup.json
 ```
 
-每个版本都会启动独立进程。脚本默认同时记录带超时轮询和阻塞等待两种结果，便于判断 Python 等待子进程退出的方式对 P95 的影响。同时记录子进程的 CPU 时间。可以加上 `--case positional_printf --case literal_script` 测量带位置参数的命令和单命令脚本。只测阻塞等待可以加 `--method blocking`。用 `--case many_positionals` 可验证 4,096 个参数的输出。早期测试见[启动、NDJSON 与数组性能报告](PERFORMANCE_2026-12-25.md)。
+每个版本都会启动独立进程。脚本默认同时记录带超时轮询和阻塞等待两种结果，便于判断 Python 等待子进程退出的方式对 P95 的影响。同时记录子进程的 CPU 时间。上例中的 `literal_script` 会读取包含 `#!`、带空格参数和空参数的单命令脚本。可以加上 `--case positional_printf` 测量带位置参数的命令。只测阻塞等待可以加 `--method blocking`。用 `--case many_positionals` 可验证 4,096 个参数的输出。早期测试见[启动、NDJSON 与数组性能报告](PERFORMANCE_2026-12-25.md)。
 
-[首轮测试](PERFORMANCE_LAYOUTS_2026-12-25.md)分别测量了 `mapfile` 加载与完整输出，也对同一程序做了两组计时，用来判断测量本身的波动。[最终报告](PERFORMANCE_PREFIXES_2026-12-25.md)对比了四个逻辑 CPU 上的动态 NDJSON、规律轮换字段、随机打乱字段、数组输出与启动延迟。流水线测试用 `--order-seed` 指定种子，每四对测量中新旧版各先跑两次。
+[首轮测试](PERFORMANCE_LAYOUTS_2026-12-25.md)分别测量了 `mapfile` 加载与完整输出，也对同一程序做了两组计时，用来判断测量本身的波动。[上轮报告](PERFORMANCE_PREFIXES_2026-12-25.md)对比了四个逻辑 CPU 上的动态 NDJSON、规律轮换字段、随机打乱字段、数组输出与启动延迟。[单命令启动与动态 NDJSON 报告](PERFORMANCE_SCRIPTS_2026-12-25.md)同时比较了两个历史版本。启动和流水线测试均可用 `--order-seed` 指定种子，每四对测量中新旧版各先跑两次。
 
 在仓库根目录运行以下命令可复算变化区间。区间以毫秒为单位，负数表示新版耗时更短。如果区间跨过零，现有样本还不足以判断快慢。
 
 ```sh
-d=docs/performance/prefixes_2026-12-25
-python3 scripts/summarize_startup.py "$d"/launch-*.json
+d=docs/performance/scripts_2026-12-25
+python3 scripts/summarize_startup.py --case literal_script "$d"/launch-*.json
+python3 scripts/summarize_startup.py --case literal_script "$d"/earlier-*.json
 python3 scripts/summarize_pipelines.py "$d"/dynamic-*.json
 python3 scripts/summarize_pipelines.py "$d"/main-*.json
 python3 scripts/summarize_pipelines.py "$d"/controls-*.json
@@ -178,7 +179,16 @@ jsh -euo pipefail -c 'printf "%s\n" "$1" | tr a-z A-Z' task ready
 
 短选项可以写在 `-c`、`-s` 前后，也可以合并。例如 `jsh -c -eu 'echo "$1"' task ready` 和 `jsh -euc 'echo "$1"' task ready` 都会输出 `ready`。用 `--` 结束选项解析。运行 `jsh -s -eu -- -x` 时，脚本从标准输入读取，`$1` 的值为 `-x`。只想检查语法可用 `jsh -n script.jsh`，脚本名不含斜杠时会先查当前目录，再查 `PATH`。
 
+包含一条内建命令的脚本可以直接用 `jsh 文件名` 运行。下面的脚本输出两行，第二行是 `<>`。启动时会检查完整输入，遇到变量展开、重定向或额外命令时会交给常规解析器。
+
+```sh
+#!/usr/bin/env jsh
+printf '<%s>\n' 'first item' ''
+```
+
 非交互模式会保留父进程传来的 `HUP`、`INT`、`QUIT` 和 `TERM` 忽略设置。比如，Bash 把 jsh 作为后台任务启动时，`trap -p INT QUIT` 可以显示继承的忽略设置。显式执行 `trap - INT` 后，jsh 自身可再次被中断，子程序仍继承原来的忽略设置。
+
+未开启作业控制时，`&` 启动的外部程序和后台管道默认忽略 `INT` 与 `QUIT`。在后台命令组中，`trap - INT` 会恢复默认中断行为，`trap - QUIT` 仍会忽略退出信号。即使启动者忽略了 `CHLD`，也可以用 `wait "$!"` 获取最近一个后台任务的退出状态。
 
 ## 为命令参数加引号、统计输出字节
 
@@ -189,7 +199,9 @@ printf '[%q]\n' 'a b'
 printf '[%.2Q]\n' 'a b'
 ```
 
-`printf -v name` 将输出写入变量，遇到第一个 NUL 字节就结束。需要输出完整二进制内容时，直接重定向到文件或管道。
+`printf -v name` 将输出写入变量，遇到第一个 NUL 字节就结束。`%c` 只输出首字节，`%.1s` 也可能截断多字节字符。普通标量可在 `printf '%s' "$name"`、`echo "$name"`、直接复制和外部命令参数中保留这些字节。数组和复杂展开仍可能替换非法 UTF-8。需要输出完整二进制内容时，直接重定向到文件或管道。
+
+整数、动态宽度和精度也可以采用二进制写法。例如 `printf '[%*d]' 0b100 0b101` 输出 `[   5]`。
 
 用 `%n` 将当前这一轮格式化已输出的字节数写入变量。格式串重复使用时重新计数。下面的 `你好` 在 UTF-8 下占 6 字节，加上方括号，结果为 `[你好] 8`。
 
