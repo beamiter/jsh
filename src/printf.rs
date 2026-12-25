@@ -49,6 +49,9 @@ pub(crate) struct Context<'a> {
     pub(crate) store_count: Option<StoreCount<'a>>,
     /// Seconds since the epoch when the shell started: `%(fmt)T` with `-2`.
     pub(crate) shell_start: i64,
+    /// A standalone command can consult the process locale on demand.
+    /// Other calls may have unexported or temporary locale variables.
+    pub(crate) byte_locale: Option<bool>,
 }
 
 fn argument<'a>(args: &'a [String], index: &mut usize) -> &'a str {
@@ -105,13 +108,18 @@ pub(crate) fn may_store_count(format: &str) -> bool {
 
 fn star(
     args: &[String],
-    raw: &crate::expand::ByteArgs,
+    context: &Context<'_>,
     index: &mut usize,
     invalid: &mut impl FnMut(&str),
 ) -> Result<i64, Error> {
     let remaining = args.len().saturating_sub(*index);
     let value = argument(args, index);
-    match parse_number(value, raw.bytes(remaining, value), 'd') {
+    match parse_number(
+        value,
+        context.raw.bytes(remaining, value),
+        'd',
+        context.byte_locale,
+    ) {
         (Numeric::Signed(n), status) if n.unsigned_abs() <= MAX_FIELD as u64 => {
             if matches!(status, NumberStatus::Invalid) {
                 // Bash reports the error but uses the numeric prefix and
@@ -129,7 +137,7 @@ fn star(
 fn parse_spec(
     chars: &mut Cursor<'_>,
     args: &[String],
-    raw: &crate::expand::ByteArgs,
+    context: &Context<'_>,
     index: &mut usize,
     mut invalid: impl FnMut(&str),
 ) -> Result<(Spec, char), Error> {
@@ -142,7 +150,7 @@ fn parse_spec(
     }
     if chars.peek() == Some('*') {
         chars.next();
-        let width = star(args, raw, index, &mut invalid)?;
+        let width = star(args, context, index, &mut invalid)?;
         if width < 0 && !spec.flags.contains('-') {
             spec.flags.push('-');
         }
@@ -157,7 +165,7 @@ fn parse_spec(
         spec.precision = if chars.peek() == Some('*') {
             chars.next();
             dynamic_precision = true;
-            let precision = star(args, raw, index, &mut invalid)?;
+            let precision = star(args, context, index, &mut invalid)?;
             (precision >= 0).then_some(precision as usize)
         } else {
             bare_dot = !chars.peek().is_some_and(|ch| ch.is_ascii_digit());
@@ -184,6 +192,7 @@ fn parse_spec(
         spec.time_format = Some(time_format);
         return Ok((spec, 'T'));
     }
+    let rest = chars.0;
     let conversion = chars
         .next()
         .ok_or_else(|| Error::Conversion("incomplete format conversion".into()))?;
@@ -218,6 +227,11 @@ fn parse_spec(
             | 'g'
             | 'G'
     ) {
+        let conversion = rest
+            .utf8_chunks()
+            .next()
+            .and_then(|chunk| chunk.valid().chars().next())
+            .unwrap_or(char::REPLACEMENT_CHARACTER);
         return Err(Error::Conversion(format!(
             "invalid format conversion: %{conversion}"
         )));
@@ -274,7 +288,22 @@ fn binary_operand(value: &str) -> Option<String> {
     Some(format!("{sign}{bits}"))
 }
 
-fn parse_number(value: &str, bytes: &[u8], conversion: char) -> (Numeric, NumberStatus) {
+pub(crate) fn byte_locale<T: AsRef<str>>(mut lookup: impl FnMut(&str) -> Option<T>) -> bool {
+    let value = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .into_iter()
+        .find_map(|name| lookup(name).filter(|s| !s.as_ref().is_empty()));
+    matches!(
+        value.as_ref().map(AsRef::as_ref),
+        None | Some("C" | "POSIX")
+    )
+}
+
+fn parse_number(
+    value: &str,
+    bytes: &[u8],
+    conversion: char,
+    single_byte: Option<bool>,
+) -> (Numeric, NumberStatus) {
     let float = matches!(conversion, 'f' | 'F' | 'e' | 'E' | 'g' | 'G');
     let signed = matches!(conversion, 'd' | 'i');
     let from_code = |n: u32| {
@@ -294,13 +323,20 @@ fn parse_number(value: &str, bytes: &[u8], conversion: char) -> (Numeric, Number
         // sequence, its first unsigned byte. Adjacent expansions may join
         // into a valid character. Inspect at most one UTF-8 scalar.
         let rest = &bytes[1..bytes.len().min(5)];
-        let code = rest.utf8_chunks().next().map_or(0, |chunk| {
-            chunk
-                .valid()
-                .chars()
+        let code = match rest.first() {
+            None => 0,
+            Some(&first)
+                if first.is_ascii()
+                    || single_byte.unwrap_or_else(|| byte_locale(|k| std::env::var(k).ok())) =>
+            {
+                u32::from(first)
+            }
+            Some(&first) => rest
+                .utf8_chunks()
                 .next()
-                .map_or(u32::from(rest[0]), u32::from)
-        });
+                .and_then(|chunk| chunk.valid().chars().next())
+                .map_or(u32::from(first), u32::from),
+        };
         return (from_code(code), NumberStatus::Valid);
     }
     // C23 strto* accepts 0b with base zero. Rust's libc bindings can
@@ -745,7 +781,7 @@ pub(crate) fn write_printf(
                 }
                 '%' => {
                     let (spec, conversion) =
-                        parse_spec(&mut chars, args, context.raw, &mut index, |bad| {
+                        parse_spec(&mut chars, args, &context, &mut index, |bad| {
                             status = 1;
                             diagnostic(format!("{bad}: invalid number"));
                         })?;
@@ -785,7 +821,7 @@ pub(crate) fn write_printf(
                             let seconds = if missing {
                                 -1
                             } else {
-                                match parse_number(value, bytes, 'd') {
+                                match parse_number(value, bytes, 'd', context.byte_locale) {
                                     (Numeric::Signed(n), NumberStatus::Valid) => n,
                                     _ => {
                                         status = 1;
@@ -831,7 +867,8 @@ pub(crate) fn write_printf(
                             }
                         }
                         _ => {
-                            let (number, number_status) = parse_number(value, bytes, conversion);
+                            let (number, number_status) =
+                                parse_number(value, bytes, conversion, context.byte_locale);
                             match number_status {
                                 NumberStatus::Invalid => {
                                     status = 1;
@@ -874,6 +911,7 @@ mod tests {
 
     const CONTEXT: Context<'static> = Context {
         shell_start: 0,
+        byte_locale: Some(false),
         store_count: None,
         raw: &crate::expand::EMPTY_BYTE_ARGS,
     };

@@ -3586,6 +3586,7 @@ fn builtin_printf(args: &[String], state: &mut ShellState, raw: &crate::expand::
         return 2;
     };
     let start = state.builtin_state.start_time;
+    let byte_locale = crate::printf::byte_locale(|name| state.get_var(name));
     let mut store_count = |name: &str, count: usize| {
         state.expose_printf_target(name);
         // Bash continues past a readonly destination unless errexit is
@@ -3601,6 +3602,7 @@ fn builtin_printf(args: &[String], state: &mut ShellState, raw: &crate::expand::
     };
     let mut context = printf_context(start, Some(&mut store_count));
     context.raw = raw;
+    context.byte_locale = Some(byte_locale);
     if let Some(name) = target {
         let report = |message| eprintln!("jsh: printf: {message}");
         let mut buffer = BoundedBuffer {
@@ -3646,6 +3648,7 @@ fn printf_context<'a>(
 ) -> crate::printf::Context<'a> {
     crate::printf::Context {
         raw: &crate::expand::EMPTY_BYTE_ARGS,
+        byte_locale: None,
         store_count,
         shell_start: start
             .duration_since(std::time::UNIX_EPOCH)
