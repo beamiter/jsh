@@ -8,6 +8,7 @@ sample and the independent output digest. No network or third-party modules.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import heapq
 import json
@@ -16,6 +17,7 @@ import platform
 import random
 import resource
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -718,8 +720,30 @@ def direct_startup(
     }
 
 
+def run_blocking(args: list[str | Path], *, timeout: float, **kwargs) -> subprocess.CompletedProcess:
+    """Avoid timed waitpid polling while keeping a deadline for GNU time and its child."""
+
+    def deadline(_signum, _frame):
+        raise subprocess.TimeoutExpired(args, timeout)
+
+    with subprocess.Popen(args, start_new_session=True, **kwargs) as process:
+        previous = signal.signal(signal.SIGALRM, deadline)
+        try:
+            signal.setitimer(signal.ITIMER_REAL, timeout)
+            stdout, stderr = process.communicate()
+        except BaseException:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            raise
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+        return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
+
+
 def measure(
-    directory: Path, command: list[str], source: str | None, case: Case
+    directory: Path, command: list[str], source: str | None, case: Case,
+    *, blocking_wait: bool = False,
 ) -> tuple[float, int, float]:
     input_path = directory / source if source else Path(os.devnull)
     output = directory / "stdout"
@@ -729,10 +753,11 @@ def measure(
     stats = directory / "rss"
     args = [GNU_TIME, "-f", "%M", "-o", str(stats), *command]
     env = environment(directory)
+    run = run_blocking if blocking_wait else subprocess.run
     with input_path.open("rb") as stdin, output.open("wb") as stdout:
         before = child_cpu_ms()
         start = time.perf_counter_ns()
-        process = subprocess.run(
+        process = run(
             args,
             stdin=stdin,
             stdout=stdout,
@@ -786,6 +811,10 @@ def main() -> None:
     parser.add_argument("--warmups", type=int, default=1)
     parser.add_argument("--samples", type=int, default=6)
     parser.add_argument(
+        "--blocking-wait", action="store_true",
+        help="block while waiting for GNU time, with a 120-second alarm per run",
+    )
+    parser.add_argument(
         "--order-seed", type=int, metavar="N",
         help="randomize which build runs first, balanced per four measured pairs",
     )
@@ -827,6 +856,7 @@ def main() -> None:
         "system": f"{platform.system()} {platform.machine()}",
         "cpu_affinity_count": len(os.sched_getaffinity(0)),
         "cpu_affinity": sorted(os.sched_getaffinity(0)),
+        "wait_method": "blocking" if args.blocking_wait else "timed",
         "method": (
             "Alternate fresh processes. " if args.order_seed is None else
             "Alternate warmups, then randomize first build in balanced blocks of four pairs. "
@@ -837,6 +867,8 @@ def main() -> None:
         "samples_per_binary": args.samples,
         "cases": cases,
     }
+    if args.blocking_wait:
+        report["method"] += " Block on GNU time in a new session with a 120-second alarm per run."
     if args.order_seed is not None:
         report["order_seed"] = args.order_seed
     with tempfile.TemporaryDirectory(prefix="jsh-pipelines-") as root:
@@ -1133,7 +1165,7 @@ def main() -> None:
                     order = rotated_order(list(commands), run)
                 for key in order:
                     argv, source = commands[key]
-                    sample = measure(work, argv, source, case)
+                    sample = measure(work, argv, source, case, blocking_wait=args.blocking_wait)
                     if run >= 0:
                         samples[key].append(sample)
             cases[name] = {
