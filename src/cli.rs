@@ -428,9 +428,14 @@ fn parse_args(args: Vec<OsString>, supervised: bool) -> Result<ParseResult, CliE
                 index += 1;
                 break;
             }
-            "-" | "+" if command || shell_options.stdin => {
+            "-" if command || shell_options.stdin => {
                 index += 1;
                 break;
+            }
+            // Unlike a lone minus, a lone plus is an empty option group.
+            "+" if command || shell_options.stdin => {
+                index += 1;
+                continue;
             }
             "-" => break,
             _ if (command || shell_options.stdin) && option.starts_with("--") => {

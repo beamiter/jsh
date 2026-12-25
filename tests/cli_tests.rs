@@ -810,6 +810,7 @@ fn short_input_selectors_accept_startup_options_until_the_first_operand() {
         &["-s", "-e", "--", "-u", "--", "two words"][..],
         &["-se", "-", "-u", "--", "two words"],
         &["-es", "-s", "--", "-u", "--", "two words"],
+        &["-s", "+", "+", "-e", "--", "-u", "--", "two words"],
     ] {
         let out = run_stdin(args, script);
         assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
@@ -824,6 +825,7 @@ fn short_input_selectors_accept_startup_options_until_the_first_operand() {
     for flags in [
         &["-c", "-e", "-o", "pipefail", "--"][..],
         &["-eco", "pipefail", "-"],
+        &["-c", "+", "-o", "pipefail", "+", "-e", "--"],
         &["-o", "pipefail", "-c", "-ec"],
     ] {
         let out = jsh()
