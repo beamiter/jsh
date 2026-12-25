@@ -220,6 +220,12 @@ struct ArgumentRecall {
     entry: usize,
 }
 
+enum WordCase {
+    Upper,
+    Lower,
+    Capitalize,
+}
+
 pub struct Editor {
     buffer: String,
     cursor: usize,                // byte position in buffer
@@ -869,7 +875,10 @@ impl Editor {
                     KeyCode::Char('u' | 'k' | 'w' | 'y' | 'r' | 'g' | 't' | 'f'),
                     KeyModifiers::CONTROL,
                 )
-                | (KeyCode::Backspace | KeyCode::Char('d' | '.'), KeyModifiers::ALT) => {
+                | (
+                    KeyCode::Backspace | KeyCode::Char('d' | '.' | 'c' | 'l' | 'u' | 't'),
+                    KeyModifiers::ALT,
+                ) => {
                     self.cancel_completion();
                 }
                 _ => self.completion_menu = None,
@@ -1023,6 +1032,10 @@ impl Editor {
                 }
             }
             (KeyCode::Char('t'), KeyModifiers::CONTROL) => self.transpose_graphemes(),
+            (KeyCode::Char('t'), KeyModifiers::ALT) => self.transpose_words(),
+            (KeyCode::Char('u'), KeyModifiers::ALT) => self.change_word_case(WordCase::Upper),
+            (KeyCode::Char('l'), KeyModifiers::ALT) => self.change_word_case(WordCase::Lower),
+            (KeyCode::Char('c'), KeyModifiers::ALT) => self.change_word_case(WordCase::Capitalize),
             (KeyCode::Char('.'), KeyModifiers::ALT) => self.recall_argument(history),
             (KeyCode::Char('e'), KeyModifiers::ALT) => {
                 // AI explain: explain the current buffer command
@@ -3180,6 +3193,66 @@ impl Editor {
         }
     }
 
+    // Readline case changes and transposition use alphanumeric words.
+    // Keep punctuation, adjacent combining marks and other lines intact.
+    fn next_alphanumeric_word(&self) -> Option<std::ops::Range<usize>> {
+        let start = self.grapheme_start_at_cursor();
+        let line = &self.buffer[start..self.current_line_end()];
+        let mut clusters = line.grapheme_indices(true);
+        let (first, _) = clusters.find(|(_, g)| g.starts_with(char::is_alphanumeric))?;
+        let end = clusters
+            .find(|(_, g)| !g.starts_with(char::is_alphanumeric))
+            .map_or(line.len(), |(i, _)| i);
+        Some(start + first..start + end)
+    }
+
+    fn change_word_case(&mut self, case: WordCase) {
+        let Some(range) = self.next_alphanumeric_word() else {
+            return;
+        };
+        let word = &self.buffer[range.clone()];
+        let replacement = match case {
+            WordCase::Upper => word.to_uppercase(),
+            WordCase::Lower => word.to_lowercase(),
+            WordCase::Capitalize => {
+                let first = word.graphemes(true).next().unwrap();
+                first.to_uppercase() + &word[first.len()..].to_lowercase()
+            }
+        };
+        // Unicode case conversion can change both byte and grapheme counts.
+        let end = range.start + replacement.len();
+        self.buffer.replace_range(range, &replacement);
+        self.cursor = self.grapheme_end_at(end);
+    }
+
+    fn transpose_words(&mut self) {
+        fn last_word(text: &str) -> Option<std::ops::Range<usize>> {
+            let mut clusters = text.grapheme_indices(true).rev();
+            let (last, g) = clusters.find(|(_, g)| g.starts_with(char::is_alphanumeric))?;
+            let start = clusters
+                .find(|(_, g)| !g.starts_with(char::is_alphanumeric))
+                .map_or(0, |(i, g)| i + g.len());
+            Some(start..last + g.len())
+        }
+
+        let start = self.last_line_start();
+        let end = self
+            .next_alphanumeric_word()
+            .map_or_else(|| self.current_line_end(), |r| r.end);
+        let line = &self.buffer[start..end];
+        let Some(right) = last_word(line) else { return };
+        let Some(left) = last_word(&line[..right.start]) else {
+            return;
+        };
+        let mut swapped = String::with_capacity(right.end - left.start);
+        swapped.push_str(&line[right.clone()]);
+        swapped.push_str(&line[left.end..right.start]);
+        swapped.push_str(&line[left.start..left.end]);
+        self.buffer
+            .replace_range(start + left.start..start + right.end, &swapped);
+        self.cursor = self.grapheme_end_at(start + right.end);
+    }
+
     fn transpose_graphemes(&mut self) {
         // At EOL transpose the last two clusters. Never move a line break
         // into an adjacent command, even from a caret inside a cluster.
@@ -4306,6 +4379,79 @@ mod tests {
             .unwrap();
         assert!(matches!(action, KeyAction::Continue));
         assert_eq!(editor.buffer, "echo\nls");
+    }
+
+    #[test]
+    fn word_case_and_transpose_are_grapheme_aware_undoable_insert_edits() {
+        use crate::environment::EditingMode;
+        let ctrl = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
+        let alt = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::ALT);
+        for mode in [EditingMode::Emacs, EditingMode::Vi] {
+            let (_dir, mut editor, mut state, mut history) =
+                vi_test_editor("ßa/e\u{301}COLE-MiX\nNext", 0);
+            state.editing_mode = mode;
+            editor.vi_mode = ViMode::Insert;
+            for (key, left, right) in [
+                (alt('u'), "SSA", "/e\u{301}COLE-MiX\nNext"),
+                (alt('c'), "SSA/E\u{301}cole", "-MiX\nNext"),
+                (alt('l'), "SSA/E\u{301}cole-mix", "\nNext"),
+                (alt('u'), "SSA/E\u{301}cole-mix", "\nNext"),
+                (alt('t'), "SSA/mix-E\u{301}cole", "\nNext"),
+                (ctrl('_'), "SSA/E\u{301}cole-mix", "\nNext"),
+                (ctrl('_'), "SSA/E\u{301}cole", "-MiX\nNext"),
+                (alt('_'), "SSA/E\u{301}cole-mix", "\nNext"),
+            ] {
+                editor.handle_key(key, &mut state, &mut history).unwrap();
+                assert_eq!(
+                    editor.buffer.split_at(editor.cursor),
+                    (left, right),
+                    "{key:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn word_edits_keep_separators_and_stop_at_line_boundaries() {
+        let (_dir, mut editor, mut state, mut history) = vi_test_editor("", 0);
+        state.editing_mode = crate::environment::EditingMode::Emacs;
+        editor.vi_mode = ViMode::Insert;
+        for (left, right, key, expected) in [
+            ("a", "bc def", 't', ("a", "bc def")),
+            ("abc", "-def xyz", 't', ("def-abc", " xyz")),
+            ("abc-de", "f xyz", 't', ("def-abc", " xyz")),
+            ("prev\n界_雪  ", "", 't', ("prev\n雪_界", "  ")),
+            ("abc\nonly", "", 't', ("abc\nonly", "")),
+            ("abc", "\nnext", 'u', ("abc", "\nnext")),
+            ("pre", "mIXed_text", 'c', ("preMixed", "_text")),
+            ("e", "\u{301}cole!", 'u', ("E\u{301}COLE", "!")),
+            ("", "İST!", 'l', ("i\u{307}st", "!")),
+        ] {
+            editor.buffer = format!("{left}{right}");
+            editor.cursor = left.len();
+            editor
+                .handle_key(
+                    KeyEvent::new(KeyCode::Char(key), KeyModifiers::ALT),
+                    &mut state,
+                    &mut history,
+                )
+                .unwrap();
+            assert_eq!(editor.buffer.split_at(editor.cursor), expected);
+        }
+        state.editing_mode = crate::environment::EditingMode::Vi;
+        editor.vi_mode = ViMode::Normal;
+        editor.buffer = "one two".into();
+        editor.cursor = 4;
+        for key in ['c', 'u', 'l', 't'] {
+            editor
+                .handle_key(
+                    KeyEvent::new(KeyCode::Char(key), KeyModifiers::ALT),
+                    &mut state,
+                    &mut history,
+                )
+                .unwrap();
+            assert_eq!(editor.buffer, "one two");
+        }
     }
 
     #[test]

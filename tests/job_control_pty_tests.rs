@@ -422,6 +422,20 @@ fn editor_yanks_consecutive_kills_across_prompts_and_preserves_word_order() {
 }
 
 #[test]
+fn editor_word_edits_transform_case_and_swap_without_submitting() {
+    let mut shell = TerminalShell::start_with_env(&[("JSH_TERMINAL_ENTER", "cr")]);
+    // Move past echo, change the three following words, then swap two.
+    shell.send("echo straße éCOLE MiX\x01\x1bf\x1bu\x1bc\x1bl\x1bt > words\r");
+    shell.expect(PROMPT_READY);
+    shell.send("echo first second\x1bt\x1f >> words\r");
+    shell.expect(PROMPT_READY);
+    assert_eq!(
+        std::fs::read_to_string(shell.home.path().join("words")).unwrap(),
+        "STRASSE mix École\nfirst second\n"
+    );
+}
+
+#[test]
 fn editor_yank_pop_rotates_across_prompts_and_stops_after_paste() {
     let mut shell = TerminalShell::start();
     // Two consecutive cuts make one entry, then a second prompt adds another.
