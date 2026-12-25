@@ -3373,6 +3373,30 @@ mod tests {
     }
 
     #[test]
+    fn printf_updates_last_argument_without_unpacking_all_records() {
+        let mut shell = state();
+        let mut records = PackedRecords::default();
+        // Enough arguments to take the array path without writing bytes.
+        for _ in 0..16 {
+            records.push("");
+        }
+        let array = IndexedArray::from_records(records);
+        let packed = array.records.clone().unwrap();
+        shell.globals.insert(
+            "rows".into(),
+            Variable {
+                attrs: VarAttrs::ARRAY,
+                value: VarValue::Indexed(array),
+            },
+        );
+        shell.call_stack.set_last_argument("sentinel");
+        let program = crate::parser::parse(r#"printf '%s' "${rows[@]}""#).unwrap();
+        assert_eq!(crate::executor::execute_program(&program, &mut shell), 0);
+        assert_eq!(shell.get_var("_"), Some(""));
+        assert!(packed.owned.get().is_none());
+    }
+
+    #[test]
     fn packed_records_preserve_empty_values_and_unpack_only_on_edit() {
         let values = ["", "雪", "", "x\\y\n", ""];
         let mut records = PackedRecords::default();
