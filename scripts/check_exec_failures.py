@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Compare exec, execfail and EXIT traps against Bash on Linux.
+
+Use Bash 5.2 as the reference for Jsh. Other versions are compared as-is:
+5.3 can return 126 rather than 127 for a missing shebang interpreter.
+Exit 1 on differences, 2 on setup errors.
+"""
+
+import argparse
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from pathlib import Path
+
+
+# Linux resolves relative shebang interpreters from the working directory.
+# Keep even malformed interpreters inside the fixture, independent of TMPDIR.
+FILES = {
+    "valid": b"#!/bin/sh\necho hit; exit 7\n",
+    "plain": b"echo plain; exit 8\n",
+    "empty": b"",
+    "no-exec": b"#!/bin/sh\necho unexpected\n",
+    "missing-interpreter": b"#!./missing\n",
+    "denied-interpreter": b"#!./no-exec\n",
+    "directory-interpreter": b"#!./directory\n",
+    "crlf": b"#!./valid\r\n",
+}
+
+
+def targets(work: Path):
+    for name, data in FILES.items():
+        path = work / name
+        path.write_bytes(data)
+        path.chmod(0o644 if name == "no-exec" else 0o755)
+    (work / "directory").mkdir()
+    (work / "dangling").symlink_to("missing")
+    for name in (*FILES, "directory", "dangling", "missing"):
+        yield name, "absolute", str(work / name)
+        yield name, "relative", f"./{name}"
+        yield name, "PATH", name
+    yield "/dev/null", "absolute", "/dev/null"
+
+
+# Suppress exec's implementation-specific diagnostic. The output records
+# continuation, trap order and child statuses even when the parent exits 0.
+BODY = """trap 'echo exit=$?' EXIT; exec "$1" 2>/dev/null; echo survived=$?"""
+PARENT = "trap 'echo parent=$?' EXIT; "
+CONTINUE = "shopt -s execfail; "
+SCRIPTS = {
+    "fatal": BODY,
+    "continue": CONTINUE + BODY,
+    "subshell": PARENT + f"({BODY}); echo status=$?",
+    "subshell-execfail": CONTINUE + PARENT + f"({BODY}); echo status=$?",
+    "background": CONTINUE + PARENT + f"{{ {BODY}; }} & wait $!; echo status=$?",
+    "pipeline": CONTINUE + PARENT + f": | {{ {BODY}; }}; echo status=$?",
+    "substitution": CONTINUE + f'v=$({BODY}); echo status=$? value="$v"',
+}
+
+
+def check(work: Path, bash: Path, jsh: Path, verbose: bool) -> int:
+    # PATH contains only the private working directory. In particular, bare
+    # missing names can never resolve to a program installed on the host.
+    env = {"HOME": str(work), "PATH": ".", "LC_ALL": "C.UTF-8"}
+
+    def run(shell, script, program):
+        proc = subprocess.run(
+            [shell, "--norc", "-c", script, "probe", program], cwd=work, env=env,
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=5,
+        )
+        return proc.returncode, proc.stdout, bool(proc.stderr)
+
+    fixtures = list(targets(work))
+    status, version, diagnostics = run(bash, 'echo "$BASH_VERSION"; exit 23', "")
+    if status != 23 or not version.strip() or diagnostics:
+        raise OSError(f"{bash} failed the Bash startup check")
+    if run(bash, 'exec "$1"', "./valid") != (7, b"hit\n", False):
+        raise OSError("Bash could not execute the control script; check TMPDIR permissions")
+    if run(jsh, "echo ready; exit 23", "") != (23, b"ready\n", False):
+        raise OSError(f"{jsh} failed the shell startup check")
+    print(f"reference=Bash {version.decode(errors='replace').strip()}")
+
+    counts, failures, by_lookup = Counter(), Counter(), Counter()
+    for group, lookup, program in fixtures:
+        for name, script in SCRIPTS.items():
+            expected = run(bash, script, program)
+            actual = run(jsh, script, program)
+            counts[group] += 1
+            if actual != expected:
+                failures[group] += 1
+                by_lookup[lookup] += 1
+                if verbose:
+                    print(f"{group}/{lookup}/{name}")
+                    print(f"  (status, stdout, has_stderr) Bash={expected!r} jsh={actual!r}")
+
+    for group, count in counts.items():
+        print(f"{group}: matched={count - failures[group]}/{count}")
+    if by_lookup:
+        print("differences by lookup:", " ".join(f"{key}={n}" for key, n in by_lookup.items()))
+    total, different = sum(counts.values()), sum(failures.values())
+    print(f"total={total} matched={total - different} differences={different}")
+    return int(different != 0)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--jsh", type=Path, required=True)
+    parser.add_argument("--bash", type=Path, default=Path("/bin/bash"))
+    parser.add_argument("--verbose", action="store_true", help="show each differing result")
+    args = parser.parse_args()
+    if not sys.platform.startswith("linux"):
+        parser.error("this audit requires Linux shebang handling")
+    try:
+        with tempfile.TemporaryDirectory(prefix="jsh-exec-") as root:
+            return check(
+                Path(root).resolve(), args.bash.resolve(strict=True),
+                args.jsh.resolve(strict=True), args.verbose,
+            )
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"check failed: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
