@@ -371,6 +371,9 @@ pub struct ShellState {
     /// While expanding a command's prefix, earlier bindings are visible
     /// to later values. Redirect targets still use the caller's scope.
     pub(crate) expanding_prefix: Option<crate::variables::PendingPrefix>,
+    /// Temporary scope of the currently dispatched command only. An
+    /// enclosing function or eval can also have temporary bindings.
+    pub(crate) has_command_prefix: bool,
     /// State behind the dynamic special variables (`RANDOM`, `SECONDS`, ...).
     pub dynamic: crate::variables::DynamicVars,
     /// An assignment was refused (readonly variable, malformed `-i` value,
@@ -599,6 +602,7 @@ impl ShellState {
             globals,
             local_vars_stack: Vec::new(),
             expanding_prefix: None,
+            has_command_prefix: false,
             dynamic: crate::variables::DynamicVars::for_pid(
                 shell_pid,
                 start

@@ -231,6 +231,20 @@ enum NumberStatus {
     OutOfRange,
 }
 
+fn binary_operand(value: &str) -> Option<String> {
+    let text = value.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b');
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let bits = unsigned
+        .strip_prefix("0b")
+        .or_else(|| unsigned.strip_prefix("0B"))?;
+    // A bare prefix, a second sign or extra whitespace is invalid.
+    if !bits.starts_with(['0', '1']) {
+        return None;
+    }
+    let sign = &text[..text.len() - unsigned.len()];
+    Some(format!("{sign}{bits}"))
+}
+
 fn parse_number(value: &str, conversion: char) -> (Numeric, NumberStatus) {
     let float = matches!(conversion, 'f' | 'F' | 'e' | 'E' | 'g' | 'G');
     let signed = matches!(conversion, 'd' | 'i');
@@ -252,7 +266,15 @@ fn parse_number(value: &str, conversion: char) -> (Numeric, NumberStatus) {
             NumberStatus::Valid,
         );
     }
-    let Ok(value) = CString::new(value) else {
+    // C23 strto* accepts 0b with base zero. Rust's libc bindings can
+    // still call the older ABI. Pass signed binary digits with base 2 so
+    // partial conversions and overflow retain the same diagnostics.
+    let binary = if float { None } else { binary_operand(value) };
+    let (value, base) = match binary {
+        Some(digits) => (CString::new(digits), 2),
+        None => (CString::new(value), 0),
+    };
+    let Ok(value) = value else {
         return (from_code(0), NumberStatus::Invalid);
     };
     let start = value.as_ptr();
@@ -265,9 +287,9 @@ fn parse_number(value: &str, conversion: char) -> (Numeric, NumberStatus) {
         if float {
             Numeric::Float(nix::libc::strtod(start, &mut end))
         } else if signed {
-            Numeric::Signed(nix::libc::strtoll(start, &mut end, 0))
+            Numeric::Signed(nix::libc::strtoll(start, &mut end, base))
         } else {
-            Numeric::Unsigned(nix::libc::strtoull(start, &mut end, 0))
+            Numeric::Unsigned(nix::libc::strtoull(start, &mut end, base))
         }
     };
     let range_error = nix::errno::Errno::last() == nix::errno::Errno::ERANGE;
@@ -750,13 +772,12 @@ pub(crate) fn write_printf(
                             text(output, &formatted, &spec)?;
                         }
                         'c' => {
-                            let mut bytes = [0u8; 4];
-                            let first =
-                                value.chars().next().unwrap_or('\0').encode_utf8(&mut bytes);
-                            // Precision does not truncate a character conversion.
+                            // Bash %c emits one byte, even in a multibyte locale.
+                            // A missing or empty operand produces a NUL.
+                            let byte = value.as_bytes().first().copied().unwrap_or(0);
                             text(
                                 output,
-                                first.as_bytes(),
+                                &[byte],
                                 &Spec {
                                     precision: None,
                                     ..spec

@@ -3573,6 +3573,7 @@ fn builtin_printf(args: &[String], state: &mut ShellState) -> i32 {
     };
     let start = state.builtin_state.start_time;
     let mut store_count = |name: &str, count: usize| {
+        state.expose_printf_target(name);
         // Bash continues past a readonly destination unless errexit is
         // enabled, in which case even an enclosing conditional unwinds.
         if let Err((message, _)) = state.try_assign_scalar(name, &count.to_string(), false) {
@@ -3608,6 +3609,9 @@ fn builtin_printf(args: &[String], state: &mut ShellState) -> i32 {
         let bytes = &buffer.bytes;
         let len = memchr::memchr(0, bytes).unwrap_or(bytes.len());
         let value = String::from_utf8_lossy(&bytes[..len]);
+        if let Some((base, _)) = variable_target(&name) {
+            state.expose_printf_target(base);
+        }
         return if assign_target(&name, &value, state) {
             status
         } else {

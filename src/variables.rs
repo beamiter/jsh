@@ -2736,13 +2736,30 @@ impl ShellState {
         scope: Option<VarScope>,
         run: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        let Some(scope) = scope else {
-            return run(self);
-        };
-        self.restore_prefix(scope);
+        let outer = std::mem::replace(&mut self.has_command_prefix, scope.is_some());
+        if let Some(scope) = scope {
+            self.restore_prefix(scope);
+        }
         let result = run(self);
-        self.pop_local_scope();
+        if self.has_command_prefix {
+            self.pop_local_scope();
+        }
+        self.has_command_prefix = outer;
         result
+    }
+
+    /// Bash printf writes a directly named %n or -v target through the
+    /// command's temporary binding. Drop just that shadow, leaving the
+    /// caller's attributes, other prefix bindings and namerefs in effect.
+    pub(crate) fn expose_printf_target(&mut self, name: &str) {
+        if self.has_command_prefix
+            && self
+                .local_vars_stack
+                .last_mut()
+                .is_some_and(|scope| scope.temporary && scope.vars.remove(name).is_some())
+        {
+            self.sync_env(name);
+        }
     }
 
     /// Bind a plain scalar declaration after the caller established that
