@@ -2,7 +2,7 @@
 # Run from the repository root. Each report contains every observation.
 set -euo pipefail
 if [[ $# != 8 ]]; then
-  echo "usage: bash $0 JSH_b73edfb JSH_c14116d JSH_662be65 CPU_A CPU_B CPU_C CPU_D OUTPUT_DIR" >&2
+  echo "usage: bash $0 JSH_b73edfb JSH_c819e4a JSH_662be65 CPU_A CPU_B CPU_C CPU_D OUTPUT_DIR" >&2
   exit 2
 fi
 old=$1

@@ -158,14 +158,18 @@ python3 scripts/bench_startup.py --binary old /path/to/old/jsh \
 
 [随机字段顺序复测](PERFORMANCE_UNORDERED_2026-12-25.md)使用加入乱序布局识别后的版本。遇到多种重复出现的字段顺序时，Jsh 先用首键选择一种可能的布局，再检查整个对象。连续四次失配后，会在当前缓冲区内停止尝试。重复键仍以最后一次为准。
 
-[本轮性能报告](PERFORMANCE_ROTATION_2026-12-25.md)比较了不同字段顺序、单命令脚本和 `mapfile` 完整输出。对于反复出现的字段顺序，Jsh 分别记住数值前后的内容。其他字段改变时，Jsh 会重新检查这一行。报告也列出了每次去掉一批样本后 P99 的变化，便于判断少量慢样本对结果的影响。
+[字段轮换报告](PERFORMANCE_ROTATION_2026-12-25.md)比较了不同字段顺序、单命令脚本和 `mapfile` 完整输出。对于反复出现的字段顺序，Jsh 分别记住数值前后的内容。其他字段改变时，Jsh 会重新检查这一行。报告也列出了每次去掉一批样本后 P99 的变化，便于判断少量慢样本对结果的影响。
+
+[NDJSON 查询与数组输出复测](PERFORMANCE_NDJSON_2026-12-25.md)对带空格、动态字段、字段顺序轮换的 NDJSON 和 `mapfile` 完整输出各做了两轮比较，每轮各 1,024 对。两轮中数组完整输出的峰值内存中位数都从 21.8 MiB 降至 13.7 MiB。轮换字段的 P99 在主测中上升 4.9%，复测中下降 39.1%，仍有波动。对于 `where status -ge 500 | math sum ms` 这类查询，Jsh 可以一次校验两个整数字段。遇到字段变更、转义或不合预期的类型时，会重新解析当前记录。重复键仍以最后一次为准，未通过筛选的行也要接受格式检查。
 
 在仓库根目录运行以下命令可复算变化区间。区间以毫秒为单位，负数表示新版耗时更短。如果区间跨过零，现有样本还不足以判断快慢。
 
 ```sh
-d=docs/performance/unordered_2026-12-25
+d=docs/performance/ndjson_2026-12-25
 python3 scripts/summarize_startup.py --case literal_script "$d"/launch-*.json
 python3 scripts/summarize_startup.py --case literal_script "$d"/earlier-*.json
+python3 scripts/summarize_startup.py --case quoted_script "$d"/launch-*.json
+python3 scripts/summarize_pipelines.py "$d"/spaced-*.json
 python3 scripts/summarize_pipelines.py "$d"/dynamic-*.json
 python3 scripts/summarize_pipelines.py "$d"/shuffled-*.json
 python3 scripts/summarize_pipelines.py "$d"/main-*.json
@@ -191,7 +195,11 @@ jsh -euo pipefail -c 'printf "%s\n" "$1" | tr a-z A-Z' task ready
 printf '<%s>\n' 'first item' ''
 ```
 
-非交互模式会保留父进程传来的 `HUP`、`INT`、`QUIT` 和 `TERM` 忽略设置。比如，Bash 把 jsh 作为后台任务启动时，`trap -p INT QUIT` 可以显示继承的忽略设置。显式执行 `trap - INT` 后，jsh 自身可再次被中断，子程序仍继承原来的忽略设置。
+也可以把最后一行换成 `printf "<%s>\n" "$@"`，在终端运行 `jsh --argv0 worker -- ./demo.jsh 'first item' ''`。脚本读取 `./demo.jsh`，`$0` 是 `worker`，`$1` 和 `$2` 分别是带空格的字符串和空字符串。单命令脚本中的双引号格式可以保留传给 `printf` 的 `\n`。
+
+非交互模式会保留父进程传来的 `HUP`、`INT`、`QUIT`、`PIPE` 和 `TERM` 忽略设置。比如，Bash 把 jsh 作为后台任务启动时，`trap -p INT QUIT` 可以显示继承的忽略设置。显式执行 `trap - INT` 后，jsh 自身可再次被中断，子程序仍继承原来的忽略设置。
+
+父进程忽略 `PIPE` 时，`trap -p PIPE` 会显示 `trap -- '' SIGPIPE`，`exec` 后的新程序也会继续忽略它。按默认方式启动时，可以用 `trap 'echo caught' PIPE` 捕获信号，`trap - PIPE` 恢复默认终止行为。
 
 未开启作业控制时，`&` 启动的外部程序和后台管道默认忽略 `INT` 与 `QUIT`。在后台命令组中，`trap - INT` 会恢复默认中断行为，`trap - QUIT` 仍会忽略退出信号。即使启动者忽略了 `CHLD`，也可以用 `wait "$!"` 获取最近一个后台任务的退出状态。
 
@@ -203,6 +211,8 @@ wait "$!"
 ```
 
 非交互脚本可以用 `shopt -s execfail` 在 `exec` 失败后继续运行。子 shell 即使开启该选项也会退出。如果失败导致退出，指定路径（如 `./missing`）时会跳过 `EXIT` 陷阱，仅给出命令名且在 `PATH` 中找不到时仍会执行它。
+
+`exec -c` 会先用当前 `PATH` 找到命令，再清空新程序的环境。找到可执行文件但解释器缺失时，会停止搜索。对于没有 `#!` 的可执行文本文件，命令行版通常用 jsh 运行，`exec -a worker ./job` 会把脚本里的 `$0` 设为 `worker`。内嵌调用和含非 UTF-8 参数的调用沿用 `/bin/sh`。
 
 ## 为命令参数加引号、统计输出字节
 

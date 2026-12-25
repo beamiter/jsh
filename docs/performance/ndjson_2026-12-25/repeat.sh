@@ -3,7 +3,7 @@
 # The third argument is the first CPU for run.sh, used last here.
 set -euo pipefail
 if [[ $# != 7 ]]; then
-  echo "usage: bash $0 JSH_b73edfb JSH_c14116d CPU_A CPU_B CPU_C CPU_D OUTPUT_DIR" >&2
+  echo "usage: bash $0 JSH_b73edfb JSH_c819e4a CPU_A CPU_B CPU_C CPU_D OUTPUT_DIR" >&2
   exit 2
 fi
 old=$1
@@ -35,6 +35,16 @@ run_batch() {
     --baseline "$old" --baseline-ref b73edfb --candidate "$new" \
     --order-seed "$((10600 + batch))" --rows 300000 --warmups 2 --samples 256 \
     --case ndjson_dynamic_sum --output "$results/dynamic-$batch.json"
+  printf '%s tail cpu=%s\n' "$(date -u +%T)" "$cpu" | tee -a "$results/timing.txt"
+  local workloads=(ndjson_spaced_sum ndjson_changing_layout_sum mapfile_lines)
+  if ((batch % 2 == 0)); then
+    workloads=(mapfile_lines ndjson_changing_layout_sum ndjson_spaced_sum)
+  fi
+  taskset -c "$cpu" python3 scripts/bench_value_pipelines.py \
+    --baseline "$old" --baseline-ref b73edfb --candidate "$new" \
+    --order-seed "$((10600 + batch))" --rows 300000 --warmups 2 --samples 256 \
+    --case "${workloads[0]}" --case "${workloads[1]}" --case "${workloads[2]}" \
+    --output "$results/tail-$batch.json"
 }
 run_batch 4 "$6"
 run_batch 3 "$5"

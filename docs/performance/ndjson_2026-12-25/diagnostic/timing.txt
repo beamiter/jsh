@@ -1,0 +1,10 @@
+06:47:06 launch cpu=3 nr_throttled=23511 throttled_usec=1755931106
+06:47:45 dynamic cpu=3 nr_throttled=23511 throttled_usec=1755931106
+06:47:54 shuffled cpu=3 nr_throttled=23511 throttled_usec=1755931106
+06:48:00 main cpu=3 nr_throttled=23511 throttled_usec=1755931106
+06:48:59 controls cpu=3 nr_throttled=23511 throttled_usec=1755931106
+06:49:10 spaced cpu=3 nr_throttled=23511 throttled_usec=1755931106
+06:49:30 earlier cpu=3 nr_throttled=23511 throttled_usec=1755931106
+06:49:34 finished cpu=3 nr_throttled=23511 throttled_usec=1755931106
+06:49:34 launch cpu=4 nr_throttled=23511 throttled_usec=1755931106
+06:50:08 main cpu=4 nr_throttled=23511 throttled_usec=1755931106

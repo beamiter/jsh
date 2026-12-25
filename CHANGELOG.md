@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### 2026-12-25 — NDJSON queries, array output and process replacement
+
+- Validate two integer fields together in filtered JSON and NDJSON
+  reductions. Reuse checked byte ranges for recurring field orders.
+- Store sequential `mapfile` input in one text buffer with row offsets.
+  Keep malformed UTF-8 replacements within the text budget and avoid
+  unpacking the array when removing an index outside it.
+- Recognize standalone `printf` formats with literal backslashes inside
+  double quotes, including in scripts with leading blank lines.
+- Honor inherited `SIGPIPE` across traps, children and `exec`. Resolve
+  `PATH` before `exec -c` and distinguish lookup errors, missing
+  interpreters, empty files and unrecognized executable formats.
+- Run plain executable scripts with their original arguments. Support
+  `--argv0 NAME` for script files and use it for `exec -a`.
+- Publish [paired measurements and raw samples](docs/PERFORMANCE_NDJSON_2026-12-25.md)
+  for NDJSON, array output and startup.
+
 ### 2026-12-25 — rotating JSON fields, positional arguments and background exec
 
 - Reuse the checked bytes around a numeric field independently for each

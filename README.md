@@ -257,10 +257,14 @@ on each buffer refill.
 For short flat objects with stable field order and widths, a numeric
 reduction can check several changing fields together. This applies to
 JSON arrays and NDJSON, for example `from-ndjson --strict | math sum ms`.
-It covers objects up to 96 bytes with at most eight fields and a selected
-integer of up to 18 digits. Each row must match the expected punctuation,
-key bytes and value ranges. A mismatch returns to field parsing. The last
-duplicate key still wins.
+With `where status -ge 500 | math sum ms`, one check can validate
+both the predicate and the projected integer. The scanner checks objects
+up to 96 bytes, including spaces and UTF-8 text. Each requested integer
+can have up to 18 digits. Every row must match the expected punctuation,
+key bytes and allowed value ranges. A mismatch returns to field parsing.
+The last occurrence of each duplicate key still wins. A filtered query
+keeps at most two sets of byte ranges without borrowing input across
+buffer refills.
 
 For a strict `get`, the first matching record can supply a spelling
 suggestion. If it lacks the requested field, `get` looks for another
@@ -571,6 +575,9 @@ Important options:
   `NAME` becomes `$0`, and later values become `$1`, `$2`, and so on.
   Without `NAME`, `$0` keeps the original invocation, including any path
   prefix such as `./`.
+- `--argv0 NAME` sets `$0` for a script file. For example,
+  `jsh --argv0 worker -- ./job.jsh item` reads `./job.jsh` with `$0`
+  set to `worker` and `$1` set to `item`.
 - `-s, --stdin` reads a program from standard input. Here `$0` also keeps
   the invocation, and the first supplied argument becomes `$1`.
 - `-a`, `-e`, `-f`, `-u`, `-x`, `-C`, `-E` and `-T` set the corresponding
@@ -615,9 +622,10 @@ a syntax tree for a single builtin with words separated by spaces or tabs.
 This covers a shebang, literal words, individually quoted arguments, one
 optional trailing semicolon and trailing blank lines. A whole double-quoted
 argument can be `"$0"`, `"$#"` or a supplied `"$1"` through `"$9"`.
-A final `"$@"` reuses the argument strings. Mixed words, missing parameters,
-double-quote escapes and operators still go through the parser, which can
-also recognize some standalone commands. Commands that
+A final `"$@"` reuses the argument strings. Formats such as `printf "%s\n" "$@"`
+can take the same shortcut when double quoting leaves the backslash intact.
+Mixed words, missing parameters, escaped quotes and operators still go
+through the parser. Commands that
 need shell state, including `printf -v` and `printf %n`, use normal dispatch.
 The same applies to other expansions, redirects, assignments, shell option
 changes and supervised Workspace commands. Syntax checks of a bare script
@@ -649,8 +657,15 @@ zero, and `-l` prefixes that argument with `-`. With no command, successful
 terminates a noninteractive shell unless `shopt -s execfail` is enabled.
 Subshells still exit on failure. When a failed `exec` ends the shell,
 an explicit path such as `./missing` discards its `EXIT` trap while
-a missing bare command retains it. A bare command found through `PATH`
-that cannot run may still invoke `EXIT` where Bash would skip it.
+a missing bare command retains it. Jsh searches `PATH` before applying
+`-c`. Once it finds an executable, a missing interpreter stops the search.
+
+If the kernel reports an unrecognized executable format, the CLI can
+run an executable text file without a shebang as a Jsh script. It keeps
+the arguments and any `-a` name. Embedded applications and calls with
+non-UTF-8 operands retain the `/bin/sh` fallback. An unreadable script
+at this stage exits with 126 even under `execfail`. Native programs
+with execute-only permissions can still run.
 
 `{name}>file`, `{name}<file` and `{name}>&N` open a descriptor numbered 10 or
 higher and store its number in `name` (an array element such as
@@ -779,7 +794,10 @@ stores at most 256 MiB of text and at most 8,388,608 records on 64-bit
 systems. The record limit also applies to empty lines. These commands
 require a writable indexed array and check the target before reading.
 When filling an empty array sequentially, `mapfile` can validate complete
-records in the current buffer together. Use `-n COUNT` with a positive
+records in the current buffer together. Dense loads without callbacks
+store the text and end offsets together. Indexing and printing the array
+can read those slices directly. Editing an element converts the records
+to individually owned strings. Use `-n COUNT` with a positive
 count to leave subsequent records available to the next reader.
 With `read -a`, the check takes place after reading the line.
 For sequential reads of a seekable regular file,
@@ -838,14 +856,15 @@ commands, after a foreground command finishes, or when it interrupts `wait`
 `TERM` no longer terminates the shell. `trap '' SIG` ignores a signal in the
 shell and its children, and `trap - SIG` restores the previous disposition.
 Noninteractive CLI invocations respect inherited ignores for `HUP`, `INT`,
-`QUIT` and `TERM`. New traps for those ignored signals have no effect.
+`QUIT`, `PIPE` and `TERM`. New traps for those ignored signals have no effect.
 As in Bash 5.2, an explicit `trap - INT` can make the shell itself
 interruptible again while `trap -p` and executed children still see the
 inherited ignore. Jsh discovers other inherited ignores such as `XFSZ`
 when a script first uses traps. An ignored `CHLD` reaches external commands
-at exec time so the shell can still collect child statuses. The Rust
-runtime sets `PIPE` to ignored before main, obscuring the launcher's
-original setting. Scripts can still set a `PIPE` trap explicitly.
+at exec time so the shell can still collect child statuses. The CLI
+records `PIPE` before Rust startup. With a default disposition, a script
+can catch `PIPE` and `trap - PIPE` restores termination on a broken pipe.
+An inherited ignore remains visible in `trap -p PIPE` and survives `exec`.
 
 With job control off, background programs and pipelines start with
 `INT` and `QUIT` ignored. For `true && program &` the background job
@@ -1673,7 +1692,10 @@ cargo bench --bench bench_streaming
 ```
 
 The streaming benchmark compares individual operations on identical generated
-inputs. The [rotating fields and startup report](docs/PERFORMANCE_ROTATION_2026-12-25.md)
+inputs. The [NDJSON and array output report](docs/PERFORMANCE_NDJSON_2026-12-25.md)
+compares four latency-sensitive workloads, shuffled input and six startup
+cases. It includes an independent repeat for dynamic NDJSON and a
+same-binary startup control. The [rotating fields and startup report](docs/PERFORMANCE_ROTATION_2026-12-25.md)
 compares numeric queries, full array output and five launch cases. It
 includes the raw observations and shows how each batch affects P99.
 The [shuffled record and startup measurements](docs/PERFORMANCE_UNORDERED_2026-12-25.md)
@@ -1800,7 +1822,7 @@ python3 scripts/bash_compat_gate.py --jsh target/debug/jsh
 ```
 
 For a deeper Linux check, add the 471-case `printf` comparison
-(including byte-valued scalars) and 40 background signal probes below.
+(including byte-valued scalars) and 59 background and inherited signal probes below.
 The signal comparison targets Bash 5.2, including on Bash 5.3 hosts.
 The numeric checks independently verify the sum or input error.
 Add `--shuffled` to `check_numeric_rows.py` to exercise unordered records.
@@ -1815,7 +1837,7 @@ python3 scripts/check_numeric_rows.py --jsh target/release/jsh --baseline /path/
 python3 scripts/check_literal_startup.py --jsh target/release/jsh --baseline /path/to/old/jsh
 ```
 
-To inspect known differences in `exec` failure handling on Linux, run
+To compare 250 `exec` cases on Linux, run
 `python3 scripts/check_exec_failures.py --jsh target/release/jsh`.
 The script uses a private `PATH` and returns 1 when differences remain.
 Add `--verbose` to inspect the output and status of individual cases.
