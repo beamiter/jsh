@@ -181,6 +181,7 @@ class PipelineTests(unittest.TestCase):
         for key, deltas in changes.items():
             deltas.sort()
             self.assertEqual(case[f"{key}_wall_interval_95_ms"], [deltas[4], deltas[194]])
+            self.assertEqual(case[f"{key}_cpu_interval_95_ms"], [deltas[4] / 2, deltas[194] / 2])
 
     def test_same_binary_control_stays_separate_from_version_comparisons(self):
         control = report(21, 40)
@@ -196,6 +197,8 @@ class PipelineTests(unittest.TestCase):
         self.args.files = [self.b]
         result = summarize(self.args)["cases"]["sum"]
         self.assertEqual(result["p99_wall_interval_95_ms"], [0, 0])
+        self.assertEqual(result["p99_cpu_delta_ms"], 12)
+        self.assertEqual(result["p99_cpu_interval_95_ms"], [0, 12])
         self.assertEqual(result["results"]["candidate"]["cpu_ms"]["p99"], 42)
         self.assertEqual(result["results"]["baseline"]["cpu_ms"]["p99"], 30)
 

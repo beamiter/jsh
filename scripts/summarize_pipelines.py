@@ -6,8 +6,8 @@ workloads. Preserve file order and pair both builds within each launch round.
 Resample contiguous nonoverlapping blocks independently within each report.
 The block size must divide every report's sample count. Deltas are candidate
 minus baseline in ms. P50 is the median. P95, P99 and the two endpoints of
-the 95% bootstrap interval use nearest ranks. CPU percentiles summarize
-the recorded child CPU times separately from elapsed time. Keep timed and
+the 95% bootstrap interval use nearest ranks. CPU percentiles and intervals
+use child CPU time with the same resampled rounds as wall time. Keep timed and
 blocking waits separate. Reports predating wait_method used timed waits.
 """
 
@@ -88,15 +88,15 @@ def summarize(args):
             raise ValueError(f"{path}: invalid pipeline report ({exc})") from exc
 
     for name, case in cases.items():
-        walls = {}
+        walls, cpus = {}, {}
         results = {}
         for label in LABELS:
             runs = [report[name][label] for report in reports]
             walls[label] = [x for run in runs for x in run["ms"]]
-            cpu = percentiles(x for run in runs for x in run["cpu_ms"])
+            cpus[label] = [x for run in runs for x in run["cpu_ms"]]
             results[label] = {
                 "wall_ms": percentiles(walls[label]),
-                "cpu_ms": cpu,
+                "cpu_ms": percentiles(cpus[label]),
                 "median_peak_rss_kib": statistics.median(
                     x for run in runs for x in run["peak_rss_kib"]
                 ),
@@ -104,11 +104,12 @@ def summarize(args):
         case["results"] = results
         for percentile in (95, 99):
             key = f"p{percentile}"
-            old, new = (results[label]["wall_ms"][key] for label in LABELS)
-            case[f"{key}_wall_delta_ms"] = round(new - old, 6)
-            case[f"{key}_wall_interval_95_ms"] = interval(
-                args, groups, walls["baseline"], walls["candidate"], percentile=percentile
-            )
+            for measure, samples in (("wall", walls), ("cpu", cpus)):
+                old, new = (results[label][f"{measure}_ms"][key] for label in LABELS)
+                case[f"{key}_{measure}_delta_ms"] = round(new - old, 6)
+                case[f"{key}_{measure}_interval_95_ms"] = interval(
+                    args, groups, samples["baseline"], samples["candidate"], percentile=percentile
+                )
     return {
         "wait_method": first_method,
         "rows": first_rows, "binary_sha256": first_builds, "samples_per_binary": total,
