@@ -21,7 +21,8 @@ from bench_value_pipelines import direct_startup, environment, file_digest, pair
 
 CASES = (
     "simple", "terminated_builtin", "literal_printf", "positional_printf", "literal_script",
-    "commented_script", "strict_script", "strict_query", "stream_query", "quoted_script", "short_script", "arguments", "many_positionals", "check_file", "run_file",
+    "commented_script", "strict_script", "strict_query", "stream_query", "quoted_script",
+    "short_script", "arguments", "many_positionals", "check_file", "check_function", "run_file",
 )
 
 METHODS = {"timed": 10, "blocking": None}
@@ -85,6 +86,13 @@ def invocation(case: str, directory: Path) -> tuple[list[str], bytes]:
         return ["-c", 'n=21; ((n *= 2)); test "$n" -eq 42'], b""
     if case == "arguments":
         return ["-c", 'test "$#" -eq 8192', "bench", *(["x" * 24] * 8192)], b""
+    if case == "check_function":
+        # A checker retaining the body until '}' would still keep the
+        # whole script. Exercise nested lists, pipelines and conditionals.
+        source = directory / "function.jsh"
+        line = '''  printf '%s\\n' "$1" | cat && : || return 1\n'''
+        source.write_text("report() {\n" + line * 10000 + "}\nexit 23\n", encoding="utf-8")
+        return ["-n", source.name], b""
     # Each statement consumes its operands. Verify the result on execution,
     # and use the exact same bytes for the syntax check.
     source = directory / "commands.jsh"

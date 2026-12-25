@@ -401,10 +401,8 @@ fn check_input(input: Input) -> i32 {
         }
     };
 
-    // parse_program also diagnoses incomplete input. This one-shot check
-    // never executes or reuses the AST, so avoid cloning it into the cache.
-    match crate::parser::parse::Parser::new(&source).parse_program() {
-        Ok(_) => 0,
+    match crate::parser::parse::Parser::new(&source).check_program() {
+        Ok(()) => 0,
         Err(error) => {
             match label {
                 Some(label) => eprintln!("jsh: {label}: {error}"),

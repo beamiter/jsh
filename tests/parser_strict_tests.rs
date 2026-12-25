@@ -209,3 +209,67 @@ fn unfinished_compound_bodies_stay_incomplete() {
     // An empty case arm is still valid.
     parse("case x in a) ;; esac").expect("empty case arm");
 }
+
+#[test]
+fn malformed_function_headers_never_invoke_the_name_or_a_valid_prefix() {
+    for source in [
+        "echo() echo ignored",
+        "echo (bad",
+        "function echo( { :; }",
+        "function echo() printf ignored",
+        "echo() if true; then fi",
+        "function f [[ x ; echo bad",
+        "f() [[ x ]] trailing",
+        "function f [[ x ]] 2>&1 invalid",
+        "function f (echo yes) echo trailing; f",
+        "f() { :; } echo trailing",
+    ] {
+        let program = format!("echo prefix; {source}");
+        for mode in ["-c", "-nc"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_jsh"))
+                .args([mode, &program])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(2), "{mode} {source:?}");
+            assert!(output.stdout.is_empty(), "{mode} {source:?}");
+            assert!(!output.stderr.is_empty(), "{mode} {source:?}");
+        }
+    }
+    for source in ["f(", "f()", "function f (", "function f ()\n", "f() [[ x"] {
+        assert_incomplete(source);
+    }
+}
+
+#[test]
+fn function_parens_are_distinct_from_subshell_and_arithmetic_bodies() {
+    for source in [
+        "coproc (printf ok); wait",
+        "coproc (( i += 1 )); wait",
+        "f() { [[ -n a ]] }",
+        "if [[ -n x ]] then echo yes; fi",
+        "f() [[ -n x ]] 2>&1",
+    ] {
+        parse(source).unwrap_or_else(|error| panic!("{source}: {error}"));
+    }
+    let program = r#"
+        n=2
+        function isolated (n=4; echo "$n")
+        function increment (( n += 1 ))
+        match() [[ "$1" == x* ]] && echo defined
+        function differs () [[ "$1" != "$2" ]]
+        isolated
+        increment
+        echo "$n"
+        match xray && echo yes
+        match nay || echo no
+        differs a b && echo different
+        differs a a || echo same
+    "#;
+    let output = Command::new(env!("CARGO_BIN_EXE_jsh"))
+        .args(["--norc", "-c", program])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(output.stdout, b"defined\n4\n3\nyes\nno\ndifferent\nsame\n");
+}

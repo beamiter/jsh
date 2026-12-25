@@ -307,9 +307,12 @@ pub struct Parser<'a> {
     // End of the bodies queued for the next unquoted newline. Multiple
     // here-documents on one line consume successive regions of the input.
     heredoc_resume: Option<usize>,
-    /// Byte offset of every newline in `input`, collected on first use so a
-    /// line lookup is a binary search rather than a rescan of the prefix.
-    newlines: Option<Vec<usize>>,
+    /// Line of the last queried byte. A forward parse never needs an index
+    /// of every newline, even when lookahead jumps across a here-document.
+    line_offset: usize,
+    line_number: usize,
+    /// Syntax checks can discard finished commands and execution metadata.
+    checking: bool,
     /// Span of the token `advance` consumed most recently.
     prev_span: (usize, usize),
     recording: Option<CommandText>,
@@ -346,7 +349,9 @@ impl<'a> Parser<'a> {
             peeked: None,
             input,
             heredoc_resume: None,
-            newlines: None,
+            line_offset: 0,
+            line_number: 1,
+            checking: false,
             prev_span: (0, 0),
             recording: None,
         }
@@ -363,7 +368,7 @@ impl<'a> Parser<'a> {
             || name.contains('=')
             || is_reserved_word(name)
             || is_compound_keyword(name)
-            || matches!(name.as_str(), "time" | "coproc")
+            || name == "time"
             // Only a single terminal separator is harmless. Its byte
             // span must reach EOF, even when the next character is UTF-8.
             || !matches!(self.peek(), Token::Eof | Token::Newline | Token::Semi)
@@ -380,11 +385,20 @@ impl<'a> Parser<'a> {
 
     /// 1-based line of byte `offset`.
     fn line_at(&mut self, offset: usize) -> usize {
-        let input = self.input;
-        let newlines = self
-            .newlines
-            .get_or_insert_with(|| memchr::memchr_iter(b'\n', input.as_bytes()).collect());
-        newlines.partition_point(|&nl| nl < offset) + 1
+        if self.checking {
+            return 0;
+        }
+        let bytes = self.input.as_bytes();
+        if offset >= self.line_offset {
+            self.line_number +=
+                memchr::memchr_iter(b'\n', &bytes[self.line_offset..offset]).count();
+        } else {
+            // A lookahead can ask for a later token before the current one.
+            self.line_number -=
+                memchr::memchr_iter(b'\n', &bytes[offset..self.line_offset]).count();
+        }
+        self.line_offset = offset;
+        self.line_number
     }
 
     /// Line holding the last character of a token. A token that spans lines
@@ -404,6 +418,9 @@ impl<'a> Parser<'a> {
     /// Start collecting the tokens of a command's text, returning any outer
     /// collection so it can be resumed afterwards.
     fn begin_recording(&mut self) -> Option<CommandText> {
+        if self.checking {
+            return None;
+        }
         self.recording.replace(CommandText::default())
     }
 
@@ -721,6 +738,7 @@ impl<'a> Parser<'a> {
         compound_args: &mut Vec<(usize, String)>,
         line: &mut usize,
     ) -> Result<(), ParseError> {
+        let mut closed_conditional = false;
         loop {
             if let Some(name) = self.fd_variable_prefix() {
                 self.advance();
@@ -733,6 +751,8 @@ impl<'a> Parser<'a> {
                 if *line == 0 {
                     *line = self.end_line(self.prev_span);
                 }
+            } else if closed_conditional {
+                return self.require_command_boundary();
             } else if let Token::Word(w) = &mut self.current.token {
                 if words.is_empty() && is_assignment(w) {
                     let text = std::mem::take(w);
@@ -752,6 +772,7 @@ impl<'a> Parser<'a> {
                 // matching `]]` belongs to it, including operator characters.
                 if conditional {
                     self.parse_conditional_words(words)?;
+                    closed_conditional = true;
                 }
             } else {
                 return Ok(());
@@ -800,9 +821,11 @@ impl<'a> Parser<'a> {
                     continue;
                 }
                 Token::Eof => return Err(ParseError::Incomplete),
-                // Anything else cannot appear in a conditional; hand it back so
-                // the normal parse path reports it.
-                _ => return Ok(()),
+                token => {
+                    return Err(ParseError::Unexpected(format!(
+                        "unexpected token {token:?} before ']]'"
+                    )))
+                }
             };
             words.push(vec![WordPart::Literal(op.to_string())]);
             self.advance();
@@ -1018,7 +1041,7 @@ impl<'a> Parser<'a> {
                 "expected `))' to close the arithmetic for header".into(),
             ));
         };
-        let parts = split_for_header(&raw);
+        let parts = split_for_header(raw);
         let init = parts.first().cloned().unwrap_or_default();
         let condition = parts.get(1).cloned().unwrap_or_default();
         let update = parts.get(2).cloned().unwrap_or_default();
@@ -1201,7 +1224,11 @@ impl<'a> Parser<'a> {
         };
         let redirects = self.parse_optional_redirects()?;
         Ok(Command::Compound(CompoundCommand::Arithmetic {
-            expr,
+            expr: if self.checking {
+                String::new()
+            } else {
+                expr.to_owned()
+            },
             redirects,
         }))
     }
@@ -1217,12 +1244,12 @@ impl<'a> Parser<'a> {
     /// shell lexer must never see that text: it would turn `<=`, `>=`, `<<=`
     /// and `>>=` into redirections or a here-doc. `None` (nothing consumed)
     /// means the parentheses close as nested subshells instead.
-    fn read_double_paren_body(&mut self) -> Result<Option<String>, ParseError> {
+    fn read_double_paren_body(&mut self) -> Result<Option<&'a str>, ParseError> {
         debug_assert!(self.at_double_paren());
         let start = self.current.span.1 + 1;
         match scan_double_paren(&self.input[start..]) {
             DoubleParenEnd::Arithmetic(len) => {
-                let body = self.input[start..start + len].to_string();
+                let body = &self.input[start..start + len];
                 self.peeked = None;
                 self.lexer.set_pos(start + len + 2);
                 self.advance();
@@ -1241,26 +1268,75 @@ impl<'a> Parser<'a> {
         Ok(redirects)
     }
 
+    /// A conditional or function definition may end just before a list
+    /// terminator, but a new command needs a separator after the body.
+    fn require_command_boundary(&self) -> Result<(), ParseError> {
+        match &self.current.token {
+            Token::Word(w) if is_list_terminator(w) => Ok(()),
+            Token::Word(_) | Token::LParen => Err(ParseError::Unexpected(format!(
+                "expected command separator, got {:?}",
+                self.current.token
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    fn parse_function_body(&mut self, name: String) -> Result<Command, ParseError> {
+        self.skip_newlines();
+        // Bash treats [[ ... ]] as a compound command. Jsh represents the
+        // conditional as a simple command, so give it a group for the
+        // function body without consuming a following &&, || or pipeline.
+        let conditional = self.is_keyword("[[");
+        let body = match self.parse_compound_command()? {
+            Command::Compound(body) => body,
+            command if conditional => CompoundCommand::BraceGroup {
+                body: vec![CompleteCommand {
+                    list: AndOrList {
+                        first: Pipeline {
+                            commands: vec![command],
+                            negated: false,
+                            timed: None,
+                        },
+                        rest: Vec::new(),
+                    },
+                    background: false,
+                    disown: false,
+                    ends_line: true,
+                }],
+                redirects: Vec::new(),
+            },
+            _ => {
+                return Err(ParseError::Unexpected(
+                    "expected compound command after function name".into(),
+                ))
+            }
+        };
+        self.require_command_boundary()?;
+        Ok(Command::FunctionDef {
+            name,
+            body: Box::new(body),
+        })
+    }
+
     fn parse_command(&mut self) -> Result<Command, ParseError> {
-        // Check for function definition: name() { ... }
+        // An unquoted '(' in this position starts a function header.
+        // Restoring just the name after consuming a malformed body would
+        // silently skip tokens and turn a definition into an invocation.
         if matches!(&self.current.token, Token::Word(name) if !is_reserved_word(name))
             && matches!(self.peek(), Token::LParen)
         {
-            let saved = self.current.clone();
             let name = self.expect_word()?;
             self.advance(); // consume (
-            if self.current.token == Token::RParen {
-                self.advance(); // consume )
-                self.skip_newlines();
-                let body = self.parse_compound_command()?;
-                if let Command::Compound(c) = body {
-                    return Ok(Command::FunctionDef {
-                        name,
-                        body: Box::new(c),
-                    });
+            match &self.current.token {
+                Token::RParen => self.advance(),
+                Token::Eof => return Err(ParseError::Incomplete),
+                token => {
+                    return Err(ParseError::Unexpected(format!(
+                        "expected ')' after function name, got {token:?}"
+                    )))
                 }
             }
-            self.current = saved;
+            return self.parse_function_body(name);
         }
 
         // Check for compound commands
@@ -1301,25 +1377,14 @@ impl<'a> Parser<'a> {
             Token::Word(w) if w == "function" => {
                 self.advance(); // consume "function"
                 let name = self.expect_word()?;
-                // optional ()
-                if self.current.token == Token::LParen {
+                // Only an empty pair belongs to the header. In
+                // `function f (cmd)` and `function f ((i++))` the opening
+                // parenthesis belongs to the body.
+                if self.current.token == Token::LParen && self.peek() == &Token::RParen {
                     self.advance();
-                    if self.current.token == Token::RParen {
-                        self.advance();
-                    }
+                    self.advance();
                 }
-                self.skip_newlines();
-                let body = self.parse_compound_command()?;
-                if let Command::Compound(c) = body {
-                    Ok(Command::FunctionDef {
-                        name,
-                        body: Box::new(c),
-                    })
-                } else {
-                    Err(ParseError::Unexpected(
-                        "expected compound command after function name".into(),
-                    ))
-                }
+                self.parse_function_body(name)
             }
             _ => self.parse_simple_command(),
         }
@@ -1378,15 +1443,22 @@ impl<'a> Parser<'a> {
             }
         }
 
-        let mut commands = vec![self.parse_command()?];
-
-        while self.current.token == Token::Pipe || self.current.token == Token::PipeAnd {
+        // Most pipelines hold just one command. Avoid reserving the
+        // default growth capacity for every statement in a script.
+        let mut commands = Vec::with_capacity(usize::from(!self.checking));
+        loop {
+            let command = self.parse_command()?;
+            if !self.checking {
+                commands.push(command);
+            }
+            if !matches!(self.current.token, Token::Pipe | Token::PipeAnd) {
+                break;
+            }
             self.advance();
             self.skip_newlines();
             if self.is_keyword("!") {
                 return Err(ParseError::Unexpected("unexpected '!' after pipe".into()));
             }
-            commands.push(self.parse_command()?);
         }
 
         Ok(Pipeline {
@@ -1408,7 +1480,10 @@ impl<'a> Parser<'a> {
             };
             self.advance();
             self.skip_newlines();
-            rest.push((conn, self.parse_pipeline()?));
+            let pipeline = self.parse_pipeline()?;
+            if !self.checking {
+                rest.push((conn, pipeline));
+            }
         }
 
         Ok(AndOrList { first, rest })
@@ -1440,8 +1515,9 @@ impl<'a> Parser<'a> {
     /// not an always-true condition and an empty group. At the end of the
     /// input more lines may still follow, so that case stays incomplete.
     fn parse_nonempty_list(&mut self) -> Result<Vec<CompleteCommand>, ParseError> {
-        let commands = self.parse_command_list()?;
-        if commands.is_empty() {
+        // Check the grammar before discarding commands in syntax-only mode.
+        self.skip_newlines();
+        if !self.is_command_start() {
             if self.current.token == Token::Eof || self.lexer.has_incomplete_construct() {
                 return Err(ParseError::Incomplete);
             }
@@ -1450,7 +1526,7 @@ impl<'a> Parser<'a> {
                 self.current.token
             )));
         }
-        Ok(commands)
+        self.parse_command_list()
     }
 
     fn parse_command_list(&mut self) -> Result<Vec<CompleteCommand>, ParseError> {
@@ -1466,10 +1542,19 @@ impl<'a> Parser<'a> {
             }
             command.ends_line = matches!(self.current.token, Token::Newline | Token::Eof);
             self.skip_newlines();
-            commands.push(command);
+            if !self.checking {
+                commands.push(command);
+            }
         }
 
         Ok(commands)
+    }
+
+    /// Follow the same grammar and EOF diagnostics as execution. Consume
+    /// the parser so a discarded command list can never be used to execute.
+    pub(crate) fn check_program(mut self) -> Result<(), ParseError> {
+        self.checking = true;
+        self.parse_program().map(drop)
     }
 
     pub fn parse_program(&mut self) -> Result<Vec<CompleteCommand>, ParseError> {
@@ -1500,8 +1585,10 @@ impl<'a> Parser<'a> {
 pub fn is_incomplete(input: &str) -> bool {
     // Use the real parser/lexer state so comment and here-doc text is not
     // mistaken for active shell syntax.
-    let mut parser = Parser::new(input);
-    matches!(parser.parse_program(), Err(ParseError::Incomplete))
+    matches!(
+        Parser::new(input).check_program(),
+        Err(ParseError::Incomplete)
+    )
 }
 
 pub fn parse(input: &str) -> Result<Vec<CompleteCommand>, ParseError> {
@@ -1805,6 +1892,7 @@ fn is_reserved_word(w: &str) -> bool {
             | "case"
             | "esac"
             | "function"
+            | "coproc"
             | "!"
             | "{"
             | "}"
@@ -3141,6 +3229,44 @@ mod tests {
         parse, parse_arithmetic_parts, parse_word_parts, scan_double_paren, Command,
         CompoundCommand, DoubleParenEnd, WordPart,
     };
+
+    #[test]
+    fn syntax_check_preserves_nested_and_late_diagnostics() {
+        let prefix = "f() {\n".to_owned() + &"echo 你好 | cat && : || false\n".repeat(128);
+        for tail in [
+            "}\nf",
+            "if true; then :; fi\n}",
+            "case x in x) ;; *) : ;; esac\n}",
+            "while true; do done\n}",
+            "cat <<A <<B\n$(\nA\n'\nB\n}",
+            "cat <<END\ntext\n}",
+            "}\n((n += 2)) |",
+            "}\necho ok ||\n!",
+            "}\necho ok &&\n)",
+            "}\nfor ((i=0; i<2; i++)); do :; done",
+            "}\nf() echo bad",
+            "}\n[[ x =~ (a|b) ]] && echo 'open",
+        ] {
+            let source = format!("{prefix}{tail}");
+            let expected = super::Parser::new(&source).parse_program().map(drop);
+            let checked = super::Parser::new(&source).check_program();
+            assert_eq!(
+                checked.map_err(|e| e.to_string()),
+                expected.map_err(|e| e.to_string()),
+                "{tail:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn syntax_check_releases_commands_without_collecting_execution_metadata() {
+        let source = "echo ok | cat && :\n".repeat(1024);
+        let mut parser = super::Parser::new(&source);
+        parser.checking = true;
+        assert!(parser.parse_program().unwrap().is_empty());
+        assert_eq!(parser.line_offset, 0);
+        assert!(parser.recording.is_none());
+    }
 
     #[test]
     fn one_word_lookahead_retains_the_full_parse_on_fallback() {
