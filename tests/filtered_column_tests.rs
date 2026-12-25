@@ -720,3 +720,80 @@ fn rejected_ndjson_rows_still_check_framing_and_count_crlf_lines() {
     );
     check("from-ndjson", &lines, stage, "3\nstatus 0 0 0 0\n", "");
 }
+
+#[test]
+fn filtered_integers_use_the_last_status_and_ms_at_the_window_boundary() {
+    // Keep the last two fields beyond byte 64 while the closing brace
+    // moves from just inside the 96-byte window to just outside it.
+    let row = |tag: &str, status, ms| {
+        format!(r#"{{"status": 599, "ms": 9999, "tag": "{tag}", "status": {status}, "ms": {ms}}}"#)
+    };
+    for width in [95, 96, 97] {
+        let tag = "x".repeat(width - row("", 499, 1111).len());
+        let rejected = row(&tag, 499, 1111);
+        let accepted = row(&tag, 500, 2345);
+        let mut rows = format!("{rejected}\r\n").repeat(8);
+        rows.push_str(&format!("{accepted}\r\n{rejected}\r\n{accepted}\r\n"));
+        rows.push_str(
+            r#"{"status":503,"ms":1111,"status":"499"}
+{"status":503,"ms":1111,"ms":"0005"}
+{"status":503,"ms":100,"\u006ds":-7}
+{"ms":8,"status":503,"sta\u0074us":200}
+{"status":500}"#,
+        );
+        check_json(
+            &rows,
+            "where status -ge 500 | math sum ms",
+            "4688\nstatus 0 0 0 0\n",
+        );
+        check_json(
+            &rows,
+            "where status -ge 500 | get -i ms | to-ndjson",
+            "2345\n2345\n\"0005\"\n-7\nnull\nstatus 0 0 0 0 0\n",
+        );
+    }
+}
+
+#[test]
+fn filtered_integer_runs_validate_rejected_ndjson_before_skipping_it() {
+    let rejected = "{\"service\": \"ab\", \"status\": 200, \"ms\": 1234, \"tag\": \"x\"}\r\n";
+    let accepted = rejected.replace("200", "503").replace("1234", "4321");
+    let prefix = format!("{accepted}{}", rejected.repeat(49));
+    // Preserve the learned widths. Corrupt an ignored string or give
+    // the unselected number a leading zero, with valid rows still ahead.
+    for (offset, byte, diagnostic) in [
+        (
+            rejected.find('x').unwrap(),
+            0xff,
+            "column 54: invalid UTF-8",
+        ),
+        (
+            rejected.find("1234").unwrap(),
+            b'0',
+            "column 41: invalid JSON: invalid number",
+        ),
+    ] {
+        let mut rows = format!("{prefix}{}{accepted}", rejected.repeat(5)).into_bytes();
+        rows[prefix.len() + offset] = byte;
+        for (tail, ok, failed) in [
+            ("math sum ms", "0 0 0 0", "1 1 1 1"),
+            ("get ms | math sum", "0 0 0 0 0", "1 1 1 1 1"),
+        ] {
+            let stages = format!("where status -ge 500 | {tail}");
+            check_bytes(
+                "from-ndjson --strict",
+                &rows,
+                &stages,
+                &format!("status {failed}\n"),
+                &format!("jsh: from-ndjson: line 51, {diagnostic}\n"),
+            );
+            check_bytes(
+                "from-ndjson",
+                &rows,
+                &stages,
+                &format!("8642\nstatus {ok}\n"),
+                "",
+            );
+        }
+    }
+}
