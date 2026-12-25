@@ -195,7 +195,7 @@ fn exec_error_info(_cmd_name: &str) -> (&'static str, i32) {
 pub(crate) fn try_standalone(
     commands: &[CompleteCommand],
     arg0: &str,
-    positional: &[String],
+    positional: &mut Vec<String>,
     start: std::time::SystemTime,
 ) -> Option<i32> {
     if commands.is_empty() {
@@ -224,12 +224,26 @@ pub(crate) fn try_standalone(
         return None;
     }
     let mut args = Vec::with_capacity(words.len());
-    for word in words {
+    for (i, word) in words.iter().enumerate() {
         // Match only a complete quoted parameter. Mixed words, unquoted
         // text, operators and subscripts all need normal expansion.
         if let [WordPart::DoubleQuoted(parts)] = word.as_slice() {
-            if let [WordPart::Variable(name)] = parts.as_slice() {
-                match name.as_str() {
+            if let [WordPart::Variable(parameter)] = parts.as_slice() {
+                match parameter.as_str() {
+                    "@" if i + 1 == words.len() => {
+                        // A final "$@" needs no copies of the positional
+                        // strings. Restore them for stateful printf options.
+                        if args.is_empty() {
+                            return standalone_builtin(name, positional, start);
+                        }
+                        let prefix = args.len();
+                        args.append(positional);
+                        let status = standalone_builtin(name, &args, start);
+                        if status.is_none() {
+                            positional.extend(args.drain(prefix..));
+                        }
+                        return status;
+                    }
                     "@" => args.extend_from_slice(positional),
                     "#" => args.push(positional.len().to_string()),
                     index if index.as_bytes().first().is_some_and(u8::is_ascii_digit) => {
@@ -247,10 +261,18 @@ pub(crate) fn try_standalone(
         append_literal_text(word, &mut arg)?;
         args.push(arg);
     }
+    standalone_builtin(name, &args, start)
+}
+
+pub(crate) fn standalone_builtin(
+    name: &str,
+    args: &[String],
+    start: std::time::SystemTime,
+) -> Option<i32> {
     if let Some(code) = signal::take_pending_status() {
         return Some(code);
     }
-    let status = builtins::standalone_builtin(name, &args, start)?;
+    let status = builtins::standalone_builtin(name, args, start)?;
     Some(signal::take_pending_status().unwrap_or(status))
 }
 

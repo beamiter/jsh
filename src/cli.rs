@@ -81,6 +81,9 @@ pub struct StartupOptions {
     // Bash's -s and -c may both be set. The command string wins, but
     // both flags remain visible to scripts through $-.
     stdin: bool,
+    // Stdin (including non-terminal Auto) has no script name or explicit
+    // NAME. Keep argv[0] here so a parsed invocation can be run later.
+    stdin_arg0: Option<String>,
 }
 
 impl StartupOptions {
@@ -278,7 +281,7 @@ fn workspace_execution() -> Result<Option<crate::execution::WorkspaceExecution>,
 }
 
 fn run_with_workspace(
-    invocation: Invocation,
+    mut invocation: Invocation,
     workspace: Option<&crate::execution::WorkspaceExecution>,
 ) -> i32 {
     if workspace.is_some()
@@ -293,6 +296,8 @@ fn run_with_workspace(
         return check_input(invocation.input);
     }
 
+    let program = invocation.shell_options.stdin_arg0.take();
+    let stdin_arg0 = || program.unwrap_or_else(|| "jsh".to_owned());
     let options = &invocation.shell_options;
     match invocation.input {
         Input::Command {
@@ -304,15 +309,13 @@ fn run_with_workspace(
             None => crate::shell::run_cli_command(&command, arg0, args, options),
         },
         Input::Script { path, args } => crate::shell::run_script_owned(&path, args, Some(options)),
-        Input::Stdin { args } => {
-            crate::shell::run_stdin_owned("jsh".to_owned(), args, Some(options))
-        }
+        Input::Stdin { args } => crate::shell::run_stdin_owned(stdin_arg0(), args, Some(options)),
         Input::Auto if std::io::stdin().is_terminal() => run_interactive(invocation),
         Input::Auto if invocation.interactive => {
             eprintln!("jsh: option '-i/--interactive' requires a terminal");
             2
         }
-        Input::Auto => crate::shell::run_stdin_owned("jsh".to_owned(), Vec::new(), Some(options)),
+        Input::Auto => crate::shell::run_stdin_owned(stdin_arg0(), Vec::new(), Some(options)),
     }
 }
 
@@ -395,7 +398,7 @@ where
     parse_args(args.into_iter().map(Into::into).collect(), false)
 }
 
-fn parse_args(args: Vec<OsString>, supervised: bool) -> Result<ParseResult, CliError> {
+fn parse_args(mut args: Vec<OsString>, supervised: bool) -> Result<ParseResult, CliError> {
     // `context` is a process-level query action, not a script path. Keep the
     // recognition deliberately before ordinary option/script parsing so the
     // shell never attempts to open a file literally named `context`.
@@ -559,6 +562,11 @@ fn parse_args(args: Vec<OsString>, supervised: bool) -> Result<ParseResult, CliE
         }
     }
 
+    if !command && (shell_options.stdin || args.get(index).is_none_or(|path| path == "-")) {
+        shell_options.stdin_arg0 = args
+            .first_mut()
+            .and_then(|name| std::mem::take(name).into_string().ok());
+    }
     let input = if command {
         let mut argv = args.into_iter();
         let program = argv.next().unwrap_or_default();
@@ -571,6 +579,11 @@ fn parse_args(args: Vec<OsString>, supervised: bool) -> Result<ParseResult, CliE
                 .ok_or_else(|| CliError::new("option '-c/--command' requires a command string"))?,
         };
         let arg0 = trailing.next().transpose()?.unwrap_or_else(|| {
+            // Bash keeps the original invocation spelling, even a relative
+            // path. Retain the Workspace contract for approved commands.
+            if !supervised {
+                return program.into_string().unwrap_or_else(|_| "jsh".to_owned());
+            }
             std::path::Path::new(&program)
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -697,13 +710,13 @@ mod tests {
     }
 
     #[test]
-    fn command_defaults_arg0_to_program_name() {
+    fn command_defaults_arg0_to_original_invocation_path() {
         let invocation = run(&["/usr/bin/jsh", "-c", "true"]);
         assert_eq!(
             invocation.input,
             Input::Command {
                 command: "true".into(),
-                arg0: "jsh".into(),
+                arg0: "/usr/bin/jsh".into(),
                 args: Vec::new(),
             }
         );

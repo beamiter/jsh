@@ -478,6 +478,49 @@ fn command_mode_assigns_arg0_and_positionals_like_bash() {
 }
 
 #[test]
+fn default_arg0_preserves_the_invoked_path_for_command_and_stdin() {
+    use std::os::unix::process::CommandExt;
+
+    let code = r#"printf '<%s>\n' "$0""#;
+    let input = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(input.path(), code).unwrap();
+    for name in ["./tools/jsh", "/path with spaces/worker", "alias", ""] {
+        for args in [
+            &["-c", code][..],
+            &["-c", "--", code],
+            &["-s"],
+            &["--stdin"],
+            &[],
+        ] {
+            let out = jsh()
+                .arg0(name)
+                .args(args)
+                .stdin(std::fs::File::open(input.path()).unwrap())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success() && out.stderr.is_empty(),
+                "{args:?}: {out:?}"
+            );
+            assert_eq!(text(&out.stdout), format!("<{name}>\n"), "{args:?}");
+        }
+    }
+    let out = jsh()
+        .arg0("./bin/jsh")
+        .args(["-c", code, "override"])
+        .output()
+        .unwrap();
+    assert_eq!(out.stdout, b"<override>\n");
+    let dir = tempfile::tempdir().unwrap();
+    let out = workspace_command(dir.path())
+        .arg0("./bin/jsh")
+        .args(["-c", code])
+        .output()
+        .unwrap();
+    assert_eq!(out.stdout, b"<jsh>\n");
+}
+
+#[test]
 fn script_mode_uses_path_as_arg0() {
     let dir = tempfile::tempdir().expect("tempdir");
     let script = dir.path().join("args.jsh");
@@ -680,7 +723,11 @@ fn inline_builtins_agree_with_regular_dispatch_including_failures() {
     for script in [
         ":",
         "true extra",
+        "true   # trailing comment",
         "false",
+        "false # ignored ; true",
+        "echo",
+        "printf",
         "echo -ne 'hi\\t' 中",
         "echo '' \"a b\" c\\ d",
         "printf '%s=%d\\n' first 1 second 2",
@@ -894,6 +941,8 @@ fn quoted_positionals_and_regular_dispatch_agree_across_input_modes() {
     for source in [
         "# comment only",
         r#"printf '<%s>\n' "$#" "$@""#,
+        r#"printf -- '<%s>\n' "$@""#,
+        r#"echo "$@""#,
         r#"printf '<%s>\n' "$0" "$1" "$2" "$3" "${10}" "$@""#,
         r#"echo "$@" "$@" "$#""#,
         r#"echo "$1" "${10}" "${999:-fallback}""#,

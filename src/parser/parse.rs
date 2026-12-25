@@ -352,6 +352,29 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// A complete, unadorned command name can be dispatched without
+    /// allocating the list, pipeline and command nodes. Use strict lexer
+    /// tokens and keep the lookahead for parse_program on any fallback.
+    pub(crate) fn single_command_name(&mut self) -> Option<&str> {
+        let Token::Word(name) = &self.current.token else {
+            return None;
+        };
+        if !is_plain_word(name)
+            || name.contains('=')
+            || is_reserved_word(name)
+            || is_compound_keyword(name)
+            || matches!(name.as_str(), "time" | "coproc")
+            || !matches!(self.peek(), Token::Eof)
+            || self.lexer.has_incomplete_construct()
+        {
+            return None;
+        }
+        match &self.current.token {
+            Token::Word(name) => Some(name),
+            _ => None,
+        }
+    }
+
     /// 1-based line of byte `offset`.
     fn line_at(&mut self, offset: usize) -> usize {
         let input = self.input;
@@ -2561,11 +2584,15 @@ fn read_interpolated(chars: &mut std::str::Chars<'_>) -> Vec<InterpPart> {
 }
 
 /// Most command names, paths and flags are already a single literal.
-fn take_word_parts(raw: &mut String) -> Word {
-    if raw.bytes().all(|byte| {
+fn is_plain_word(raw: &str) -> bool {
+    raw.bytes().all(|byte| {
         byte.is_ascii_alphanumeric()
             || matches!(byte, b'_' | b'-' | b'.' | b'/' | b':' | b'=' | b'+')
-    }) {
+    })
+}
+
+fn take_word_parts(raw: &mut String) -> Word {
+    if is_plain_word(raw) {
         vec![WordPart::Literal(std::mem::take(raw))]
     } else {
         parse_word_parts(raw)
@@ -3111,6 +3138,36 @@ mod tests {
         parse, parse_arithmetic_parts, parse_word_parts, scan_double_paren, Command,
         CompoundCommand, DoubleParenEnd, WordPart,
     };
+
+    #[test]
+    fn one_word_lookahead_retains_the_full_parse_on_fallback() {
+        for (source, name) in [
+            ("  true   # comment", Some("true")),
+            ("bin/task", Some("bin/task")),
+            (":", Some(":")),
+            ("true\n", None),
+            ("true; false", None),
+            ("echo 'unterminated", None),
+            ("true \\", None),
+            ("echo $(printf hidden)", None),
+            ("echo hi > out", None),
+            ("true() { false; }", None),
+            ("x=1", None),
+            ("time", None),
+            ("if", None),
+            ("'false'", None),
+            ("cat <<EOF\ntext\nEOF\n", None),
+        ] {
+            let mut parser = super::Parser::new(source);
+            assert_eq!(parser.single_command_name(), name, "{source:?}");
+            let regular = super::Parser::new(source).parse_program();
+            assert_eq!(
+                parser.parse_program().map_err(|e| e.to_string()),
+                regular.map_err(|e| e.to_string()),
+                "{source:?}"
+            );
+        }
+    }
 
     /// The single command of a one-command program.
     fn only_command(src: &str) -> Command {

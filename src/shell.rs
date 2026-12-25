@@ -184,23 +184,16 @@ enum Source<'a> {
     Stdin,
 }
 
-impl Source<'_> {
-    fn parse(self) -> Result<Program, ProgramReadError> {
-        let content;
-        let source = match self {
-            Self::Command(command) => command,
+impl<'a> Source<'a> {
+    fn read(self) -> Result<std::borrow::Cow<'a, str>, ProgramReadError> {
+        use std::borrow::Cow;
+        match self {
+            Self::Command(command) => Ok(Cow::Borrowed(command)),
             // The lexer treats a shebang as a comment. Keep it to preserve
             // the script's LINENO and BASH_LINENO positions.
-            Self::Script(path) => {
-                content = read_script_interruptibly(path)?;
-                &content
-            }
-            Self::Stdin => {
-                content = read_noninteractive_stdin()?;
-                &content
-            }
-        };
-        Ok(parser::parse::Parser::new(source).parse_program())
+            Self::Script(path) => read_script_interruptibly(path).map(Cow::Owned),
+            Self::Stdin => read_noninteractive_stdin().map(Cow::Owned),
+        }
     }
 }
 
@@ -210,7 +203,7 @@ impl Source<'_> {
 fn run_source(
     source: Source<'_>,
     arg0: String,
-    args: Vec<String>,
+    mut args: Vec<String>,
     cli: Option<&StartupOptions>,
 ) -> i32 {
     // CLI fast paths may read a slow pipe before constructing ShellState.
@@ -220,12 +213,26 @@ fn run_source(
     let parsed = if cli.is_some_and(StartupOptions::is_empty)
         && !std::env::var("SHLVL").is_ok_and(|s| s.trim().parse::<i64>().is_ok_and(|n| n >= 999))
     {
-        let parsed = source.parse();
-        if let Ok(Ok(commands)) = &parsed {
-            if let Some(status) = executor::try_standalone(commands, &arg0, &args, start) {
-                return status;
+        let parsed = match source.read() {
+            Ok(text) => {
+                let mut parser = parser::parse::Parser::new(&text);
+                if let Some(name) = parser.single_command_name() {
+                    if let Some(status) = executor::standalone_builtin(name, &[], start) {
+                        return status;
+                    }
+                }
+                let program = parser.parse_program();
+                if let Ok(commands) = &program {
+                    if let Some(status) =
+                        executor::try_standalone(commands, &arg0, &mut args, start)
+                    {
+                        return status;
+                    }
+                }
+                Ok(program)
             }
-        }
+            Err(error) => Err(error),
+        };
         Some(parsed)
     } else {
         None
@@ -256,7 +263,11 @@ fn run_with_state(
             &path.to_string_lossy(),
         )),
     }
-    let status = match parsed.unwrap_or_else(|| source.parse()) {
+    let status = match parsed.unwrap_or_else(|| {
+        source
+            .read()
+            .map(|text| parser::parse::Parser::new(&text).parse_program())
+    }) {
         Ok(program) => execute_parsed(program, &mut state),
         Err(ProgramReadError::Signaled(status)) => status,
         Err(ProgramReadError::Io(error)) if matches!(source, Source::Script(_)) => {
