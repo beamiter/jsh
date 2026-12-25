@@ -86,6 +86,20 @@ fn asynchronous_programs_ignore_int_and_quit_without_job_control() {
 }
 
 #[test]
+fn explicit_resets_in_asynchronous_groups_distinguish_int_and_quit() {
+    for script in [
+        r#"{ trap - INT; kill -INT "$BASHPID"; echo unexpected; } & wait $!; echo wait=$?"#,
+        r#"{ trap 'echo caught' INT; trap - INT; kill -INT "$BASHPID"; } & wait $!; echo wait=$?"#,
+        r#"{ trap '' INT; trap - INT; kill -INT "$BASHPID"; } & wait $!; echo wait=$?"#,
+        r#"{ trap - INT; trap 'echo hit' INT; kill -INT "$BASHPID"; echo ok; } & wait $!"#,
+        r#"{ trap - QUIT; kill -QUIT "$BASHPID"; echo ok; } & wait $!; echo wait=$?"#,
+        r#"trap '' INT QUIT; { trap - INT QUIT; kill -QUIT "$BASHPID"; echo ok; kill -INT "$BASHPID"; } & wait $!; echo wait=$?; trap -p INT QUIT"#,
+    ] {
+        check(script, &[]);
+    }
+}
+
+#[test]
 fn trap_lists_and_preserves_other_inherited_ignores() {
     let ignored = [
         libc::SIGXFSZ,

@@ -261,9 +261,8 @@ fn set_trap(state: &mut ShellState, target: TrapTarget, action: Option<&str>) {
     match action {
         None => {
             state.traps.remove(&key);
-            if let Some(previous) = state.trap_runtime.saved_dispositions.remove(&number) {
-                signal::restore_after_trap(number, &previous);
-            }
+            let previous = state.trap_runtime.saved_dispositions.remove(&number);
+            signal::reset_explicit_trap(number, previous.as_ref());
         }
         Some(action) => {
             let installed = if action.is_empty() {

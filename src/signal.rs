@@ -90,6 +90,8 @@ static ANY_TRAP_PENDING: AtomicBool = AtomicBool::new(false);
 /// (bash's rule, and how `nohup`-style protection reaches exec'd programs),
 /// so `reset_child_signals` must not hand them back their default action.
 static USER_IGNORED: AtomicU64 = AtomicU64::new(0);
+// Local to the forked child. Foreground descendants clear this at reset.
+static ASYNC_JOB: AtomicBool = AtomicBool::new(false);
 
 /// Noninteractive Bash cannot install traps for these signals when the
 /// invoker already ignored them. In particular, a background job commonly
@@ -224,6 +226,23 @@ pub(crate) fn reset_inherited_interrupt() {
     let _ = set_disposition(libc::SIGINT, libc::SIG_DFL, 0);
 }
 
+/// A background shell initially ignores both INT and QUIT, without a
+/// corresponding trap entry. Bash's explicit reset restores default INT
+/// but keeps QUIT ignored in the shell, even after a temporary handler.
+pub(crate) fn reset_explicit_trap(number: i32, previous: Option<&Disposition>) {
+    if ASYNC_JOB.load(Ordering::Relaxed) && matches!(number, libc::SIGINT | libc::SIGQUIT) {
+        let handler = if number == libc::SIGINT {
+            libc::SIG_DFL
+        } else {
+            libc::SIG_IGN
+        };
+        let _ = set_disposition(number, handler, 0);
+        clear_trap(number);
+    } else if let Some(previous) = previous {
+        restore_after_trap(number, previous);
+    }
+}
+
 /// Route `signal` to the trap machinery. Returns the disposition it replaced
 /// so `trap - SIG` can restore exactly what the shell had before. Fails for
 /// SIGKILL and SIGSTOP, which cannot be caught.
@@ -264,6 +283,10 @@ pub fn restore_after_trap(signal: i32, previous: &Disposition) {
     unsafe {
         libc::sigaction(signal, previous, std::ptr::null_mut());
     }
+    clear_trap(signal);
+}
+
+fn clear_trap(signal: i32) {
     USER_IGNORED.fetch_and(!signal_bit(signal), Ordering::SeqCst);
     TRAP_PENDING[signal as usize].store(false, Ordering::SeqCst);
 }
@@ -636,6 +659,7 @@ pub fn reset_child_signals() {
 /// restoring the signal mask. These are job-local dispositions, not traps
 /// inherited on shell entry or explicit ignores set by the script.
 pub(crate) fn reset_job_signals(asynchronous: bool) {
+    ASYNC_JOB.store(asynchronous, Ordering::Relaxed);
     let mut ignored = USER_IGNORED.load(Ordering::SeqCst) | ENTRY_IGNORED.load(Ordering::SeqCst);
     // A subshell can still wait for children before its final exec.
     ignored &= !signal_bit(libc::SIGCHLD);
