@@ -14,6 +14,7 @@ impl NumberProjection<'_> {
         let mut run: Option<plain::FieldRun<'a>> = None;
         let mut layout = NumberLayout::default();
         let mut sequence = LayoutSequence::default();
+        let mut integers = IntegerRows::new();
         move |bytes| {
             let Some(name) = self.field() else {
                 return self.plain_object(bytes);
@@ -29,7 +30,17 @@ impl NumberProjection<'_> {
                 return layout.start(bytes, name);
             }
             if layout.len != 0 {
+                // Only try fixed widths once the same key layout has
+                // repeated. A miss always rechecks the entire record.
+                if integers.budget != 0 {
+                    if let Some((number, used)) = integers.scan(bytes) {
+                        return Some((Some(NumericValue::Int(number)), used));
+                    }
+                }
                 if let Some(row) = layout.scan(bytes) {
+                    if integers.budget != 0 {
+                        integers.observe(bytes, name);
+                    }
                     return Some(row);
                 }
                 layout.len = 0;
@@ -132,9 +143,9 @@ impl<'a> NumberLayout<'a> {
                 let (cell, tail) = plain::plain_cell(after)?;
                 sample = cell.number();
                 rest = tail;
-            // Still validate strings in unselected fields, but avoid
-            // constructing a cell when only the end position is needed.
             } else if let Some(string) = after.strip_prefix(b"\"") {
+                // Still validate strings in unselected fields, but avoid
+                // constructing a cell when only the end position is needed.
                 rest = plain::plain_string(string)?.1;
             } else {
                 rest = plain::plain_cell(after)?.1;
@@ -162,9 +173,225 @@ fn consume_prefix<'b>(rest: &'b [u8], key: &[u8]) -> Option<&'b [u8]> {
     matched.then_some(&rest[key.len()..])
 }
 
+const WINDOW: usize = 96;
+
+/// For short records with a stable layout, learn the permitted range of
+/// each byte. Exact bytes have width zero. This lets the compiler compare
+/// a whole row in parallel, without skipping validation of ignored fields.
+struct IntegerRow {
+    lower: [u8; WINDOW],
+    width: [u8; WINDOW],
+    used: usize,
+    digits: std::ops::Range<usize>,
+    negative: bool,
+}
+
+impl IntegerRow {
+    #[inline(never)]
+    fn learn(bytes: &[u8], name: &str) -> Option<Self> {
+        let input = bytes.first_chunk::<WINDOW>()?;
+        let mut lower = *input;
+        let mut width = [0; WINDOW];
+        let mut selected = None;
+        let used = plain::scan_fields(input, plain::plain_string, |key, cell, span| {
+            if key == name.as_bytes() {
+                // The final occurrence determines both the type and the value.
+                selected = matches!(cell, plain::Cell::Int(_)).then_some(span.clone());
+            }
+            match cell {
+                plain::Cell::Int(_) => {
+                    // Keep the sign and width. Neither leading zeroes nor
+                    // bare -0 are accepted by the compact integer parser.
+                    let negative = input[span.start] == b'-';
+                    let start = span.start + usize::from(negative);
+                    lower[start..span.end].fill(b'0');
+                    width[start..span.end].fill(9);
+                    if negative || span.end - start > 1 {
+                        lower[start] = b'1';
+                        width[start] = 8;
+                    }
+                }
+                plain::Cell::Text(_) => {
+                    // Only vary ASCII bytes that cannot open an escape
+                    // or end the string. Preserve UTF-8 sequences exactly.
+                    for i in span.start + 1..span.end - 1 {
+                        let (min, max) = match input[i] {
+                            b' '..=b'!' => (b' ', b'!'),
+                            b'#'..=b'[' => (b'#', b'['),
+                            b']'..=127 => (b']', 127),
+                            _ => continue,
+                        };
+                        lower[i] = min;
+                        width[i] = max - min;
+                    }
+                }
+                _ => {}
+            }
+        })?;
+        let mut digits = selected?;
+        let negative = input[digits.start] == b'-';
+        digits.start += usize::from(negative);
+        // All possible substitutions must fit in i64, including all nines.
+        if digits.len() > 18 {
+            return None;
+        }
+        // Bytes after the closing brace belong to the caller, which still
+        // checks LF/CRLF or the array delimiter before committing a row.
+        width[used..].fill(u8::MAX);
+        Some(Self {
+            lower,
+            width,
+            used,
+            digits,
+            negative,
+        })
+    }
+
+    #[inline]
+    fn scan(&self, bytes: &[u8]) -> Option<(i64, usize)> {
+        let input = bytes.first_chunk::<WINDOW>()?;
+        // Every learned interval lies within 0..=255, so bytes below its
+        // lower bound wrap above the allowed width. Keep this loop branchless.
+        let mut valid = true;
+        for (i, &byte) in input.iter().enumerate() {
+            valid &= byte.wrapping_sub(self.lower[i]) <= self.width[i];
+        }
+        if !valid {
+            return None;
+        }
+        // The learned range has at most 18 digits, all checked above.
+        let mut number = 0i64;
+        for &digit in &input[self.digits.clone()] {
+            number = number * 10 + i64::from(digit - b'0');
+        }
+        Some((if self.negative { -number } else { number }, self.used))
+    }
+}
+
+// Keep two widths, alternating replacements. Limit learning to an initial
+// four attempts plus one per 32 hits, so varied inputs quickly fall back.
+const LEARN_COST: usize = 32;
+// Zero disables predictions. Keep the fourth observation usable until a miss.
+const INITIAL_BUDGET: usize = 4 * LEARN_COST + 1;
+
+struct IntegerRows {
+    slots: [Option<IntegerRow>; 2],
+    next: usize,
+    budget: usize,
+}
+
+impl IntegerRows {
+    fn new() -> Self {
+        Self {
+            slots: [None, None],
+            next: 0,
+            budget: INITIAL_BUDGET,
+        }
+    }
+
+    #[inline]
+    fn scan(&mut self, bytes: &[u8]) -> Option<(i64, usize)> {
+        let hit = self.slots[0]
+            .as_ref()?
+            .scan(bytes)
+            .or_else(|| self.slots[1].as_ref()?.scan(bytes))?;
+        self.budget = (self.budget + 1).min(INITIAL_BUDGET);
+        Some(hit)
+    }
+
+    #[inline(never)]
+    fn observe(&mut self, bytes: &[u8], name: &str) {
+        if self.budget <= LEARN_COST {
+            self.budget = 0;
+            return;
+        }
+        self.budget -= LEARN_COST;
+        if let Some(row) = IntegerRow::learn(bytes, name) {
+            self.slots[self.next] = Some(row);
+            self.next ^= 1;
+        } else {
+            self.budget = 0;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn padded(input: &[u8]) -> [u8; WINDOW] {
+        let mut bytes = [0xff; WINDOW];
+        bytes[..input.len()].copy_from_slice(input);
+        bytes
+    }
+
+    #[test]
+    fn integer_row_accepts_only_equivalent_validated_bytes() {
+        let rows: &[&[u8]] = &[
+            br#"{"n":0,"ignored":-3,"s":"!#a[ ]"}"#,
+            br#"{"n":123456789012345678,"v":-123456789012345678,"t":true}"#,
+            r#"{"n":0, "tag":"华东12😀", "n":-21, "tail": -0.25 }"#.as_bytes(),
+        ];
+        for &row in rows {
+            let mut bytes = padded(row);
+            let shape = IntegerRow::learn(&bytes, "n").unwrap();
+            assert_eq!(shape.scan(&bytes).unwrap().1, row.len());
+            assert!(shape.scan(&bytes[..WINDOW - 1]).is_none());
+            // Any accepted one-byte mutation must be a complete object with
+            // exactly the same boundary and value under the plain decoder.
+            for i in 0..WINDOW {
+                let original = bytes[i];
+                for byte in 0..=255 {
+                    bytes[i] = byte;
+                    if let Some((n, used)) = shape.scan(&bytes) {
+                        assert_eq!(used, row.len());
+                        assert!(
+                            matches!(
+                                plain::object(&bytes, Some("n")),
+                                Some((Some(plain::Cell::Int(value)), len)) if value == n && len == used
+                            ),
+                            "position {i}, byte {byte}"
+                        );
+                    }
+                }
+                bytes[i] = original;
+            }
+        }
+    }
+
+    #[test]
+    fn integer_rows_respect_last_key_and_stop_learning_on_churn() {
+        let sample = padded(br#"{"n":0,"n":-12,"tag":"run-1"}"#);
+        let mut rows = IntegerRows::new();
+        rows.observe(&sample, "n");
+        let changed = br#"{"n":5,"n":-97,"tag":"abc-9"}"#;
+        assert_eq!(rows.scan(&padded(changed)), Some((-97, changed.len())));
+        for bad in [
+            br#"{"n":0,"n":-01,"tag":"run-1"}"#.as_slice(),
+            br#"{"n":0,"n":-12,"tag":"ru\-1"}"#,
+            b"{\"n\":0,\"n\":-12,\"tag\":\"ru\xff-1\"}",
+            br#"{"n":0,"n":-12,"tag":"run-1"]"#,
+        ] {
+            assert!(rows.scan(&padded(bad)).is_none());
+        }
+        for row in [
+            br#"{"n":0,"n":-0}"#.as_slice(),
+            br#"{"n":1,"n":"2"}"#,
+            br#"{"n":1,"n":2.3}"#,
+            br#"{"m":1}"#,
+            br#"{"n":1000000000000000000}"#,
+            br#"{"n":123,"other":"bad\q"}"#,
+        ] {
+            assert!(IntegerRow::learn(&padded(row), "n").is_none());
+        }
+        for i in 1..16 {
+            let row = format!(r#"{{"n":1,"tag":"{}"}}"#, "x".repeat(i));
+            let buffer = padded(row.as_bytes());
+            assert!(rows.scan(&buffer).is_none());
+            rows.observe(&buffer, "n");
+        }
+        assert_eq!(rows.budget, 0);
+    }
 
     #[test]
     fn prefix_comparison_covers_every_byte_and_never_reads_past_input() {
