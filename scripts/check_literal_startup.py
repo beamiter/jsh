@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Compare single-command startup with a reference jsh across -c, files and stdin.
+
+Run from the repository root with --baseline /path/to/old/jsh --jsh target/release/jsh.
+Each case checks output, errors, exit status and the result of redirection.
+"""
+import argparse
+import itertools
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from pathlib import Path
+
+
+MODES = ("command", "script", "stdin")
+HEADS = (
+    '', '#!/usr/bin/env jsh\n', '#!/bin/jsh -e\r\n', '#!\n', '#!echo \'"$() # \\\n',
+)
+
+ENDINGS = (
+    '', '\n', ';', ' \t;', '  # 中\n', '\n\n', ';\n', '; ', '; # hi', '; false', '\necho é',
+    '; echo 中', ';printf next', ' ;\ttrue', '; echo "more"\n', ';;', ';&', '; if', '\n"bad',
+    ' >', '; >', '\n2>', '\\\n', ' \\\n', '\n\\', '\n#test\n', ';\n\n',
+)
+
+PAYLOADS = (
+    '', 'abc', '123-_:./=+', '  a  b\tc ', 'label#x', '# yes', 'a;b', 'x && false', 'x \ny\n',
+    '\n', '\r\n', 'line\nfalse', 'line\n#!jsh', 'a\x0b\x0c\t', 'x\r', '中文 ❄️', '🐈🐈', '~', '*',
+    '[a-z]', '{a,b}', '%s%n', '2>side', '<<EOF\nx\nEOF', '"', "'", '$HOME', '$0', '$*',
+    '${1:-oops}', '$(echo inner)', '`echo cmd`', '\\', '\\n', '\\\n', '\\x41', 'a\\"c', "a\\'c",
+    'a\x01\x7f', '\xa0', '\u200b', 'x = y', '--------------------------------', 'tag=1', 'n',
+    '-n', '-e', '-v', '--', ';', '||',
+)
+
+COMMANDS = (
+    'true', 'false', ':', 'echo', 'printf', 'echo a b.c +d-e _X /path test=1',
+    "printf '%s:%s\\n' 'first item' ''", 'echo "a b" \'c\' d "e" f', "echo ' '' '",
+    "printf '' hello", "echo -e 'a\\tb' '\\x41'", "echo '-n' 'space here'", "printf '%s%n' n n",
+    "printf -v x '%s' 'hi'", "printf -- '-%s\\n' z", "printf '%Q:%q' 'one two' '三'",
+    "printf '%%s=%d' 0x2a", "printf '%b' '\\u03c0\\0\\377'",
+    "printf '%s' one two three four five six seven eight", 'printf -n bad', "echo 'join'up",
+    "echo a'bc'd", 'echo "a"b', 'echo \'\'""', "echo '\\'\nfalse", "echo 'ok'; false",
+    "echo 'ok'&&false", 'true || echo BAD', 'echo one && echo two', "echo 'ok'\nfalse",
+    "echo 'ok' # comment", "echo 'ok'\\\n'yes'", "echo 'ok'>side", "echo 'ok' > side; echo done",
+    'echo data >&-', "printf '%s' hi >&-", 'echo "$1" "$#" "$@"', 'printf "%s\\n" "$@"',
+    'echo "$HOME"', 'echo "${HOME#*/}"', 'echo "\\$HOME"', 'echo "$(printf inner)"',
+    'echo "`printf inner`"', 'echo $((1+2))', 'echo {1..3}', 'echo ~', 'echo *.fixture',
+    'echo "$LINENO"', 'printf "%s:%s" "$LINENO" "$?"', 'echo "$LINENO"\nprintf "%s" "$LINENO"',
+    'echo $(printf hi) | cat', "echo 'abc' | cat", 'echo one; { echo two; }', 'false; echo "$?"',
+    'true && { false; }', ': > side', 'X=yes echo "$X"', 'X=yes; echo "$X"',
+    'echo() { printf overridden; }; echo a', 'builtin echo lit', 'printf %s "unfinished',
+    "echo 'broken", 'echo "a\\"b"', 'echo hi;;', 'echo x;\n', '\n echo test', '#!jsh',
+    'echo hi\r\n', 'echo "\n;\n"', 'echo "x\nfalse"', ': "${unset:?missing}"',
+    'true "$(printf ran >side)"', "false '*>side'", 'echo \'x;false\' "y;false"',
+    "printf '%n' x", "printf '%(%%)T' 0", "printf '%d' nope", "printf '%s\\n' 'line\nnext'",
+    "echo '#' 'a\\\nb'", "echo '' '' ''", 'echo 一二三', 'echo "🌎 hi"', 'echo a\x00b',
+    'echo "a\x00b"', "echo 'a\x00b'", "printf '%s' 'x\x00y'", "echo 'e'\t\t\t;",
+    "printf '%s' 'z' \t #tail",
+)
+
+
+def cases():
+    names = ("true", "false", "echo", ":", "printf", "/bin/true")
+    for name, indent, tail, mode in itertools.product(names, ("", "  ", " \t"), ENDINGS, MODES):
+        yield "separator", mode, indent + name + tail, []
+
+    # Vary separators, terminators, input mode and shebang without taking
+    # the full Cartesian product for every quoted payload.
+    builtins = ("echo", r"printf '<%s>\n'", "true", "false", ":")
+    for i, (q, value, name) in enumerate(itertools.product(("'", '"'), PAYLOADS, builtins)):
+        if q in value and "\\" not in value:
+            continue
+        indent, gap = (("", " "), ("  ", "\t "), ("\t", "  \t"))[i % 3]
+        end = ("", ";", "\n", " \t", " \t;")[i % 5]
+        code = HEADS[i % len(HEADS)] + indent + name + gap + q + value + q + end
+        yield "quoted", MODES[i % 3], code, []
+
+    for i, code in enumerate(COMMANDS):
+        for j, mode in enumerate(MODES):
+            if mode == "command" and "\0" in code:
+                continue  # A Unix argv entry cannot contain a NUL byte.
+            for head in ("", HEADS[1], HEADS[2 + (i + j) % 3]):
+                yield "shebang" if head else "direct", mode, head + code, []
+
+    options = ("-x", "-n", "-e", "-u")
+    samples = ("echo quoted", "printf '%s\\n' \"hi there\"", 'echo "$UNSET"', "false")
+    for opt, code, mode in itertools.product(options, samples, MODES[:2]):
+        yield "options", mode, HEADS[1] + code, [opt]
+
+    for code in ("echo 'ok'", "echo 'ok'\nfalse", "printf '%s' 'αβγ'", "printf '%n' count"):
+        for head in ("#!\0\n", "#!env # '\"\n", "#!/usr/bin/env foo\\\n", "#!!\n#!!\n",
+                     "#!\n\n", "#!x\r", "\ufeff#!jsh\n", " \t#!jsh\n"):
+            for mode in MODES[1:]:
+                yield "comment", mode, head + code, []
+
+
+def run(binary, cwd, mode, source, flags):
+    target = cwd / "side"
+    target.unlink(missing_ok=True)
+    argv = ["jsh", "--norc", *flags]
+    data = b""
+    if mode == "command":
+        argv.extend(["-c", source, "literal-test", "A B", "", "*"])
+    elif mode == "script":
+        (cwd / "probe.jsh").write_bytes(source.encode())
+        argv.extend(["./probe.jsh", "A B", "", "*"])
+    else:
+        data = source.encode()
+    env = dict(HOME=str(cwd), TMPDIR=str(cwd), PATH="/bin:/usr/bin", LC_ALL="C.UTF-8", TZ="UTC")
+    result = subprocess.run(
+        argv, executable=binary, input=data, capture_output=True, cwd=cwd, env=env, timeout=5,
+    )
+    return (result.returncode, result.stdout, result.stderr,
+            target.read_bytes() if target.exists() else None)
+
+
+def check(cwd, binaries):
+    for path in binaries:
+        sanity = run(path, cwd, "command", 'printf "%s" "$1"; exit 23', [])
+        if sanity != (23, b"A B", b"", None):
+            print(f"invalid shell {path}: {sanity!r}", file=sys.stderr)
+            return 2
+    for name in ("1.fixture", "2.fixture"):
+        (cwd / name).touch()
+    counts = Counter()
+    errors = 0
+    for group, mode, source, flags in cases():
+        before, after = [run(path, cwd, mode, source, flags) for path in binaries]
+        counts[group] += 1
+        if before != after or after[0] < 0 or b"panicked" in after[2]:
+            errors += 1
+            if errors <= 10:
+                print(f"{mode} {flags!r} {source!r}\n  baseline={before!r}\n  jsh={after!r}")
+    print(f"total={sum(counts.values())} differences={errors} cases={dict(counts)}")
+    return int(errors > 0)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--baseline", type=Path, required=True)
+    parser.add_argument("--jsh", type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        paths = [p.resolve(strict=True) for p in (args.baseline, args.jsh)]
+        with tempfile.TemporaryDirectory(prefix="jsh-literals-") as temp:
+            return check(Path(temp), paths)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f"check failed: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
