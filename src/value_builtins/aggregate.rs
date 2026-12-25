@@ -453,13 +453,20 @@ impl JsonReduction {
         let Reduction::Numeric(NumericReduction { acc, .. }) = &mut self.0 else {
             unreachable!("numeric stream projection")
         };
-        let count = matches!(acc.fold, Fold::Count);
-        move |sample| {
-            if let Some(number) = sample {
-                acc.add(number);
-            } else if count {
+        move |sample| match (&mut acc.fold, sample) {
+            // Keep an all-integer column in the reader loop. As soon as
+            // Total receives a float, even subsequent integers must use
+            // its exact mixed-precision representation.
+            (
+                Fold::Sum(Total::Integer(sum)) | Fold::Average(Total::Integer(sum)),
+                Some(NumericValue::Int(n)),
+            ) => {
+                *sum += i128::from(n);
                 acc.n += 1;
             }
+            (Fold::Count, _) => acc.n += 1,
+            (_, Some(number)) => acc.add(number),
+            (_, None) => {}
         }
     }
 
@@ -1149,6 +1156,25 @@ mod projection_tests {
                 panic!("expected an order statistic")
             };
             assert_eq!(samples.len(), 50);
+        }
+    }
+
+    #[test]
+    fn number_sink_preserves_low_bits_when_a_float_interrupts_integer_runs() {
+        for (op, expected) in [("sum", 1.5), ("avg", 0.375)] {
+            let mut reduction = JsonReduction::new("math", &[op.into()]).unwrap();
+            {
+                let mut push = reduction.number_sink();
+                push(Some(NumericValue::Int(i64::MAX)));
+                push(Some(NumericValue::Int(1)));
+                push(None);
+                push(Some(NumericValue::Float(0.5)));
+                push(Some(NumericValue::Int(-i64::MAX)));
+            }
+            let PipelineData::Values(values) = reduction.finish_standalone().unwrap() else {
+                panic!("expected a scalar result")
+            };
+            assert_eq!(values, [Value::Float(expected)], "{op}");
         }
     }
 
