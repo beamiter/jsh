@@ -1775,6 +1775,19 @@ python3 scripts/check_startup_options.py --jsh target/debug/jsh
 python3 scripts/bash_compat_gate.py --jsh target/debug/jsh
 ```
 
+For a deeper Linux check, add the byte and background launch probes
+below. The numeric checks independently verify the sum or input error.
+Pass `--baseline` for an additional byte comparison against an earlier
+release. The script startup comparison requires that reference and
+also checks redirection effects.
+
+```sh
+python3 scripts/check_printf.py --jsh target/release/jsh --byte-cases
+python3 scripts/check_background_signals.py --jsh target/release/jsh
+python3 scripts/check_numeric_rows.py --jsh target/release/jsh --baseline /path/to/old/jsh
+python3 scripts/check_literal_startup.py --jsh target/release/jsh --baseline /path/to/old/jsh
+```
+
 On minimal hosts that lack an external `last`, set `JSH_BASH_PROBE_PATH`
 to a complete search path including its installation directory. Both shells
 use that path for the differential comparison.
