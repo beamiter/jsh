@@ -1,5 +1,5 @@
-//! Linux exec outcomes recorded with Bash 5.2. A missing shebang interpreter
-//! returns 127 there, but can produce 126 on Bash 5.3.
+//! Linux exec outcomes recorded with Bash 5.2.37 and 5.3.15. Keep the
+//! version-specific assertions independent of the host's installed shell.
 #![cfg(target_os = "linux")]
 
 use std::fs;
@@ -41,7 +41,7 @@ fn bare_name_only_loses_exit_trap_after_lookup_finds_a_file() {
         ("directory", 126, "exit=126\n"),
         ("./directory", 126, ""),
         ("denied", 126, ""),
-        ("broken", 127, ""),
+        ("broken", 126, ""),
     ] {
         let script = format!("trap 'echo exit=$?' EXIT; exec {name} 2>/dev/null; echo unexpected");
         check(dir, ".", &script, status, stdout);
@@ -51,7 +51,7 @@ fn bare_name_only_loses_exit_trap_after_lookup_finds_a_file() {
         ".",
         "shopt -s execfail; { trap 'echo child' EXIT; exec broken 2>/dev/null; echo unexpected; } & wait $!; echo status=$?",
         0,
-        "status=127\n",
+        "status=126\n",
     );
 }
 
@@ -72,7 +72,14 @@ fn path_search_skips_denied_files_but_stops_at_a_broken_interpreter() {
     fixture(dir, "broken", "#!./missing\n", 0o755);
     fixture(dir, "empty", "", 0o755);
     check(dir, ".:later", "exec denied", 0, "later\n");
-    check(dir, ":later", "exec broken 2>/dev/null", 127, "");
+    check(dir, ":later", "exec broken 2>/dev/null", 126, "");
+    check(
+        dir,
+        ":later",
+        "shopt -s execfail; JSH_EXEC_COMPAT=5.2 exec broken 2>/dev/null; echo first=$?; exec broken 2>/dev/null; echo second=$?",
+        0,
+        "first=127\nsecond=126\n",
+    );
     check(
         dir,
         ".:later",
@@ -80,6 +87,60 @@ fn path_search_skips_denied_files_but_stops_at_a_broken_interpreter() {
         0,
         "survived=0\nexit=0\n",
     );
+}
+
+#[test]
+fn missing_interpreter_defaults_to_bash_53_and_supports_52_explicitly() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fixture(dir, "bad", "#! \t./missing -x\n", 0o755);
+    fixture(dir, "ok", "#!/bin/sh\nexit 0\n", 0o755);
+    fixture(dir, "crlf", "#!./ok\r\n", 0o755);
+    symlink("bad", dir.join("link")).unwrap();
+    for (name, interpreter) in [
+        ("bad", "./missing"),
+        ("./link", "./missing"),
+        ("crlf", "./ok^M"),
+    ] {
+        for (level, status) in [(None, 126), (Some("5.3"), 126), (Some("5.2"), 127)] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_jsh"));
+            cmd.args(["--norc", "-c", "exec -c \"$1\"", "probe", name])
+                .current_dir(dir)
+                .env_clear()
+                .env("PATH", ".")
+                .env("BASH_COMPAT", "5.2");
+            if let Some(value) = level {
+                cmd.env("JSH_EXEC_COMPAT", value);
+            }
+            let result = cmd.output().unwrap();
+            assert_eq!(result.status.code(), Some(status), "{cmd:?}: {result:?}");
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            if status == 126 {
+                assert!(
+                    stderr.contains(&format!("{interpreter}: bad interpreter")),
+                    "{stderr}"
+                );
+                assert!(!stderr.contains('\r'));
+            }
+        }
+    }
+}
+
+#[test]
+fn enoent_without_a_readable_shebang_still_means_not_found() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    symlink("missing", dir.join("dangling")).unwrap();
+    check(dir, ".", "exec ./missing 2>/dev/null", 127, "");
+    check(dir, ".", "exec ./dangling 2>/dev/null", 127, "");
+    fixture(dir, "restricted", "#!./missing\n", 0o111);
+    // The file can be read by root even with no read bits set.
+    let status = if fs::File::open(dir.join("restricted")).is_ok() {
+        126
+    } else {
+        127
+    };
+    check(dir, ".", "exec restricted 2>/dev/null", status, "");
 }
 
 #[test]

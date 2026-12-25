@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Compare exec, execfail and EXIT traps against Bash on Linux.
 
-Use Bash 5.2 as the reference for Jsh. Other versions are compared as-is:
-5.3 can return 126 rather than 127 for a missing shebang interpreter.
+Compare both shells as-is by default. A missing shebang interpreter
+returns 126 in Bash 5.3 and 127 in Bash 5.2. To check Jsh's opt-in
+5.2 behavior, use --exec-compat 5.2 with a Bash 5.2 reference.
 Exit 1 on differences, 2 on setup errors.
 """
 
@@ -90,32 +91,37 @@ exit 13
         yield mode, "PATH", restricted.name, name, SCRIPTS[name]
 
 
-def check(work: Path, bash: Path, jsh: Path, verbose: bool) -> int:
+def check(work: Path, bash: Path, jsh: Path, verbose: bool, exec_compat: str = "default") -> int:
     # PATH contains only the private working directory. In particular, bare
     # missing names can never resolve to a program installed on the host.
     env = {"HOME": str(work), "PATH": ".", "LC_ALL": "C.UTF-8"}
+    # Keep the reference independent. Do not inherit a caller's override
+    # or switch the candidate automatically based on the reference version.
+    jsh_env = env.copy()
+    if exec_compat != "default":
+        jsh_env["JSH_EXEC_COMPAT"] = exec_compat
 
-    def run(shell, script, program):
+    def run(shell, script, program, environment):
         proc = subprocess.run(
-            [shell, "--norc", "-c", script, "probe", program], cwd=work, env=env,
+            [shell, "--norc", "-c", script, "probe", program], cwd=work, env=environment,
             stdin=subprocess.DEVNULL, capture_output=True, timeout=5,
         )
         return proc.returncode, proc.stdout, bool(proc.stderr)
 
     fixtures = list(cases(work))
-    status, version, diagnostics = run(bash, 'echo "$BASH_VERSION"; exit 23', "")
+    status, version, diagnostics = run(bash, 'echo "$BASH_VERSION"; exit 23', "", env)
     if status != 23 or not version.strip() or diagnostics:
         raise OSError(f"{bash} failed the Bash startup check")
-    if run(bash, 'exec "$1"', "./valid") != (7, b"hit\n", False):
+    if run(bash, 'exec "$1"', "./valid", env) != (7, b"hit\n", False):
         raise OSError("Bash could not execute the control script; check TMPDIR permissions")
-    if run(jsh, "echo ready; exit 23", "") != (23, b"ready\n", False):
+    if run(jsh, "echo ready; exit 23", "", jsh_env) != (23, b"ready\n", False):
         raise OSError(f"{jsh} failed the shell startup check")
-    print(f"reference=Bash {version.decode(errors='replace').strip()}")
+    print(f"reference=Bash {version.decode(errors='replace').strip()} jsh_exec_compat={exec_compat}")
 
     counts, failures, by_lookup = Counter(), Counter(), Counter()
     for group, lookup, program, name, script in fixtures:
-        expected = run(bash, script, program)
-        actual = run(jsh, script, program)
+        expected = run(bash, script, program, env)
+        actual = run(jsh, script, program, jsh_env)
         counts[group] += 1
         if actual != expected:
             failures[group] += 1
@@ -137,6 +143,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--jsh", type=Path, required=True)
     parser.add_argument("--bash", type=Path, default=Path("/bin/bash"))
+    parser.add_argument(
+        "--exec-compat", choices=("default", "5.2", "5.3"), default="default",
+        help="set JSH_EXEC_COMPAT for Jsh only (default: leave it unset)",
+    )
     parser.add_argument("--verbose", action="store_true", help="show each differing result")
     args = parser.parse_args()
     if not sys.platform.startswith("linux"):
@@ -145,7 +155,7 @@ def main() -> int:
         with tempfile.TemporaryDirectory(prefix="jsh-exec-") as root:
             return check(
                 Path(root).resolve(), args.bash.resolve(strict=True),
-                args.jsh.resolve(strict=True), args.verbose,
+                args.jsh.resolve(strict=True), args.verbose, args.exec_compat,
             )
     except (OSError, subprocess.SubprocessError) as error:
         print(f"check failed: {error}", file=sys.stderr)

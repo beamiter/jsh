@@ -3812,6 +3812,30 @@ fn exec_image(
     .map_err(Into::into)
 }
 
+/// ENOENT can mean either a missing program or a missing interpreter.
+/// Bash 5.3 only reports the latter when it can read a shebang. An
+/// execute-only script or an ELF file with a missing loader still gets 127.
+fn exec_missing_interpreter(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut file = crate::io_guard::open_regular_file_following(path).ok()?;
+    let mut header = [0u8; 256];
+    let n = file.read(&mut header).ok()?;
+    let name = header[..n]
+        .strip_prefix(b"#!")?
+        .split(|&b| matches!(b, b'\n' | 0))
+        .next()?
+        .split(|&b| matches!(b, b' ' | b'\t'))
+        .find(|word| !word.is_empty())?;
+    // CR belongs to the interpreter name on Linux. Make it visible and
+    // escape other control bytes instead of sending them to the terminal.
+    Some(
+        String::from_utf8_lossy(name)
+            .replace('\r', "^M")
+            .escape_debug()
+            .to_string(),
+    )
+}
+
 fn exec_script(
     target: &Path,
     override_name: bool,
@@ -4006,15 +4030,22 @@ fn builtin_exec(args: &[String], state: &mut ShellState, raw: &crate::expand::By
                 (126, error)
             }
         }
+    } else if error.kind() == std::io::ErrorKind::NotFound {
+        // BASH_COMPAT does not control this change in Bash itself.
+        let interpreter = if state.get_var("JSH_EXEC_COMPAT") == Some("5.2") {
+            None
+        } else {
+            exec_missing_interpreter(Path::new(target.as_ref()))
+        };
+        match interpreter {
+            Some(name) => (
+                126,
+                std::io::Error::other(format!("{name}: bad interpreter: {error}")),
+            ),
+            None => (127, error),
+        }
     } else {
-        (
-            if error.kind() == std::io::ErrorKind::NotFound {
-                127
-            } else {
-                126
-            },
-            error,
-        )
+        (126, error)
     };
     for (sig, old) in saved {
         let _ = unsafe { signal::sigaction(sig, &old) };

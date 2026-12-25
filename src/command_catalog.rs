@@ -378,7 +378,14 @@ fn fallback_detail(name: &str) -> Option<&'static str> {
     Some(match name {
         "cd" => "Use `cd -` to return to the previous directory.",
         "exit" => "Without N, exits with the most recent command status.",
-        "exec" => "Replace the current process, preserving its PID. Without a command, keep redirections in the shell. -c clears the environment, -a sets argv[0], -l prefixes argv[0] with '-'.",
+        "exec" => concat!(
+            "Replace the current process, preserving its PID. Without a command, keep ",
+            "redirections in the shell. -c clears the environment, -a sets argv[0], ",
+            "-l prefixes argv[0] with '-'.\n\n",
+            "A missing command returns 127. A readable script with a missing shebang ",
+            "interpreter returns 126 as in Bash 5.3. Set JSH_EXEC_COMPAT=5.2 to ",
+            "return 127 for that case."
+        ),
         "export" => "Use -f to export a function to a Bash child. Use -n to remove the export attribute without deleting the value or definition.",
         "readonly" => "Use -f to prevent a function from being redefined or unset.",
         "declare" | "typeset" => "Use -F to list functions, -fr to protect a function, -ft to inherit DEBUG and RETURN traps, and -fx to export it to Bash children.",
