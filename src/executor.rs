@@ -671,9 +671,24 @@ fn xtrace_quote(word: &str) -> String {
     }
 }
 
+/// Keep a trace line together when pipeline children share a pipe. For
+/// lines up to PIPE_BUF, one write prevents another stage from splicing
+/// its trace between PS4 and the command. A trace error must not change
+/// the command status (e.g. stderr redirected to a full filesystem).
+pub(crate) fn write_xtrace(mut line: String) {
+    line.push('\n');
+    let _ = io::stderr().lock().write_all(line.as_bytes());
+}
+
 fn xtrace_line(state: &ShellState, words: &[String]) {
-    let line: Vec<String> = words.iter().map(|w| xtrace_quote(w)).collect();
-    eprintln!("{}{}", xtrace_prefix(state), line.join(" "));
+    let mut line = xtrace_prefix(state);
+    for (i, word) in words.iter().enumerate() {
+        if i != 0 {
+            line.push(' ');
+        }
+        line.push_str(&xtrace_quote(word));
+    }
+    write_xtrace(line);
 }
 
 /// Evaluate a `((...))` command or one clause of a `for ((...))` header.
@@ -708,7 +723,7 @@ impl<'a> ArithmeticClause<'a> {
                 .ok_or_else(|| report_expansion_error(state).unwrap_or(1))?
         };
         if state.shell_opts.xtrace {
-            eprintln!("{}(( {text} ))", xtrace_prefix(state));
+            write_xtrace(format!("{}(( {text} ))", xtrace_prefix(state)));
         }
         let result = match text {
             Cow::Borrowed(source) => self
@@ -2527,7 +2542,7 @@ fn execute_null_command(
         }
     }
     if state.shell_opts.xtrace {
-        eprintln!("{}{}", xtrace_prefix(state), traced.join(" "));
+        write_xtrace(format!("{}{}", xtrace_prefix(state), traced.join(" ")));
     }
     *last_argument = Some(String::new());
     // With no command, Bash isolates named descriptors in a child.

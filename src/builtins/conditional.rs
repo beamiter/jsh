@@ -192,7 +192,8 @@ fn trace(state: &ShellState, negate: bool, words: &[&str]) {
         line.push_str(if word.is_empty() { "''" } else { word });
         line.push(' ');
     }
-    eprintln!("{line}]]");
+    line.push_str("]]");
+    crate::executor::write_xtrace(line);
 }
 
 fn binary(left: &str, op: &str, right: &str, state: &mut ShellState) -> i32 {

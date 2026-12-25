@@ -719,6 +719,37 @@ fn startup_flags_preserve_syntax_checks_and_cannot_alter_workspace_commands() {
 }
 
 #[test]
+fn strict_single_commands_match_full_script_dispatch() {
+    let json = r#"{"n":3,"n":7,"ok":1}
+{"n":1,"ok":0}
+"#;
+    for (code, input) in [
+        ("false", ""),
+        ("printf '%s\\n' \"$@\"", ""),
+        ("printf '%d' nope", ""),
+        ("printf '%s' \"$2\"", ""),
+        ("echo \"$-\"", ""),
+        ("false | true", ""),
+        ("from-ndjson --strict | math sum n", json),
+        ("from-ndjson --strict | where ok -gt 0 | math sum n", json),
+        ("from-ndjson --strict | math sum n", "{\"n\":7}\n{\n"),
+        ("from-csv | math sum n", "n\n1\n2\n"),
+        ("from-json --stream | count", "[1,2]"),
+    ] {
+        let execute = |source: &str| {
+            run_stdin(
+                &["--norc", "-euo", "pipefail", "-c", source, "job", "a b"],
+                input,
+            )
+        };
+        assert_eq!(execute(code), execute(&format!(":; {code}")), "{code}");
+    }
+    let out = run(&["-euo", "pipefail", "-xc", "echo traced"]);
+    assert_eq!(out.stdout, b"traced\n");
+    assert!(text(&out.stderr).contains("+ echo traced"));
+}
+
+#[test]
 fn inline_builtins_agree_with_regular_dispatch_including_failures() {
     for script in [
         ":",
@@ -1013,5 +1044,45 @@ fn plain_builtin_candidates_keep_trailing_syntax_errors() {
         let out = run(&["--norc", "-c", script]);
         assert_eq!(out.status.code(), Some(2), "{script:?}: {out:?}");
         assert!(out.stdout.is_empty(), "{script:?}: {out:?}");
+    }
+}
+
+#[test]
+fn pipeline_traces_are_complete_lines_in_any_order() {
+    let code = std::iter::repeat_n("true | false | echo ok", 16)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let out = jsh()
+        .env_remove("PS4")
+        .args(["-xc", &code])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"ok\n".repeat(16));
+    let trace = text(&out.stderr);
+    let mut lines: Vec<_> = trace.lines().collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        [["+ echo ok"; 16], ["+ false"; 16], ["+ true"; 16]].concat()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn full_trace_destination_does_not_abort_dispatch() {
+    for (code, status) in [
+        ("true", 0),
+        ("false", 1),
+        ("x=ok", 0),
+        ("(( 6 / 2 ))", 0),
+        ("[[ a == b ]]", 1),
+    ] {
+        let sink = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let result = jsh().args(["-xc", code]).stderr(sink).status().unwrap();
+        assert_eq!(result.code(), Some(status), "{code}");
     }
 }
