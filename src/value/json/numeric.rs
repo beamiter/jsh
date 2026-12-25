@@ -58,19 +58,74 @@ impl NumberProjection<'_> {
 /// Interleaved records can follow a repeating sequence of key layouts.
 /// On a miss learn one more position and probe again from the beginning.
 /// Check only one prediction per row. Unrelated keys exhaust the fixed
-/// budget quickly, then use ordinary projection for the remaining rows.
+/// budget quickly. When at least two layouts recur, use the first key
+/// only to choose a candidate. A full scan still validates every field.
 #[derive(Default)]
 struct LayoutSequence<'a> {
     slots: [Option<NumberLayout<'a>>; 8],
     learned: usize,
     next: usize,
     disabled: bool,
+    // After all eight sequence slots fill, index distinct layouts
+    // without copying any keys or allocating additional slots.
+    order: [u8; 8],
+    count: u8,
+    misses: u8,
 }
 
 impl<'a> LayoutSequence<'a> {
+    // Unordered streams can recur without following a cycle. Keep the
+    // learned layouts and find one candidate by its validated first key.
+    #[inline(never)]
+    fn build_index(&mut self) -> bool {
+        let mut repeats = 0u8;
+        for (i, slot) in self.slots.iter().enumerate() {
+            let current = slot.as_ref().expect("all sequence slots have been learned");
+            let known = self.order[..self.count as usize].iter().find(|&&index| {
+                let other = self.slots[index as usize].as_ref().unwrap();
+                current.keys[..current.len] == other.keys[..other.len]
+            });
+            if let Some(&index) = known {
+                repeats |= 1 << index;
+                continue;
+            }
+            self.order[self.count as usize] = i as u8;
+            self.count += 1;
+        }
+        if repeats.count_ones() < 2 {
+            self.disabled = true;
+            return false;
+        }
+        // A longer key prefix can include more spaces after the colon.
+        self.order[..self.count as usize].sort_unstable_by_key(|&index| {
+            std::cmp::Reverse(self.slots[index as usize].as_ref().unwrap().keys[0].len())
+        });
+        true
+    }
+
+    #[inline]
+    fn indexed(&mut self, bytes: &[u8]) -> Option<(Option<NumericValue>, usize)> {
+        for &i in &self.order[..self.count as usize] {
+            let layout = self.slots[i as usize].as_ref().unwrap();
+            if consume_prefix(bytes, layout.keys[0]).is_some() {
+                if let Some(row) = layout.scan(bytes) {
+                    self.misses = 0;
+                    return Some(row);
+                }
+                break;
+            }
+        }
+        self.misses += 1;
+        self.disabled = self.misses >= 4;
+        None
+    }
+
     // Keep the single-layout loop small.
     #[inline(never)]
     fn scan(&mut self, name: &str, bytes: &'a [u8]) -> Option<(Option<NumericValue>, usize)> {
+        if self.count != 0 {
+            return self.indexed(bytes);
+        }
         if let Some(layout) = &self.slots[self.next] {
             if let Some(row) = layout.scan(bytes) {
                 self.next += 1;
@@ -81,8 +136,11 @@ impl<'a> LayoutSequence<'a> {
             }
         }
         let Some(slot) = self.slots.get_mut(self.learned) else {
-            self.disabled = true;
-            return None;
+            return if self.build_index() {
+                self.indexed(bytes)
+            } else {
+                None
+            };
         };
         let mut layout = NumberLayout::default();
         let row = layout.start(bytes, name)?;
