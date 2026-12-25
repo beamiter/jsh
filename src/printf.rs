@@ -39,11 +39,13 @@ struct Spec {
     time_format: Option<String>,
 }
 
+pub(crate) type StoreCount<'a> = &'a mut dyn FnMut(&str, usize);
+
 /// What a printf call needs from the shell beyond its arguments.
 pub(crate) struct Context<'a> {
     /// Bash %n writes to a shell variable. Never pass a user-provided
     /// pointer or the %n conversion to libc.
-    pub(crate) store_count: Option<&'a mut dyn FnMut(&str, usize)>,
+    pub(crate) store_count: Option<StoreCount<'a>>,
     /// Seconds since the epoch when the shell started: `%(fmt)T` with `-2`.
     pub(crate) shell_start: i64,
 }

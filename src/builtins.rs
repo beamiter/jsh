@@ -3610,7 +3610,7 @@ fn builtin_printf(args: &[String], state: &mut ShellState) -> i32 {
 
 fn printf_context<'a>(
     start: std::time::SystemTime,
-    store_count: Option<&'a mut dyn FnMut(&str, usize)>,
+    store_count: Option<crate::printf::StoreCount<'a>>,
 ) -> crate::printf::Context<'a> {
     crate::printf::Context {
         store_count,
