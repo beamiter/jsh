@@ -14,7 +14,7 @@ fn run(binary: &str, code: &str, ignored: &[i32]) -> Output {
     // async-signal-safe signal(2) before exec. No allocation on success.
     unsafe {
         cmd.pre_exec(move || {
-            for sig in SIGNALS {
+            for sig in SIGNALS.into_iter().chain(ignored.iter().copied()) {
                 let handler = if ignored.contains(&sig) {
                     libc::SIG_IGN
                 } else {
@@ -68,4 +68,53 @@ fn ignored_entry_signals_do_not_prevent_other_traps_or_script_resets() {
         &[],
     );
     check("trap 'echo unexpected' INT; trap 'echo term' TERM; kill -s INT $$; kill -s TERM $$; echo done", &[libc::SIGINT,libc::SIGQUIT]);
+}
+
+#[test]
+fn asynchronous_programs_ignore_int_and_quit_without_job_control() {
+    for script in [
+        "/bin/bash --norc -c 'trap -p INT QUIT' & wait $!; trap -p INT QUIT",
+        "trap 'echo parent' INT QUIT; /bin/bash --norc -c 'trap -p INT QUIT' & wait $!; trap -p INT QUIT",
+        "/bin/sh -c 'kill -INT $$; kill -QUIT $$; echo child' & wait $!; echo parent=$?",
+        "/bin/bash --norc -c 'trap -p INT QUIT' | cat & wait $!",
+        "shopt -s lastpipe; : | /bin/bash --norc -c 'trap -p INT QUIT' & wait $!",
+        "set -m; /bin/bash --norc -c 'trap -p INT QUIT' & wait $!; echo done",
+        "true && /bin/bash --norc -c 'trap -p INT QUIT' & wait $!",
+    ] {
+        check(script, &[]);
+    }
+}
+
+#[test]
+fn trap_lists_and_preserves_other_inherited_ignores() {
+    let ignored = [
+        libc::SIGXFSZ,
+        libc::SIGXCPU,
+        libc::SIGUSR1,
+        libc::SIGUSR2,
+        libc::SIGALRM,
+        libc::SIGTTOU,
+        libc::SIGWINCH,
+    ];
+    for script in [
+        "trap -p; trap 'echo bad' XFSZ USR1 WINCH; trap - XFSZ USR2 ALRM; trap -p",
+        "trap - XFSZ; kill -s XFSZ $$; kill -s USR1 $$; echo ok",
+        "(trap -p XFSZ WINCH); /bin/bash --norc -c 'trap -p XFSZ WINCH TTOU'",
+        "exec /bin/bash --norc -c 'trap -p XFSZ WINCH TTOU'",
+    ] {
+        check(script, &ignored);
+    }
+    // Rust starts with SIGPIPE ignored even when the launcher did not.
+    check("trap -p PIPE; trap 'echo hit' PIPE; trap -p PIPE; kill -s PIPE $$; trap - PIPE; trap -p PIPE", &[]);
+}
+
+#[test]
+fn ignored_chld_preserves_wait_status_until_exec() {
+    for ignored in [&[][..], &[libc::SIGCHLD][..]] {
+        check("trap '' CHLD; /bin/sh -c 'exit 7'; echo fg=$?; /bin/sh -c 'exit 8' & wait $!; echo bg=$?", ignored);
+        check(
+            "trap '' CHLD; (/bin/bash --norc -c 'trap -p CHLD; exit 9'; echo nested=$?)",
+            ignored,
+        );
+    }
 }
