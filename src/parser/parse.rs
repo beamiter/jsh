@@ -364,7 +364,10 @@ impl<'a> Parser<'a> {
             || is_reserved_word(name)
             || is_compound_keyword(name)
             || matches!(name.as_str(), "time" | "coproc")
-            || !matches!(self.peek(), Token::Eof)
+            // Only a single terminal separator is harmless. Its byte
+            // span must reach EOF, even when the next character is UTF-8.
+            || !matches!(self.peek(), Token::Eof | Token::Newline | Token::Semi)
+            || self.peek_span().1 != self.input.len()
             || self.lexer.has_incomplete_construct()
         {
             return None;
@@ -3145,8 +3148,22 @@ mod tests {
             ("  true   # comment", Some("true")),
             ("bin/task", Some("bin/task")),
             (":", Some(":")),
-            ("true\n", None),
+            ("true\n", Some("true")),
+            ("false;", Some("false")),
+            ("echo # 中\n", Some("echo")),
+            ("true\n\n", None),
+            ("true;\n", None),
+            ("true;;", None),
+            ("true;&", None),
+            ("true; ", None),
             ("true; false", None),
+            ("true;中", None),
+            ("echo\né", None),
+            ("true; if", None),
+            ("true\n'open", None),
+            ("echo >", None),
+            ("echo; >", None),
+            ("echo\n2>", None),
             ("echo 'unterminated", None),
             ("true \\", None),
             ("echo $(printf hidden)", None),
