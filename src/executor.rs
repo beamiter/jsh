@@ -2615,7 +2615,9 @@ fn execute_simple_body(
     if let Some((runs, array)) = borrowed_printf_array(cmd, state) {
         // Aliases and DEBUG have already run. As for a normal byte builtin,
         // notify the next pipeline stage before the first potentially blocking write.
-        *last_argument = array.values().next_back().cloned();
+        // Borrow the last slice for $_. The public &String iterator
+        // would materialize every packed mapfile record just to read one.
+        *last_argument = array.string_values().next_back().map(str::to_owned);
         value_stage.byte_output();
         let code = builtins::printf_array(&runs, array);
         if !fork_external {
