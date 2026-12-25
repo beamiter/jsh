@@ -23,7 +23,8 @@ compare() {
   if [[ $kind == repeat ]]; then
     taskset -c "$cpu" python3 scripts/bench_startup.py \
       --binary previous "$old" --binary new "$new" --method blocking \
-      --case simple --case short_script --samples 1600 --output "$results/launch-$batch.json"
+      --case simple --case short_script --case literal_script --case terminated_builtin \
+      --samples 1600 --output "$results/launch-$batch.json"
   fi
 }
 compare "$3" 1 same 300 a000b2d "$new"
