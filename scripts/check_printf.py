@@ -145,6 +145,33 @@ BYTE_PROBES = {
         r'''printf -v y -- "<$x>" ignored; echo "$y"''',
         r'''printf -v x "$x"; echo "$x"''',
     ),
+    "mixed_format": (
+        r'''printf -- "$x<%s>$x" one "$x" '�' two''',
+        r'''printf -v y "$x:%c:$x:%b:%s%n!" "$x" "$x" '�' n; echo "$?:$n:$y"''',
+        r'''printf -v x "�$x[%s]$x�%n" "$x" n; echo "$?:$n:$x"''',
+        r'''printf "�%q$x:%.1Q:$x%%�" "$x" "$x"''',
+        r'''printf "\\$x\\t%s\\x41$x" '�' ''',
+        r'''printf -v fmt '%s%%s%s' "$x" '�'; printf "$fmt" "$x" '�' ''',
+    ),
+    "quoted_number": (
+        r'''printf '%d:%u:%x:%.1f' "'$x" "'$x" "'$x" "'$x"''',
+        r'''printf '%i:%o:%g' "\"$x" "\"$x" "\"$x"''',
+        # Bash 5.2 can carry incomplete decoder state to the next number.
+        # Put genuine U+FFFD first to check its value on both 5.2 and 5.3.
+        r'''printf '%d|' "'�" "'�$x" "'$x" "'$x�"''',
+        r'''printf "$x%04d:%s:%d$x" "'�" '�' "'$x"''',
+    ),
+    # Report byte counts for large fields instead of dumping the padding.
+    "dynamic_fields": (
+        r'''printf -v out '%*s%n' "'$x" 'a' n; echo "$?:$n"''',
+        r'''printf -v out '%.*d%n' "'$x" 7 n; echo "$?:$n"''',
+        r'''printf -v out "$x[%*.*s]%n" 5 2 "$x" n; echo "$?:$n:$out"''',
+        r'''printf -v out '%*.*d%n' 5 "'�$x" 7 n; echo "$?:$n"''',
+    ),
+    "time_format": (
+        r'''printf "%($x%Y:$x)T%n" 0 n; echo ":$?:$n"''',
+        r'''printf -v out "%16.12(�$x%S:%M:%H)T" "'$x"; echo "$?:$out"''',
+    ),
 }
 
 
