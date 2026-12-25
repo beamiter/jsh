@@ -1,5 +1,7 @@
 # Dynamic NDJSON, rotating keys, array output and startup
 
+> This report measures the first candidate. The [follow-up](PERFORMANCE_PREFIXES_2026-12-25.md) covers the final scanner and randomized pipeline order.
+
 Dynamic NDJSON still has a tail regression in the observed results. All
 four main batches had a lower median and a higher P99. The [independent
 repeat](#independent-repeat-and-same-binary-control) also showed a

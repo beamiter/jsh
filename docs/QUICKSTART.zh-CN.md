@@ -154,16 +154,16 @@ python3 scripts/bench_startup.py --binary old /path/to/old/jsh \
 
 每个版本都会启动独立进程。脚本默认同时记录带超时轮询和阻塞等待两种结果，便于判断 Python 等待子进程退出的方式对 P95 的影响。同时记录子进程的 CPU 时间。可以加上 `--case positional_printf --case literal_script` 测量带位置参数的命令和单命令脚本。只测阻塞等待可以加 `--method blocking`。用 `--case many_positionals` 可验证 4,096 个参数的输出。早期测试见[启动、NDJSON 与数组性能报告](PERFORMANCE_2026-12-25.md)。
 
-[启动与 JSON 尾延迟报告](PERFORMANCE_TAIL_2026-12-25.md)记录了上轮回退。[本轮报告](PERFORMANCE_LAYOUTS_2026-12-25.md)对比了规律轮换和随机打乱字段顺序的开销，也分别测量了 `mapfile` 加载与完整输出。下方命令可复算启动、动态 NDJSON 和数组输出的 P99 变化区间。区间以毫秒为单位，负数表示新版耗时更短。如果区间跨过零，现有样本还不足以判断快慢。
+[首轮测试](PERFORMANCE_LAYOUTS_2026-12-25.md)分别测量了 `mapfile` 加载与完整输出，也对同一程序做了两组计时，用来判断测量本身的波动。[最终报告](PERFORMANCE_PREFIXES_2026-12-25.md)对比了四个逻辑 CPU 上的动态 NDJSON、规律轮换字段、随机打乱字段、数组输出与启动延迟。流水线测试用 `--order-seed` 指定种子，每四对测量中新旧版各先跑两次。
+
+在仓库根目录运行以下命令可复算变化区间。区间以毫秒为单位，负数表示新版耗时更短。如果区间跨过零，现有样本还不足以判断快慢。
 
 ```sh
-d=docs/performance/layouts_2026-12-25
+d=docs/performance/prefixes_2026-12-25
 python3 scripts/summarize_startup.py "$d"/launch-*.json
-python3 scripts/summarize_pipelines.py --case ndjson_dynamic_sum \
-  "$d/primary-1.json" "$d/dynamic-1.json" "$d/primary-2.json" "$d/dynamic-2.json" \
-  "$d/primary-3.json" "$d/dynamic-3.json" "$d/primary-4.json" "$d/dynamic-4.json"
-python3 scripts/summarize_pipelines.py --case mapfile_lines "$d"/primary-*.json
-python3 scripts/summarize_pipelines.py "$d"/layouts-*.json
+python3 scripts/summarize_pipelines.py "$d"/dynamic-*.json
+python3 scripts/summarize_pipelines.py "$d"/main-*.json
+python3 scripts/summarize_pipelines.py "$d"/controls-*.json
 ```
 
 ## 启动时启用 Bash 常用选项

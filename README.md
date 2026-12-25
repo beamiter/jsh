@@ -1624,8 +1624,10 @@ cargo bench --bench bench_streaming
 ```
 
 The streaming benchmark compares individual operations on identical generated
-inputs. The [interleaved records and array output report](docs/PERFORMANCE_LAYOUTS_2026-12-25.md)
-covers dynamic NDJSON, repeating and shuffled field order, printing large
+inputs. See the [final comparison across four CPUs](docs/PERFORMANCE_PREFIXES_2026-12-25.md)
+for numeric reductions, array output and startup. The
+[interleaved records and array output report](docs/PERFORMANCE_LAYOUTS_2026-12-25.md)
+covers the first round of dynamic NDJSON, shuffled field order, printing large
 arrays and four batches of startup P99 measurements.
 The [startup and JSON tail latency report](docs/PERFORMANCE_TAIL_2026-12-25.md)
 includes per-CPU P99 launch times and P95 intervals for changing records,
@@ -1681,6 +1683,9 @@ paired reports from the same builds. The first estimates the change in P99
 launch latency. The second estimates changes in both P95 and P99 pipeline
 time. Use `--case ndjson_dynamic_file_sum` to read a named file, or
 `--case ndjson_irregular_layout_sum` for shuffled field layouts.
+When comparing two builds, use `--order-seed 3301` to shuffle which
+build goes first, balanced every four measured pairs. The report records
+the resulting order for each workload.
 
 With `nu` on PATH, run the separate 17-query Nushell comparison using
 
