@@ -140,6 +140,30 @@ fn execfail_only_allows_the_parent_shell_to_continue() {
 }
 
 #[test]
+fn failed_exec_distinguishes_explicit_paths_from_lookup_failures_for_exit_traps() {
+    for (program, status, stdout) in [
+        ("/jsh-no-exec-861f725a", 127, ""),
+        ("./jsh-no-exec-861f725a", 127, ""),
+        ("/dev/null", 126, ""),
+        ("jsh-no-exec-861f725a", 127, "exit=127\n"),
+    ] {
+        let body = format!("trap 'echo exit=$?' EXIT; exec {program} 2>/dev/null; echo survived");
+        let actual = run(env!("CARGO_BIN_EXE_jsh"), &body, &[]);
+        assert_eq!(actual.status.code(), Some(status), "{body}: {actual:?}");
+        assert_eq!(actual.stdout, stdout.as_bytes(), "{body}");
+        assert!(actual.stderr.is_empty(), "{body}: {actual:?}");
+
+        // execfail lets the parent keep its trap. A subshell still exits,
+        // without disturbing the outer shell's EXIT trap.
+        check(&format!("shopt -s execfail; {body}"), &[]);
+        check(
+            &format!("shopt -s execfail; trap 'echo parent=$?' EXIT; ({body}); echo status=$?"),
+            &[],
+        );
+    }
+}
+
+#[test]
 fn explicit_resets_in_asynchronous_groups_distinguish_int_and_quit() {
     for script in [
         r#"{ trap - INT; kill -INT "$BASHPID"; echo unexpected; } & wait $!; echo wait=$?"#,

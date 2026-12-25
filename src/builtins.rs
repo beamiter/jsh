@@ -3879,6 +3879,12 @@ fn builtin_exec(args: &[String], state: &mut ShellState, raw: &crate::expand::By
         .copied()
         .unwrap_or(false);
     if state.in_subshell || (!state.interactive && !execfail) {
+        // With an explicit path Bash discards EXIT before attempting exec.
+        // A missing bare command fails earlier, during PATH lookup. Keep
+        // the trap in that case and whenever the shell will continue.
+        if program.contains('/') {
+            state.traps.remove("EXIT");
+        }
         EXIT_CODE.store(status, std::sync::atomic::Ordering::SeqCst);
         EXIT_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
     }
