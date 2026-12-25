@@ -445,17 +445,20 @@ impl JsonReduction {
         valid.then_some(self)
     }
 
-    /// One successfully decoded record. Count includes nulls and missing
-    /// fields, whereas the other numeric operations ignore them.
+    /// Resolve the numeric accumulator once per buffer. Count includes
+    /// nulls and missing fields, whereas other operations ignore them.
     #[inline]
-    pub(super) fn push_number(&mut self, sample: Option<NumericValue>) {
+    pub(super) fn number_sink(&mut self) -> impl FnMut(Option<NumericValue>) + '_ {
         let Reduction::Numeric(NumericReduction { acc, .. }) = &mut self.0 else {
             unreachable!("numeric stream projection")
         };
-        if let Some(number) = sample {
-            acc.add(number);
-        } else if matches!(acc.fold, Fold::Count) {
-            acc.n += 1;
+        let count = matches!(acc.fold, Fold::Count);
+        move |sample| {
+            if let Some(number) = sample {
+                acc.add(number);
+            } else if count {
+                acc.n += 1;
+            }
         }
     }
 

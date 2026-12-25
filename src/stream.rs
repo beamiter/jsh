@@ -121,23 +121,26 @@ impl RecordReader {
             return Ok(false);
         }
         let old_len = self.buffer.len();
-        self.buffer.resize(old_len + chunk, 0);
+        // A pipe can return only a few bytes of a full-size request.
+        // Do not zero the entire window or expose its unwritten tail.
+        self.buffer.reserve(chunk);
         loop {
             if let Some(status) = crate::signal::pending_status() {
-                self.buffer.truncate(old_len);
                 return Err(RecordReadError::Signal(status));
             }
-            // SAFETY: this slice is the writable tail of the resized buffer.
-            let read =
-                unsafe { libc::read(self.fd, self.buffer[old_len..].as_mut_ptr().cast(), chunk) };
+            let tail = &mut self.buffer.spare_capacity_mut()[..chunk];
+            // SAFETY: read writes at most chunk bytes into the exclusively
+            // borrowed spare capacity and does not read its old contents.
+            let read = unsafe { libc::read(self.fd, tail.as_mut_ptr().cast(), chunk) };
             if read >= 0 {
+                // SAFETY: only the bytes initialized by a successful read
+                // are appended. Errors and retries leave the length intact.
+                unsafe { self.buffer.set_len(old_len + read as usize) };
                 self.input_remaining -= read as u64;
-                self.buffer.truncate(old_len + read as usize);
                 return Ok(read > 0);
             }
             let error = io::Error::last_os_error();
             if error.kind() != io::ErrorKind::Interrupted {
-                self.buffer.truncate(old_len);
                 return Err(RecordReadError::Io(error));
             }
         }
@@ -550,6 +553,36 @@ mod tests {
     use super::{BoundedFdReader, RecordReadError, RecordReader};
     use std::io::{Read, Seek, Write};
     use std::os::fd::AsRawFd;
+
+    #[test]
+    fn short_reads_and_retry_only_publish_initialized_bytes() {
+        let (mut writer, input) = std::os::unix::net::UnixStream::pair().unwrap();
+        input.set_nonblocking(true).unwrap();
+        let mut reader = RecordReader::new(input.as_raw_fd(), true, 64 * 1024);
+        writer.write_all(b"first\npar").unwrap();
+        assert_eq!(
+            reader.next_record_slice(b'\n').unwrap().unwrap(),
+            b"first\n"
+        );
+        // Drain all currently available data, retaining only the split line.
+        assert!(matches!(
+            reader.next_record_slice(b'\n'),
+            Err(RecordReadError::Io(err)) if err.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        assert_eq!(reader.buffer(), b"par");
+        writer.write_all(b"tial\nx").unwrap();
+        drop(writer);
+        assert_eq!(
+            reader.next_record_bounded(b'\n', 8).unwrap().unwrap(),
+            b"partial\n"
+        );
+        assert!(matches!(
+            reader.next_record_bounded(b'\n', 0),
+            Err(RecordReadError::Limit)
+        ));
+        assert_eq!(reader.next_record_bounded(b'\n', 1).unwrap().unwrap(), b"x");
+        assert!(reader.next_record_bounded(b'\n', 0).unwrap().is_none());
+    }
 
     #[test]
     fn bounded_bytes_distinguish_exact_eof_and_restore_a_seekable_tail() {

@@ -62,7 +62,9 @@ fn a_lazy_source_into_an_aggregate_stops_on_a_signal() {
 
 fn interrupt_blocked_reader(stage: &str) {
     for (reader, prefix) in [
-        ("from-ndjson --strict", "{\"p\":1,\"socre\":2}\n"),
+        // Retain a split line while the next read blocks. Cancellation
+        // must not turn those bytes into a malformed final record.
+        ("from-ndjson --strict", "{\"p\":1,\"socre\":2}\n{\"p\":"),
         ("from-json --stream", "[{\"p\":1,\"socre\":2},"),
         ("from-csv", "p,socre\n1,2\n"),
     ] {

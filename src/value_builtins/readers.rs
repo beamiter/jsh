@@ -219,7 +219,8 @@ impl ReadTarget for ReduceRows {
         Box::new(move || {
             while let Some(row) = source(&mut parser) {
                 // Split lines and general JSON use the ordinary decoder.
-                parser.fold.as_mut().unwrap().push_number(row.as_number());
+                let mut push = parser.fold.as_mut().unwrap().number_sink();
+                push(row.as_number());
             }
             crate::pipeline_data::check_stream_completion()
                 .inspect_err(|_| crate::pipeline_data::attribute_stream_failure(self.stage))?;
@@ -297,7 +298,9 @@ fn file_reader(name: &str, path: &str) -> Result<BufReader<io::Take<PrivateFd>>,
             Ok(PrivateFd::from_file(file)?.take(end))
         })
         .map(|file| match name {
-            "from-json" => BufReader::with_capacity(super::json_array::BUFFER_BYTES, file),
+            "from-json" | "from-ndjson" => {
+                BufReader::with_capacity(super::json_array::BUFFER_BYTES, file)
+            }
             _ => BufReader::new(file),
         })
         .map_err(|error| {
@@ -479,9 +482,17 @@ fn file_source(
     let mut line = Vec::new();
     Ok(move |parser: &mut LineParser| {
         while !parser.finished && crate::signal::pending_status().is_none() {
-            // Parse complete buffered lines in place. A refill, a split
-            // line or a final line without LF still uses bounded read_until.
-            let bytes = reader.buffer();
+            // Include the first line of each new buffer in the batch. Only
+            // split lines and a final line without LF need copying.
+            let bytes = match reader.fill_buf() {
+                Ok([]) => return None,
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    record_stream_failure(format!("{name}: {error}"));
+                    return None;
+                }
+            };
             let bytes = &bytes[..bytes.len().min(MAX_OPEN_FILE_BYTES)];
             if let Some((value, len)) = parser.buffered_projection(bytes) {
                 reader.consume(len);
@@ -640,6 +651,9 @@ impl LineParser {
     /// split CRLF and trailing junk, so normal line framing can resume.
     #[inline]
     fn buffered_projection(&mut self, bytes: &[u8]) -> Option<(Option<Value>, usize)> {
+        if bytes.is_empty() {
+            return None;
+        }
         let LineFormat::Json {
             projection: Some(plan),
             ..
@@ -653,18 +667,21 @@ impl LineParser {
             };
             let visitor = numbers.visitor();
             let mut scan = visitor.buffered_objects();
+            let mut push = fold.number_sink();
             let mut rest = bytes;
+            let mut rows = 0;
             while let Some((number, used)) = scan(rest) {
                 let Some(len) = Self::line_length(rest, used) else {
                     break;
                 };
-                fold.push_number(number);
-                self.line_number += 1;
+                push(number);
+                rows += 1;
                 rest = &rest[len..];
                 if rest.is_empty() || crate::signal::pending_status().is_some() {
                     break;
                 }
             }
+            self.line_number += rows;
             let consumed = bytes.len() - rest.len();
             return (consumed != 0).then_some((None, consumed));
         }
