@@ -876,7 +876,7 @@ impl Editor {
                     KeyModifiers::CONTROL,
                 )
                 | (
-                    KeyCode::Backspace | KeyCode::Char('d' | '.' | 'c' | 'l' | 'u' | 't'),
+                    KeyCode::Backspace | KeyCode::Char('d' | '.' | 'c' | 'l' | 'u' | 't' | '\\'),
                     KeyModifiers::ALT,
                 ) => {
                     self.cancel_completion();
@@ -1031,6 +1031,7 @@ impl Editor {
                     self.move_right();
                 }
             }
+            (KeyCode::Char('\\'), KeyModifiers::ALT) => self.delete_horizontal_space(),
             (KeyCode::Char('t'), KeyModifiers::CONTROL) => self.transpose_graphemes(),
             (KeyCode::Char('t'), KeyModifiers::ALT) => self.transpose_words(),
             (KeyCode::Char('u'), KeyModifiers::ALT) => self.change_word_case(WordCase::Upper),
@@ -3258,6 +3259,21 @@ impl Editor {
         self.cursor = self.grapheme_end_at(start + right.end);
     }
 
+    fn delete_horizontal_space(&mut self) {
+        // Readline deletes spaces and tabs without changing the kill ring.
+        // Count only single-byte clusters, never a space with combining marks.
+        if self.grapheme_start_at_cursor() != self.cursor {
+            return;
+        }
+        let blank = |g: &&str| matches!(*g, " " | "\t");
+        let (left, right) = self.buffer.split_at(self.cursor);
+        let start = self.cursor - left.graphemes(true).rev().take_while(blank).count();
+        let end = self.cursor + right.graphemes(true).take_while(blank).count();
+        if start != end {
+            self.remove_range(start, end);
+        }
+    }
+
     fn transpose_graphemes(&mut self) {
         // At EOL transpose the last two clusters. Never move a line break
         // into an adjacent command, even from a caret inside a cluster.
@@ -4384,6 +4400,47 @@ mod tests {
             .unwrap();
         assert!(matches!(action, KeyAction::Continue));
         assert_eq!(editor.buffer, "echo\nls");
+    }
+
+    #[test]
+    fn alt_backslash_deletes_horizontal_space_as_one_insert_edit() {
+        use crate::environment::EditingMode;
+        let delete = KeyEvent::new(KeyCode::Char('\\'), KeyModifiers::ALT);
+        let undo = KeyEvent::new(KeyCode::Char('_'), KeyModifiers::CONTROL);
+        let redo = KeyEvent::new(KeyCode::Char('_'), KeyModifiers::ALT);
+        for mode in [EditingMode::Emacs, EditingMode::Vi] {
+            let text = "a \r\ne\u{301} \t \t雪\n  b";
+            let at = "a \r\ne\u{301} \t".len();
+            let (_dir, mut editor, mut state, mut history) = vi_test_editor(text, at);
+            state.editing_mode = mode;
+            editor.vi_mode = ViMode::Insert;
+            editor.kills.add("kept", false, false);
+            for key in [delete, redo] {
+                editor.handle_key(key, &mut state, &mut history).unwrap();
+                assert_eq!(
+                    editor.buffer.split_at(editor.cursor),
+                    ("a \r\ne\u{301}", "雪\n  b")
+                );
+                assert_eq!(editor.kills.current(), Some("kept"));
+                editor.handle_key(undo, &mut state, &mut history).unwrap();
+                assert_eq!((editor.buffer.as_str(), editor.cursor), (text, at));
+            }
+        }
+    }
+
+    #[test]
+    fn alt_backslash_preserves_line_breaks_and_whole_clusters() {
+        for (left, right, before, after) in [
+            ("a \r\n", " \tb", "a \r\n", "b"),
+            ("a \t", "\n  b", "a", "\n  b"),
+            ("", " \u{301}x", "", " \u{301}x"),
+            ("🇨 ", " 🇦", "", "🇨🇦"),
+            (" \t", "", "", ""),
+        ] {
+            let (_dir, mut editor, _, _) = vi_test_editor(&format!("{left}{right}"), left.len());
+            editor.delete_horizontal_space();
+            assert_eq!(editor.buffer.split_at(editor.cursor), (before, after));
+        }
     }
 
     #[test]
@@ -6078,6 +6135,7 @@ mod tests {
                 (ctrl('u'), "", " tail end", "git ch"),
                 (ctrl('k'), "git ch", "", " tail end"),
                 (ctrl('w'), "git ", " tail end", "ch"),
+                (alt(KeyCode::Char('\\')), "git ch", "tail end", "雪"),
                 (alt(KeyCode::Backspace), "git ", " tail end", "ch"),
                 (alt(KeyCode::Char('d')), "git ch", " end", " tail"),
                 (ctrl('y'), "git ch雪", " tail end", "雪"),
