@@ -83,6 +83,51 @@ struct Edits {
     typing: bool,
 }
 
+// Keep the newest cut intact even when a single paste exceeds the undo
+// budget. Bound older cuts by both count and allocated bytes.
+const MAX_KILLS: usize = 10;
+
+#[derive(Default)]
+struct KillRing {
+    entries: VecDeque<String>,
+    selected: usize,
+}
+
+impl KillRing {
+    fn add(&mut self, cut: &str, consecutive: bool, backward: bool) {
+        if !consecutive || self.entries.is_empty() {
+            self.entries.push_front(cut.to_owned());
+            self.selected = 0;
+        } else if backward {
+            self.entries[0].insert_str(0, cut);
+        } else {
+            self.entries[0].push_str(cut);
+        }
+        let mut bytes: usize = self.entries.iter().map(String::capacity).sum();
+        while self.entries.len() > 1 && (self.entries.len() > MAX_KILLS || bytes > MAX_EDIT_BYTES) {
+            bytes -= self.entries.pop_back().unwrap().capacity();
+        }
+    }
+
+    fn current(&self) -> Option<&str> {
+        self.entries.get(self.selected).map(String::as_str)
+    }
+
+    // Selection affects the next Ctrl-Y, but a new cut always goes ahead
+    // of the previous newest entry, regardless of what was last selected.
+    fn rotate(&mut self) -> Option<&str> {
+        let len = self.entries.len();
+        for offset in 1..len {
+            let index = (self.selected + offset) % len;
+            if is_editable_text(&self.entries[index]) {
+                self.selected = index;
+                return self.current();
+            }
+        }
+        None
+    }
+}
+
 // Reuse only visible rows without transient overlays. Keep the hint too,
 // since its highlighted parameter follows the cursor.
 #[derive(Default)]
@@ -180,7 +225,8 @@ pub struct Editor {
     cursor: usize,                // byte position in buffer
     vertical_goal: Option<usize>, // display column before consecutive vertical motions
     // Readline-style cut text. Local to this editor, retained across prompts.
-    kill_buffer: String,
+    kills: KillRing,
+    last_yank: Option<std::ops::Range<usize>>,
     last_was_kill: bool,
     edits: Edits,
     history_draft: Option<(String, usize, Edits)>,
@@ -306,7 +352,8 @@ impl Editor {
             buffer: String::new(),
             cursor: 0,
             vertical_goal: None,
-            kill_buffer: String::new(),
+            kills: KillRing::default(),
+            last_yank: None,
             last_was_kill: false,
             edits: Edits::default(),
             history_draft: None,
@@ -353,6 +400,7 @@ impl Editor {
         self.cursor = 0;
         self.vertical_goal = None;
         self.last_was_kill = false;
+        self.last_yank = None;
         self.suggestion = None;
         self.edits = Edits::default();
         self.history_draft = None;
@@ -520,6 +568,7 @@ impl Editor {
                         self.ai_explanation = None;
                         match result {
                             Err(reason) => {
+                                self.last_yank = None;
                                 self.ai_error = Some(format!("Paste rejected: {reason}"))
                             }
                             Ok(text) => {
@@ -571,6 +620,7 @@ impl Editor {
     }
 
     fn paste_command(&mut self, mut text: String) {
+        self.last_yank = None;
         self.argument_recall = None;
         if text.is_empty() {
             return;
@@ -661,6 +711,19 @@ impl Editor {
             && self.vi_mode == ViMode::Normal;
         let panel = self.search_mode.is_some() || self.workflow_mode.is_some();
         let was_typing = std::mem::take(&mut self.edits.typing);
+        // Repeated yank-pop replaces only the preceding yank. Keep the
+        // original undo checkpoint, even when cycling through large cuts.
+        if !vi_normal
+            && !panel
+            && key.code == KeyCode::Char('y')
+            && key.modifiers == KeyModifiers::ALT
+        {
+            self.argument_recall = None;
+            self.last_was_kill = false;
+            self.yank(true);
+            return Ok(KeyAction::Continue);
+        }
+        self.last_yank = None;
         if !vi_normal
             && !panel
             && key.code == KeyCode::Char('.')
@@ -945,7 +1008,7 @@ impl Editor {
                 self.kill_to(self.forward_word_end(), consecutive);
             }
             (KeyCode::Char('y'), KeyModifiers::CONTROL) => {
-                self.yank();
+                self.yank(false);
             }
             (KeyCode::Char('r'), KeyModifiers::CONTROL) => {
                 self.search_mode = Some(SearchMode::open(history));
@@ -3145,25 +3208,37 @@ impl Editor {
         let end = self.grapheme_end_at(self.cursor.max(target));
         let cut = &self.buffer[start..end];
         // Consecutive kills form a single yank in the original text order.
-        if !consecutive {
-            self.kill_buffer.clear();
-        }
-        if target < self.cursor {
-            self.kill_buffer.insert_str(0, cut);
-        } else {
-            self.kill_buffer.push_str(cut);
-        }
+        self.kills.add(cut, consecutive, target < self.cursor);
         self.remove_range(start, end);
         self.last_was_kill = self.cursor == start;
     }
 
-    fn yank(&mut self) {
-        if self.kill_buffer.is_empty() || !is_editable_text(&self.kill_buffer) {
+    fn yank(&mut self, cycle: bool) {
+        let (range, text) = if cycle {
+            let Some(range) = self.last_yank.take() else {
+                return;
+            };
+            if self.buffer.get(range.clone()) != self.kills.current() {
+                return;
+            }
+            (range, self.kills.rotate())
+        } else {
+            let start = self.grapheme_start_at_cursor();
+            (
+                start..start,
+                self.kills.current().filter(|text| is_editable_text(text)),
+            )
+        };
+        let Some(text) = text else {
             return;
-        }
-        let start = self.grapheme_start_at_cursor();
-        self.buffer.insert_str(start, &self.kill_buffer);
-        self.cursor = self.grapheme_end_at(start + self.kill_buffer.len());
+        };
+        let start = range.start;
+        self.buffer.replace_range(range, text);
+        let end = start + text.len();
+        self.cursor = self.grapheme_end_at(end);
+        // The visible caret can move past a suffix that joined the inserted
+        // grapheme. Remember exactly which bytes belong to the yank.
+        self.last_yank = Some(start..end);
     }
 
     /// Keep edits atomic even if completion or insertion joined the two
@@ -4131,7 +4206,7 @@ mod tests {
                     .unwrap();
             }
             assert_eq!(editor.buffer, "before\n\nafter");
-            assert_eq!(editor.kill_buffer, "雪 e\u{301}👍🏽 tail");
+            assert_eq!(editor.kills.current(), Some("雪 e\u{301}👍🏽 tail"));
             let action = editor
                 .handle_key(
                     KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
@@ -4204,7 +4279,7 @@ mod tests {
                 .unwrap();
             assert_eq!(&editor.buffer[..editor.cursor], before, "{key}");
         }
-        assert_eq!(editor.kill_buffer, "e\u{301}");
+        assert_eq!(editor.kills.current(), Some("e\u{301}"));
         assert_eq!(editor.buffer, "echo /中文 👍🏽");
     }
 
@@ -4212,25 +4287,85 @@ mod tests {
     fn yank_is_local_to_insert_mode_and_cannot_insert_terminal_controls() {
         let (_dir, mut editor, mut state, mut history) = vi_test_editor("ls", 0);
         let yank = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
-        editor.kill_buffer = "echo ".into();
+        editor.kills.add("echo ", false, false);
         editor
             .handle_vi_key(yank, &mut state, &mut history)
             .unwrap();
         assert_eq!(editor.buffer, "ls");
         editor.vi_mode = ViMode::Insert;
         for forbidden in ["\x1b[31m", "\u{202e}", "a\rb"] {
-            editor.kill_buffer = forbidden.into();
+            editor.kills.add(forbidden, false, false);
             editor
                 .handle_vi_key(yank, &mut state, &mut history)
                 .unwrap();
             assert_eq!(editor.buffer, "ls");
         }
-        editor.kill_buffer = "echo\n".into();
+        editor.kills.add("echo\n", false, false);
         let action = editor
             .handle_vi_key(yank, &mut state, &mut history)
             .unwrap();
         assert!(matches!(action, KeyAction::Continue));
         assert_eq!(editor.buffer, "echo\nls");
+    }
+
+    #[test]
+    fn yank_pop_cycles_only_inserted_bytes_and_undo_restores_the_original_draft() {
+        use crate::environment::EditingMode;
+        let ctrl = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
+        let alt = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::ALT);
+        for mode in [EditingMode::Emacs, EditingMode::Vi] {
+            // The first yank joins the leading regional indicator of the suffix.
+            let (_dir, mut editor, mut state, mut history) = vi_test_editor("🇳 tail", 0);
+            state.editing_mode = mode;
+            editor.vi_mode = ViMode::Insert;
+            for text in ["雪", "\x1b[31m", "e\u{301}", "🇨"] {
+                editor.kills.add(text, false, false);
+            }
+            for (key, left, right) in [
+                (ctrl('y'), "🇨🇳", " tail"),
+                (alt('y'), "e\u{301}", "🇳 tail"),
+                (alt('y'), "雪", "🇳 tail"),
+                (alt('y'), "🇨🇳", " tail"),
+                (alt('y'), "e\u{301}", "🇳 tail"),
+                (ctrl('_'), "", "🇳 tail"),
+                (alt('_'), "e\u{301}", "🇳 tail"),
+                // Redo and even a no-op motion end the yank-pop sequence.
+                (alt('y'), "e\u{301}", "🇳 tail"),
+                (ctrl('e'), "e\u{301}🇳 tail", ""),
+                (ctrl('y'), "e\u{301}🇳 taile\u{301}", ""),
+                (ctrl('e'), "e\u{301}🇳 taile\u{301}", ""),
+                (alt('y'), "e\u{301}🇳 taile\u{301}", ""),
+            ] {
+                editor.handle_key(key, &mut state, &mut history).unwrap();
+                assert_eq!(
+                    editor.buffer.split_at(editor.cursor),
+                    (left, right),
+                    "{key:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn kill_ring_preserves_cut_order_and_bounds_retained_storage() {
+        let mut ring = KillRing::default();
+        for n in 0..=MAX_KILLS {
+            ring.add(&n.to_string(), false, false);
+        }
+        assert_eq!(ring.entries.len(), MAX_KILLS);
+        assert_eq!(ring.entries.back().unwrap(), "1");
+        ring.rotate();
+        ring.add("new", false, false);
+        assert_eq!(ring.current(), Some("new"));
+        assert_eq!(ring.rotate(), Some(MAX_KILLS.to_string().as_str()));
+        ring.add(&"x".repeat(MAX_EDIT_BYTES), false, false);
+        assert_eq!(ring.entries.len(), 1);
+        ring.add("y", true, true);
+        assert_eq!(ring.current().unwrap().len(), MAX_EDIT_BYTES + 1);
+        assert_eq!(ring.rotate(), None);
+        ring.add("short", false, false);
+        assert_eq!(ring.entries.len(), 1);
+        assert_eq!(ring.current(), Some("short"));
     }
 
     #[test]
@@ -5780,7 +5915,7 @@ mod tests {
                 editor.buffer = "git checkout tail end".into();
                 editor.cursor = "git checkout".len();
                 editor.completion_menu = Some(menu_of(&["checkout", "cherry-pick"], "ch"));
-                editor.kill_buffer = "雪".into();
+                editor.kills.add("雪", false, false);
                 editor.last_was_kill = false;
                 editor.handle_key(key, &mut state, &mut history).unwrap();
                 assert!(editor.completion_menu.is_none());
@@ -5789,7 +5924,7 @@ mod tests {
                     (before, after),
                     "{key:?}"
                 );
-                assert_eq!(editor.kill_buffer, cut, "{key:?}");
+                assert_eq!(editor.kills.current(), Some(cut), "{key:?}");
             }
         }
     }

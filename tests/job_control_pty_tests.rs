@@ -422,6 +422,25 @@ fn editor_yanks_consecutive_kills_across_prompts_and_preserves_word_order() {
 }
 
 #[test]
+fn editor_yank_pop_rotates_across_prompts_and_stops_after_paste() {
+    let mut shell = TerminalShell::start();
+    // Two consecutive cuts make one entry, then a second prompt adds another.
+    shell.send("雪/👍🏽/\x1b\x7f\x17:\r");
+    shell.expect(PROMPT_READY);
+    shell.send("new\x15:\r");
+    shell.expect(PROMPT_READY);
+    shell.send("echo \x19\x1by > cycled\r");
+    shell.expect(PROMPT_READY);
+    // Ctrl-Y remembers the selected entry. An intervening paste ends cycling.
+    shell.send("echo \x19\x1by\x1b[200~!\x1b[201~\x1by >> cycled\r");
+    shell.expect(PROMPT_READY);
+    assert_eq!(
+        std::fs::read_to_string(shell.home.path().join("cycled")).unwrap(),
+        "雪/👍🏽/\nnew!\n"
+    );
+}
+
+#[test]
 fn a_malformed_paste_keeps_the_draft_and_cannot_submit_a_command() {
     let mut shell = TerminalShell::start_with_env(&[("JSH_TERMINAL_ENTER", "cr")]);
     shell.send("echo 雪");
