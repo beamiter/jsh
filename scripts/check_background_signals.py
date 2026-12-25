@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Compare background signal handling with Bash 5.2 on Unix.
+
+Compare process status, stdout and stderr byte for byte. Exit 1 on any
+difference or 2 if the audit cannot run. Only the standard library is used.
+"""
+
+import argparse
+import resource
+import signal
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+# Every launch probe runs twice, with Bash and then Jsh starting Jsh.
+# Both runs use Bash starting Bash as the reference.
+LAUNCH = {
+    "entry": "trap -p INT QUIT; echo OK",
+    "reset": "trap - INT QUIT; kill -INT $$; kill -QUIT $$; echo OK",
+    "catch": "trap 'echo BAD' INT QUIT; trap -p INT QUIT; kill -INT $$; kill -QUIT $$; echo OK",
+    "child": "trap - INT QUIT; /bin/sh -c 'kill -INT $$; kill -QUIT $$; echo OK'; echo parent-$?",
+    "exec": "trap - INT QUIT; exec /bin/sh -c 'kill -INT $$; kill -QUIT $$; echo OK'",
+    "subshell": (
+        "trap - INT QUIT; (trap -p INT QUIT; "
+        "/bin/sh -c 'kill -INT $$; kill -QUIT $$; echo OK'); echo parent-$?"
+    ),
+    "pipeline": (
+        "trap - INT QUIT; /bin/sh -c 'kill -INT $$; kill -QUIT $$; echo OK' | cat; echo parent-$?"
+    ),
+    "term": "trap 'echo TERM' TERM; kill -TERM $$; echo OK",
+    "hup": "trap 'echo HUP' HUP; kill -HUP $$; echo OK",
+    "ignored": "trap - TERM HUP; trap -p TERM HUP; kill -TERM $$; kill -HUP $$; echo OK",
+}
+
+# A background group shares $$ with its parent. Signal its own BASHPID
+# after the reset instead of racing with the parent's first kill of $!.
+# Bash 5.2's first trap listing inside an asynchronous compound group can
+# promote ignored INT into an inherited ignore for later children. Jsh does
+# not reproduce that side effect. Test explicit resets without that listing.
+GROUPS = {
+    "int-reset": 'trap - INT; kill -INT "$BASHPID"; echo unexpected',
+    "caught-reset": 'trap "echo caught" INT; trap - INT; kill -INT "$BASHPID"',
+    "ignored-reset": 'trap "" INT; trap - INT; kill -INT "$BASHPID"',
+    "catch-after-reset": 'trap - INT; trap "echo hit" INT; kill -INT "$BASHPID"; echo ok',
+    "quit-reset": 'trap - QUIT; kill -QUIT "$BASHPID"; echo ok',
+    "both-reset": 'trap - INT QUIT; kill -QUIT "$BASHPID"; echo ok; kill -INT "$BASHPID"',
+}
+
+WAIT = r'''p=$!; wait "$p"; printf "wait=%s\n" "$?"'''
+
+
+def reset_signals():
+    # Rust ignores SIGPIPE before main, masking a real inherited PIPE ignore.
+    # Start with default PIPE and test an explicit trap in the running shell.
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    for sig in (
+        signal.SIGINT, signal.SIGQUIT, signal.SIGHUP, signal.SIGTERM,
+        signal.SIGCHLD, signal.SIGPIPE, signal.SIGXFSZ, signal.SIGUSR1,
+    ):
+        signal.signal(sig, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_SETMASK, [])
+
+
+def audit(work: Path, bash: Path, jsh: Path) -> int:
+    def run(driver, script, *args):
+        result = subprocess.run(
+            [driver, "--norc", "-c", script, "probe", *args],
+            cwd=work, env={"HOME": str(work), "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"},
+            stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True,
+            preexec_fn=reset_signals, timeout=5,
+        )
+        return result.returncode, result.stdout, result.stderr
+
+    for shell in (bash, jsh):
+        if run(shell, "echo ready; exit 23") != (23, b"ready\n", b""):
+            raise OSError(f"{shell} failed the shell startup check")
+
+    total = failures = 0
+
+    def compare(name, expected, actual):
+        nonlocal total, failures
+        total += 1
+        if expected != actual:
+            failures += 1
+            print(f"{name}\n  Bash {expected!r}\n  Jsh  {actual!r}", file=sys.stderr)
+
+    for name, child in LAUNCH.items():
+        prefix = "trap '' HUP TERM; " if name == "ignored" else ""
+        script = prefix + '"$1" --norc -c "$2" & ' + WAIT
+        expected = run(bash, script, bash, child)
+        for label, driver in (("bash", bash), ("jsh", jsh)):
+            compare(f"{label}/launch/{name}", expected, run(driver, script, jsh, child))
+
+    for name, body in GROUPS.items():
+        prefix = "trap '' INT QUIT; " if name == "both-reset" else ""
+        script = prefix + "{ " + body + "; } & " + WAIT + "; trap -p INT QUIT"
+        compare(f"group/{name}", run(bash, script), run(jsh, script))
+
+    child = '''"$1" --norc -c 'trap -p INT QUIT' '''
+    for name, script in {
+        "monitor": "set -m; " + child + "& " + WAIT,
+        "pipeline": child + "| cat & " + WAIT,
+        "lastpipe": "shopt -s lastpipe; : | " + child + "& " + WAIT,
+        "foreground": child + "& " + WAIT + "; " + child,
+        "other-ignores": """trap '' XFSZ USR1; "$1" --norc -c 'trap -p XFSZ USR1' & """ + WAIT,
+        "chld": "trap '' CHLD; /bin/sh -c 'exit 7' & " + WAIT,
+        "pipe": "trap -p PIPE; trap 'echo caught' PIPE; kill -PIPE $$; trap - PIPE; trap -p PIPE",
+    }.items():
+        compare(name, run(bash, script, bash), run(jsh, script, jsh))
+
+    print(f"total={total} matched={total - failures} differences={failures}")
+    return int(bool(failures))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--jsh", required=True, type=Path)
+    parser.add_argument("--bash", type=Path, default=Path("/bin/bash"))
+    args = parser.parse_args()
+    try:
+        with tempfile.TemporaryDirectory(prefix="jsh-signals-") as root:
+            return audit(Path(root), args.bash.resolve(strict=True), args.jsh.resolve(strict=True))
+    except (OSError, subprocess.SubprocessError) as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
