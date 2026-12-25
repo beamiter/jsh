@@ -1,0 +1,16 @@
+03:21:43 launch cpu=2 nr_throttled=12499 throttled_usec=937063956
+03:22:11 identical cpu=2 nr_throttled=12499 throttled_usec=937063956
+03:22:15 mapfile cpu=2 nr_throttled=12499 throttled_usec=937063956
+03:22:29 finished cpu=2 nr_throttled=12499 throttled_usec=937063956
+03:22:29 launch cpu=0 nr_throttled=12499 throttled_usec=937063956
+03:22:54 identical cpu=0 nr_throttled=12499 throttled_usec=937063956
+03:22:58 mapfile cpu=0 nr_throttled=12499 throttled_usec=937063956
+03:23:12 finished cpu=0 nr_throttled=12499 throttled_usec=937063956
+03:23:12 launch cpu=4 nr_throttled=12499 throttled_usec=937063956
+03:23:43 identical cpu=4 nr_throttled=12499 throttled_usec=937063956
+03:23:47 mapfile cpu=4 nr_throttled=12499 throttled_usec=937063956
+03:24:01 finished cpu=4 nr_throttled=12499 throttled_usec=937063956
+03:24:01 launch cpu=3 nr_throttled=12499 throttled_usec=937063956
+03:24:28 identical cpu=3 nr_throttled=12499 throttled_usec=937063956
+03:24:32 mapfile cpu=3 nr_throttled=12499 throttled_usec=937063956
+03:24:44 finished cpu=3 nr_throttled=12499 throttled_usec=937063956
