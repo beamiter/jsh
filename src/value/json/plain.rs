@@ -94,9 +94,15 @@ pub(super) fn key_prefix<'a, K>(
     if *delimiter != expected {
         return None;
     }
-    let name = horizontal(tail).strip_prefix(b"\"")?;
+    let name = match tail {
+        [b'"', name @ ..] | [b' ', b'"', name @ ..] => name,
+        _ => horizontal(tail).strip_prefix(b"\"")?,
+    };
     let (key, tail) = parse_key(name)?;
-    let rest = horizontal(tail).strip_prefix(b":")?;
+    let rest = match tail {
+        [b':', rest @ ..] => rest,
+        _ => horizontal(tail).strip_prefix(b":")?,
+    };
     Some((key, horizontal(rest)))
 }
 
