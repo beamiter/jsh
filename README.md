@@ -1402,16 +1402,26 @@ suggestion.
 
 Ctrl-U cuts to the start of the current line and Ctrl-K cuts to its end.
 Ctrl-W or Alt-Backspace cuts the preceding word. Alt-D cuts forward.
-Ctrl-Y restores the cut text, even at the next prompt. Consecutive cuts
-stay in their original order. The cut buffer is local to the editor.
-Cutting or pasting with these keys discards a tentative Tab preview first.
+Consecutive cuts form one entry in the original text order. Ctrl-Y inserts
+the selected entry, even at the next prompt. Cutting or pressing Ctrl-Y
+discards a tentative Tab preview first.
+
+Immediately after Ctrl-Y, press Alt-Y to replace just the inserted text
+with an earlier cut (Readline `yank-pop`). Repeat Alt-Y to cycle through
+the entries. Any other key or a terminal paste ends cycling. Your selection
+stays in effect for Ctrl-Y until you make a new cut. Ctrl-Y and all
+following Alt-Y presses count as one undo step.
+
+The editor keeps up to 10 cuts in memory across prompts, with a 1 MiB
+storage limit. If the newest cut alone exceeds the limit, the editor
+keeps only that cut, in full.
 
 Use Ctrl-_ to undo and Alt-_ to redo. In Vi normal mode use `u` and Ctrl-R.
 Consecutive typing forms one step. Paste, cuts and accepted completions
 can be undone separately. Undo cancels a tentative preview first.
 Browsing history preserves the draft's edit history. Each new prompt
-starts fresh. Each direction holds at most 128 steps and 1 MiB of text.
-Larger drafts cannot be saved as undo or redo steps.
+resets undo and redo. Each direction holds at most 128 steps and 1 MiB
+of text. Larger drafts cannot be saved as undo or redo steps.
 
 - **Commands and syntax**: builtins, functions, aliases, `PATH` entries and
   shell keywords; the word after `do`, `then`, `else`, `|`, `&&`, `` ` `` and
