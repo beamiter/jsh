@@ -127,11 +127,18 @@ impl<'a> NumberLayout<'a> {
         let mut rest = bytes;
         let mut sample = None;
         for (i, key) in self.keys[..self.len].iter().enumerate() {
-            let (cell, tail) = plain::plain_cell(rest.strip_prefix(*key)?)?;
+            let after = consume_prefix(rest, key)?;
             if i == self.selected {
+                let (cell, tail) = plain::plain_cell(after)?;
                 sample = cell.number();
+                rest = tail;
+            // Still validate strings in unselected fields, but avoid
+            // constructing a cell when only the end position is needed.
+            } else if let Some(string) = after.strip_prefix(b"\"") {
+                rest = plain::plain_string(string)?.1;
+            } else {
+                rest = plain::plain_cell(after)?.1;
             }
-            rest = tail;
         }
         let rest = match rest {
             [b'}', tail @ ..] => tail,
@@ -141,9 +148,39 @@ impl<'a> NumberLayout<'a> {
     }
 }
 
+/// Match the entire validated prefix, including separators. Two fixed-size
+/// comparisons cover short keys without calling a variable-length memcmp.
+/// The spans meet or overlap, so there is no unchecked gap in the middle.
+#[inline(always)]
+fn consume_prefix<'b>(rest: &'b [u8], key: &[u8]) -> Option<&'b [u8]> {
+    let actual = rest.get(..key.len())?;
+    let matched = match key.len() {
+        4..=8 => (actual[..4] == key[..4]) & (actual[key.len() - 4..] == key[key.len() - 4..]),
+        9..=16 => (actual[..8] == key[..8]) & (actual[key.len() - 8..] == key[key.len() - 8..]),
+        _ => actual == key,
+    };
+    matched.then_some(&rest[key.len()..])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefix_comparison_covers_every_byte_and_never_reads_past_input() {
+        let bytes: Vec<_> = (0..=64).collect();
+        for n in 0..=bytes.len() {
+            let key = &bytes[..n];
+            assert_eq!(consume_prefix(&bytes, key), Some(&bytes[n..]));
+            assert_eq!(consume_prefix(key, key), Some(&[][..]));
+            for i in 0..n {
+                assert_eq!(consume_prefix(&bytes[..i], key), None);
+                let mut changed = bytes.clone();
+                changed[i] ^= 0x80;
+                assert_eq!(consume_prefix(&changed, key), None);
+            }
+        }
+    }
 
     #[test]
     fn rotating_layouts_predict_only_validated_positions_and_stop_on_churn() {
