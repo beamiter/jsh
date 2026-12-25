@@ -19,7 +19,16 @@ from pathlib import Path
 
 from bench_value_pipelines import direct_startup, environment, file_digest
 
-CASES = ("simple", "literal_printf", "short_script", "arguments", "check_file", "run_file")
+CASES = (
+    "simple", "literal_printf", "positional_printf", "literal_script",
+    "short_script", "arguments", "check_file", "run_file",
+)
+
+EXPECTED_STDOUT = {
+    "literal_printf": b"first item=07\nsecond=23\n",
+    "positional_printf": b"<bench>\n<4>\n<first item>\n<>\n<-e>\n<*>\n",
+    "literal_script": b"<first item>\n<>\n",
+}
 
 
 def invocation(case: str, directory: Path) -> list[str]:
@@ -27,6 +36,17 @@ def invocation(case: str, directory: Path) -> list[str]:
         return ["-c", "true"]
     if case == "literal_printf":
         return ["-c", r"""printf '%s=%02d\n' 'first item' 7 second 23"""]
+    if case == "positional_printf":
+        return [
+            "-c", r'''printf '<%s>\n' "$0" "$#" "$@"''',
+            "bench", "first item", "", "-e", "*",
+        ]
+    if case == "literal_script":
+        # Keep the file independent of positional expansion to measure the
+        # cost of reading and launching a single constant builtin.
+        source = directory / "literal.jsh"
+        source.write_bytes(b"#!/usr/bin/env jsh\nprintf '<%s>\\n' 'first item' ''\n")
+        return [source.name]
     if case == "short_script":
         return ["-c", 'n=21; ((n *= 2)); test "$n" -eq 42']
     if case == "arguments":
@@ -82,7 +102,7 @@ def main() -> None:
             argv = invocation(case, Path(tmp))
             commands = {k: ([str(v), "--norc", *argv], None) for k, v in binaries.items()}
             cases[case] = {}
-            expected = b"first item=07\nsecond=23\n" if case == "literal_printf" else b""
+            expected = EXPECTED_STDOUT.get(case, b"")
             for method, timeout in [("timed", 10), ("blocking", None)]:
                 signal.alarm(30 + args.samples * len(commands))
                 try:
