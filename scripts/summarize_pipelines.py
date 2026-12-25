@@ -7,8 +7,8 @@ Resample contiguous nonoverlapping blocks independently within each report.
 The block size must divide every report's sample count. Deltas are candidate
 minus baseline in ms. P50 is the median. P95, P99 and the two endpoints of
 the 95% bootstrap interval use nearest ranks. CPU percentiles and intervals
-use child CPU time with the same resampled rounds as wall time. Keep timed and
-blocking waits separate. Reports predating wait_method used timed waits.
+use child CPU time with the same resampled rounds as wall time. Keep timed,
+blocking and direct waits separate. Reports predating wait_method used timed waits.
 """
 
 import argparse
@@ -16,7 +16,7 @@ import json
 import statistics
 from pathlib import Path
 
-from bench_value_pipelines import paired_first
+from bench_value_pipelines import COUNTERS, paired_first
 from summarize_startup import check_digest, check_samples, interval, percentiles
 
 
@@ -60,7 +60,7 @@ def summarize(args):
             if not isinstance(report["cases"], dict) or not report["cases"]:
                 raise ValueError("expected a non-empty set of cases")
             method = report.get("wait_method", "timed")
-            if method not in ("timed", "blocking"):
+            if method not in ("timed", "blocking", "direct"):
                 raise ValueError("invalid wait_method")
             if reports:
                 if method != first_method:
@@ -76,7 +76,8 @@ def summarize(args):
                 identity = case_identity(case)
                 if cases.setdefault(name, identity) != identity:
                     raise ValueError(f"{name} command, input or output digest differs")
-                check_samples(case, LABELS, count, MEASURES)
+                metrics = ("ms", "cpu_ms", *COUNTERS) if method == "direct" else MEASURES
+                check_samples(case, LABELS, count, metrics)
                 if "order_seed" in report and case.get("first_build") != paired_first(
                     report["order_seed"], name, count
                 ):
@@ -97,10 +98,15 @@ def summarize(args):
             results[label] = {
                 "wall_ms": percentiles(walls[label]),
                 "cpu_ms": percentiles(cpus[label]),
-                "median_peak_rss_kib": statistics.median(
-                    x for run in runs for x in run["peak_rss_kib"]
-                ),
             }
+            if first_method == "direct":
+                results[label]["counter_totals"] = {
+                    key: sum(sum(run[key]) for run in runs) for key in COUNTERS
+                }
+            else:
+                results[label]["median_peak_rss_kib"] = statistics.median(
+                    x for run in runs for x in run["peak_rss_kib"]
+                )
         case["results"] = results
         for percentile in (95, 99):
             key = f"p{percentile}"

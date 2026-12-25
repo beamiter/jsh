@@ -86,7 +86,7 @@ class PairOrderTests(unittest.TestCase):
     def test_unsupported_modes_are_rejected(self):
         for args in [
             ("--references",), ("--nushell",), ("--startup-samples", "2"),
-            ("--case", "json_percentiles"),
+            ("--case", "json_percentiles"), ("--direct-wait", "--blocking-wait"),
         ]:
             with self.subTest(args=args), self.assertRaises(SystemExit) as err:
                 self.run_case("--order-seed", "1", *args)
@@ -121,6 +121,46 @@ class PipelineWaitTests(unittest.TestCase):
                 self.assertEqual(data["wait_method"], method)
                 self.assertEqual(data["cases"]["text_count"]["candidate"]["peak_rss_kib"], [17])
                 self.assertEqual((timed.call_count, blocking.call_count), (0, 4) if options else (4, 0))
+
+    def test_direct_launch_skips_gnu_time_and_excludes_warmup_counters(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root)
+            shell = folder / "count"
+            shell.write_text("#!/bin/sh\nwc -l\n")
+            shell.chmod(0o700)
+            result = folder / "out.json"
+            args = [
+                "bench", "--baseline", str(shell), "--candidate", str(shell),
+                "--case", "text_count", "--samples", "4", "--warmups", "2",
+                "--rows", "8", "--order-seed", "1", "--output", str(result), "--direct-wait",
+            ]
+            with (
+                mock.patch("sys.argv", args), mock.patch("sys.stderr", io.StringIO()),
+                mock.patch.object(bench, "GNU_TIME", folder / "unavailable"),
+            ):
+                bench.main()
+            report = json.loads(result.read_text())
+            self.assertEqual(report["wait_method"], "direct")
+            settings = SimpleNamespace(case=None, files=[result], block_size=4, draws=5, seed=7)
+            summary = summarize(settings)["cases"]["text_count"]["results"]
+            for label in ("baseline", "candidate"):
+                series = report["cases"]["text_count"][label]
+                self.assertNotIn("peak_rss_kib", series)
+                self.assertNotIn("median_peak_rss_kib", summary[label])
+                for key in bench.COUNTERS:
+                    self.assertEqual(len(series[key]), 4)
+                    self.assertEqual(sum(series[key]), summary[label]["counter_totals"][key])
+            series["ru_nivcsw"].pop()
+            result.write_text(json.dumps(report))
+            with self.assertRaisesRegex(ValueError, "ru_nivcsw"):
+                summarize(settings)
+
+    def test_direct_launch_still_checks_bytes_and_exit_status(self):
+        with tempfile.TemporaryDirectory() as root:
+            case = bench.Case("true", bench.digest(b"ok"))
+            for cmd in ("printf wrong", "printf ok; exit 23", "printf ok; echo bad >&2"):
+                with self.subTest(cmd=cmd), self.assertRaises(RuntimeError):
+                    bench.measure(Path(root), ["/bin/sh", "-c", cmd], None, case, direct={})
 
     def test_blocking_reports_exit_status_and_stderr(self):
         handler = signal.getsignal(signal.SIGALRM)
@@ -204,7 +244,7 @@ class PipelineTests(unittest.TestCase):
 
     def test_wait_methods_do_not_mix(self):
         data = report(21, 40)
-        for method in ("timed", "blocking", "invalid", None, False):
+        for method in ("timed", "blocking", "direct", "invalid", None, False):
             data["wait_method"] = method
             self.b.write_text(json.dumps(data))
             with self.subTest(method=method):

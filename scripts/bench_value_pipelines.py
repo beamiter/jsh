@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Compare local jsh builds or compare jsh and Nu on deterministic workloads.
 
-Run on Linux with GNU time. Results include process and timer startup, every
-sample and the independent output digest. No network or third-party modules.
+Run on Linux. The default timer includes GNU time. Use --direct-wait to
+launch the shell directly and collect context switches instead of peak RSS.
+Every mode checks the output digest. No network or third-party modules.
 """
 
 from __future__ import annotations
@@ -741,21 +742,27 @@ def run_blocking(args: list[str | Path], *, timeout: float, **kwargs) -> subproc
         return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
 
 
+# Only this benchmark waits for children during a measurement. These
+# counters accumulate, so differences describe the one command just run.
+# ru_maxrss is a high-water mark and cannot be differenced this way.
+COUNTERS = ("ru_nvcsw", "ru_nivcsw", "ru_minflt", "ru_majflt")
+
+
 def measure(
     directory: Path, command: list[str], source: str | None, case: Case,
-    *, blocking_wait: bool = False,
-) -> tuple[float, int, float]:
+    *, blocking_wait: bool = False, direct: dict[str, list[int]] | None = None,
+) -> tuple[float, int | None, float]:
     input_path = directory / source if source else Path(os.devnull)
     output = directory / "stdout"
     saved = directory / case.saved if case.saved else None
     if saved:
         saved.unlink(missing_ok=True)
     stats = directory / "rss"
-    args = [GNU_TIME, "-f", "%M", "-o", str(stats), *command]
+    args = command if direct is not None else [GNU_TIME, "-f", "%M", "-o", str(stats), *command]
     env = environment(directory)
-    run = run_blocking if blocking_wait else subprocess.run
+    run = run_blocking if blocking_wait or direct is not None else subprocess.run
     with input_path.open("rb") as stdin, output.open("wb") as stdout:
-        before = child_cpu_ms()
+        before = resource.getrusage(resource.RUSAGE_CHILDREN)
         start = time.perf_counter_ns()
         process = run(
             args,
@@ -767,7 +774,11 @@ def measure(
             timeout=120,
         )
         elapsed = (time.perf_counter_ns() - start) / 1e6
-        cpu = child_cpu_ms() - before
+        after = resource.getrusage(resource.RUSAGE_CHILDREN)
+        cpu = ((after.ru_utime + after.ru_stime) - (before.ru_utime + before.ru_stime)) * 1000
+        if direct is not None:
+            for counter in COUNTERS:
+                direct.setdefault(counter, []).append(getattr(after, counter) - getattr(before, counter))
     if process.returncode or process.stderr:
         raise RuntimeError(f"{command!r} exited {process.returncode} with {process.stderr[:500]!r}")
     if saved and output.stat().st_size:
@@ -779,19 +790,20 @@ def measure(
             raise RuntimeError(
                 f"incorrect result for {command!r}, got {sample.read(150)!r} ({actual})"
             )
-    return round(elapsed, 3), int(stats.read_text().strip()), round(cpu, 3)
+    rss = None if direct is not None else int(stats.read_text().strip())
+    return round(elapsed, 3), rss, round(cpu, 3)
 
 
-def summarize(samples: list[tuple[float, int, float]]) -> dict[str, object]:
+def summarize(samples: list[tuple[float, int | None, float]]) -> dict[str, object]:
     durations, rss, cpu = zip(*samples, strict=True)
     return {
         "median_ms": round(statistics.median(durations), 3),
         "p95_ms": sorted(durations)[(95 * len(durations) - 1) // 100],
         "median_cpu_ms": round(statistics.median(cpu), 3),
         "cpu_ms": cpu,
-        "median_peak_rss_kib": statistics.median(rss),
         "ms": durations,
-        "peak_rss_kib": rss,
+        **({"median_peak_rss_kib": statistics.median(rss), "peak_rss_kib": rss}
+           if rss[0] is not None else {}),
     }
 
 
@@ -810,7 +822,12 @@ def main() -> None:
     parser.add_argument("--rows", type=int, default=300000)
     parser.add_argument("--warmups", type=int, default=1)
     parser.add_argument("--samples", type=int, default=6)
-    parser.add_argument(
+    wait = parser.add_mutually_exclusive_group()
+    wait.add_argument(
+        "--direct-wait", action="store_true",
+        help="launch directly with a blocking wait and record scheduling counters instead of RSS",
+    )
+    wait.add_argument(
         "--blocking-wait", action="store_true",
         help="block while waiting for GNU time, with a 120-second alarm per run",
     )
@@ -846,8 +863,10 @@ def main() -> None:
         parser.error(
             "use positive samples, nonnegative warmups/startup samples and 5 to 1000000 rows"
         )
-    if not sys.platform.startswith("linux") or not GNU_TIME.is_file():
-        parser.error("this benchmark needs Linux and GNU time (set GNU_TIME to its path)")
+    if not sys.platform.startswith("linux"):
+        parser.error("this benchmark needs Linux")
+    if not args.direct_wait and not GNU_TIME.is_file():
+        parser.error("set GNU_TIME to the GNU time path or use --direct-wait")
     binaries = {"baseline": args.baseline.resolve()} if args.baseline else {}
     binaries["candidate"] = args.candidate.resolve()
     cases = {}
@@ -856,11 +875,16 @@ def main() -> None:
         "system": f"{platform.system()} {platform.machine()}",
         "cpu_affinity_count": len(os.sched_getaffinity(0)),
         "cpu_affinity": sorted(os.sched_getaffinity(0)),
-        "wait_method": "blocking" if args.blocking_wait else "timed",
+        "wait_method": "direct" if args.direct_wait else "blocking" if args.blocking_wait else "timed",
         "method": (
             "Alternate fresh processes. " if args.order_seed is None else
             "Alternate warmups, then randomize first build in balanced blocks of four pairs. "
-        ) + "Wall and child CPU times include GNU time. Peak RSS uses %M. Verify SHA-256 after every run.",
+        ) + (
+            "Direct launch, blocking wait in a new session with a 120-second alarm. "
+            "Child CPU and counters from getrusage. No RSS. "
+            if args.direct_wait else
+            "Wall and child CPU times include GNU time. Peak RSS uses %M. "
+        ) + "Verify SHA-256 after every run.",
         "binary_sha256": {label: file_digest(path) for label, path in binaries.items()},
         "rows": args.rows,
         "warmups_per_binary": args.warmups,
@@ -1155,6 +1179,7 @@ def main() -> None:
                         **direct_startup(work, expanded, args.startup_samples),
                     }
             samples = {key: [] for key in commands}
+            counters = {key: {} for key in commands}
             first = None
             if args.order_seed is not None:
                 first = paired_first(args.order_seed, name, args.samples)
@@ -1165,7 +1190,12 @@ def main() -> None:
                     order = rotated_order(list(commands), run)
                 for key in order:
                     argv, source = commands[key]
-                    sample = measure(work, argv, source, case, blocking_wait=args.blocking_wait)
+                    # Discard the warmup counters alongside their timings.
+                    metrics = counters[key] if run >= 0 else {}
+                    sample = measure(
+                        work, argv, source, case, blocking_wait=args.blocking_wait,
+                        direct=metrics if args.direct_wait else None,
+                    )
                     if run >= 0:
                         samples[key].append(sample)
             cases[name] = {
@@ -1176,7 +1206,7 @@ def main() -> None:
                 "candidate_stdin": case.candidate_stdin if case.candidate_command else case.stdin,
                 "reference_argv": comparisons.get(name),
                 "output_sha256": case.expected,
-                **{key: summarize(data) for key, data in samples.items()},
+                **{key: {**summarize(data), **counters[key]} for key, data in samples.items()},
             }
             if first is not None:
                 cases[name]["first_build"] = first
