@@ -352,16 +352,16 @@ pub(crate) fn run_workspace_command(
 /// cannot be found anywhere is returned unchanged so the caller's diagnostic
 /// still quotes what the user typed.
 pub(crate) fn resolve_script_path(path: &Path) -> PathBuf {
-    resolve_script_in(path, std::env::var("PATH").ok().as_deref())
+    resolve_script_in(path, || std::env::var("PATH").ok())
 }
 
-/// `resolve_script_path` with the search path passed in, so tests do not have to
-/// mutate the process environment.
-fn resolve_script_in(path: &Path, search_path: Option<&str>) -> PathBuf {
-    if path.to_string_lossy().contains('/') || path.is_file() {
+/// Delay copying PATH until a bare name needs a search. The callable also
+/// lets tests verify lookup behavior without changing the process environment.
+fn resolve_script_in(path: &Path, search_path: impl FnOnce() -> Option<String>) -> PathBuf {
+    if path.as_os_str().as_encoded_bytes().contains(&b'/') || path.is_file() {
         return path.to_path_buf();
     }
-    for dir in search_path.unwrap_or("").split(':') {
+    for dir in search_path().as_deref().unwrap_or("").split(':') {
         let dir = if dir.is_empty() { "." } else { dir };
         let candidate = Path::new(dir).join(path);
         if candidate.is_file() {
@@ -949,24 +949,28 @@ mod tests {
         std::fs::create_dir(&bin).expect("mkdir bin");
         std::fs::write(bin.join("onpath.sh"), "true\n").expect("write script");
 
-        let search = bin.to_str().unwrap();
+        let search = || Some(bin.to_str().unwrap().to_owned());
         assert_eq!(
-            resolve_script_in(Path::new("onpath.sh"), Some(search)),
+            resolve_script_in(Path::new("onpath.sh"), search),
             bin.join("onpath.sh")
         );
-        // A slash means "use this path", even when the basename is on PATH.
-        assert_eq!(
-            resolve_script_in(Path::new("./onpath.sh"), Some(search)),
-            PathBuf::from("./onpath.sh")
-        );
+        // A slash or an existing file in the cwd must avoid even reading PATH.
+        let local = Path::new("Cargo.toml");
+        assert!(local.is_file());
+        for direct in [Path::new("./onpath.sh"), local] {
+            assert_eq!(
+                resolve_script_in(direct, || panic!("unexpected PATH lookup for {direct:?}")),
+                direct
+            );
+        }
         // A name found nowhere is returned unchanged so the diagnostic can still
         // quote what the user typed.
         assert_eq!(
-            resolve_script_in(Path::new("missing.sh"), Some(search)),
+            resolve_script_in(Path::new("missing.sh"), search),
             PathBuf::from("missing.sh")
         );
         assert_eq!(
-            resolve_script_in(Path::new("onpath.sh"), None),
+            resolve_script_in(Path::new("onpath.sh"), || None),
             PathBuf::from("onpath.sh")
         );
     }
