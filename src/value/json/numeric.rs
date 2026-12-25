@@ -5,14 +5,15 @@ use super::{plain, NumberProjection, NumericValue};
 
 impl NumberProjection<'_> {
     /// First try records where only the selected cell changes. If other
-    /// values change, keep just the key spellings and separators. After
-    /// a key mismatch use ordinary projection for the rest of the batch.
+    /// values change, keep just the key spellings and separators. Try
+    /// predicting a sequence of layouts only after a key mismatch.
     pub(crate) fn buffered_objects<'a>(
         &'a self,
     ) -> impl FnMut(&'a [u8]) -> Option<(Option<NumericValue>, usize)> + 'a {
         let mut first = true;
         let mut run: Option<plain::FieldRun<'a>> = None;
         let mut layout = NumberLayout::default();
+        let mut sequence = LayoutSequence::default();
         move |bytes| {
             let Some(name) = self.field() else {
                 return self.plain_object(bytes);
@@ -33,8 +34,55 @@ impl NumberProjection<'_> {
                 }
                 layout.len = 0;
             }
+            if !sequence.disabled {
+                if let Some(row) = sequence.scan(name, bytes) {
+                    return Some(row);
+                }
+            }
             self.plain_object(bytes)
         }
+    }
+}
+
+/// Interleaved records can follow a repeating sequence of key layouts.
+/// On a miss learn one more position and probe again from the beginning.
+/// Check only one prediction per row. Unrelated keys exhaust the fixed
+/// budget quickly, then use ordinary projection for the remaining rows.
+#[derive(Default)]
+struct LayoutSequence<'a> {
+    slots: [Option<NumberLayout<'a>>; 8],
+    learned: usize,
+    next: usize,
+    disabled: bool,
+}
+
+impl<'a> LayoutSequence<'a> {
+    // Keep the single-layout loop small.
+    #[inline(never)]
+    fn scan(&mut self, name: &str, bytes: &'a [u8]) -> Option<(Option<NumericValue>, usize)> {
+        if let Some(layout) = &self.slots[self.next] {
+            if let Some(row) = layout.scan(bytes) {
+                self.next += 1;
+                if self.next == self.learned {
+                    self.next = 0;
+                }
+                return Some(row);
+            }
+        }
+        let Some(slot) = self.slots.get_mut(self.learned) else {
+            self.disabled = true;
+            return None;
+        };
+        let mut layout = NumberLayout::default();
+        let row = layout.start(bytes, name)?;
+        if layout.len == 0 {
+            self.disabled = true;
+        } else {
+            *slot = Some(layout);
+            self.learned += 1;
+            self.next = 0;
+        }
+        Some(row)
     }
 }
 
@@ -81,7 +129,7 @@ impl<'a> NumberLayout<'a> {
         for (i, key) in self.keys[..self.len].iter().enumerate() {
             let (cell, tail) = plain::plain_cell(rest.strip_prefix(*key)?)?;
             if i == self.selected {
-                sample = Some(cell);
+                sample = cell.number();
             }
             rest = tail;
         }
@@ -89,16 +137,52 @@ impl<'a> NumberLayout<'a> {
             [b'}', tail @ ..] => tail,
             _ => plain::horizontal(rest).strip_prefix(b"}")?,
         };
-        Some((
-            sample.and_then(plain::Cell::number),
-            bytes.len() - rest.len(),
-        ))
+        Some((sample, bytes.len() - rest.len()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotating_layouts_predict_only_validated_positions_and_stop_on_churn() {
+        let rows: Vec<_> = (0..40)
+            .map(|i| {
+                format!(
+                    r#"{{"n":0,"key{}":{},"n":{},"tail":true}}"#,
+                    i % 5,
+                    i + 1,
+                    i
+                )
+            })
+            .collect();
+        let mut sequence = LayoutSequence::default();
+        for (i, row) in rows.iter().enumerate() {
+            let (value, used) = sequence.scan("n", row.as_bytes()).unwrap();
+            assert_eq!(used, row.len());
+            assert!(matches!(value, Some(NumericValue::Int(v)) if v == i as i64));
+        }
+        assert_eq!(sequence.learned, 5);
+        assert_eq!(sequence.next, 0);
+        assert!(!sequence.disabled);
+        // The next prediction matches until the invalid final cell.
+        assert!(sequence
+            .scan("n", br#"{"n":0,"key0":1,"n":9,"tail":1e999}"#)
+            .is_none());
+
+        let changing: Vec<_> = (0..32)
+            .map(|i| format!(r#"{{"k{i}":0,"n":{i}}}"#))
+            .collect();
+        let mut sequence = LayoutSequence::default();
+        for row in &changing {
+            if sequence.scan("n", row.as_bytes()).is_none() {
+                break;
+            }
+        }
+        assert!(sequence.disabled);
+        assert_eq!(sequence.learned, sequence.slots.len());
+    }
 
     #[test]
     fn closing_brace_accepts_horizontal_space_without_crossing_records() {

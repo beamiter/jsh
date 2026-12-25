@@ -424,6 +424,52 @@ fn varying_numeric_layouts_validate_unselected_values_and_key_order() {
 }
 
 #[test]
+fn rotating_numeric_layouts_keep_last_occurrences_and_validate_ignored_cells() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rows: Vec<_> = (0..300)
+        .map(|i| match i % 3 {
+            0 => format!(r#"{{"tag":{i},"n":-1,"n":{i},"ok":true}}"#),
+            1 => format!(r#"{{"n": "{i}", "tag": false}}"#),
+            _ => format!(r#"{{"other":{i},"n":{i}}}"#),
+        })
+        .collect();
+    let sum = (0..300).sum::<i64>();
+    success(
+        &format!("[{}]", rows.join(",")),
+        "math sum n",
+        &sum.to_string(),
+    );
+    let read = |reader: &str, rows: &[String]| {
+        run(
+            dir.path(),
+            &format!("{reader} | math sum n"),
+            rows.join("\r\n").as_bytes(),
+        )
+    };
+    let (out, err) = read("from-ndjson --strict", &rows);
+    assert_eq!(out, format!("{sum}\nstatus 0 0 0\n"), "{err}");
+    assert!(err.is_empty(), "{err}");
+
+    rows.push(r#"{"tag":300,"n":-1,"n":300,"ok":1e999}"#.to_owned());
+    rows.push(r#"{"n":7, "tag":false}"#.to_owned());
+    let (out, err) = read("from-ndjson", &rows);
+    assert_eq!(out, format!("{}\nstatus 0 0 0\n", sum + 7), "{err}");
+    assert!(err.is_empty(), "{err}");
+    let (out, err) = read("from-ndjson --strict", &rows);
+    assert_eq!(out, "status 1 1 1\n", "{err}");
+    assert!(
+        err.contains("line 301, column") && err.contains("number out of range"),
+        "{err}"
+    );
+    check(
+        format!("[{}]", rows.join(",")).as_bytes(),
+        "math sum n",
+        "status 1 1 1\n",
+        "number out of range",
+    );
+}
+
+#[test]
 fn hidden_rows_in_document_slices_are_validated_before_publication() {
     for query in ["take 1", "first 0", "last", "last 0"] {
         check(
