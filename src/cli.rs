@@ -81,9 +81,9 @@ pub struct StartupOptions {
     // Bash's -s and -c may both be set. The command string wins, but
     // both flags remain visible to scripts through $-.
     stdin: bool,
-    // Stdin (including non-terminal Auto) has no script name or explicit
-    // NAME. Keep argv[0] here so a parsed invocation can be run later.
-    stdin_arg0: Option<String>,
+    // Original invocation for stdin, or explicit --argv0 for a script.
+    // Keep it separate from the path the reader actually opens.
+    input_arg0: Option<String>,
 }
 
 impl StartupOptions {
@@ -161,6 +161,7 @@ pub const HELP: &str = concat!(
     "Input:\n",
     "  -c, --command COMMAND  Execute COMMAND; NAME becomes $0\n",
     "  -s, --stdin            Read commands from standard input\n",
+    "      --argv0 NAME       Set $0 for a script file\n",
     "  -n, --noexec, --check  Parse input without executing it\n",
     "  -aefuxCET              Set shell options, e.g. -euc COMMAND\n",
     "  -o NAME, +o NAME       Enable or disable a shell option, e.g. -o pipefail\n",
@@ -304,8 +305,7 @@ fn run_with_workspace(
         return check_input(invocation.input);
     }
 
-    let program = invocation.shell_options.stdin_arg0.take();
-    let stdin_arg0 = || program.unwrap_or_else(|| "jsh".to_owned());
+    let program = invocation.shell_options.input_arg0.take();
     let options = &invocation.shell_options;
     match invocation.input {
         Input::Command {
@@ -316,14 +316,24 @@ fn run_with_workspace(
             Some(binding) => crate::shell::run_workspace_command(&command, arg0, args, binding),
             None => crate::shell::run_cli_command(&command, arg0, args, options),
         },
-        Input::Script { path, args } => crate::shell::run_script_owned(&path, args, Some(options)),
-        Input::Stdin { args } => crate::shell::run_stdin_owned(stdin_arg0(), args, Some(options)),
+        Input::Script { path, args } => {
+            crate::shell::run_script_owned(&path, program, args, Some(options))
+        }
+        Input::Stdin { args } => crate::shell::run_stdin_owned(
+            program.unwrap_or_else(|| "jsh".to_owned()),
+            args,
+            Some(options),
+        ),
         Input::Auto if std::io::stdin().is_terminal() => run_interactive(invocation),
         Input::Auto if invocation.interactive => {
             eprintln!("jsh: option '-i/--interactive' requires a terminal");
             2
         }
-        Input::Auto => crate::shell::run_stdin_owned(stdin_arg0(), Vec::new(), Some(options)),
+        Input::Auto => crate::shell::run_stdin_owned(
+            program.unwrap_or_else(|| "jsh".to_owned()),
+            Vec::new(),
+            Some(options),
+        ),
     }
 }
 
@@ -531,6 +541,18 @@ fn parse_args(mut args: Vec<OsString>, supervised: bool) -> Result<ParseResult, 
                 index += 1;
                 continue;
             }
+            "--argv0" => {
+                if shell_options.input_arg0.is_some() {
+                    return Err(CliError::new("option '--argv0' may only be specified once"));
+                }
+                shell_options.input_arg0 = Some(required_utf8(
+                    &args,
+                    index + 1,
+                    "option '--argv0' requires a name",
+                )?);
+                index += 2;
+                continue;
+            }
             "--command" => {
                 command = true;
                 index += 1;
@@ -570,8 +592,12 @@ fn parse_args(mut args: Vec<OsString>, supervised: bool) -> Result<ParseResult, 
         }
     }
 
-    if !command && (shell_options.stdin || args.get(index).is_none_or(|path| path == "-")) {
-        shell_options.stdin_arg0 = args
+    let stdin = shell_options.stdin || args.get(index).is_none_or(|path| path == "-");
+    if shell_options.input_arg0.is_some() && (command || stdin) {
+        return Err(CliError::new("option '--argv0' requires a script file"));
+    }
+    if !command && stdin {
+        shell_options.input_arg0 = args
             .first_mut()
             .and_then(|name| std::mem::take(name).into_string().ok());
     }
@@ -795,6 +821,10 @@ mod tests {
     #[test]
     fn validates_errors_and_conflicts() {
         assert!(parse_from(["jsh", "--wat"]).is_err());
+        assert!(parse_from(["jsh", "--argv0"]).is_err());
+        assert!(parse_from(["jsh", "--argv0", "name", "-"]).is_err());
+        assert!(parse_from(["jsh", "--argv0", "name", "-c", "true"]).is_err());
+        assert!(parse_from(["jsh", "--argv0", "a", "--argv0", "b", "script"]).is_err());
         assert!(parse_from(["jsh", "-c"]).is_err());
         assert!(parse_from(["jsh", "--rcfile"]).is_err());
         assert!(parse_from(["jsh", "--norc", "--rcfile", "x"]).is_err());

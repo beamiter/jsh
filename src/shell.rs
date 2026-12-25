@@ -490,15 +490,16 @@ fn resolve_script_in(path: &Path, search_path: impl FnOnce() -> Option<String>) 
 
 /// Execute a script file without loading startup files, history, or sessions.
 pub fn run_script(path: &Path, args: &[String]) -> i32 {
-    run_script_owned(path, args.to_vec(), None)
+    run_script_owned(path, None, args.to_vec(), None)
 }
 
 pub(crate) fn run_script_owned(
     path: &Path,
+    name: Option<String>,
     args: Vec<String>,
     cli: Option<&StartupOptions>,
 ) -> i32 {
-    let arg0 = path.to_string_lossy().into_owned();
+    let arg0 = name.unwrap_or_else(|| path.to_string_lossy().into_owned());
     let script_path = resolve_script_path(path);
     run_source(Source::Script(&script_path), arg0, args, cli)
 }

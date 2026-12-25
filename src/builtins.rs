@@ -3814,6 +3814,7 @@ fn exec_image(
 
 fn exec_script(
     target: &Path,
+    override_name: bool,
     argv: Vec<std::ffi::CString>,
     clear: bool,
 ) -> std::io::Result<std::convert::Infallible> {
@@ -3831,7 +3832,11 @@ fn exec_script(
         CString::new(std::env::current_exe()?.as_os_str().as_bytes())?
     };
     let script = CString::new(std::path::absolute(target)?.as_os_str().as_bytes())?;
-    let mut args = vec![interpreter.clone(), CString::from(c"--"), script];
+    let mut args = vec![interpreter.clone()];
+    if cli && override_name {
+        args.extend([CString::from(c"--argv0"), argv[0].clone()]);
+    }
+    args.extend([CString::from(c"--"), script]);
     args.extend(argv.into_iter().skip(1));
     exec_image(&interpreter, &args, clear)
 }
@@ -3997,7 +4002,7 @@ fn builtin_exec(args: &[String], state: &mut ShellState, raw: &crate::expand::By
                 (126, std::io::Error::other("cannot execute binary file"))
             }
             Ok(_) => {
-                let Err(error) = exec_script(path, argv, clear_environment);
+                let Err(error) = exec_script(path, arg0.is_some(), argv, clear_environment);
                 (126, error)
             }
         }

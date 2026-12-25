@@ -173,3 +173,24 @@ fn plain_script_does_not_lose_non_utf8_operands() {
     assert!(result.status.success(), "{result:?}");
     assert_eq!(result.stdout, b"\xff");
 }
+
+#[test]
+fn exec_a_sets_script_name_without_changing_path_or_positionals() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fixture(dir, "plain", r#"printf '<%s>|%s|%s' "$0" "$#" "$1""#, 0o755);
+    for (flags, name) in [
+        ("-a 'alias one'", "alias one"),
+        ("-cla alias", "-alias"),
+        ("-a ''", ""),
+        ("-a --", "--"),
+    ] {
+        check(
+            dir,
+            ".",
+            &format!("exec {flags} plain value"),
+            0,
+            &format!("<{name}>|1|value"),
+        );
+    }
+}
