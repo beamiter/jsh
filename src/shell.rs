@@ -197,6 +197,26 @@ impl<'a> Source<'a> {
     }
 }
 
+/// With no quoting, operators, expansions or comments the entire program
+/// may consist of one builtin and plain words. Use the parser's literal
+/// alphabet and horizontal separators only. A single final newline or
+/// semicolon is permitted. Anything else must go through the strict lexer.
+fn plain_builtin(text: &str, start: std::time::SystemTime) -> Option<i32> {
+    let text = text.strip_suffix([';', '\n']).unwrap_or(text);
+    let mut words = text.split([' ', '\t']).filter(|w| !w.is_empty());
+    let name = words.next()?;
+    if !matches!(name, "true" | "false" | ":" | "echo" | "printf") {
+        return None;
+    }
+    // Validate the complete input before allocating or dispatching. Even
+    // arguments to true can contain command substitutions or syntax errors.
+    if !words.clone().all(parser::parse::is_plain_word) {
+        return None;
+    }
+    let args: Vec<_> = words.map(str::to_owned).collect();
+    executor::standalone_builtin(name, &args, start)
+}
+
 /// Only a fresh CLI process can skip environment updates. Library and
 /// supervised calls, startup flags and SHLVL warnings take the full path
 /// before reading input, even if the read will fail or block.
@@ -215,6 +235,9 @@ fn run_source(
     {
         let parsed = match source.read() {
             Ok(text) => {
+                if let Some(status) = plain_builtin(&text, start) {
+                    return status;
+                }
                 let mut parser = parser::parse::Parser::new(&text);
                 if let Some(name) = parser.single_command_name() {
                     if let Some(status) = executor::standalone_builtin(name, &[], start) {

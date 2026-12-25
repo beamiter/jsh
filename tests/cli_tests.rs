@@ -723,6 +723,16 @@ fn inline_builtins_agree_with_regular_dispatch_including_failures() {
     for script in [
         ":",
         "true extra",
+        "   true\targ --flag=ok  ;",
+        "echo abc ./path -3 a=b 7:8\n",
+        "echo   -n\tfirst\tsecond",
+        "echo x\necho y",
+        "echo x; echo y",
+        "echo x # comment",
+        "echo x | tr x y",
+        "echo a&& echo b",
+        "echo +-{1,2}",
+        "echo ok $(printf next)",
         "true   # trailing comment",
         "false",
         "false # ignored ; true",
@@ -979,5 +989,21 @@ fn quoted_positionals_and_regular_dispatch_agree_across_input_modes() {
             text(&out.stderr).contains("shell level (1000) too high"),
             "{out:?}"
         );
+    }
+}
+
+#[test]
+fn plain_builtin_candidates_keep_trailing_syntax_errors() {
+    for script in [
+        "true;;",
+        "echo never\\",
+        "echo no\n;",
+        "echo x &&",
+        "true 'open",
+        "echo x >",
+    ] {
+        let out = run(&["--norc", "-c", script]);
+        assert_eq!(out.status.code(), Some(2), "{script:?}: {out:?}");
+        assert!(out.stdout.is_empty(), "{script:?}: {out:?}");
     }
 }

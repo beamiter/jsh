@@ -2587,7 +2587,7 @@ fn read_interpolated(chars: &mut std::str::Chars<'_>) -> Vec<InterpPart> {
 }
 
 /// Most command names, paths and flags are already a single literal.
-fn is_plain_word(raw: &str) -> bool {
+pub(crate) fn is_plain_word(raw: &str) -> bool {
     raw.bytes().all(|byte| {
         byte.is_ascii_alphanumeric()
             || matches!(byte, b'_' | b'-' | b'.' | b'/' | b':' | b'=' | b'+')
