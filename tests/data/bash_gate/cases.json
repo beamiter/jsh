@@ -196,5 +196,37 @@
     "name": "literal_echo",
     "script": "echo -ne 'hello\\t' 'a b' '' '\\x41\\n'",
     "files": []
+  },
+  {
+    "name": "printf_uppercase_q",
+    "script": "printf '[%6.2Q][%.2q][%.0Q][%Q]\\n' 'a b' 'a b' abc $'x\\ny'",
+    "files": []
+  },
+  {
+    "name": "printf_embedded_nul",
+    "script": "printf -v 'a[1]' '%b:%s' 'one\\0two' end; printf '<%s>\\0tail' \"${a[1]}\"",
+    "files": []
+  },
+  {
+    "name": "printf_closed_output",
+    "script": "printf '%s' x >&- 2>/dev/null; printf 'error:%s\\n' \"$?\"; printf -v v hello >&-; printf 'assigned:%s:%s\\n' \"$?\" \"$v\"",
+    "files": []
+  },
+  {
+    "name": "printf_repeated_binary",
+    "script": "printf '\\%s%%:%s\\0\\xFF' a b '' d 'e f' g '\\h' i j >data",
+    "files": [
+      "data"
+    ]
+  },
+  {
+    "name": "mapfile_sparse_append",
+    "script": "mapfile -t a <<< $'zero\\none\\ntwo\\nthree'; unset 'a[1]' 'a[3]'; a+=(end); a[1000000000]=high; printf '%s/%s/%s\\n' \"${!a[*]}\" \"${a[*]}\" \"${a[-1]}\"; unset 'a[-1]'; printf '%s\\n' \"${a[-1]}\"",
+    "files": []
+  },
+  {
+    "name": "indexed_last_subscript",
+    "script": "a[9223372036854775807]=last; a[9223372036854775806]=prev; printf '%s\\n' \"${a[-1]}\" \"${a[-2]}\"; unset 'a[-1]'; printf '%s\\n' \"${a[-1]}\"",
+    "files": []
   }
 ]
