@@ -305,3 +305,106 @@ impl Query {
         })
     }
 }
+
+/// A single foreground stream ending in a numeric result needs neither
+/// variables nor jobs. Only accept literal words with known field boundaries.
+/// A fresh CLI has no aliases, function overrides or bound closures. Reject
+/// names subject to system-command routing even if PATH currently looks empty.
+fn literal_stage(command: &Command) -> Option<(&str, Vec<String>)> {
+    use crate::parser::ast::WordPart::{Literal, SingleQuoted};
+    let Command::Simple(simple) = command else {
+        return None;
+    };
+    if !simple.assignments.is_empty() || !simple.redirects.is_empty() {
+        return None;
+    }
+    let (head, words) = simple.words.split_first()?;
+    let [Literal(name)] = head.as_slice() else {
+        return None;
+    };
+    if shadowing::get(name).is_some() || !vb::is_value_aware_in_pipeline(name) {
+        return None;
+    }
+    let mut args = Vec::with_capacity(words.len());
+    for word in words {
+        args.push(match word.as_slice() {
+            [Literal(s)] if !s.is_empty() => s.clone(),
+            [SingleQuoted(s)] => s.clone(),
+            _ => return None,
+        });
+    }
+    crate::signature::SIGNATURES
+        .get(name.as_str())?
+        .validate_args(&args)
+        .ok()?;
+    Some((name, args))
+}
+
+/// Planning must finish before opening a file or reading fd 0. In particular
+/// an invalid consumer takes the normal path, preserving error precedence.
+pub(super) fn standalone(commands: &[Command]) -> Option<i32> {
+    use crate::{pipeline_data, signal};
+    use std::io::IsTerminal;
+    let [reader, middle @ .., last] = commands else {
+        return None;
+    };
+    if middle.len() > 1 || !signal::is_cli() {
+        return None;
+    }
+    let (name @ ("from-ndjson" | "from-csv" | "from-json"), args) = literal_stage(reader)? else {
+        return None;
+    };
+    let source = vb::reader_args(name, &args).ok()?;
+    if (name == "from-json" && !source.stream)
+        || (source.path.is_none() && std::io::stdin().is_terminal())
+    {
+        return None;
+    }
+    let (op @ ("math" | "count" | "length"), params) = literal_stage(last)? else {
+        return None;
+    };
+    let mut reducer = JsonReduction::new(op, &params)?;
+    let filter = if let [predicate] = middle {
+        let ("where", args) = literal_stage(predicate)? else {
+            return None;
+        };
+        let [key, op, rhs] = args.as_slice() else {
+            return None;
+        };
+        Some(FieldComparison::new(key, op, rhs)?)
+    } else {
+        None
+    };
+    let projection = reducer.stream_projection(filter)?;
+    if let Some(status) = signal::take_pending_status() {
+        return Some(status);
+    }
+    pipeline_data::clear_stream_failure();
+    let result = vb::projected_stream(
+        name,
+        &source,
+        projection,
+        true,
+        vb::ReduceRows { stage: 0, reducer },
+    )
+    .and_then(|read| read())
+    .and_then(JsonReduction::finish_standalone);
+    let status = match result {
+        Ok(data) => match data.write_to_stdout() {
+            Ok(()) => 0,
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::Interrupted {
+                    eprintln!("jsh: {error}");
+                }
+                1
+            }
+        },
+        Err(status) => {
+            if let Some(error) = pipeline_data::take_stream_error() {
+                eprintln!("jsh: {error}");
+            }
+            status
+        }
+    };
+    Some(signal::take_pending_status().unwrap_or(status))
+}

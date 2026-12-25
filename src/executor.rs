@@ -203,17 +203,18 @@ pub(crate) fn try_standalone(
     }
     let [command] = commands else { return None };
     let pipeline = &command.list.first;
-    let [Command::Simple(simple)] = pipeline.commands.as_slice() else {
-        return None;
-    };
     if command.background
         || command.disown
         || !command.list.rest.is_empty()
         || pipeline.timed.is_some()
         || pipeline.negated
-        || !simple.redirects.is_empty()
-        || !simple.assignments.is_empty()
     {
+        return None;
+    }
+    let [Command::Simple(simple)] = pipeline.commands.as_slice() else {
+        return value_plan::standalone(&pipeline.commands);
+    };
+    if !simple.redirects.is_empty() || !simple.assignments.is_empty() {
         return None;
     }
     let (head, words) = simple.words.split_first()?;

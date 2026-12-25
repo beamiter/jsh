@@ -207,3 +207,76 @@ fn group_by_field() {
     }]);
     assert_eq!(parsed, expected);
 }
+
+#[test]
+fn one_shot_numeric_streams_match_the_stateful_pipeline() {
+    // Adding a second command forces normal shell execution. The one-shot
+    // path must preserve source and math diagnostics, including their order.
+    let rows = "{\"p\":1,\"n\":7,\"n\":9}\r\n{\"p\":0,\"n\":1}\n{\"p\":2,\"n\":null}\n";
+    for (query, input, status, stdout) in [
+        (
+            "from-ndjson --strict | where p -gt 0 | math sum n",
+            rows,
+            0,
+            "9\n",
+        ),
+        ("from-ndjson | where p -ge 1 | count", rows, 0, "2\n"),
+        ("from-ndjson --strict | length", "", 0, "0\n"),
+        ("from-ndjson --strict | math sum", "1\n3\n", 0, "4\n"),
+        ("from-ndjson | math avg n", rows, 0, "5\n"),
+        (
+            "from-csv | where p = 'yes' | math sum n",
+            "p,n\nyes,8\nno,3\n",
+            0,
+            "8\n",
+        ),
+        (
+            "from-json --stream | math max n",
+            r#"[{"n":1},{"n":4}]"#,
+            0,
+            "4\n",
+        ),
+        ("from-ndjson | math sum missing", rows, 1, ""),
+        ("from-ndjson | math sum", "9223372036854775807\n1\n", 1, ""),
+        (
+            "from-ndjson --strict | math sum",
+            "9223372036854775807\n1\n{\n",
+            1,
+            "",
+        ),
+        (
+            "from-ndjson --strict | where p -gt 0 | math sum n",
+            "{\"p\":1,\"n\":9}\n{\"p\":0,}\n",
+            1,
+            "",
+        ),
+    ] {
+        let actual = run(query, input);
+        assert_eq!(actual, run(&format!(":; {query}"), input), "{query}");
+        assert_eq!(actual.0, stdout, "{query}");
+        assert_eq!(actual.2, status, "{query}");
+    }
+}
+
+#[test]
+fn one_shot_candidates_keep_shell_effects_and_fallbacks() {
+    let rows = "{\"n\":5}\n";
+    for (query, expected) in [
+        ("from-ndjson | math sum \"$(printf n)\"", "5\n"),
+        (
+            "! from-ndjson | math sum n || echo inverted",
+            "5\ninverted\n",
+        ),
+        ("from-ndjson | math sum n; echo status=$?", "5\nstatus=0\n"),
+        ("from-ndjson | math sum n | to-json", "[\n  5\n]\n"),
+        (
+            "math() { echo override; }; from-ndjson | math sum n",
+            "override\n",
+        ),
+        ("from-ndjson | where n -ge 1 | get n | math sum", "5\n"),
+    ] {
+        let (stdout, stderr, status) = run(query, rows);
+        assert_eq!(stdout, expected, "{query}: {stderr}");
+        assert_eq!(status, 0, "{query}: {stderr}");
+    }
+}

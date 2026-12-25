@@ -345,7 +345,7 @@ enum Relation {
 }
 
 impl FieldComparison {
-    fn new(field: &str, op: &str, rhs: &str) -> Option<Self> {
+    pub(crate) fn new(field: &str, op: &str, rhs: &str) -> Option<Self> {
         let order = |relation| FieldOp::Order(relation, NumericValue::parse(rhs));
         let op = match op {
             "==" | "=" | "!=" => FieldOp::Equal {
