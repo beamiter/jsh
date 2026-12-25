@@ -304,6 +304,26 @@ fn printf_uses_original_bytes_in_formats_and_quoted_numbers() {
 }
 
 #[test]
+fn quoted_numeric_operands_follow_the_character_locale() {
+    // The first byte of é is 195, its Unicode code point is 233. Check
+    // both number conversions and the width consumed before the string.
+    let print = r#"printf '%d:%f:%*s\n' "'é" "'é" "'é" x"#;
+    for setup in [
+        "LC_ALL=C",
+        "LC_ALL=POSIX",
+        "LC_ALL= LC_CTYPE=C LANG=C.UTF-8",
+        "LC_ALL=C.UTF-8 LC_CTYPE=C",
+        "unset LC_ALL; LC_CTYPE=C; LANG=C.UTF-8;",
+        "unset LC_ALL; LC_CTYPE=C.UTF-8; LANG=C;",
+        "unset LC_ALL LC_CTYPE; LANG=POSIX;",
+        "unset LC_ALL LC_CTYPE LANG;",
+    ] {
+        // A command prefix must leave the next printf's locale intact.
+        matches_bash(&format!("{setup} {print}; {print}"), &[]);
+    }
+}
+
+#[test]
 fn printf_reports_closed_stdout_and_keeps_format_error_prefix() {
     for script in [
         "printf '%s' x >&-",
