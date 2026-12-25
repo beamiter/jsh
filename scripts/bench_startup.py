@@ -21,7 +21,7 @@ from bench_value_pipelines import direct_startup, environment, file_digest, pair
 
 CASES = (
     "simple", "terminated_builtin", "literal_printf", "positional_printf", "literal_script",
-    "quoted_script", "short_script", "arguments", "many_positionals", "check_file", "run_file",
+    "commented_script", "stream_query", "quoted_script", "short_script", "arguments", "many_positionals", "check_file", "run_file",
 )
 
 METHODS = {"timed": 10, "blocking": None}
@@ -53,6 +53,20 @@ def invocation(case: str, directory: Path) -> tuple[list[str], bytes]:
         ]
         expected = b"".join(value.encode("utf-8") + b"\0" for value in fields)
         return ["-c", r'''printf '%s\0' "$@"''', "bench", *fields], expected
+    if case == "commented_script":
+        source = directory / "commented.jsh"
+        source.write_bytes(
+            b"#!/usr/bin/env jsh\n# Print an item and a blank line\n\n"
+            b"printf '<%s>\\n' 'first item' '' # preserve the empty argument\n"
+        )
+        return [source.name], b"<first item>\n<>\n"
+    if case == "stream_query":
+        # Keep input tiny so process startup and query setup dominate.
+        (directory / "batch.jsonl").write_bytes(
+            b'{"status":503,"ms":4}\n{"ms":90,"status":200}\n'
+            b'{"status": 501, "ms": 2, "ms": 3}\n'
+        )
+        return ["-c", "from-ndjson --strict batch.jsonl | where status -ge 500 | math sum ms"], b"7\n"
     if case == "quoted_script":
         # In double quotes the backslash before n reaches printf intact.
         source = directory / "quoted.jsh"
