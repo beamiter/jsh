@@ -519,4 +519,68 @@ mod tests {
             assert!(layout.scan(row.as_bytes()).is_none());
         }
     }
+
+    #[test]
+    fn unordered_layouts_check_the_full_row_and_stop_after_four_misses() {
+        let tight: &[u8] = br#"{"id":0,"n":11}"#;
+        let spaced: &[u8] = br#"{"id": 1,"n":-1,"n":22,"ok":true}"#;
+        let other: &[u8] = br#"{"tag":"x","n":33}"#;
+        let last: &[u8] = br#"{"x":0,"n":44,"v":1}"#;
+        let mut sequence = LayoutSequence::default();
+        // Each miss resets the prediction to tight. Several other layouts
+        // recur before all eight slots have been used.
+        for row in [tight, spaced, other, last, spaced, other, last, spaced] {
+            assert!(sequence.scan("n", row).is_some());
+        }
+        assert_eq!(sequence.learned, sequence.slots.len());
+        assert_eq!(sequence.count, 0);
+
+        // The longer prefix must win even when the shorter one was seen first.
+        let changed: &[u8] = br#"{"id": 8,"n":99,"n":-23,"ok":false}"#;
+        for (row, expected) in [(changed, -23), (tight, 11), (other, 33), (last, 44)] {
+            let (sample, used) = sequence.scan("n", row).unwrap();
+            assert_eq!(used, row.len());
+            assert!(matches!(sample, Some(NumericValue::Int(n)) if n == expected));
+        }
+        assert_eq!(sequence.count, 4);
+
+        // Same first key, different remaining keys: retry ordinary projection.
+        let reordered = br#"{"x":0,"v":1,"n":55}"#;
+        assert!(sequence.scan("n", reordered).is_none());
+        let (sample, used) = NumberProjection::Field("n")
+            .plain_object(reordered)
+            .unwrap();
+        assert_eq!(used, reordered.len());
+        assert!(matches!(sample, Some(NumericValue::Int(55))));
+        assert_eq!(sequence.misses, 1);
+        assert!(sequence.scan("n", other).is_some());
+        assert_eq!(sequence.misses, 0);
+
+        for (i, row) in [
+            br#"{"id": 8,"n":99,"n":2,"ok":1e999}"#.as_slice(),
+            br#"{"id":0,"n":01}"#,
+            br#"{"tag":"bad\q","n":33}"#,
+            br#"{"missing":0,"n":1}"#,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(sequence.scan("n", row).is_none());
+            assert_eq!(sequence.disabled, i == 3);
+        }
+    }
+
+    #[test]
+    fn a_single_repeated_layout_does_not_enable_the_index() {
+        let rows: Vec<_> = [0, 1, 2, 1, 3, 1, 4, 5, 6]
+            .iter()
+            .map(|i| format!(r#"{{"key{i}":0,"n":1}}"#))
+            .collect();
+        let mut sequence = LayoutSequence::default();
+        for row in &rows[..8] {
+            assert!(sequence.scan("n", row.as_bytes()).is_some());
+        }
+        assert!(sequence.scan("n", rows[8].as_bytes()).is_none());
+        assert!(sequence.disabled);
+    }
 }
