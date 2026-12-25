@@ -264,7 +264,10 @@ can have up to 18 digits. Every row must match the expected punctuation,
 key bytes and allowed value ranges. A mismatch returns to field parsing.
 The last occurrence of each duplicate key still wins. A filtered query
 keeps at most two sets of byte ranges without borrowing input across
-buffer refills.
+buffer refills. For runs of matching NDJSON layouts, the same check
+covers the LF or CRLF ending. A plain `count` validates each record
+without decoding a selected integer. A filtered count decodes only
+the predicate. Even a rejected row must pass strict validation.
 
 For a strict `get`, the first matching record can supply a spelling
 suggestion. If it lacks the requested field, `get` looks for another
@@ -589,7 +592,9 @@ Important options:
   `-cs` the command string wins and both mode letters appear in `$-`.
   The long form `--command` takes the next word literally. After
   `--stdin` and an optional `--`, all words are positional arguments.
-- `-n, --noexec, --check` parses input without executing it.
+- `-n, --noexec, --check` parses input without executing it. It reads the
+  complete source and releases parsed commands as it goes, including
+  commands inside a function. A syntax error returns status 2.
 - `-i, --interactive` requires an interactive terminal editor and cannot be
   combined with syntax-check mode or an explicit command, script, or stdin.
 - `--norc` skips the interactive startup file.
@@ -652,6 +657,12 @@ such as `jsh -euo pipefail ./report.jsh`. Other startup options, including
 `-x`, keep normal dispatch. Short scripts stay in a 512-byte buffer until
 EOF or until it fills. Further reads preserve the initial bytes, including
 UTF-8 sequences split across reads.
+
+A Bash-style function can use a subshell, arithmetic expression or
+conditional as its body. For example, `function show (cd "$1" && pwd)`
+leaves the caller's directory unchanged. In `function increment ((n += 1))`
+the parentheses belong to the expression. A predicate such as
+`is_log() [[ "$1" == *.log ]]` returns the test status when called.
 
 With `-x`, Jsh writes the trace prefix, command and newline together.
 When stderr is a pipe, lines no longer than `PIPE_BUF` bytes remain intact
@@ -785,6 +796,10 @@ Integer operands, widths and precisions accept binary notation such as
 `0b101`. A direct temporary assignment like `n=tmp printf 'abc%n' n`
 leaves `n` set to `3`. The same rule applies to `printf -v`.
 
+In the `C` and `POSIX` locales, `%q` and `%Q` quote non-ASCII bytes with
+three-digit octal escapes. Precision on `%Q` limits the bytes of the
+input, while precision on `%q` limits the quoted output.
+
 For a large indexed array, `printf '%s\n' "${rows[@]}"` can write
 directly from the stored strings. This also works with literal text
 and several plain `%s` conversions. A prefix assignment, redirection,
@@ -835,10 +850,12 @@ stores at most 256 MiB of text and at most 8,388,608 records on 64-bit
 systems. The record limit also applies to empty lines. These commands
 require a writable indexed array and check the target before reading.
 When filling an empty array sequentially, `mapfile` can validate complete
-records in the current buffer together. Dense loads without callbacks
-store the text and end offsets together. Jsh may keep a trimmed ASCII
-delimiter in storage, at most one extra byte per record outside the text
-limit. When `printf` repeats the same separator, Jsh can write whole
+records in the current buffer together. On a regular file,
+`mapfile -t -s 1 -n 10 rows` skips the first record, loads up to ten and
+leaves the next record for another reader on the same descriptor.
+Dense loads without callbacks store the text and end offsets together.
+Jsh may keep a trimmed ASCII delimiter in storage, at most one extra
+byte per record outside the text limit. When `printf` repeats the same separator, Jsh can write whole
 blocks. For example, to pass lines through the array, run
 
 ```sh
@@ -1523,7 +1540,10 @@ or other secrets.
 
 ## Completion
 
-Tab completes by what the word actually names, not by filename alone.
+When no path matches an argument, Tab can suggest up to ten distinct
+arguments from the current session's history. Matches from this
+directory come first. Tab previews `!!`, `!^` and `!$` from the same
+history used on submission, even if another shell changes the file.
 
 History Up/Down preserves the current draft and cursor position, including
 empty and multiline drafts, in both Emacs and Vi editing modes.
@@ -1595,8 +1615,8 @@ of text. Larger drafts cannot be saved as undo or redo steps.
 
 - **Commands and syntax**: builtins, functions, aliases, `PATH` entries and
   shell keywords; the word after `do`, `then`, `else`, `|`, `&&`, `` ` `` and
-  `$(` is a command position; redirection targets are files, and `2>&` takes a
-  descriptor.
+  `$(` is a command position. Redirection targets are files, while `2>&` and
+  `<&` take descriptors.
 - **Repository state**: branches, tags, remotes, stashes, recent commits,
   modified files (`git add`), worktrees, and `git config` keys. `git branch -d`
   offers only branches Git would let you delete.
@@ -1743,7 +1763,10 @@ cargo bench --bench bench_streaming
 ```
 
 The streaming benchmark compares individual operations on identical generated
-inputs. The [dynamic NDJSON and mapfile report](docs/PERFORMANCE_TAILS_2026-12-25.md)
+inputs. The [script checks, bounded reads and completion report](docs/PERFORMANCE_CHECKS_2026-12-25.md)
+compares syntax checks, NDJSON counts and filters, partial file reads
+and live terminal completion with raw results from two rounds.
+The [dynamic NDJSON and mapfile report](docs/PERFORMANCE_TAILS_2026-12-25.md)
 compares direct launches, GNU time and a same-binary control.
 The [streaming query report](docs/PERFORMANCE_STREAMING_2026-12-25.md)
 includes peak memory and two separate series of NDJSON tail measurements.

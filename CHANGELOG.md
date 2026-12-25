@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### 2026-12-25 — syntax checks, session history and bounded reads
+
+- Release parsed commands during `jsh -n` and multiline completeness
+  checks, including commands in large function bodies. Track source
+  lines without allocating a newline index.
+- Handle subshell, arithmetic and conditional function bodies. Reject
+  malformed function headers and missing separators before execution.
+- Use the current session's history for Tab previews. Prefer arguments
+  from this directory and recognize `<&` as a descriptor redirection.
+- Batch `mapfile -s` and `-n` on buffered files, leaving unread records
+  for the next command. Quote non-ASCII bytes in `printf %q` and `%Q`
+  under the C and POSIX locales.
+- Fold filtered integer runs and counts directly from NDJSON buffers.
+  Validate skipped fields and line endings even on rejected records.
+- Publish [paired measurements and raw samples](docs/PERFORMANCE_CHECKS_2026-12-25.md)
+  for syntax checks, NDJSON, partial file reads and Tab completion.
+
 ### 2026-12-25 — dynamic queries, array output and command traces
 
 - Check repeated integer NDJSON records and line endings together.
