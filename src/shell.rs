@@ -251,6 +251,10 @@ fn run_with_state(
     start: std::time::SystemTime,
 ) -> i32 {
     let mut state = initial_state(arg0, args, start);
+    for number in signal::entry_ignores() {
+        let key = crate::traps::TrapTarget::Signal(number).key();
+        state.traps.insert(key, String::new());
+    }
     if let Some(options) = cli {
         options.apply(&mut state);
     }

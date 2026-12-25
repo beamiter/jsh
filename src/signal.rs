@@ -91,6 +91,38 @@ static ANY_TRAP_PENDING: AtomicBool = AtomicBool::new(false);
 /// so `reset_child_signals` must not hand them back their default action.
 static USER_IGNORED: AtomicU64 = AtomicU64::new(0);
 
+/// Noninteractive Bash cannot install traps for these signals when the
+/// invoker already ignored them. In particular, a background job commonly
+/// inherits ignored INT and QUIT. Do not confuse these with a script's
+/// own resettable ignores, or Rust's implicit SIGPIPE disposition.
+const ENTRY_SIGNALS: [i32; 4] = [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM];
+static ENTRY_IGNORED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn capture_cli_ignores() {
+    let mut mask = 0;
+    for number in ENTRY_SIGNALS {
+        // SAFETY: a null action only queries the current disposition.
+        // Inspect the initialized output only on success.
+        let mut old = std::mem::MaybeUninit::<Disposition>::zeroed();
+        let ignored = unsafe {
+            libc::sigaction(number, std::ptr::null(), old.as_mut_ptr()) == 0
+                && old.assume_init().sa_sigaction == libc::SIG_IGN
+        };
+        if ignored {
+            mask |= signal_bit(number);
+        }
+    }
+    ENTRY_IGNORED.store(mask, Ordering::SeqCst);
+}
+
+pub(crate) fn ignored_on_entry(number: i32) -> bool {
+    ENTRY_IGNORED.load(Ordering::SeqCst) & signal_bit(number) != 0
+}
+
+pub(crate) fn entry_ignores() -> impl Iterator<Item = i32> {
+    ENTRY_SIGNALS.into_iter().filter(|&n| ignored_on_entry(n))
+}
+
 fn signal_bit(signal: i32) -> u64 {
     if (1..=MAX_TRAP_SIGNAL).contains(&signal) {
         1u64 << (signal - 1)
@@ -155,6 +187,13 @@ fn set_disposition(
     }
 }
 
+/// Bash 5.2 treats an explicit reset of an inherited, ignored INT
+/// specially. The shell itself may now die on INT, but trap -p and
+/// executed children still see the inherited ignore.
+pub(crate) fn reset_inherited_interrupt() {
+    let _ = set_disposition(libc::SIGINT, libc::SIG_DFL, 0);
+}
+
 /// Route `signal` to the trap machinery. Returns the disposition it replaced
 /// so `trap - SIG` can restore exactly what the shell had before. Fails for
 /// SIGKILL and SIGSTOP, which cannot be caught.
@@ -193,9 +232,9 @@ pub fn restore_after_trap(signal: i32, previous: &Disposition) {
     TRAP_PENDING[signal as usize].store(false, Ordering::SeqCst);
 }
 
-/// True when `trap '' signal` is in force.
+/// True for both an inherited ignore and a script's explicit ignore.
 pub fn is_user_ignored(signal: i32) -> bool {
-    USER_IGNORED.load(Ordering::SeqCst) & signal_bit(signal) != 0
+    ignored_on_entry(signal) || USER_IGNORED.load(Ordering::SeqCst) & signal_bit(signal) != 0
 }
 
 /// True when some trapped signal is waiting for its action to run.
@@ -445,7 +484,9 @@ fn install_handlers(interrupt_flags: SaFlags) {
             interrupt_flags,
             SigSet::empty(),
         );
-        signal::sigaction(Signal::SIGHUP, &sa_hup).ok();
+        if !ignored_on_entry(libc::SIGHUP) {
+            signal::sigaction(Signal::SIGHUP, &sa_hup).ok();
+        }
 
         // Handle SIGTERM (abnormal PTY termination) same as SIGHUP
         let sa_term = SigAction::new(
@@ -453,7 +494,9 @@ fn install_handlers(interrupt_flags: SaFlags) {
             interrupt_flags,
             SigSet::empty(),
         );
-        signal::sigaction(Signal::SIGTERM, &sa_term).ok();
+        if !ignored_on_entry(libc::SIGTERM) {
+            signal::sigaction(Signal::SIGTERM, &sa_term).ok();
+        }
 
         // Custom handlers
         let sa_chld = SigAction::new(
@@ -475,7 +518,9 @@ fn install_handlers(interrupt_flags: SaFlags) {
             interrupt_flags,
             SigSet::empty(),
         );
-        signal::sigaction(Signal::SIGINT, &sa_int).ok();
+        if !ignored_on_entry(libc::SIGINT) {
+            signal::sigaction(Signal::SIGINT, &sa_int).ok();
+        }
     }
 }
 
@@ -516,7 +561,7 @@ pub unsafe fn fork_for_reset() -> nix::Result<nix::unistd::ForkResult> {
 }
 
 pub fn reset_child_signals() {
-    let ignored = USER_IGNORED.load(Ordering::SeqCst);
+    let ignored = USER_IGNORED.load(Ordering::SeqCst) | ENTRY_IGNORED.load(Ordering::SeqCst);
     unsafe {
         let sa_default = SigAction::new(SigHandler::SigDfl, SaFlags::empty(), SigSet::empty());
         let sa_ignore = SigAction::new(SigHandler::SigIgn, SaFlags::empty(), SigSet::empty());

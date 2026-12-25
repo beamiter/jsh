@@ -244,6 +244,14 @@ pub fn entrypoint() -> i32 {
             if matches!(invocation.input, Input::Auto) {
                 invocation.inherit_session();
             }
+            // Capture inherited dispositions only for the noninteractive
+            // CLI, never while reusing shell state or running a supervisor.
+            if workspace.is_none()
+                && !invocation.noexec
+                && (!matches!(invocation.input, Input::Auto) || !std::io::stdin().is_terminal())
+            {
+                crate::signal::capture_cli_ignores();
+            }
             run_with_workspace(invocation, workspace.as_ref())
         }
         Err(error) => {

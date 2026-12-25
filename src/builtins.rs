@@ -3816,9 +3816,15 @@ fn builtin_exec(args: &[String], state: &mut ShellState) -> i32 {
     ]
     .into_iter()
     // `trap '' SIG` carries over to the new program, as in bash.
-    .filter(|sig| !crate::signal::is_user_ignored(*sig as i32))
     .filter_map(|sig| {
-        unsafe { signal::sigaction(sig, &default) }
+        let ignore;
+        let disposition = if crate::signal::is_user_ignored(sig as i32) {
+            ignore = SigAction::new(SigHandler::SigIgn, SaFlags::empty(), SigSet::empty());
+            &ignore
+        } else {
+            &default
+        };
+        unsafe { signal::sigaction(sig, disposition) }
             .ok()
             .map(|old| (sig, old))
     })

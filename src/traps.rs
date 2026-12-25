@@ -250,6 +250,14 @@ fn set_trap(state: &mut ShellState, target: TrapTarget, action: Option<&str>) {
         }
         return;
     };
+    // Inherited ignores remain visible to trap -p across attempts to
+    // install a handler or restore the default disposition.
+    if signal::ignored_on_entry(number) {
+        if number == libc::SIGINT && action.is_none() {
+            signal::reset_inherited_interrupt();
+        }
+        return;
+    }
     match action {
         None => {
             state.traps.remove(&key);
