@@ -78,7 +78,7 @@ fn expand_word_into(word: &Word, state: &mut ShellState, out: &mut Vec<String>) 
                     return;
                 }
                 if let Some(array) = quoted_indexed_array(body, state) {
-                    out.extend(array.values().cloned());
+                    out.extend(array.string_values().map(str::to_owned));
                     return;
                 }
             }

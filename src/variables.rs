@@ -20,7 +20,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::environment::{remove_env_checked, set_env_checked, AbortKind, ShellState};
 use crate::expand::constant_index;
@@ -189,10 +189,62 @@ impl VarAttrs {
     }
 }
 
+/// An unmodified mapfile result. The builtin caps the total UTF-8 payload
+/// at 256 MiB, so one 32-bit end offset suffices even for empty records.
+/// No record borrows the reader's refillable input buffer.
+#[derive(Debug, Default)]
+pub(crate) struct PackedRecords {
+    text: String,
+    ends: Vec<u32>,
+    // Preserve the public &String iterator for callers that require it.
+    // Shell reads and printf can use slices without populating this cache.
+    owned: std::sync::OnceLock<Vec<Option<String>>>,
+}
+
+impl PackedRecords {
+    pub(crate) fn push(&mut self, value: &str) {
+        // Grow to a power of two even when a very long record arrives
+        // first. Otherwise the next append could double an almost-full
+        // 256 MiB allocation.
+        let end = self.text.len() + value.len();
+        if end > self.text.capacity() {
+            self.text
+                .reserve_exact(end.next_power_of_two() - self.text.len());
+        }
+        self.text.push_str(value);
+        self.ends
+            .push(u32::try_from(self.text.len()).expect("bounded mapfile input"));
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    fn get(&self, index: usize) -> Option<&str> {
+        let end = *self.ends.get(index)? as usize;
+        let start = if index == 0 {
+            0
+        } else {
+            self.ends[index - 1] as usize
+        };
+        Some(&self.text[start..end])
+    }
+
+    fn values(&self) -> impl DoubleEndedIterator<Item = &str> + ExactSizeIterator {
+        (0..self.len()).map(|index| self.get(index).unwrap())
+    }
+
+    fn materialize(&self) -> Vec<Option<String>> {
+        self.values().map(|value| Some(value.to_owned())).collect()
+    }
+}
+
 /// A bash indexed array. Bash arrays are sparse: `unset 'a[1]'` leaves a hole
 /// that `${!a[@]}` shows, and `a=([2]=x [5]=y)` has exactly two elements.
-#[derive(Debug, Clone, Default, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct IndexedArray {
+    // Exclusive with slots and sparse. Convert on the first edit.
+    records: Option<Arc<PackedRecords>>,
     // Sequential appends stay contiguous. An interior unset leaves a hole,
     // without having to move all later values into a tree. The last slot,
     // when present, is always occupied.
@@ -203,9 +255,11 @@ pub struct IndexedArray {
     sparse: BTreeMap<i64, String>,
 }
 
+impl Eq for IndexedArray {}
+
 impl PartialEq for IndexedArray {
     fn eq(&self, other: &Self) -> bool {
-        self.len() == other.len() && self.iter().eq(other.iter())
+        self.len() == other.len() && self.str_entries().eq(other.str_entries())
     }
 }
 
@@ -222,10 +276,20 @@ impl IndexedArray {
         }
     }
 
-    /// Append consecutive records to an array being filled from index zero.
-    pub(crate) fn extend_dense(&mut self, values: impl Iterator<Item = String>) {
-        debug_assert!(self.holes == 0 && self.sparse.is_empty());
-        self.slots.extend(values.map(Some));
+    pub(crate) fn from_records(records: PackedRecords) -> Self {
+        Self {
+            records: (!records.ends.is_empty()).then(|| Arc::new(records)),
+            ..Self::default()
+        }
+    }
+
+    fn unpack(&mut self) {
+        if let Some(records) = self.records.take() {
+            self.slots = match Arc::try_unwrap(records) {
+                Ok(mut unique) => unique.owned.take().unwrap_or_else(|| unique.materialize()),
+                Err(shared) => shared.materialize(),
+            };
+        }
     }
 
     /// Bulk-build a nonzero mapfile origin without one tree lookup per entry.
@@ -235,7 +299,10 @@ impl IndexedArray {
     }
 
     pub fn len(&self) -> usize {
-        self.slots.len() - self.holes + self.sparse.len()
+        self.records.as_ref().map_or_else(
+            || self.slots.len() - self.holes + self.sparse.len(),
+            |records| records.len(),
+        )
     }
 
     pub fn is_empty(&self) -> bool {
@@ -243,6 +310,9 @@ impl IndexedArray {
     }
 
     pub fn get(&self, index: i64) -> Option<&str> {
+        if let Some(records) = &self.records {
+            return records.get(usize::try_from(index).ok()?);
+        }
         match usize::try_from(index).ok().and_then(|i| self.slots.get(i)) {
             Some(slot) => slot.as_deref(),
             None => self.sparse.get(&index).map(String::as_str),
@@ -250,6 +320,7 @@ impl IndexedArray {
     }
 
     pub fn set(&mut self, index: i64, value: String) {
+        self.unpack();
         if index == self.slots.len() as i64 && self.sparse.is_empty() {
             self.slots.push(Some(value));
         } else if let Some(slot) = usize::try_from(index)
@@ -265,6 +336,7 @@ impl IndexedArray {
     }
 
     pub fn remove(&mut self, index: i64) -> Option<String> {
+        self.unpack();
         let Some(slot) = usize::try_from(index)
             .ok()
             .and_then(|i| self.slots.get_mut(i))
@@ -295,6 +367,9 @@ impl IndexedArray {
     }
 
     pub fn max_index(&self) -> Option<i64> {
+        if let Some(records) = &self.records {
+            return Some(records.len() as i64 - 1);
+        }
         match self.sparse.last_key_value() {
             Some((&k, _)) if k >= 0 || self.slots.is_empty() => Some(k),
             _ => self.slots.len().checked_sub(1).map(|i| i as i64),
@@ -322,8 +397,33 @@ impl IndexedArray {
     }
 
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (i64, &String)> {
-        let slots = self
-            .slots
+        let slots = self.records.as_ref().map_or(&self.slots, |records| {
+            records.owned.get_or_init(|| records.materialize())
+        });
+        self.entries(slots)
+    }
+
+    pub(crate) fn str_entries(&self) -> impl DoubleEndedIterator<Item = (i64, &str)> {
+        self.records
+            .iter()
+            .flat_map(|records| {
+                records
+                    .values()
+                    .enumerate()
+                    .map(|(i, value)| (i as i64, value))
+            })
+            .chain(self.entries(&self.slots).map(|(i, v)| (i, v.as_str())))
+    }
+
+    pub(crate) fn string_values(&self) -> impl DoubleEndedIterator<Item = &str> {
+        self.str_entries().map(|(_, value)| value)
+    }
+
+    fn entries<'a>(
+        &'a self,
+        slots: &'a [Option<String>],
+    ) -> impl DoubleEndedIterator<Item = (i64, &'a String)> {
+        let slots = slots
             .iter()
             .enumerate()
             .filter_map(|(i, slot)| Some((i as i64, slot.as_ref()?)));
@@ -339,6 +439,7 @@ impl IndexedArray {
     }
 
     fn values_mut(&mut self) -> impl Iterator<Item = &mut String> {
+        self.unpack();
         // Used to rewrite dense shell-maintained arrays in index order.
         debug_assert!(self.is_dense());
         self.slots
@@ -348,7 +449,7 @@ impl IndexedArray {
     }
 
     pub fn indices(&self) -> impl DoubleEndedIterator<Item = i64> + '_ {
-        self.iter().map(|(i, _)| i)
+        self.str_entries().map(|(i, _)| i)
     }
 
     /// True when the indices are exactly `0..len` (no holes).
@@ -1193,7 +1294,7 @@ impl ShellState {
     /// associative array). Empty for scalars and unset names.
     pub fn array_values(&self, name: &str) -> Vec<String> {
         match self.resolved_variable(name).map(|v| &v.value) {
-            Some(VarValue::Indexed(a)) => a.values().cloned().collect(),
+            Some(VarValue::Indexed(a)) => a.string_values().map(str::to_owned).collect(),
             Some(VarValue::Assoc(m)) => m.values(),
             _ => Vec::new(),
         }
@@ -3165,7 +3266,7 @@ pub fn array_assignment_body(value: &VarValue) -> String {
     match value {
         VarValue::Indexed(a) => {
             let items: Vec<String> = a
-                .iter()
+                .str_entries()
                 .map(|(i, v)| format!("[{}]={}", i, double_quote_value(v)))
                 .collect();
             format!("({})", items.join(" "))
@@ -3220,6 +3321,42 @@ mod tests {
         assert!(globals.is_empty());
         assert!(may_be_in_env(first));
         assert!(may_be_in_env(second));
+    }
+
+    #[test]
+    fn packed_records_preserve_empty_values_and_unpack_only_on_edit() {
+        let values = ["", "雪", "", "x\\y\n", ""];
+        let mut records = PackedRecords::default();
+        for value in values {
+            records.push(value);
+        }
+        let mut array = IndexedArray::from_records(records);
+        let mut copy = array.clone();
+        assert!(array.string_values().eq(values));
+        assert!(array.indices().rev().eq((0..5).rev()));
+        assert_eq!(array.get(1), Some("雪"));
+        assert_eq!(array.get(-1), None);
+        assert_eq!(array.resolve(-1), Some(4));
+        assert_eq!(array.next_index(), Some(5));
+        assert_eq!(
+            array,
+            IndexedArray::from_values(values.map(str::to_owned).to_vec())
+        );
+        assert!(array.records.as_ref().unwrap().owned.get().is_none());
+
+        copy.set(i64::MAX, "tail".into());
+        copy.set(0, "changed".into());
+        assert_eq!(copy.remove(1).as_deref(), Some("雪"));
+        assert!(copy.indices().eq([0, 2, 3, 4, i64::MAX]));
+        assert!(copy
+            .string_values()
+            .rev()
+            .eq(["tail", "", "x\\y\n", "", "changed"]));
+        assert!(array.values().map(String::as_str).eq(values));
+        assert_eq!(array.remove(4).as_deref(), Some(""));
+        array.set(4, "last".into());
+        assert!(array.is_dense());
+        assert_eq!(array.get(4), Some("last"));
     }
 
     #[test]

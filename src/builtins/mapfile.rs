@@ -3,7 +3,7 @@
 
 use crate::environment::ShellState;
 use crate::stream::{RecordReadError, RecordReader};
-use crate::variables::IndexedArray;
+use crate::variables::{IndexedArray, PackedRecords};
 use nix::libc;
 use std::os::fd::RawFd;
 
@@ -55,7 +55,7 @@ fn read_record(reader: &mut RecordReader, delimiter: u8) -> Result<Option<&[u8]>
 /// a UTF-8 character, so leave it to the ordinary record reader.
 fn load_buffered(
     reader: &mut RecordReader,
-    array: &mut IndexedArray,
+    array: &mut PackedRecords,
     delimiter: u8,
     trim: bool,
     stored: &mut usize,
@@ -78,10 +78,9 @@ fn load_buffered(
         return false;
     };
     let remove = usize::from(trim || delimiter == 0);
-    array.extend_dense(
-        text.split_inclusive(delimiter as char)
-            .map(|record| record[..record.len() - remove].to_owned()),
-    );
+    for record in text.split_inclusive(delimiter as char) {
+        array.push(&record[..record.len() - remove]);
+    }
     *stored_bytes += block.len() - remove * (array.len() - *stored);
     *stored = array.len();
     reader.consume(last + 1);
@@ -212,8 +211,10 @@ pub(super) fn builtin_mapfile(name: &str, args: &[String], state: &mut ShellStat
     // The same reader drives bulk and incremental assignment. On an error
     // keep the records already consumed, including on the bulk path.
     let mut batch = max_records.is_none() && delimiter.is_ascii();
-    let mut next_line = |reader: &mut RecordReader, bulk: Option<&mut IndexedArray>| {
-        if let Some(target) = bulk.filter(|_| batch) {
+    // Dense loads consume all their records here so split, counted and
+    // unterminated records can also be copied directly from the reader.
+    let mut next_line = |reader: &mut RecordReader, mut bulk: Option<&mut PackedRecords>| loop {
+        if let Some(target) = bulk.as_deref_mut().filter(|_| batch) {
             // Do not repeatedly scan the same block after falling back.
             batch = load_buffered(
                 reader,
@@ -260,7 +261,11 @@ pub(super) fn builtin_mapfile(name: &str, args: &[String], state: &mut ShellStat
         }
         let index = origin.wrapping_add(stored as u32);
         stored += 1;
-        Some((index, stored, line.into_owned()))
+        if let Some(target) = bulk.as_deref_mut() {
+            target.push(&line);
+        } else {
+            return Some((index, stored, line.into_owned()));
+        }
     };
     if callback.is_none()
         && state.try_load_records(&array, |target| {
@@ -271,9 +276,10 @@ pub(super) fn builtin_mapfile(name: &str, args: &[String], state: &mut ShellStat
                         .map(|(index, _, line)| (i64::from(index), line)),
                 );
             } else {
-                while let Some((index, _, line)) = next_line(&mut reader, Some(target)) {
-                    target.set(i64::from(index), line);
-                }
+                let mut records = PackedRecords::default();
+                let row = next_line(&mut reader, Some(&mut records));
+                debug_assert!(row.is_none());
+                *target = IndexedArray::from_records(records);
             }
         })
     {

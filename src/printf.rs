@@ -704,8 +704,18 @@ impl StringRuns {
     pub(crate) fn write<'a>(
         &self,
         output: &mut impl Write,
-        values: impl Iterator<Item = &'a String>,
+        values: impl Iterator<Item = &'a str>,
     ) -> Result<i32, Error> {
+        if let [prefix, suffix] = self.0.as_slice() {
+            for value in values {
+                if !prefix.is_empty() {
+                    output.write_all(prefix)?;
+                }
+                output.write_all(value.as_bytes())?;
+                output.write_all(suffix)?;
+            }
+            return Ok(0);
+        }
         let mut values = values.peekable();
         while values.peek().is_some() {
             if !self.0[0].is_empty() {
@@ -757,7 +767,7 @@ pub(crate) fn write_printf(
 ) -> Result<i32, Error> {
     if context.raw.is_empty() {
         if let Some(runs) = StringRuns::parse(format, args.len()) {
-            return runs.write(output, args.iter());
+            return runs.write(output, args.iter().map(String::as_str));
         }
     }
     let format = context.raw.bytes(args.len() + 1, format);

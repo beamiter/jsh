@@ -1239,7 +1239,10 @@ impl SessionSnapshot {
                     env_vars.insert(name.clone(), value.clone());
                 }
                 VarValue::Indexed(array) => {
-                    arrays.insert(name.clone(), array.values().cloned().collect());
+                    arrays.insert(
+                        name.clone(),
+                        array.string_values().map(str::to_owned).collect(),
+                    );
                     if !array.is_dense() {
                         array_indices.insert(
                             name.clone(),

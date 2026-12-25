@@ -381,7 +381,7 @@ fn base_value(name: &str, subscript: Option<&str>, state: &mut ShellState) -> Re
         let var = state.find_variable(&name);
         let (items, indices, scalar) = match var.map(|v| &v.value) {
             Some(VarValue::Indexed(a)) => (
-                a.values().cloned().collect(),
+                a.string_values().map(str::to_owned).collect(),
                 Some(a.indices().collect()),
                 false,
             ),
@@ -1384,7 +1384,10 @@ fn key_value_form(
         };
     };
     let pairs: Vec<(String, String)> = match described_variable(spec, state).map(|(_, v)| v.value) {
-        Some(VarValue::Indexed(a)) => a.iter().map(|(i, v)| (i.to_string(), v.clone())).collect(),
+        Some(VarValue::Indexed(a)) => a
+            .str_entries()
+            .map(|(i, v)| (i.to_string(), v.to_owned()))
+            .collect(),
         Some(VarValue::Assoc(m)) => m
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
