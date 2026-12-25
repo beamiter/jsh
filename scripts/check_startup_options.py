@@ -14,31 +14,58 @@ SOURCE = r'''printf '%s/%s/%s\n' "$-" "$#" "$1"'''
 
 
 def invocations():
+    # Each case names the argv, stdin program, and expected tail of Bash's
+    # output. A malformed reference invocation must not count as agreement.
     for mask in product((False, True), repeat=len(FLAGS)):
         flags = "".join(letter for letter, enabled in zip(FLAGS, mask) if enabled)
-        yield [f"-{flags}c", SOURCE, "task", "first arg"]
-        yield [f"-{flags}s", "--", "first arg"]
-        yield ([f"-{flags}"] if flags else []) + ["./probe", "first arg"]
+        suffix = b"/1/first arg\n"
+        yield [f"-{flags}c", SOURCE, "task", "first arg"], SOURCE, suffix
+        yield [f"-{flags}s", "--", "first arg"], SOURCE, suffix
+        script = ([f"-{flags}"] if flags else []) + ["./probe", "first arg"]
+        yield script, SOURCE, suffix
+
+    # Short input selectors can precede flags, repeat or occur together.
+    # A lone + is an empty option group, so the following -e still applies.
+    selectors = (
+        "-c", "-s", "-sc", "-cs", "-c -s", "-s -c", "-ec -s", "-s -c -e", "-s -s", "-c -c",
+    )
+    options = (
+        "", "-e", "-u", "-x", "-f", "-T", "-E", "-a", "-C", "-o pipefail",
+        "-xe +x", "-eu +e", "+o nounset",
+    )
+    # Pair each boundary with an explicit literal $0 for command mode.
+    boundaries = (("", "-u"), ("--", "./tools/worker"), ("-", "+"), ("+ -e --", "--"))
+    stdin = r'''printf '%s/%s/' "$-" "$#"; printf '<%s>\n' "$@"'''
+    command = r'''printf '%s/%s/' "$-" "$#"; printf '<%s>\n' "$0" "$@"'''
+    for selector, flags, (boundary, name) in product(selectors, options, boundaries):
+        argv = [*selector.split(), *flags.split(), *boundary.split()]
+        is_command = "c" in selector
+        if is_command:
+            argv.extend([command, name])
+        first = "-e" if boundary or is_command else "first arg"
+        positional = [first, "--", "+u", "-", "+", "two words", ""]
+        fields = [name, *positional] if is_command else positional
+        suffix = f"/{len(positional)}/" + "".join(f"<{value}>\n" for value in fields)
+        yield argv + positional, stdin, suffix.encode()
 
 
 def check(work: Path, bash: Path, jsh: Path) -> int:
-    source = (SOURCE + "\n").encode()
-    (work / "probe").write_bytes(source)
+    (work / "probe").write_bytes((SOURCE + "\n").encode())
     env = {"PATH": "/usr/bin:/bin", "HOME": str(work), "LC_ALL": "C.UTF-8"}
 
-    def run(shell: Path, argv: list[str]) -> tuple[int, bytes, bytes]:
+    def run(shell: Path, argv: list[str], source: str) -> tuple[int, bytes, bytes]:
         child = subprocess.run(
-            [shell, "--norc", *argv], cwd=work, env=env, input=source,
-            capture_output=True, timeout=15,
+            [shell, "--norc", *argv], cwd=work, env=env,
+            input=(source + "\n").encode(), capture_output=True, timeout=15,
         )
         return child.returncode, child.stdout, child.stderr
 
     total = differences = 0
-    for argv in invocations():
-        expected = run(bash, argv)
-        if expected[0] or not expected[1].endswith(b"/1/first arg\n"):
+    for argv, source, suffix in invocations():
+        expected = run(bash, argv, source)
+        if expected[0] or not expected[1].endswith(suffix):
             raise RuntimeError(f"Bash reference failed for {argv!r}: {expected!r}")
-        actual = run(jsh, argv)
+        actual = run(jsh, argv, source)
         total += 1
         if actual != expected:
             if differences < 10:
