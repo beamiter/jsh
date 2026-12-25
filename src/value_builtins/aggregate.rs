@@ -307,7 +307,7 @@ pub(crate) enum StreamProjection {
 }
 
 impl StreamProjection {
-    fn visitor(&self) -> NumberProjection<'_> {
+    pub(super) fn visitor(&self) -> NumberProjection<'_> {
         match self {
             Self::Count => NumberProjection::Skip,
             Self::Scalar => NumberProjection::Scalar,
@@ -443,6 +443,20 @@ impl JsonReduction {
             }
         };
         valid.then_some(self)
+    }
+
+    /// One successfully decoded record. Count includes nulls and missing
+    /// fields, whereas the other numeric operations ignore them.
+    #[inline]
+    pub(super) fn push_number(&mut self, sample: Option<NumericValue>) {
+        let Reduction::Numeric(NumericReduction { acc, .. }) = &mut self.0 else {
+            unreachable!("numeric stream projection")
+        };
+        if let Some(number) = sample {
+            acc.add(number);
+        } else if matches!(acc.fold, Fold::Count) {
+            acc.n += 1;
+        }
     }
 
     /// Consume the source after validating the consumer arguments. Only a

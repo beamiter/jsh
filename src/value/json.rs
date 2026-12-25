@@ -175,6 +175,28 @@ impl NumberProjection<'_> {
         Some((sample.and_then(plain::Cell::number), used))
     }
 
+    /// Try one layout per input buffer. On the first mismatch, keep the
+    /// ordinary scanner for the remaining rows so changing fields do not
+    /// incur repeated failed comparisons and reparsing.
+    pub(crate) fn buffered_objects<'a>(
+        &'a self,
+    ) -> impl FnMut(&'a [u8]) -> Option<(Option<NumericValue>, usize)> + 'a {
+        let mut probe = self.field();
+        let mut run: Option<plain::FieldRun<'a>> = None;
+        move |bytes| {
+            if let Some(name) = probe.take() {
+                return plain::FieldRun::first(bytes, name, &mut run);
+            }
+            if let Some(layout) = &run {
+                if let Some((cell, used)) = layout.next(bytes) {
+                    return Some((cell.number(), used));
+                }
+                run = None;
+            }
+            self.plain_object(bytes)
+        }
+    }
+
     pub(crate) fn project_array(
         self,
         bytes: &mut [u8],
@@ -436,6 +458,41 @@ mod tests {
             changed.remove(i);
             check(&changed);
             changed.insert(i, original);
+        }
+    }
+
+    #[test]
+    fn repeated_fields_match_uncached_projection_on_every_byte_change() {
+        let first = r#"{"n":7,"标签":"东","n":123,"ok":true}"#.as_bytes();
+        let projection = NumberProjection::Field("n");
+        let check = |row: &[u8]| {
+            let mut scan = projection.buffered_objects();
+            scan(first).unwrap();
+            let cached = scan(row);
+            let ordinary = projection.plain_object(row);
+            assert_eq!(format!("{cached:?}"), format!("{ordinary:?}"), "{row:?}");
+        };
+        let mut row = first.to_vec();
+        for (index, &original) in first.iter().enumerate() {
+            for byte in 0..=u8::MAX {
+                row[index] = byte;
+                check(&row);
+            }
+            row.remove(index);
+            check(&row);
+            row.insert(index, original);
+        }
+        for cell in [
+            "0",
+            "-0",
+            "true",
+            "null",
+            r#""3.50""#,
+            "1e999",
+            "[1]",
+            "2,\"n\":4",
+        ] {
+            check(format!(r#"{{"n":7,"标签":"东","n":{cell},"ok":true}}"#).as_bytes());
         }
     }
 

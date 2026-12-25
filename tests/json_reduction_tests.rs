@@ -332,6 +332,42 @@ fn projected_ndjson_preserves_duplicates_errors_and_status_in_both_input_modes()
 }
 
 #[test]
+fn ndjson_numeric_batches_resume_at_refills_and_report_the_first_bad_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut input = String::new();
+    for n in 0..500 {
+        input.push_str(&format!("{{\"n\":-1,\"n\":{n},\"ok\":true}}\r\n"));
+    }
+    // Switch from a repeated layout to a missing field, nested data and
+    // escaped duplicate, then start another run with a damaged suffix.
+    input.push_str(concat!(
+        "{\"m\":12}\n",
+        "{\"n\":[12]}\n",
+        "{\"n\":0,\"\\u006e\":2}\n",
+        "\n",
+        "{\"n\":4,\"x\":true}\n",
+        "{\"n\":8,\"x\":true}\n",
+        "{\"n\":99,\"x\":true}oops\n",
+        "{\"n\":16,\"x\":true}"
+    ));
+    fs::write(dir.path().join("rows.jsonl"), &input).unwrap();
+    for (path, stdin) in [("", input.as_bytes()), (" rows.jsonl", &[][..])] {
+        for (stage, result) in [("math sum n", 124_780), ("count", 506)] {
+            let (out, err) = run(dir.path(), &format!("from-ndjson{path} | {stage}"), stdin);
+            assert_eq!(out, format!("{result}\nstatus 0 0 0\n"), "{err}");
+            assert!(err.is_empty(), "{err}");
+            let (out, err) = run(
+                dir.path(),
+                &format!("from-ndjson --strict{path} | {stage}"),
+                stdin,
+            );
+            assert_eq!(out, "status 1 1 1\n", "{err}");
+            assert!(err.contains("line 507, column 18: invalid JSON"), "{err}");
+        }
+    }
+}
+
+#[test]
 fn hidden_rows_in_document_slices_are_validated_before_publication() {
     for query in ["take 1", "first 0", "last", "last 0"] {
         check(

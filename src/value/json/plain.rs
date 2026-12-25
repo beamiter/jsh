@@ -65,9 +65,9 @@ pub(super) fn object<'a>(
 #[inline]
 pub(super) fn scan_object<'a>(
     bytes: &'a [u8],
-    field: impl FnMut(&'a [u8], Cell<'a>),
+    mut field: impl FnMut(&'a [u8], Cell<'a>),
 ) -> Option<usize> {
-    scan_fields(bytes, plain_string, field)
+    scan_fields(bytes, plain_string, |key, cell, _| field(key, cell))
 }
 
 /// A projection may recognize a previously validated key and return its
@@ -76,7 +76,7 @@ pub(super) fn scan_object<'a>(
 pub(super) fn scan_fields<'a, K>(
     bytes: &'a [u8],
     mut parse_key: impl FnMut(&'a [u8]) -> Option<(K, &'a [u8])>,
-    mut field: impl FnMut(K, Cell<'a>),
+    mut field: impl FnMut(K, Cell<'a>, std::ops::Range<usize>),
 ) -> Option<usize> {
     let mut rest = bytes.strip_prefix(b"{\"")?;
     loop {
@@ -87,39 +87,10 @@ pub(super) fn scan_fields<'a, K>(
         if *rest.first()? == b' ' {
             rest = &rest[1..];
         }
-        let value = match *rest.first()? {
-            b'"' => {
-                let (text, tail) = plain_string(&rest[1..])?;
-                rest = tail;
-                Cell::Text(text)
-            }
-            b't' => {
-                rest = rest.strip_prefix(b"true")?;
-                Cell::Bool(true)
-            }
-            b'f' => {
-                rest = rest.strip_prefix(b"false")?;
-                Cell::Bool(false)
-            }
-            b'n' => {
-                rest = rest.strip_prefix(b"null")?;
-                Cell::Null
-            }
-            b'-' | b'0'..=b'9' => {
-                let (number, tail) = plain_integer(rest)?;
-                if let [b'.', fraction @ ..] = tail {
-                    let (value, tail) = decimal(number.unsigned_abs(), fraction)?;
-                    let negative = rest[0] == b'-';
-                    rest = tail;
-                    Cell::Float(if negative { -value } else { value })
-                } else {
-                    rest = tail;
-                    Cell::Int(number)
-                }
-            }
-            _ => return None,
-        };
-        field(key, value);
+        let start = bytes.len() - rest.len();
+        let (value, tail) = plain_cell(rest)?;
+        rest = tail;
+        field(key, value, start..bytes.len() - rest.len());
         match rest.split_first()? {
             (b',', tail) => {
                 rest = tail
@@ -129,6 +100,82 @@ pub(super) fn scan_fields<'a, K>(
             (b'}', tail) => return Some(bytes.len() - tail.len()),
             _ => return None,
         }
+    }
+}
+
+#[inline(always)]
+fn plain_cell(mut rest: &[u8]) -> Option<(Cell<'_>, &[u8])> {
+    let value = match *rest.first()? {
+        b'"' => {
+            let (text, tail) = plain_string(&rest[1..])?;
+            rest = tail;
+            Cell::Text(text)
+        }
+        b't' => {
+            rest = rest.strip_prefix(b"true")?;
+            Cell::Bool(true)
+        }
+        b'f' => {
+            rest = rest.strip_prefix(b"false")?;
+            Cell::Bool(false)
+        }
+        b'n' => {
+            rest = rest.strip_prefix(b"null")?;
+            Cell::Null
+        }
+        b'-' | b'0'..=b'9' => {
+            let (number, tail) = plain_integer(rest)?;
+            if let [b'.', fraction @ ..] = tail {
+                let (value, tail) = decimal(number.unsigned_abs(), fraction)?;
+                let negative = rest[0] == b'-';
+                rest = tail;
+                Cell::Float(if negative { -value } else { value })
+            } else {
+                rest = tail;
+                Cell::Int(number)
+            }
+        }
+        _ => return None,
+    };
+    Some((value, rest))
+}
+
+/// Borrow the validated bytes on either side of the last occurrence of a
+/// selected field. In a run of otherwise identical records, just that cell
+/// needs parsing. The suffix always starts with a comma or closing brace,
+/// so matching it also verifies the end of the variable-length cell.
+pub(super) struct FieldRun<'a> {
+    before: &'a [u8],
+    after: &'a [u8],
+}
+
+impl<'a> FieldRun<'a> {
+    pub(super) fn first(
+        bytes: &'a [u8],
+        name: &str,
+        run: &mut Option<Self>,
+    ) -> Option<(Option<NumericValue>, usize)> {
+        let mut last = None;
+        let used = scan_fields(bytes, plain_string, |key, cell, range| {
+            if key == name.as_bytes() {
+                last = Some((cell, range));
+            }
+        })?;
+        let sample = last.and_then(|(cell, range)| {
+            *run = Some(Self {
+                before: &bytes[..range.start],
+                after: &bytes[range.end..used],
+            });
+            cell.number()
+        });
+        Some((sample, used))
+    }
+
+    #[inline]
+    pub(super) fn next<'b>(&self, bytes: &'b [u8]) -> Option<(Cell<'b>, usize)> {
+        let (cell, tail) = plain_cell(bytes.strip_prefix(self.before)?)?;
+        let rest = tail.strip_prefix(self.after)?;
+        Some((cell, bytes.len() - rest.len()))
     }
 }
 

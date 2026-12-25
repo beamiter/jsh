@@ -121,7 +121,7 @@ impl JsonFields<'_> {
         plain::scan_fields(
             bytes,
             |text| self.column(text, entries.next()),
-            |slot, cell| {
+            |slot, cell, _| {
                 if let Some(i) = slot {
                     pending[i as usize] = Some(cell);
                 }
