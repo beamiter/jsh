@@ -10,6 +10,10 @@ fn run(shell: &str, command: &str, args: &[&str]) -> Output {
     Command::new(shell)
         .args(["-c", &script])
         .env("LC_ALL", "C.UTF-8")
+        .env_remove("BASH_ENV")
+        .env_remove("SHELLOPTS")
+        .env_remove("BASHOPTS")
+        .env_remove("POSIXLY_CORRECT")
         .output()
         .expect("run printf fixture")
 }
@@ -239,6 +243,15 @@ fn uppercase_q_quotes_after_slicing_as_in_bash_52() {
         output.stdout,
         br"[x\ y][a\ ][   a\ ][a\    ][''][][a\][$'a\303'][$'\na'][x\ y][  a\ ]['']"
     );
+
+    let output = run(
+        env!("CARGO_BIN_EXE_jsh"),
+        r#"printf -v x '%.1s' '雪'; printf '%q|%Q|%.1s|%b' "$x" "$x" "$x" "$x""#,
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    assert_eq!(output.stdout, b"$'\\351'|$'\\351'|\xe9|\xe9");
 }
 
 #[test]
@@ -404,7 +417,6 @@ fn byte_valued_printf_targets_survive_direct_expansion_and_reassignment() {
         r#"printf -v x '%.1s%n|' '你好' n; echo "$?:$n:$x""#,
         r#"printf -v x '%.2s' '你好'; echo "$x" '�' "$x"; printf '%s:%c:%s' "$x" "$x" '�'"#,
         r#"printf -v x '%.1s' '雪'; printf -v y 'a%s%s%n' "$x" "$x" n; echo "$y:$n""#,
-        r#"printf -v x '%.1s' '雪'; printf '%q|%Q|%.1s|%b' "$x" "$x" "$x" "$x""#,
         r#"printf -v x '\377'; echo -e "x\n$x"; x='�'; echo "$x""#,
         r#"printf -v x '\377'; printf '%.1s|%s|%c|' "$x" "$x" "$x"; unset x; echo "$x""#,
         r#"printf -v x '%.1s' '雪'; f(){ local x=other; echo "$x"; }; f; echo "$x""#,

@@ -9,10 +9,9 @@
 //! `bash --norc --noprofile -c` (bash 5.2) in an empty directory; bash is not
 //! needed to run these tests.
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
 use nix::libc;
 use std::fs;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -21,7 +20,29 @@ use std::time::{Duration, Instant};
 const DEADLINE: Duration = Duration::from_secs(30);
 
 fn run_in(dir: &Path, args: &[&str]) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_jsh"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_jsh"));
+    // Golden trap listings were recorded in a foreground shell with
+    // default dispositions. Python ignores XFSZ, and a background test
+    // driver can ignore INT and QUIT. Inheritance has separate tests in
+    // inherited_signal_tests.rs.
+    // SAFETY: only async-signal-safe signal(2) runs in the forked child.
+    unsafe {
+        command.pre_exec(|| {
+            for sig in [
+                libc::SIGINT,
+                libc::SIGQUIT,
+                libc::SIGHUP,
+                libc::SIGTERM,
+                libc::SIGXFSZ,
+            ] {
+                if libc::signal(sig, libc::SIG_DFL) == libc::SIG_ERR {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    let mut child = command
         .args(args)
         .current_dir(dir)
         .env("HOME", dir)
