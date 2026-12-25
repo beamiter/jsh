@@ -6,7 +6,8 @@ workloads. Preserve file order and pair both builds within each launch round.
 Resample contiguous nonoverlapping blocks independently within each report.
 The block size must divide every report's sample count. Deltas are candidate
 minus baseline in ms. P50 is the median. P95, P99 and the two endpoints of
-the 95% bootstrap interval use nearest ranks.
+the 95% bootstrap interval use nearest ranks. CPU percentiles summarize
+the recorded child CPU times separately from elapsed time.
 """
 
 import argparse
@@ -82,7 +83,7 @@ def summarize(args):
             cpu = percentiles(x for run in runs for x in run["cpu_ms"])
             results[label] = {
                 "wall_ms": percentiles(walls[label]),
-                "cpu_ms": {"p50": cpu["p50"], "p95": cpu["p95"]},
+                "cpu_ms": cpu,
                 "median_peak_rss_kib": statistics.median(
                     x for run in runs for x in run["peak_rss_kib"]
                 ),

@@ -47,7 +47,7 @@ class PipelineTests(unittest.TestCase):
         case = summary["cases"]["sum"]
         old = case["results"]["baseline"]
         self.assertEqual(old["wall_ms"], {"p50": 60.5, "p95": 114, "p99": 119})
-        self.assertEqual(old["cpu_ms"], {"p50": 30.25, "p95": 57})
+        self.assertEqual(old["cpu_ms"], {"p50": 30.25, "p95": 57, "p99": 59.5})
         self.assertEqual(old["median_peak_rss_kib"], 160.5)
         new = sorted(i * 17 % 103 for i in range(1, 121))
         self.assertEqual(case["p95_wall_delta_ms"], new[113] - 114)
@@ -65,6 +65,23 @@ class PipelineTests(unittest.TestCase):
         for key, deltas in changes.items():
             deltas.sort()
             self.assertEqual(case[f"{key}_wall_interval_95_ms"], [deltas[4], deltas[194]])
+
+    def test_same_binary_control_stays_separate_from_version_comparisons(self):
+        control = report(21, 40)
+        control["binary_sha256"]["baseline"] = control["binary_sha256"]["candidate"]
+        case = control["cases"]["sum"]
+        case["candidate"]["ms"] = case["baseline"]["ms"].copy()
+        case["candidate"]["cpu_ms"] = case["baseline"]["cpu_ms"].copy()
+        case["candidate"]["cpu_ms"][-1] = 42
+        self.b.write_text(json.dumps(control))
+        with self.assertRaisesRegex(ValueError, "binary digests"):
+            summarize(self.args)
+
+        self.args.files = [self.b]
+        result = summarize(self.args)["cases"]["sum"]
+        self.assertEqual(result["p99_wall_interval_95_ms"], [0, 0])
+        self.assertEqual(result["results"]["candidate"]["cpu_ms"]["p99"], 42)
+        self.assertEqual(result["results"]["baseline"]["cpu_ms"]["p99"], 30)
 
     def test_select_shared_workload(self):
         data = report(21, 40)
