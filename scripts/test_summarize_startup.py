@@ -1,0 +1,65 @@
+"""Check the startup report's paired resampling against explicit copies."""
+
+import json
+import random
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+import summarize_startup as startup
+
+
+class StartupTests(unittest.TestCase):
+    def test_rank_boundaries(self):
+        self.assertEqual(
+            startup.percentiles(range(1, 101)), {"p50": 50.5, "p95": 95, "p99": 99}
+        )
+        self.assertEqual(startup.percentiles(range(1, 102))["p99"], 100)
+
+    def test_paired_intervals_match_explicit_block_resampling(self):
+        args = SimpleNamespace(seed=17, draws=200, block_size=10)
+        groups = [range(10), range(10, 30)]
+        old = [i * 7 % 113 for i in range(300)]
+        new = [i * 11 % 131 for i in range(300)]
+        rng = random.Random(args.seed)
+        changes = []
+        for _ in range(args.draws):
+            blocks = [b for group in groups for b in rng.choices(group, k=len(group))]
+            order = [i for b in blocks for i in range(10 * b, 10 * b + 10)]
+            before, after = (sorted(values[i] for i in order)[296] for values in (old, new))
+            changes.append(after - before)
+        changes.sort()
+        self.assertEqual(
+            startup.interval(args, groups, old, new), [changes[4], changes[194]]
+        )
+        self.assertEqual(startup.interval(args, groups, old, old), [0, 0])
+
+    def test_pooling_checks_binaries_and_sample_counts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            a, b = (Path(directory, name) for name in ("a", "b"))
+            args = SimpleNamespace(
+                baseline="old", candidate="new", case="simple", method="blocking",
+                seed=41, draws=100, block_size=2, files=[a, b],
+            )
+            samples = {"ms": [2, 3], "cpu_ms": [1, 2]}
+            run = {"samples_per_binary": 2, "results": {"old": samples, "new": samples}}
+            report = {
+                "binary_sha256": {"old": "a" * 64, "new": "b" * 64},
+                "cases": {"simple": {"blocking": run}},
+            }
+            a.write_text(json.dumps(report))
+            b.write_text(json.dumps(report))
+            self.assertEqual(startup.summarize(args)["samples_per_binary"], 4)
+            report["binary_sha256"]["new"] = "c" * 64
+            b.write_text(json.dumps(report))
+            with self.assertRaisesRegex(ValueError, "digests differ"):
+                startup.summarize(args)
+            samples["cpu_ms"].pop()
+            b.write_text(json.dumps(report))
+            with self.assertRaisesRegex(ValueError, "cpu_ms"):
+                startup.summarize(args)
+
+
+if __name__ == "__main__":
+    unittest.main()
