@@ -7,6 +7,7 @@ A difference exits 1, including intentional behavior. Setup errors exit 2.
 """
 
 import argparse
+import os
 import shlex
 import subprocess
 import sys
@@ -83,7 +84,71 @@ FORMATS = (
 )
 
 
-def cases():
+# Each source assigns invalid UTF-8, including truncated characters and
+# an escaped NUL terminator. Genuine replacement characters in operands
+# must remain distinct from the text view of those original bytes.
+BYTE_SOURCES = (
+    r"printf -v x '\xff'",
+    r"printf -v x '%.2s' 雪",
+    r"printf -v x '\xff\0f'",
+    r"printf -v x '%c' 😀",
+    r"printf -v x '\xe5\xbb\x8f\xff'",
+)
+
+BYTE_PROBES = {
+    "direct": (
+        r'''echo "$x" "x=$x"''',
+        r'''echo -ne "$x" "$x"''',
+        r'''printf '%s:%c:%Q:%q:%b:%s%n' "$x" "$x" "$x" "$x" "$x" '�' cnt; echo "$cnt"''',
+        r'''v="�"; echo "$v$x $x$v"''',
+        r'''printf '%s' "$x" "$x" 'abc' "$x" "$x" "$x" "$x" "$x"''',
+        r'''printf -v x '%s%s' "$x" "$x"; echo "$x"''',
+        r'''printf -v u '%s%s' "$x" "$x"; echo "$u"''',
+        r'''command printf -- '%s:' "$x"; builtin echo -n "$x"''',
+        r'''printf -v out '[%*.*s]%n' 4 1 "$x" n; echo "$out/$n"''',
+    ),
+    "scopes": (
+        r'''export x; /usr/bin/printenv x; x=reassigned; /usr/bin/printenv x''',
+        r'''declare -n ref=x; echo "$ref" "x=$ref"''',
+        r'''f(){ local x; printf -v x '\xfe'; echo "$x"; }; f; echo "$x"''',
+        r'''export x; f(){ local x=local; /usr/bin/printenv x; }; f; /usr/bin/printenv x''',
+        r'''x=prefix /usr/bin/printenv x; echo "$x"''',
+        r'''x=prefix printf 'abc%n' x; echo "$x"''',
+        r'''declare -n ref=y; printf -v ref '%s' "$x"; echo "$y:$ref"; ref=reset; echo "$y"''',
+    ),
+    "mixed_quotes": (
+        r'''echo pre"$x"post "$x""$x"''',
+        r'''echo "a$x"b"$x"c 'quoted * '"$x"''',
+        r'''echo left\ "$x"\ right "$x"'!' ''',
+        r'''printf '<%s>' -"$x" 'first'"$x"'last' "$x""$x"''',
+        r'''printf -v y '<%s>' -"$x"; echo "[$y]"''',
+        r'''/usr/bin/printf '<%s>' a"$x"b "$x"' tail' ''',
+        r'''command /usr/bin/printf '%s' prefix"$x"suffix''',
+    ),
+    "external": (
+        r'''/usr/bin/printf '%s' "$x"; command /usr/bin/printf '%s' "$x"''',
+        r'''exec /usr/bin/printf '%s' "$x"''',
+        r'''exec -a test /usr/bin/printf '%s:%s:%s' "$x" '�' "$x"''',
+        r'''exec -c -- /usr/bin/printf '%s' a"$x"b''',
+    ),
+    "copy_reset": (
+        r'''echo "$x"; x="�"; echo "$x"; unset x; echo "$x"''',
+        r'''y=$x; z="$y"; x=$x; echo "$x:$y:$z"''',
+        r'''y="$x"; x=reset; echo "$x:$y"; unset y; y='�'; echo "$y"''',
+        r'''y=$x; printf -v x '%s' plain; echo "$x:$y"; printf -v y '�'; echo "$y"''',
+        r'''y=$x; export y; x=other; /usr/bin/printenv y; y=ascii; /usr/bin/printenv y''',
+        r'''y=$x; declare -n r=y; r=abc; echo "$x:$y:$r"''',
+    ),
+    "literal_format": (
+        r'''printf "$x"''',
+        r'''printf -- "[$x]" ignored arguments''',
+        r'''printf -v y -- "<$x>" ignored; echo "$y"''',
+        r'''printf -v x "$x"; echo "$x"''',
+    ),
+}
+
+
+def cases(byte_cases: bool = False):
     for script in STATE:
         yield "state", script, []
     for width, precision in FIELDS:
@@ -95,9 +160,14 @@ def cases():
         yield "standalone", f'printf {shlex.quote(fmt)} "$@"', args
         for script in ('printf "$@"', 'printf -- "$@"', 'printf "$1" "$@"'):
             yield "standalone", script, [fmt, *args]
+    if byte_cases:
+        for group, probes in BYTE_PROBES.items():
+            for source in BYTE_SOURCES:
+                for probe in probes:
+                    yield f"bytes_{group}", f"{source}; {probe}", []
 
 
-def check(work: Path, bash: Path, jsh: Path) -> int:
+def check(work: Path, bash: Path, jsh: Path, byte_cases: bool = False) -> int:
     env = {"HOME": str(work), "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "TZ": "UTC"}
 
     def run(shell, script, argv):
@@ -108,7 +178,7 @@ def check(work: Path, bash: Path, jsh: Path) -> int:
         return proc.returncode, proc.stdout, bool(proc.stderr)
 
     counts, failures = Counter(), Counter()
-    for group, script, argv in cases():
+    for group, script, argv in cases(byte_cases):
         reference = run(bash, script, argv)
         actual = run(jsh, script, argv)
         counts[group] += 1
@@ -127,10 +197,21 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bash", type=Path, default=Path("/bin/bash"))
     parser.add_argument("--jsh", type=Path, required=True)
+    parser.add_argument(
+        "--byte-cases", action="store_true",
+        help="also check byte-valued scalars, expansion, export and external argv on Linux",
+    )
     args = parser.parse_args()
+    if args.byte_cases:
+        for program in ("/usr/bin/printf", "/usr/bin/printenv"):
+            if not os.access(program, os.X_OK):
+                parser.error(f"--byte-cases requires {program}")
     try:
         with tempfile.TemporaryDirectory(prefix="jsh-printf-") as temp:
-            return check(Path(temp), args.bash.resolve(strict=True), args.jsh.resolve(strict=True))
+            return check(
+                Path(temp), args.bash.resolve(strict=True), args.jsh.resolve(strict=True),
+                byte_cases=args.byte_cases,
+            )
     except (OSError, subprocess.TimeoutExpired) as error:
         print(f"check failed: {error}", file=sys.stderr)
         return 2
