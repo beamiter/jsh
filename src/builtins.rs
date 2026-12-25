@@ -3766,6 +3766,56 @@ fn builtin_shift(args: &[String], state: &mut ShellState) -> i32 {
     0
 }
 
+/// Bash resolves a bare name before clearing the environment or attempting
+/// exec. Once an executable is found, a broken interpreter must not cause
+/// execvp to continue searching later PATH entries.
+fn exec_target<'a>(program: &'a str, path: Option<&str>) -> Option<std::borrow::Cow<'a, str>> {
+    use std::borrow::Cow;
+    if program.contains('/') {
+        return Some(Cow::Borrowed(program));
+    }
+    let Some(path) = path.filter(|path| !path.is_empty()) else {
+        // An unset or empty PATH makes Bash try the name directly.
+        return Some(Cow::Owned(format!("./{program}")));
+    };
+    let mut denied = None;
+    for dir in path.split(':') {
+        let dir = if dir.is_empty() { "." } else { dir };
+        let candidate = format!("{dir}/{program}");
+        let Ok(metadata) = std::fs::metadata(&candidate) else {
+            continue;
+        };
+        if metadata.is_dir() {
+            continue;
+        }
+        if is_executable(&candidate) {
+            return Some(Cow::Owned(candidate));
+        }
+        // Keep a permission failure only if no later entry can run.
+        denied.get_or_insert(candidate);
+    }
+    denied.map(Cow::Owned)
+}
+
+fn finish_failed_exec(state: &mut ShellState, status: i32, attempted: bool) -> i32 {
+    // Bash always exits a subshell on exec failure, even with execfail.
+    let execfail = state
+        .shell_opts
+        .shopt_opts
+        .get("execfail")
+        .copied()
+        .unwrap_or(false);
+    if state.in_subshell || (!state.interactive && !execfail) {
+        // A lookup failure occurs before Bash discards EXIT.
+        if attempted {
+            state.traps.remove("EXIT");
+        }
+        EXIT_CODE.store(status, std::sync::atomic::Ordering::SeqCst);
+        EXIT_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    status
+}
+
 fn builtin_exec(args: &[String], state: &mut ShellState, raw: &crate::expand::ByteArgs) -> i32 {
     use std::io::Write;
     use std::os::unix::ffi::OsStrExt;
@@ -3813,7 +3863,26 @@ fn builtin_exec(args: &[String], state: &mut ShellState, raw: &crate::expand::By
         // The executor commits this command's redirections on success.
         return 0;
     };
-    let mut command = std::process::Command::new(program);
+    let Some(target) = exec_target(program, state.get_var("PATH")) else {
+        let status = if Path::new(program).is_dir() {
+            eprintln!("jsh: exec: {program}: is a directory");
+            126
+        } else {
+            eprintln!("jsh: exec: {program}: not found");
+            127
+        };
+        return finish_failed_exec(state, status, false);
+    };
+    // libc would replace us with /bin/sh for an empty executable. Bash
+    // returns success to execfail's caller without replacing the shell.
+    if std::fs::metadata(target.as_ref()).is_ok_and(|m| m.is_file() && m.len() == 0)
+        && is_executable(&target)
+        && is_readable(&target)
+    {
+        eprintln!("jsh: exec: {target}: empty executable file");
+        return finish_failed_exec(state, 0, true);
+    }
+    let mut command = std::process::Command::new(target.as_ref());
     let operands = &args[index + 1..];
     command.args(
         operands
@@ -3824,7 +3893,7 @@ fn builtin_exec(args: &[String], state: &mut ShellState, raw: &crate::expand::By
     let name = arg0.as_deref().unwrap_or(program);
     if login {
         command.arg0(format!("-{name}"));
-    } else if arg0.is_some() {
+    } else {
         command.arg0(name);
     }
     if clear_environment {
@@ -3874,24 +3943,7 @@ fn builtin_exec(args: &[String], state: &mut ShellState, raw: &crate::expand::By
         126
     };
     eprintln!("jsh: exec: {program}: {error}");
-    // Bash always exits a subshell on exec failure, even with execfail.
-    let execfail = state
-        .shell_opts
-        .shopt_opts
-        .get("execfail")
-        .copied()
-        .unwrap_or(false);
-    if state.in_subshell || (!state.interactive && !execfail) {
-        // With an explicit path Bash discards EXIT before attempting exec.
-        // A missing bare command fails earlier, during PATH lookup. Keep
-        // the trap in that case and whenever the shell will continue.
-        if program.contains('/') {
-            state.traps.remove("EXIT");
-        }
-        EXIT_CODE.store(status, std::sync::atomic::Ordering::SeqCst);
-        EXIT_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-    status
+    finish_failed_exec(state, status, true)
 }
 
 // ============================================================
