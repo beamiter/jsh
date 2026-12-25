@@ -1,6 +1,7 @@
 /// Tab completion engine: context-aware completion for commands, paths, variables,
 /// with configurable completion specs (Phase 7).
 use crate::environment::ShellState;
+use crate::history::History;
 
 mod fields;
 use fields::pipeline_field_completions;
@@ -95,7 +96,7 @@ struct CacheEntry {
 /// LRU completion cache
 #[derive(Debug)]
 struct CompletionCache {
-    cache: HashMap<String, CacheEntry>,
+    cache: HashMap<(bool, String), CacheEntry>,
     max_size: usize,
 }
 
@@ -107,7 +108,7 @@ impl CompletionCache {
         }
     }
 
-    fn get(&mut self, key: &str) -> Option<Vec<Completion>> {
+    fn get(&mut self, key: &(bool, String)) -> Option<Vec<Completion>> {
         if let Some(entry) = self.cache.get_mut(key) {
             entry.hit_count += 1;
             return Some(entry.completions.clone());
@@ -115,7 +116,7 @@ impl CompletionCache {
         None
     }
 
-    fn insert(&mut self, key: String, completions: Vec<Completion>) {
+    fn insert(&mut self, key: (bool, String), completions: Vec<Completion>) {
         if self.cache.len() >= self.max_size && !self.cache.contains_key(&key) {
             // Remove the least frequently used entry
             if let Some(lfu_key) = self
@@ -197,6 +198,17 @@ pub fn last_source() -> Option<&'static str> {
 }
 
 pub fn complete(buffer: &str, cursor: usize, state: &mut ShellState) -> (usize, Vec<Completion>) {
+    complete_with_history(buffer, cursor, state, None)
+}
+
+/// Tab must preview the same history ring the shell will expand on Enter.
+/// A sibling shell can append to or prune the file while this prompt is open.
+pub(crate) fn complete_with_history(
+    buffer: &str,
+    cursor: usize,
+    state: &mut ShellState,
+    history: Option<&History>,
+) -> (usize, Vec<Completion>) {
     let buf = &buffer[..cursor];
     let (word, word_start) = extract_word_at(buf);
     let word = without_line_continuations(&word);
@@ -260,7 +272,9 @@ pub fn complete(buffer: &str, cursor: usize, state: &mut ShellState) -> (usize, 
         )
     };
 
-    // Try to get from cache
+    // A debug-completion query reads the file and must not supply a stale
+    // result for a subsequent editor query (or vice versa).
+    let cache_key = (history.is_some(), cache_key);
     let cached = COMPLETION_CACHE.with(|cache| cache.borrow_mut().get(&cache_key));
 
     if let Some(completions) = cached {
@@ -302,14 +316,14 @@ pub fn complete(buffer: &str, cursor: usize, state: &mut ShellState) -> (usize, 
         // test is not a history reference.
         !rest.starts_with('=') && !rest.contains('/')
     }) {
-        complete_history_expansion(designator)
+        with_history(history, |h| complete_history_expansion(designator, h))
     } else if let Some(variable) = word.strip_prefix("${").filter(|_| variable_word) {
         record_source("braced variable");
         complete_variable_braced(variable, state)
     } else if let Some(variable) = word.strip_prefix('$').filter(|_| variable_word) {
         record_source("variable");
         complete_variable(variable, state)
-    } else if let Some(descriptors) = redirect_descriptor_completions(&buf[..word_start], &word) {
+    } else if let Some(descriptors) = redirect_descriptor_completions(typed_before, &word) {
         record_source("redirect descriptor");
         descriptors
     } else if redirect_target {
@@ -424,7 +438,9 @@ pub fn complete(buffer: &str, cursor: usize, state: &mut ShellState) -> (usize, 
         let results = filter_by_file_type(complete_path(&word, state), &cmd);
         if results.is_empty() {
             record_source("history arguments");
-            complete_history_arguments(&cmd, &word, state)
+            with_history(history, |h| {
+                complete_history_arguments(&cmd, &word, state, h)
+            })
         } else {
             record_source("path");
             results
@@ -450,6 +466,10 @@ pub fn complete(buffer: &str, cursor: usize, state: &mut ShellState) -> (usize, 
     (word_start, completions)
 }
 
+fn valid_completion_text(text: &str) -> bool {
+    text.len() <= MAX_COMPLETION_TEXT_BYTES && crate::terminal_text::is_safe_inline(text)
+}
+
 /// Central terminal/execution boundary for every completion source. Candidate
 /// text is later inserted into the editable command line, so values containing
 /// controls or invisible Unicode are dropped rather than displayed as an
@@ -460,8 +480,7 @@ fn finalize_completions(completions: Vec<Completion>) -> Vec<Completion> {
     completions
         .into_iter()
         .filter(|completion| {
-            completion.text.len() <= MAX_COMPLETION_TEXT_BYTES
-                && crate::terminal_text::is_safe_inline(&completion.text)
+            valid_completion_text(&completion.text)
                 // Merged sources repeat texts (pipe suggestions and PATH
                 // commands, refs and files); the first, higher-priority
                 // spelling wins.
@@ -789,9 +808,8 @@ fn filter_by_file_type(completions: Vec<Completion>, cmd: &str) -> Vec<Completio
 /// started that way. The candidate is the designator, not what it expands
 /// to — expanding it is the shell's job at submit time — but the description
 /// shows the command it would reach, which is the part worth checking.
-fn complete_history_expansion(designator: &str) -> Vec<Completion> {
-    let entries = history_entries_once();
-    let last = entries.last().map(|entry| entry.command.as_str());
+fn complete_history_expansion(designator: &str, history: &History) -> Vec<Completion> {
+    let last = history.last();
 
     let mut completions = Vec::new();
     if designator.is_empty() || designator.starts_with('!') {
@@ -823,7 +841,7 @@ fn complete_history_expansion(designator: &str) -> Vec<Completion> {
     // `!git` reaches the most recent command starting with `git`.
     if !designator.is_empty() && designator.chars().next().is_some_and(char::is_alphanumeric) {
         let mut seen = std::collections::HashSet::new();
-        for entry in entries.iter().rev() {
+        for entry in history.iter().rev() {
             if !entry.command.starts_with(designator) {
                 continue;
             }
@@ -4536,7 +4554,7 @@ pub fn clear_cache() {
     PROBE_CACHE.with(|cache| {
         cache.borrow_mut().clear();
     });
-    HISTORY_ENTRIES.with(|entries| {
+    FILE_HISTORY.with(|entries| {
         *entries.borrow_mut() = None;
     });
     // The generation check catches an alias or function added between
@@ -4557,87 +4575,104 @@ const MAX_HISTORY_ARG_RESULTS: usize = 10;
 /// Arguments this command has been given before, for the fallback when no
 /// path matches. `git checkout release-2<TAB>` finds the branch spelling from
 /// history even though nothing in the working tree matches.
-fn complete_history_arguments(cmd: &str, prefix: &str, state: &ShellState) -> Vec<Completion> {
+fn complete_history_arguments(
+    cmd: &str,
+    prefix: &str,
+    state: &ShellState,
+    history: &History,
+) -> Vec<Completion> {
     if cmd.is_empty() {
         return Vec::new();
     }
-    let entries = history_entries_once();
-    let cwd = std::env::current_dir()
-        .ok()
-        .map(|p| p.to_string_lossy().to_string());
-    history_argument_completions(&entries, cmd, &state.aliases, prefix, cwd.as_deref())
+    let cwd = std::env::current_dir().ok();
+    history_argument_completions(
+        history.iter(),
+        cmd,
+        &state.aliases,
+        prefix,
+        cwd.as_deref().and_then(Path::to_str),
+    )
 }
 
 thread_local! {
-    /// The decoded history for this command line. Reaching the history is
-    /// the fallback when no path matches, which is exactly the keystroke
-    /// where re-reading and re-parsing the whole file would be felt.
-    static HISTORY_ENTRIES: std::cell::RefCell<Option<std::rc::Rc<Vec<crate::history::HistoryEntry>>>> =
+    // Callers outside the editor do not have a history ring. Decode their
+    // file lazily, at most once per command line.
+    static FILE_HISTORY: std::cell::RefCell<Option<History>> =
         const { std::cell::RefCell::new(None) };
 }
 
-fn history_entries_once() -> std::rc::Rc<Vec<crate::history::HistoryEntry>> {
-    HISTORY_ENTRIES.with(|cell| {
-        if let Some(entries) = cell.borrow().as_ref() {
-            return entries.clone();
-        }
-        let entries = std::rc::Rc::new(crate::history::History::load_default_entries(10_000));
-        *cell.borrow_mut() = Some(entries.clone());
-        entries
-    })
+fn with_history(
+    history: Option<&History>,
+    complete: impl FnOnce(&History) -> Vec<Completion>,
+) -> Vec<Completion> {
+    match history {
+        Some(active) => complete(active),
+        None => FILE_HISTORY.with(|cell| {
+            complete(
+                cell.borrow_mut()
+                    .get_or_insert_with(|| History::new(10_000)),
+            )
+        }),
+    }
 }
 
-/// Pure core of [`complete_history_arguments`]: arguments used with `cmd`
-/// anywhere in past command lines, newest first, entries typed in the current
-/// directory ahead of the rest.
-fn history_argument_completions(
-    entries: &[crate::history::HistoryEntry],
+/// Scan the current directory first, then other directories. Deduplicating
+/// before that split lets a more recent remote entry steal the local place.
+/// Stop as soon as the menu is full, even in very large histories.
+fn history_argument_completions<'a>(
+    entries: impl DoubleEndedIterator<Item = &'a crate::history::HistoryEntry> + Clone,
     cmd: &str,
     aliases: &HashMap<String, String>,
     prefix: &str,
     cwd: Option<&str>,
 ) -> Vec<Completion> {
     let mut seen = std::collections::HashSet::new();
-    let mut here = Vec::new();
-    let mut elsewhere = Vec::new();
-
-    for entry in entries.iter().rev() {
-        let same_dir = cwd.is_some() && entry.cwd.as_deref() == cwd;
-        for segment in split_command_segments(&entry.command) {
-            let words = quote_aware_words(segment);
-            let command_index = effective_command_index(&words);
-            let Some(head) = words.get(command_index).copied() else {
-                continue;
-            };
-            if resolve_transparent_alias(head.to_string(), aliases) != cmd {
+    let mut results = Vec::new();
+    // Arguments retain their raw quotes and escapes. A missing literal
+    // prefix rules out the entire line without parsing its shell syntax.
+    let needle = memchr::memmem::Finder::new(prefix);
+    for local in [true, false] {
+        if local && cwd.is_none() {
+            continue;
+        }
+        let desc = if local {
+            "history (this dir)"
+        } else {
+            "history"
+        };
+        for entry in entries.clone().rev() {
+            let same_dir = cwd.is_some() && entry.cwd.as_deref() == cwd;
+            if same_dir != local || needle.find(entry.command.as_bytes()).is_none() {
                 continue;
             }
-            for arg in &words[command_index + 1..] {
-                if !arg.starts_with(prefix) || *arg == prefix {
+            for segment in split_command_segments(&entry.command) {
+                let words = quote_aware_words(segment);
+                let index = effective_command_index(&words);
+                let Some(&head) = words.get(index) else {
+                    continue;
+                };
+                if resolve_transparent_alias(head, aliases) != cmd {
                     continue;
                 }
-                if !seen.insert(arg.to_string()) {
-                    continue;
-                }
-                let completion = Completion::new(arg.to_string(), CompletionKind::Other).with_desc(
-                    if same_dir {
-                        "history (this dir)"
-                    } else {
-                        "history"
-                    },
-                );
-                if same_dir {
-                    here.push(completion);
-                } else {
-                    elsewhere.push(completion);
+                for &arg in &words[index + 1..] {
+                    if arg == prefix
+                        || !arg.starts_with(prefix)
+                        || !valid_completion_text(arg)
+                        || !seen.insert(arg)
+                    {
+                        continue;
+                    }
+                    results.push(
+                        Completion::new(arg.to_string(), CompletionKind::Other).with_desc(desc),
+                    );
+                    if results.len() == MAX_HISTORY_ARG_RESULTS {
+                        return results;
+                    }
                 }
             }
         }
     }
-
-    here.extend(elsewhere);
-    here.truncate(MAX_HISTORY_ARG_RESULTS);
-    here
+    results
 }
 
 /// Complete history commands based on prefix
@@ -5770,7 +5805,7 @@ mod tests {
             timestamp: 0,
             cwd: cwd.map(|s| s.to_string()),
         };
-        let entries = vec![
+        let entries = [
             entry("git checkout release-2.1", Some("/elsewhere")),
             entry("sudo git checkout hotfix-branch", Some("/elsewhere")),
             entry("cat notes.txt | git checkout feature-x", Some("/here")),
@@ -5780,7 +5815,7 @@ mod tests {
         let aliases = HashMap::new();
 
         let completions =
-            history_argument_completions(&entries, "git", &aliases, "", Some("/here"));
+            history_argument_completions(entries.iter(), "git", &aliases, "", Some("/here"));
         let texts: Vec<&str> = completions.iter().map(|c| c.text.as_str()).collect();
         // Same-directory entries lead, newest first; the quoted echo payload
         // is not treated as a git invocation.
@@ -5795,7 +5830,8 @@ mod tests {
             ]
         );
 
-        let completions = history_argument_completions(&entries, "git", &aliases, "release", None);
+        let completions =
+            history_argument_completions(entries.iter(), "git", &aliases, "release", None);
         assert_eq!(completions.len(), 1);
         assert_eq!(completions[0].text, "release-2.1");
         assert_eq!(completions[0].description.as_deref(), Some("history"));
@@ -5803,7 +5839,7 @@ mod tests {
 
     #[test]
     fn history_arguments_resolve_aliases_and_keep_quoted_spellings() {
-        let entries = vec![crate::history::HistoryEntry {
+        let entries = [crate::history::HistoryEntry {
             command: "g commit -m 'fix: handle | in args'".to_string(),
             timestamp: 0,
             cwd: None,
@@ -5811,9 +5847,72 @@ mod tests {
         let mut aliases = HashMap::new();
         aliases.insert("g".to_string(), "git".to_string());
 
-        let completions = history_argument_completions(&entries, "git", &aliases, "", None);
+        let completions = history_argument_completions(entries.iter(), "git", &aliases, "", None);
         let texts: Vec<&str> = completions.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(texts, vec!["commit", "-m", "'fix: handle | in args'"]);
+    }
+
+    #[test]
+    fn history_arguments_keep_local_duplicates_and_limit_only_insertable_choices() {
+        let entry = |command: String, dir: &str| crate::history::HistoryEntry {
+            command,
+            timestamp: 0,
+            cwd: Some(dir.to_string()),
+        };
+        let mut entries = vec![
+            entry("run task-old".into(), "/here"),
+            entry("run task-common".into(), "/here"),
+            entry("run task-common".into(), "/another"),
+            entry("run task-new".into(), "/here"),
+            entry(
+                format!("run task-{}", "x".repeat(MAX_COMPLETION_TEXT_BYTES)),
+                "/here",
+            ),
+        ];
+        for n in 0..12 {
+            entries.push(entry(format!("run task-{n}"), "/another"));
+        }
+        let completions = history_argument_completions(
+            entries.iter(),
+            "run",
+            &HashMap::new(),
+            "task-",
+            Some("/here"),
+        );
+        assert_eq!(completions.len(), MAX_HISTORY_ARG_RESULTS);
+        let texts: Vec<_> = completions.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(
+            &texts[..4],
+            &["task-new", "task-common", "task-old", "task-11"]
+        );
+        assert_eq!(
+            completions[1].description.as_deref(),
+            Some("history (this dir)")
+        );
+        assert_eq!(completions[3].description.as_deref(), Some("history"));
+    }
+
+    #[test]
+    fn history_argument_scan_stops_after_the_last_visible_local_match() {
+        let entries: Vec<_> = (0..100)
+            .map(|n| crate::history::HistoryEntry {
+                command: format!("echo x | sudo g '雪 {n}'"),
+                timestamp: 0,
+                cwd: Some("/here".into()),
+            })
+            .collect();
+        let visited = std::cell::Cell::new(0);
+        let aliases = HashMap::from([("g".into(), "gc".into()), ("gc".into(), "git".into())]);
+        let completions = history_argument_completions(
+            entries.iter().inspect(|_| visited.set(visited.get() + 1)),
+            "git",
+            &aliases,
+            "'雪",
+            Some("/here"),
+        );
+        assert_eq!(completions.len(), MAX_HISTORY_ARG_RESULTS);
+        assert_eq!(completions[0].text, "'雪 99'");
+        assert_eq!(visited.get(), MAX_HISTORY_ARG_RESULTS);
     }
 
     #[test]
@@ -7947,26 +8046,86 @@ mod tests {
     }
 
     #[test]
-    fn history_expansion_designators_show_what_they_reach() {
-        let entries = vec![
-            crate::history::HistoryEntry {
-                command: "git commit -m fix".to_string(),
-                timestamp: 0,
-                cwd: None,
-            },
-            crate::history::HistoryEntry {
-                command: "cargo test --lib completer".to_string(),
-                timestamp: 0,
-                cwd: None,
-            },
-        ];
-        // Prime the per-command-line history cache with a known list.
+    fn input_descriptors_keep_the_command_and_do_not_pollute_command_name_results() {
+        let mut state = ShellState::new(false);
         clear_cache();
-        HISTORY_ENTRIES.with(|cell| {
-            *cell.borrow_mut() = Some(std::rc::Rc::new(entries));
-        });
+        let line = "echo 雪 && make 0<&";
+        assert_eq!(active_command_segment(line), "make 0<&");
+        let (_, descriptors) = complete(line, line.len(), &mut state);
+        assert_eq!(
+            descriptors
+                .iter()
+                .map(|c| c.text.as_str())
+                .collect::<Vec<_>>(),
+            ["1", "2", "0", "-"]
+        );
+        let (_, commands) = complete("", 0, &mut state);
+        assert!(commands
+            .iter()
+            .any(|c| matches!(c.kind, CompletionKind::Builtin | CompletionKind::Command)));
+        for line in [r"echo \>&", r"echo \<&"] {
+            assert_eq!(active_command_segment(line), "");
+            let (_, commands) = complete(line, line.len(), &mut state);
+            assert!(commands
+                .iter()
+                .any(|c| matches!(c.kind, CompletionKind::Builtin | CompletionKind::Command)));
+        }
+        assert_eq!(
+            active_command_segment("start; echo $(cat <&2 | cat) &>log"),
+            "echo $(cat <&2 | cat) &>log"
+        );
+        assert_eq!(
+            active_command_segment("start; echo $(cat <&2 | sed "),
+            "sed "
+        );
+        assert_eq!(active_command_segment("start; echo $(cat <&2"), "cat <&2");
+        clear_cache();
+    }
 
-        let all = complete_history_expansion("");
+    #[test]
+    fn editor_history_matches_submission_even_after_a_peer_appends_to_disk() {
+        clear_cache();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history");
+        let mut active = History::new_for_test(10, path.clone());
+        active.add("jsh-test-tool jsh-arg-local");
+        let mut peer = History::new_for_test(10, path);
+        peer.add("jsh-test-tool jsh-arg-peer");
+        FILE_HISTORY.with(|cell| *cell.borrow_mut() = Some(peer));
+        let mut state = ShellState::new(false);
+        let (_, file_results) = complete("!!", 2, &mut state);
+        assert_eq!(
+            file_results[0].description.as_deref(),
+            Some("jsh-test-tool jsh-arg-peer")
+        );
+        for trigger in ["!!", "!^", "!$"] {
+            let (_, results) =
+                complete_with_history(trigger, trigger.len(), &mut state, Some(&active));
+            let expected = active.expand(trigger).unwrap();
+            assert_eq!(results[0].text, trigger);
+            assert!(results[0]
+                .description
+                .as_deref()
+                .unwrap()
+                .ends_with(&expected));
+        }
+        clear_cache();
+        let buffer = "jsh-test-tool jsh-arg-";
+        let (_, results) = complete_with_history(buffer, buffer.len(), &mut state, Some(&active));
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].text, "jsh-arg-local");
+        FILE_HISTORY.with(|cell| assert!(cell.borrow().is_none()));
+        clear_cache();
+    }
+
+    #[test]
+    fn history_expansion_designators_show_what_they_reach() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut history = History::new_for_test(10, dir.path().join("history"));
+        history.add("git commit -m fix");
+        history.add("cargo test --lib completer");
+
+        let all = complete_history_expansion("", &history);
         let texts: Vec<&str> = all.iter().map(|c| c.text.as_str()).collect();
         assert!(texts.contains(&"!!"));
         assert!(texts.contains(&"!$"));
@@ -7988,13 +8147,12 @@ mod tests {
             .contains("completer"));
 
         // A prefix reaches the most recent command that started with it.
-        let git = complete_history_expansion("git");
+        let git = complete_history_expansion("git", &history);
         assert_eq!(git.len(), 1);
         assert_eq!(git[0].text, "!git");
         assert_eq!(git[0].description.as_deref(), Some("git commit -m fix"));
 
-        assert!(complete_history_expansion("nothingmatches").is_empty());
-        clear_cache();
+        assert!(complete_history_expansion("nothingmatches", &history).is_empty());
     }
 
     #[test]

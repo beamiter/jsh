@@ -1045,7 +1045,7 @@ impl Editor {
                 }
             }
             (KeyCode::Tab, _) => {
-                self.handle_tab(state);
+                self.handle_tab(state, history);
             }
             (KeyCode::BackTab, _) => {
                 self.step_completion_menu(-1);
@@ -1861,13 +1861,14 @@ impl Editor {
         self.cursor = menu.word_start + text.len();
     }
 
-    fn handle_tab(&mut self, state: &mut ShellState) {
+    fn handle_tab(&mut self, state: &mut ShellState, history: &History) {
         if self.completion_menu.is_some() {
             self.step_completion_menu(1);
             return;
         }
 
-        let (word_start, completions) = completer::complete(&self.buffer, self.cursor, state);
+        let (word_start, completions) =
+            completer::complete_with_history(&self.buffer, self.cursor, state, Some(history));
 
         match completions.len() {
             0 => {}

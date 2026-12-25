@@ -21,12 +21,12 @@ pub fn resolve_alias(cmd: &str, aliases: &HashMap<String, String>) -> String {
 }
 
 /// A one-word alias is a transparent command wrapper for completion (`g=git`).
-pub(super) fn resolve_transparent_alias(
-    mut cmd: String,
-    aliases: &HashMap<String, String>,
-) -> String {
+pub(super) fn resolve_transparent_alias<'a>(
+    mut cmd: &'a str,
+    aliases: &'a HashMap<String, String>,
+) -> &'a str {
     for _ in 0..8 {
-        let Some(expansion) = aliases.get(&cmd) else {
+        let Some(expansion) = aliases.get(cmd) else {
             break;
         };
         let mut words = expansion.split_whitespace();
@@ -36,7 +36,7 @@ pub(super) fn resolve_transparent_alias(
         if words.next().is_some() || target == cmd {
             break;
         }
-        cmd = target.to_string();
+        cmd = target;
     }
     cmd
 }
@@ -279,14 +279,15 @@ pub(crate) fn active_command_segment(buf: &str) -> &str {
 pub(super) fn active_command_segment_start(buf: &str) -> usize {
     // Each parenthesis level tracks its own most recent command separator, so
     // separators inside `$(...)` do not leak into the outer command after `)`.
-    let mut starts = vec![0usize];
+    // Ghost suggestions run this on every edit. Allocate only when a
+    // nested command needs to remember its parent.
+    let mut parents = Vec::new();
+    let mut start = 0;
     let mut quote = None;
     let mut escaped = false;
-    let mut output_redirect = false;
-    let chars: Vec<(usize, char)> = buf.char_indices().collect();
-    for (position, (index, ch)) in chars.iter().copied().enumerate() {
-        let follows_output_redirect = output_redirect;
-        output_redirect = false;
+    let mut redirect = None;
+    for (index, ch) in buf.char_indices() {
+        let previous_redirect = redirect.take();
         if escaped {
             escaped = false;
             continue;
@@ -305,33 +306,27 @@ pub(super) fn active_command_segment_start(buf: &str) -> usize {
             _ => match ch {
                 '\\' => escaped = true,
                 '\'' | '"' => quote = Some(ch),
-                '(' => starts.push(index + ch.len_utf8()),
-                ')' if starts.len() > 1 => {
-                    starts.pop();
+                '(' => {
+                    parents.push(start);
+                    start = index + 1;
                 }
-                // A backtick opens a command substitution and the next one
-                // closes it, so each is the start of a fresh command.
-                '`' => {
-                    *starts.last_mut().unwrap() = index + ch.len_utf8();
-                }
-                '>' => output_redirect = true,
-                '|' if follows_output_redirect => {}
-                ';' | '\n' | '|' => {
-                    *starts.last_mut().unwrap() = index + ch.len_utf8();
-                }
-                '&' => {
-                    let previous = position.checked_sub(1).map(|p| chars[p].1);
-                    let next = chars.get(position + 1).map(|(_, ch)| *ch);
-                    // `&>` and `>&` are redirections, not command separators.
-                    if previous != Some('>') && next != Some('>') {
-                        *starts.last_mut().unwrap() = index + ch.len_utf8();
+                ')' => {
+                    if let Some(parent) = parents.pop() {
+                        start = parent;
                     }
                 }
+                '>' | '<' => redirect = Some(ch),
+                '|' if previous_redirect == Some('>') => {}
+                // The ampersands in <&, >& and &> belong to a redirect.
+                // An escaped operator cannot introduce a redirect.
+                '&' if previous_redirect.is_some()
+                    || buf.as_bytes().get(index + 1) == Some(&b'>') => {}
+                '`' | ';' | '\n' | '|' | '&' => start = index + 1,
                 _ => {}
             },
         }
     }
-    *starts.last().unwrap_or(&0)
+    start
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

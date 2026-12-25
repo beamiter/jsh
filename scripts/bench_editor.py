@@ -114,7 +114,7 @@ def main() -> None:
     parser.add_argument("--candidate", required=True, type=Path)
     parser.add_argument("--samples", type=int, default=10)
     parser.add_argument(
-        "--case", action="append", choices=(*CASES, "completion", "history"),
+        "--case", action="append", choices=(*CASES, "completion", "history", "history-arguments"),
         help="repeat to select workloads (default: all four cursor-editing cases)",
     )
     parser.add_argument(
@@ -143,6 +143,8 @@ def main() -> None:
             "with Tab and accepts demo_200 with Enter. "
             "The optional history case opens Ctrl-R on 10000 entries, types clippy8412 "
             "and accepts the fuzzy match for cargo clippy -p api-8412. "
+            "The history-arguments case completes a quoted argument with two Tabs "
+            "against the same 10000 entries and accepts the newest matching value. "
             "The separate submit metric ends at the bracketed-paste disable marker, "
             "before the command, journal writes and next prompt. "
             "Check the full output line and command status after every run."
@@ -158,6 +160,12 @@ def main() -> None:
         if name == "history":
             keys = b"\x12clippy8412" + enter * 2
             expected = b"cargo clippy -p api-8412\r\n"
+            workload = {"history_entries": 10000}
+        elif name == "history-arguments":
+            # First Tab extends the common prefix of the ten most recent
+            # matches to 99, the second opens their menu.
+            keys = b"\x1b[200~printf '%s\\n' 'cargo clippy -p api-\x1b[201~\t\t" + enter * 2
+            expected = b"cargo clippy -p api-9997\r\n"
             workload = {"history_entries": 10000}
         elif name == "completion":
             keys = b"\x1b[200~printf '%s\\n' demo_\x1b[201~" + b"\t" * 201 + enter * 2

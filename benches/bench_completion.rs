@@ -7,10 +7,12 @@
 /// benchmark that forked them would report the machine's daemons rather than
 /// this code. `clear_cache` runs per iteration so no measurement is a cache
 /// hit — the interactive worst case is the first Tab after a command.
-use criterion::{criterion_group, criterion_main, Criterion};
+use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
 use std::hint::black_box;
 
-use jsh::completer::{clear_cache, complete, filter_completions, fuzzy_match_score};
+use jsh::completer::{
+    clear_cache, complete, filter_completions, fuzzy_match_score, Completion, CompletionKind,
+};
 use jsh::environment::ShellState;
 
 fn populated_state() -> ShellState {
@@ -131,16 +133,27 @@ fn bench_ranking(c: &mut Criterion) {
 
     // Ranking cost at the size a probe-backed source actually reaches:
     // a repository with hundreds of refs, a host with hundreds of units.
-    let mut state = ShellState::new(false);
-    for index in 0..500 {
-        state.globals.insert(
-            format!("candidate_{index:03}"),
-            jsh::variables::Variable::exported(String::new()),
-        );
-    }
-    let candidates = jsh::completer::complete_from_history("");
+    // Mix prefix hits, subsequences and misses. The fixture size and
+    // ordering must not depend on the developer's history file.
+    let stems = ["candidate", "checkout-area", "cache", "cancel", "status"];
+    let candidates: Vec<_> = (0..500)
+        .map(|index| {
+            let text = format!("{}_{index:03}", stems[index % stems.len()]);
+            Completion {
+                display: text.clone(),
+                text,
+                description: None,
+                kind: CompletionKind::Other,
+                is_dir: false,
+            }
+        })
+        .collect();
     group.bench_function("filter_500_candidates", |b| {
-        b.iter(|| filter_completions(black_box(candidates.clone()), black_box("ca")))
+        b.iter_batched(
+            || candidates.clone(),
+            |items| filter_completions(items, black_box("ca")),
+            BatchSize::LargeInput,
+        )
     });
 
     group.finish();

@@ -490,7 +490,7 @@ impl History {
         self.position = self.entries.len();
     }
 
-    pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = &HistoryEntry> {
+    pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = &HistoryEntry> + Clone {
         self.entries.iter().map(|stored| &stored.entry)
     }
 

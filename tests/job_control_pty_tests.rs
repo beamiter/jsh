@@ -277,6 +277,21 @@ fn readline_history_navigation_and_transpose_keep_unicode_edits_local() {
 }
 
 #[test]
+fn tab_and_history_expansion_use_the_same_command_after_a_peer_rewrites_history() {
+    let mut shell = TerminalShell::start_with_env(&[("JSH_TERMINAL_ENTER", "cr")]);
+    shell.send("echo probe_雪\r");
+    shell.expect(PROMPT_READY);
+    // Simulate another shell pruning the shared history between prompts.
+    std::fs::write(shell.home.path().join(".jsh_history"), "echo probe_peer\n").unwrap();
+    shell.send("echo probe_\t !$ > chosen\r");
+    shell.expect(PROMPT_READY);
+    assert_eq!(
+        std::fs::read_to_string(shell.home.path().join("chosen")).unwrap(),
+        "probe_雪 probe_雪\n"
+    );
+}
+
+#[test]
 fn history_recall_and_expansion_keep_quoted_words_as_one_argument() {
     let mut shell = TerminalShell::start_with_env(&[("JSH_TERMINAL_ENTER", "cr")]);
     shell.send("echo '雪 a' next\\ word\r");
