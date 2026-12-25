@@ -154,9 +154,29 @@ class PipelineTests(unittest.TestCase):
         self.args.case = ["sum"]
         self.assertEqual(list(summarize(self.args)["cases"]), ["sum"])
 
+    def test_seeded_order_is_checked_alongside_legacy_reports(self):
+        data = report(21, 40)
+        data["order_seed"] = 0
+        case = data["cases"]["sum"]
+        order = bench.paired_first(0, "sum", 40)
+        case["first_build"] = order
+        self.b.write_text(json.dumps(data))
+        self.assertEqual(summarize(self.args)["samples_per_binary"], 60)
+
+        for broken in (order[:-1], order + order[:1], order[1:] + order[:1], None):
+            with self.subTest(broken=broken):
+                if broken is None:
+                    del case["first_build"]
+                else:
+                    case["first_build"] = broken
+                self.b.write_text(json.dumps(data))
+                with self.assertRaisesRegex(ValueError, "sum first_build"):
+                    summarize(self.args)
+
     def test_incompatible_runs_are_rejected(self):
         for path, value in [
             ("rows", 100), ("samples_per_binary", 39),
+            ("order_seed", False), ("order_seed", None), ("order_seed", "0"),
             ("binary_sha256.candidate", "c" * 64), ("binary_sha256.baseline", "bad"),
             ("cases.sum.output_sha256", "d" * 64), ("cases.sum.candidate_command", "other"),
             ("cases.sum.stdin", "other.json"), ("cases.sum.baseline.ms", []),

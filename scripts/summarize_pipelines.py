@@ -15,6 +15,7 @@ import json
 import statistics
 from pathlib import Path
 
+from bench_value_pipelines import paired_first
 from summarize_startup import check_digest, check_samples, interval, percentiles
 
 
@@ -53,6 +54,8 @@ def summarize(args):
                 raise ValueError("rows must be a positive integer")
             if type(count) is not int or count <= 0 or count % args.block_size:
                 raise ValueError("samples_per_binary must be a positive multiple of --block-size")
+            if "order_seed" in report and type(report["order_seed"]) is not int:
+                raise ValueError("order_seed must be an integer")
             if not isinstance(report["cases"], dict) or not report["cases"]:
                 raise ValueError("expected a non-empty set of cases")
             if reports:
@@ -68,6 +71,10 @@ def summarize(args):
                 if cases.setdefault(name, identity) != identity:
                     raise ValueError(f"{name} command, input or output digest differs")
                 check_samples(case, LABELS, count, MEASURES)
+                if "order_seed" in report and case.get("first_build") != paired_first(
+                    report["order_seed"], name, count
+                ):
+                    raise ValueError(f"{name} first_build does not match the seeded launch order")
             reports.append(report["cases"])
             groups.append(range(total // args.block_size, (total + count) // args.block_size))
             total += count
