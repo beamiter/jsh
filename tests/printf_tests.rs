@@ -166,3 +166,83 @@ fn numeric_overflow_preserves_bash_52_warning_contract() {
     assert_eq!(actual.stdout, b"9223372036854775807");
     assert!(!actual.stderr.is_empty());
 }
+
+#[test]
+fn uppercase_q_quotes_after_slicing_as_in_bash_52() {
+    // %Q is version dependent. Keep the 5.2 result even on older Bash hosts.
+    let output = run(
+        env!("CARGO_BIN_EXE_jsh"),
+        "printf",
+        &[
+            r"[%Q][%.2Q][%6.2Q][%-6.2Q][%.0Q][%.Q][%.2q][%.2Q][%.2Q][%.*Q][%*.2Q][%Q]",
+            "x y",
+            "a b",
+            "a b",
+            "a b",
+            "abc",
+            "abc",
+            "a b",
+            "aé",
+            "\na b",
+            "2",
+            "x y",
+            "5",
+            "a b",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        output.stdout,
+        br"[x\ y][a\ ][   a\ ][a\    ][''][][a\][$'a\303'][$'\na'][x\ y][  a\ ]['']"
+    );
+}
+
+#[test]
+fn repeated_string_fields_keep_all_bytes_and_fill_missing_values() {
+    let values = &["x", "y", "ø", " \n", "", "a%b", "中", "\\n", "z"];
+    for format in [
+        r"%s\n",
+        r"%s\0",
+        r"[%%:%s]:%s\\\xFF\n",
+        r"\u2192%s%s%s%s\000",
+        r"%s%d",
+        r"%s%!",
+        r"%s%.3s",
+        r"%% without fields",
+    ] {
+        let mut args = vec![format];
+        args.extend(values);
+        matches_bash("printf", &args);
+    }
+    matches_bash("printf", &["%127d:%128d:%129d", "7", "8", "9"]);
+}
+
+#[test]
+fn printf_v_stops_at_first_nul_and_stdout_keeps_raw_bytes() {
+    for script in [
+        r#"printf -v v 'a\0b:%s' c; printf '<%s:%s>' "$?" "$v""#,
+        r#"printf -v 'a[2]' '%b' 'x\0y'; printf '<%s:%s>' "$?" "${a[2]}""#,
+        r#"printf -v x '%s\0' a b c d e f g h; printf '%s/%s\0%s' "$?" "$x" end"#,
+        r#"printf -v x '%c' ''; printf '[%s]' "$x""#,
+        r#"readonly x=old; printf -v x new; printf '%s/%s' "$?" "$x""#,
+    ] {
+        matches_bash(script, &[]);
+    }
+}
+
+#[test]
+fn printf_reports_closed_stdout_and_keeps_format_error_prefix() {
+    for script in [
+        "printf '%s' x >&-",
+        "printf '%s' '' >&-",
+        "printf '%s' x >&-; printf 'restored:%s' \"$?\"",
+        "printf '%9000s' x >&-",
+        "printf -v value ok >&-; printf '%s/%s' \"$?\" \"$value\"",
+        "printf 'prefix:%s:%!' value",
+    ] {
+        matches_bash(script, &[]);
+    }
+    if std::path::Path::new("/dev/full").exists() {
+        matches_bash("printf '%9000s' x >/dev/full", &[]);
+    }
+}

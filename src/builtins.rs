@@ -3567,9 +3567,15 @@ fn builtin_printf(args: &[String], state: &mut ShellState) -> i32 {
         };
         return match crate::printf::write_printf(&mut buffer, format, &args[1..], context, report) {
             Ok(status) => {
-                let value = String::from_utf8_lossy(&buffer.bytes).into_owned();
-                assign_target(&name, &value, state);
-                status
+                // A shell variable ends at the first NUL. Keep stdout binary-safe.
+                let bytes = &buffer.bytes;
+                let len = memchr::memchr(0, bytes).unwrap_or(bytes.len());
+                let value = String::from_utf8_lossy(&bytes[..len]);
+                if assign_target(&name, &value, state) {
+                    status
+                } else {
+                    1
+                }
             }
             Err(error) => {
                 eprintln!("jsh: printf: {error}");
@@ -3592,19 +3598,25 @@ fn printf_context(start: std::time::SystemTime) -> crate::printf::Context {
 fn printf_stdout(args: &[String], context: crate::printf::Context) -> i32 {
     use std::io::Write;
     let report = |message| eprintln!("jsh: printf: {message}");
-    let stdout = std::io::stdout();
-    let mut output = std::io::BufWriter::new(stdout.lock());
+    // Like echo, bypass Rust's closed-descriptor sink so >&- reports EBADF.
+    let _ = std::io::stdout().flush();
+    let mut output = std::io::BufWriter::new(StdoutFd);
     let result = crate::printf::write_printf(&mut output, &args[0], &args[1..], context, report);
     // Preserve output before a bad conversion and report write failures without
     // a print!/stdout panic (including a closed downstream pipe).
-    let flushed = output.flush();
-    match (result, flushed) {
-        (Ok(status), Ok(())) => status,
-        (Err(error), _) => {
-            eprintln!("jsh: printf: {error}");
+    let result = match result {
+        Err(crate::printf::Error::Io(_)) => result,
+        _ => output.flush().map_err(crate::printf::Error::Io).and(result),
+    };
+    // Do not retry a failed write in BufWriter::drop.
+    let _ = output.into_parts();
+    match result {
+        Ok(status) => status,
+        Err(crate::printf::Error::Io(error)) => {
+            eprintln!("jsh: printf: write error: {error}");
             1
         }
-        (_, Err(error)) => {
+        Err(error) => {
             eprintln!("jsh: printf: {error}");
             1
         }

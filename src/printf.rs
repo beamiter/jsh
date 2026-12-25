@@ -97,13 +97,17 @@ fn parse_spec(
     } else {
         spec.width = field(chars)?;
     }
+    let mut dynamic_precision = false;
+    let mut bare_dot = false;
     if chars.peek() == Some(&'.') {
         chars.next();
         spec.precision = if chars.peek() == Some(&'*') {
             chars.next();
+            dynamic_precision = true;
             let precision = star(args, index)?;
             (precision >= 0).then_some(precision as usize)
         } else {
+            bare_dot = !chars.peek().is_some_and(char::is_ascii_digit);
             Some(field(chars)?)
         };
     }
@@ -130,6 +134,18 @@ fn parse_spec(
     let conversion = chars
         .next()
         .ok_or_else(|| Error::Format("incomplete format conversion".into()))?;
+    if conversion == 'Q' {
+        // In Bash 5.2, only decimal digits after the dot truncate the
+        // unquoted input. A star consumes an argument, and a bare dot
+        // behaves like %.q (truncate the quoted result to zero bytes).
+        if bare_dot {
+            return Ok((spec, 'q'));
+        }
+        if dynamic_precision {
+            spec.precision = None;
+        }
+        return Ok((spec, conversion));
+    }
     if !matches!(
         conversion,
         's' | 'b'
@@ -277,9 +293,15 @@ fn numeric(
             }
         }
     };
-    let size = render(std::ptr::null_mut(), 0);
+    // Avoid a sizing pass and a heap allocation for ordinary fields.
+    let mut small = [0u8; 128];
+    let size = render(small.as_mut_ptr().cast(), small.len());
     if size < 0 || size as usize > MAX_FIELD * 2 {
         return Err(Error::Format("numeric format result is too large".into()));
+    }
+    if (size as usize) < small.len() {
+        output.write_all(&small[..size as usize])?;
+        return Ok(());
     }
     let mut bytes = vec![0u8; size as usize + 1];
     if render(bytes.as_mut_ptr().cast(), bytes.len()) != size {
@@ -390,7 +412,13 @@ pub(crate) fn shell_quote(text: &str) -> String {
     if text.is_empty() {
         return "''".to_string();
     }
-    if text.chars().any(char::is_control) {
+    quote_with_tail(text, &[])
+}
+
+/// A byte precision can cut a UTF-8 character. Bash quotes those trailing
+/// bytes as octal escapes inside the same ANSI-C quoted string.
+fn quote_with_tail(text: &str, tail: &[u8]) -> String {
+    if !tail.is_empty() || text.chars().any(char::is_control) {
         let mut out = String::from("$'");
         for c in text.chars() {
             match c {
@@ -412,6 +440,9 @@ pub(crate) fn shell_quote(text: &str) -> String {
                 }
                 c => out.push(c),
             }
+        }
+        for byte in tail {
+            out.push_str(&format!("\\{byte:03o}"));
         }
         out.push('\'');
         return out;
@@ -506,6 +537,33 @@ fn format_time(format: &str, seconds: i64) -> Result<Vec<u8>, Error> {
     }
 }
 
+/// Decode the literal runs of a repeated string format once. Only plain
+/// %s consumes an argument here. Defer every other conversion to the main
+/// parser before emitting anything, including when a later field is invalid.
+fn string_runs(format: &str) -> Option<Vec<Vec<u8>>> {
+    let mut runs = Vec::new();
+    let mut literal = Vec::new();
+    let mut chars = format.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                escape(&mut literal, &mut chars, EscapeMode::Format).ok()?;
+            }
+            '%' => match chars.next()? {
+                '%' => literal.push(b'%'),
+                's' => runs.push(std::mem::take(&mut literal)),
+                _ => return None,
+            },
+            _ => literal.extend_from_slice(ch.encode_utf8(&mut [0u8; 4]).as_bytes()),
+        }
+    }
+    if runs.is_empty() {
+        return None;
+    }
+    runs.push(literal);
+    Some(runs)
+}
+
 pub(crate) fn write_printf(
     output: &mut impl Write,
     format: &str,
@@ -513,6 +571,22 @@ pub(crate) fn write_printf(
     context: Context,
     mut diagnostic: impl FnMut(String),
 ) -> Result<i32, Error> {
+    // Limit the scratch space for literal runs, and keep short calls
+    // allocation-free. Missing values in a partial last group are empty.
+    if args.len() >= 8 && format.len() <= 4096 {
+        if let Some(runs) = string_runs(format) {
+            for group in args.chunks(runs.len() - 1) {
+                output.write_all(&runs[0])?;
+                for (i, suffix) in runs[1..].iter().enumerate() {
+                    if let Some(value) = group.get(i) {
+                        output.write_all(value.as_bytes())?;
+                    }
+                    output.write_all(suffix)?;
+                }
+            }
+            return Ok(0);
+        }
+    }
     let mut index = 0;
     let mut status = 0;
     loop {
@@ -536,6 +610,26 @@ pub(crate) fn write_printf(
                     match conversion {
                         's' => text(output, value.as_bytes(), &spec)?,
                         'q' => text(output, shell_quote(value).as_bytes(), &spec)?,
+                        'Q' => {
+                            let end = spec.precision.unwrap_or(value.len()).min(value.len());
+                            let boundary = value.floor_char_boundary(end);
+                            let quoted = if boundary == end {
+                                shell_quote(&value[..end])
+                            } else {
+                                quote_with_tail(
+                                    &value[..boundary],
+                                    &value.as_bytes()[boundary..end],
+                                )
+                            };
+                            text(
+                                output,
+                                quoted.as_bytes(),
+                                &Spec {
+                                    precision: None,
+                                    ..spec
+                                },
+                            )?;
+                        }
                         'T' => {
                             // -1 (or no argument) is now; -2 is when the shell
                             // started.
