@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pool paired bench_value_pipelines.py reports and estimate P95 wall-time changes.
+"""Pool paired bench_value_pipelines.py reports and estimate P95 and P99 wall-time changes.
 
 By default all reports must cover the same cases. Use --case to select shared
 workloads. Preserve file order and pair both builds within each launch round.
@@ -87,12 +87,14 @@ def summarize(args):
                     x for run in runs for x in run["peak_rss_kib"]
                 ),
             }
-        old, new = (results[label]["wall_ms"]["p95"] for label in LABELS)
         case["results"] = results
-        case["p95_wall_delta_ms"] = round(new - old, 6)
-        case["p95_wall_interval_95_ms"] = interval(
-            args, groups, walls["baseline"], walls["candidate"], percentile=95
-        )
+        for percentile in (95, 99):
+            key = f"p{percentile}"
+            old, new = (results[label]["wall_ms"][key] for label in LABELS)
+            case[f"{key}_wall_delta_ms"] = round(new - old, 6)
+            case[f"{key}_wall_interval_95_ms"] = interval(
+                args, groups, walls["baseline"], walls["candidate"], percentile=percentile
+            )
     return {
         "rows": first_rows, "binary_sha256": first_builds, "samples_per_binary": total,
         "paired_bootstrap": {"seed": args.seed, "block_size": args.block_size, "draws": args.draws},

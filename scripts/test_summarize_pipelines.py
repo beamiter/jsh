@@ -40,26 +40,31 @@ class PipelineTests(unittest.TestCase):
         self.b.write_text(json.dumps(report(21, 40)))
 
     def test_nearest_ranks_and_paired_blocks_within_files(self):
+        # At 120 observations P99 is the second largest sample.
+        self.b.write_text(json.dumps(report(21, 100)))
         summary = summarize(self.args)
-        self.assertEqual(summary["samples_per_binary"], 60)
+        self.assertEqual(summary["samples_per_binary"], 120)
         case = summary["cases"]["sum"]
         old = case["results"]["baseline"]
-        self.assertEqual(old["wall_ms"], {"p50": 30.5, "p95": 57, "p99": 60})
-        self.assertEqual(old["cpu_ms"], {"p50": 15.25, "p95": 28.5})
-        self.assertEqual(old["median_peak_rss_kib"], 130.5)
-        new_p95 = sorted(i * 17 % 103 for i in range(1, 61))[56]
-        self.assertEqual(case["p95_wall_delta_ms"], new_p95 - 57)
+        self.assertEqual(old["wall_ms"], {"p50": 60.5, "p95": 114, "p99": 119})
+        self.assertEqual(old["cpu_ms"], {"p50": 30.25, "p95": 57})
+        self.assertEqual(old["median_peak_rss_kib"], 160.5)
+        new = sorted(i * 17 % 103 for i in range(1, 121))
+        self.assertEqual(case["p95_wall_delta_ms"], new[113] - 114)
+        self.assertEqual(case["p99_wall_delta_ms"], new[118] - 119)
 
-        # Explicitly copy the same resampled rounds for both builds.
+        # Explicitly copy the same resampled rounds for both builds and tails.
         rng = random.Random(self.args.seed)
-        changes = []
+        changes = {"p95": [], "p99": []}
         for _ in range(self.args.draws):
-            blocks = rng.choices(range(5), k=5) + rng.choices(range(5, 15), k=10)
-            baseline = [4 * block + i for block in blocks for i in range(1, 5)]
-            candidate = [i * 17 % 103 for i in baseline]
-            changes.append(sorted(candidate)[56] - sorted(baseline)[56])
-        changes.sort()
-        self.assertEqual(case["p95_wall_interval_95_ms"], [changes[4], changes[194]])
+            blocks = rng.choices(range(5), k=5) + rng.choices(range(5, 30), k=25)
+            baseline = sorted(4 * block + i for block in blocks for i in range(1, 5))
+            candidate = sorted(i * 17 % 103 for i in baseline)
+            changes["p95"].append(candidate[113] - baseline[113])
+            changes["p99"].append(candidate[118] - baseline[118])
+        for key, deltas in changes.items():
+            deltas.sort()
+            self.assertEqual(case[f"{key}_wall_interval_95_ms"], [deltas[4], deltas[194]])
 
     def test_select_shared_workload(self):
         data = report(21, 40)
