@@ -24,7 +24,8 @@ CASES = (
     "commented_script", "strict_script", "strict_query", "stream_query", "quoted_script",
     "short_script", "arguments", "many_positionals", "getopts", "read_counted",
     "source_args", "eval_dispatch", "check_file", "check_function", "run_file",
-    "predicate", "file_predicate", "env_script", "env_predicate", "predicate_loop",
+    "predicate", "file_predicate", "env_script", "env_predicate", "env_state",
+    "quoted_fields", "predicate_loop",
 )
 
 METHODS = {"timed": 10, "blocking": None}
@@ -92,8 +93,15 @@ def invocation(case: str, directory: Path) -> tuple[list[str], bytes]:
         (directory / "exists.txt").write_text("present")
         return ["-c", 'test -s "$1"', "guard", "exists.txt"], b""
     if case == "env_script":
-        # Force shell initialization and verify both ends of the environment.
+        # Read the first and last entries without modifying or splitting them.
         return ["-c", 'echo "$ITEM_0:$ITEM_2047"'], b"value-0:value-2047\n"
+    if case == "env_state":
+        # Assignments still need shell state. Read the same two variables.
+        return ["-c", 'x=$ITEM_0; echo "$x:$ITEM_2047"'], b"value-0:value-2047\n"
+    if case == "quoted_fields":
+        return ["-c", r"""printf '%s\n' "$1:$2/$#" "$@" """, "bench", "first item", ""], (
+            b"first item:/2\nfirst item\n\n"
+        )
     if case == "predicate_loop":
         return [
             "-c", 'for ((i=0;i<10000;i++)); do [ "$i" -lt 10000 ] || exit 1; done; echo "$i"'
@@ -204,7 +212,7 @@ def main() -> None:
             argv, expected = invocation(case, Path(tmp))
             commands = {k: ([str(v), "--norc", *argv], None) for k, v in binaries.items()}
             extra_env = None
-            if case in ("env_script", "env_predicate"):
+            if case in ("env_script", "env_predicate", "env_state"):
                 extra_env = {f"ITEM_{i}": f"value-{i}" for i in range(2048)}
             first = None
             if args.order_seed is not None:

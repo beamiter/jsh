@@ -100,6 +100,20 @@ def cases():
         for code in (f"test {expression}", f"[ {expression} ]", f"[ {expression}"):
             yield "predicate", mode, code, flags
 
+    # Concatenated quoted scalars and constructs that must use full expansion.
+    scalars = (
+        '"$HOME"', '"$HOME:$PATH"', '"$HOME/$1:$2:$#"', '"$HOME $2" "$@"',
+        '"$HOME" "$@" "$PATH"', '"$HOME$HOME$HOME$HOME$HOME$HOME$HOME$HOME$HOME"',
+        '"${HOME}/${TMPDIR}"', '"$ITEM:$LC_ALL"', '"$EMPTY"', '"$NOT_SET"',
+        '"$HOME:$NOT_SET"', '"$HOME:$9"', '"$SHLVL:$IFS:$OPTIND:$OPTERR:$LINENO"',
+        '"$HOME:${item:=a b}:$item"', '"${NOT_SET:-$HOME}"', '"$HOME:$*"', '$ITEM',
+        '"$HOME:$(printf cmd)"', '"$HOME" "$(echo "$ITEM" >side)"', '"$HOME:$((2+3))"',
+    )
+    for mode, flags, head, expr in itertools.product(
+        MODES, ([], ["-eu"]), ("echo", r"printf '<%s>\n'", "test -n"), scalars
+    ):
+        yield "quoted-scalar", mode, f"{head} {expr}", flags
+
     for i, code in enumerate(COMMANDS):
         for j, mode in enumerate(MODES):
             if mode == "command" and "\0" in code:
@@ -153,6 +167,7 @@ def run(binary, cwd, mode, source, flags):
     else:
         data = source.encode()
     env = dict(HOME=str(cwd), TMPDIR=str(cwd), PATH="/bin:/usr/bin", LC_ALL="C.UTF-8", TZ="UTC")
+    env.update(ITEM="a b\n*[1]$HOME", EMPTY="")
     result = subprocess.run(
         argv, executable=binary, input=data, capture_output=True, cwd=cwd, env=env, timeout=5,
     )

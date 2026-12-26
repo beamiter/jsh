@@ -97,3 +97,71 @@ sh -c 'echo "$V_0/$V_4095"'
     assert!(output.stderr.is_empty(), "{output:?}");
     assert_eq!(output.stdout, b"0/unset/unset/updated/added\n0/updated\n");
 }
+
+#[test]
+fn quoted_scalars_match_stateful_expansion_without_splitting_or_evaluation() {
+    use std::os::unix::ffi::OsStrExt;
+    let run = |text: &str| {
+        Command::new(env!("CARGO_BIN_EXE_jsh"))
+            .env_clear()
+            .env("PATH", "/bin:/usr/bin")
+            .env("MSG", "a b\n*[$(false)]")
+            .env("EMPTY", "")
+            .env("NUMBER", "42")
+            .env("FORMAT", "<%s>\\n")
+            .env("BAD", std::ffi::OsStr::from_bytes(b"\xff"))
+            .env("MODE", "-v")
+            .args(["--norc", "-euo", "pipefail", "-c", text, "task", "", "a b"])
+            .output()
+            .unwrap()
+    };
+    let text = r#"printf "$FORMAT" "$MSG:$EMPTY:$0/$1/$2/$#" "$@""#;
+    let out = run(text);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.stdout, b"<a b\n*[$(false)]::task//a b/2>\n<>\n<a b>\n");
+    for text in [
+        text,
+        r#"echo "$EMPTY$EMPTY" "$MSG""#,
+        r#"echo "${NUMBER}0:$20:$2""#,
+        r#"printf '%s\n' "$@" "$MSG:$2""#,
+        r#"printf '%s\n' "$MSG$MSG$MSG$MSG$MSG$MSG$MSG$MSG$MSG""#,
+        r#"test "$NUMBER" -ge 20"#,
+        r#"[ "$NUMBER" -eq "$2" ]"#,
+        r#"test "$MODE" OPTIND"#,
+        r#"test "$MODE" "$@""#,
+        r#"printf "$MODE" saved '%s' "$MSG""#,
+        r#"echo "$MSG" "$UNSET""#,
+        r#"echo "$MSG:$BAD""#,
+        r#"echo "$MSG:$9""#,
+        r#"echo "$MSG:${item:=changed}:$item""#,
+        r#"echo "$MSG:${#NUMBER}:${MSG%% *}""#,
+        r#"echo "$MSG:$(printf inside)" "$((NUMBER + 1))""#,
+        r#"echo $MSG"#,
+        r#"echo "$MSG"; false"#,
+        r#"true "${missing:?required}""#,
+    ] {
+        let direct = run(text);
+        let stateful = run(&format!(":; {text}"));
+        assert_eq!(direct, stateful, "{text}");
+    }
+}
+
+#[test]
+fn quoted_scalars_cannot_bypass_shell_initialization() {
+    let out = Command::new(env!("CARGO_BIN_EXE_jsh"))
+        .env_clear()
+        .env("SHLVL", "3")
+        .env("OPTIND", "4")
+        .env("OPTERR", "0")
+        .env("IFS", ":")
+        .env("LINENO", "200")
+        .args([
+            "--norc",
+            "-c",
+            r#"echo "$SHLVL:$OPTIND:$OPTERR:$IFS:$LINENO""#,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"4:1:1: \t\n:1\n");
+}

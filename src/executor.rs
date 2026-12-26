@@ -17,7 +17,7 @@ use nix::unistd::{close, execvp, pipe, setpgid, ForkResult, Pid};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::ffi::CString;
+use std::ffi::{CString, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -189,9 +189,80 @@ fn exec_error_info(_cmd_name: &str) -> (&'static str, i32) {
     }
 }
 
-/// A foreground builtin with literal or quoted positional arguments needs
-/// no mutable shell state in a fresh process. Inspect the entire AST: even
-/// an argument ignored by the builtin can have expansion side effects.
+/// Read a few quoted scalars without building the shell's variable tables.
+/// A snapshot keeps the same ordering as inherited_variables, even if execve
+/// supplied duplicate names. Only the last valid UTF-8 value is imported.
+#[derive(Default)]
+struct StartupEnv {
+    entries: Option<Vec<(OsString, OsString)>>,
+    probes: u8,
+}
+
+impl StartupEnv {
+    fn snapshot(
+        iter: impl Iterator<Item = (OsString, OsString)>,
+    ) -> Option<Vec<(OsString, OsString)>> {
+        // SHLVL warnings and standalone printf consult getenv, which returns
+        // the first entry. Let the shell resolve ambiguous settings itself.
+        let mut seen = 0u8;
+        let mut entries = Vec::with_capacity(iter.size_hint().0);
+        for (key, value) in iter {
+            let bit = match key.as_encoded_bytes() {
+                b"SHLVL" => 1,
+                b"LC_ALL" => 2,
+                b"LC_CTYPE" => 4,
+                b"LANG" => 8,
+                b"JSH_PRINTF_COMPAT" => 16,
+                _ => 0,
+            };
+            if seen & bit != 0 {
+                return None;
+            }
+            seen |= bit;
+            entries.push((key, value));
+        }
+        Some(entries)
+    }
+
+    fn get(&mut self, name: &str) -> Option<&str> {
+        // Bound linear lookups. Larger commands can use the normal hash map.
+        // Shell initialization and the script's main frame can replace these
+        // names before expansion, regardless of their inherited values.
+        if self.probes >= 8
+            || !crate::environment::is_valid_identifier(name)
+            || crate::variables::DYNAMIC_NAMES.contains(&name)
+            || name.starts_with("BASH_")
+            || matches!(
+                name,
+                "IFS"
+                    | "SHLVL"
+                    | "PPID"
+                    | "PWD"
+                    | "OPTIND"
+                    | "OPTERR"
+                    | "LINENO"
+                    | "FUNCNAME"
+                    | "PIPESTATUS"
+                    | "_"
+            )
+        {
+            return None;
+        }
+        self.probes += 1;
+        if self.entries.is_none() {
+            self.entries = Some(Self::snapshot(std::env::vars_os())?);
+        }
+        self.entries
+            .as_ref()?
+            .iter()
+            .rev()
+            .find_map(|(key, value)| if key == name { value.to_str() } else { None })
+    }
+}
+
+/// A foreground builtin with protected arguments needs no mutable shell
+/// state in a fresh process. Inspect the entire AST before running anything.
+/// Even an argument ignored by the builtin can have expansion side effects.
 pub(crate) fn try_standalone(
     commands: &[CompleteCommand],
     arg0: &str,
@@ -221,34 +292,47 @@ pub(crate) fn try_standalone(
     let [WordPart::Literal(name)] = head.as_slice() else {
         return None;
     };
-    if !matches!(name.as_str(), "echo" | "printf" | ":" | "true" | "false") {
+    if !matches!(
+        name.as_str(),
+        "echo" | "printf" | ":" | "true" | "false" | "test" | "["
+    ) {
         return None;
     }
     let mut args = Vec::with_capacity(words.len());
+    let mut env = StartupEnv::default();
     for (i, word) in words.iter().enumerate() {
-        // Match only a complete quoted parameter. Mixed words, unquoted
-        // text, operators and subscripts all need normal expansion.
+        let mut arg = String::new();
         if let [WordPart::DoubleQuoted(parts)] = word.as_slice() {
-            if let [WordPart::Variable(parameter)] = parts.as_slice() {
-                match parameter.as_str() {
-                    "@" if i + 1 == words.len() => {
-                        return standalone_with_positionals(name, args, positional, start);
-                    }
-                    "@" => args.extend_from_slice(positional),
-                    "#" => args.push(positional.len().to_string()),
-                    index if index.as_bytes().first().is_some_and(u8::is_ascii_digit) => {
-                        match index.parse::<usize>().ok()? {
-                            0 => args.push(arg0.to_owned()),
-                            n => args.push(positional.get(n - 1)?.clone()),
-                        }
-                    }
-                    _ => return None,
+            // Only a whole "$@" can be expanded as independent arguments.
+            if matches!(parts.as_slice(), [WordPart::Variable(name)] if name == "@") {
+                if i + 1 == words.len() {
+                    return standalone_with_positionals(name, args, positional, start);
                 }
+                args.extend_from_slice(positional);
                 continue;
             }
+            // Within one quoted scalar, separators, empty strings and glob
+            // characters are literal. Defer unset names (including under -u),
+            // operators, subscripts and substitutions to normal expansion.
+            for part in parts {
+                if let WordPart::Variable(name) = part {
+                    match name.as_str() {
+                        "#" => arg.push_str(&positional.len().to_string()),
+                        n if n.as_bytes().first().is_some_and(u8::is_ascii_digit) => {
+                            arg.push_str(match n.parse::<usize>().ok()? {
+                                0 => arg0,
+                                index => positional.get(index - 1)?,
+                            });
+                        }
+                        _ => arg.push_str(env.get(name)?),
+                    }
+                } else {
+                    append_literal_text(std::slice::from_ref(part), &mut arg)?;
+                }
+            }
+        } else {
+            append_literal_text(word, &mut arg)?;
         }
-        let mut arg = String::new();
-        append_literal_text(word, &mut arg)?;
         args.push(arg);
     }
     standalone_builtin(name, &args, start)
@@ -4856,6 +4940,59 @@ fn apply_redirects(
 #[cfg(test)]
 mod output_tests {
     use super::*;
+
+    #[test]
+    fn startup_environment_preserves_import_order_and_bounds_lookups() {
+        use std::os::unix::ffi::OsStringExt;
+        for key in ["LC_ALL", "LC_CTYPE", "LANG", "SHLVL", "JSH_PRINTF_COMPAT"] {
+            assert!(StartupEnv::snapshot(
+                [(key.into(), "one".into()), (key.into(), "two".into())].into_iter()
+            )
+            .is_none());
+        }
+        let mut env = StartupEnv {
+            entries: Some(vec![
+                ("TEXT".into(), "first".into()),
+                ("TEXT".into(), "last".into()),
+                ("TEXT".into(), std::ffi::OsString::from_vec(vec![0xff])),
+                ("EMPTY".into(), "".into()),
+            ]),
+            probes: 0,
+        };
+        assert_eq!(env.get("EMPTY"), Some(""));
+        for _ in 0..7 {
+            assert_eq!(env.get("TEXT"), Some("last"));
+        }
+        assert!(env.get("TEXT").is_none());
+        let mut guarded = StartupEnv::default();
+        for name in [
+            "",
+            "SHLVL",
+            "PWD",
+            "LINENO",
+            "BASH_COMMAND",
+            "BASH_SOURCE",
+            "_",
+            "FUNCNAME",
+            "PPID",
+            "OPTIND",
+            "OPTERR",
+            "IFS",
+            "RANDOM",
+            "SECONDS",
+            "PIPESTATUS",
+            "item[0]",
+            "arg:-default",
+            "@",
+            "*",
+            "!",
+            "?",
+            "-",
+        ] {
+            assert_eq!(guarded.get(name), None);
+        }
+        assert!(guarded.entries.is_none());
+    }
 
     #[test]
     fn forked_value_input_can_exceed_the_public_byte_limit() {
