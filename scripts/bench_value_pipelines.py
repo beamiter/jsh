@@ -532,6 +532,45 @@ def filtered_metrics(directory: Path, n: int) -> dict[str, Case]:
     return queries
 
 
+# These arrays exercise layouts where the integer run reader should fall
+# back. Use a fixed pair of records so the expected reduction is independent
+# of both implementations, including when the row count is odd.
+ARRAY_CONTROLS = {
+    "json_stream_text_count": (
+        b'{"n":"' + b'0' * 384 + b'42","p":500}', b'{"n":"' + b'0' * 384 + b'42","p":500}',
+        "get -i n | count", 1, 1,
+    ),
+    "json_stream_nested_count": (
+        b'{"k":{"t":[1,0,2]},"n":47}', b'{"k":[null,"xyz"],"n":1}',
+        "count", 1, 1,
+    ),
+    "json_stream_quoted_sum": (
+        b'{"k":"red","n":"142","p":"201"}', b'{"k":"blu","n":"768","p":"501"}',
+        "math sum n", 142, 768,
+    ),
+    "json_stream_alternating_sum": (
+        b'{"k":"red","n":142,"p":201}', b'{"n":432,"k":"blu","p":501}',
+        "where p -ge 500 | math sum n", 0, 432,
+    ),
+}
+
+
+def array_control(work: Path, rows: int, name: str) -> Case:
+    first, second, consumer, a, b = ARRAY_CONTROLS[name]
+    if name == "json_stream_text_count":
+        rows = min(rows, 80000)
+    path = work / f"{name}.json"
+    with path.open("wb") as output:
+        output.write(b"[")
+        for i in range(rows):
+            if i:
+                output.write(b",")
+            output.write(second if i % 2 else first)
+        output.write(b"]\n")
+    total = (rows // 2) * (a + b) + (rows % 2) * a
+    return Case(f"from-json --stream {path.name} | {consumer}", number(total))
+
+
 def references(cases: dict[str, Case], n: int) -> dict[str, list[str]]:
     """Local reference invocations with exactly the same expected output bytes."""
     return {
@@ -919,18 +958,9 @@ def main() -> None:
                 for name in args.case
             ):
                 workloads.update(filtered_metrics(work, args.rows))
-            if args.case and "json_stream_text_count" in args.case:
-                # A field count must not parse each string as a number.
-                rows = min(args.rows, 80000)
-                row = b'{"n":"' + b'0' * 384 + b'42","p":500}'
-                with (work / "text.json").open("wb") as output:
-                    output.write(b"[" + row)
-                    for _ in range(1, rows):
-                        output.write(b"," + row)
-                    output.write(b"]\n")
-                workloads["json_stream_text_count"] = Case(
-                    "from-json --stream text.json | get -i n | count", number(rows)
-                )
+            for name in args.case or ():
+                if name in ARRAY_CONTROLS:
+                    workloads[name] = array_control(work, args.rows, name)
             if args.case and "assignment_loop" in args.case:
                 workloads["assignment_loop"] = Case(
                     'set -u; for ((i=1; i<=50000; i++)); do output="item:$i"; done; echo "$output"',

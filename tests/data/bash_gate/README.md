@@ -1,10 +1,12 @@
 # Bash 5.2 stable contract
 
-This mandatory 47-case Linux CI gate is separate from the host-dependent
+This mandatory 55-case Linux CI gate is separate from the host-dependent
 1,269-probe corpus. It has no allowlist. It covers byte-level behavior,
 including function attributes, EXIT redirections, errexit, arithmetic,
 read field splitting, integer whitespace, option flags, literal output,
-NUL delimiters, quoted arrays and mapfile input consumption. The printf
+NUL delimiters, quoted arrays and mapfile input consumption. It also checks
+source argument scopes, repeated eval, getopts terminators and file offsets
+after counted reads. The printf
 cases check quoting precision, binary output, assignment, closed descriptors, byte counts and dynamic widths.
 Array fixtures also cover appends after deletions and the highest signed index.
 Bash must identify as 5.2.x or the gate fails (Ubuntu 24.04); its exact patch banner

@@ -270,5 +270,37 @@
     "files": [
       "data"
     ]
+  },
+  {
+    "name": "source_argument_scope",
+    "script": "printf '%s\\n' 'shift' 'echo \"in:$#:$*\"' 'return 7' > part; set -- a 'b c'; . ./part; echo \"out:$?:$#:$*\"; f() { source -- ./part x y; echo \"local:$?:$*\"; }; f one two; echo \"after:$*\"",
+    "files": [
+      "part"
+    ]
+  },
+  {
+    "name": "source_set_and_nested_call",
+    "script": "echo 'set -- replacement' > part; echo 'set -- x y; reset_marker' > nested; reset_marker() { :; }; set -- start; source ./nested tmp; echo \"$*\"; . ./part arg; echo \"$*\"",
+    "files": [
+      "part",
+      "nested"
+    ]
+  },
+  {
+    "name": "getopts_builtin_and_argument_terminators",
+    "script": "echo \"$OPTIND:$OPTERR\"; set -- -ab 'two words' -- -c; while getopts -- ab: opt; do echo \"$opt:$OPTARG:$OPTIND\"; done; shift \"$((OPTIND - 1))\"; echo \"$#:$1\"",
+    "files": []
+  },
+  {
+    "name": "counted_read_resume",
+    "script": "printf '%s\\n' abcdefghijklmnopqrstuvwxyz > data; { read -rN 18 first; read -rn 4 next; read -r tail; echo \"$first|$next|$tail\"; } < data",
+    "files": [
+      "data"
+    ]
+  },
+  {
+    "name": "eval_repeated_program",
+    "script": "program='echo \"$#:$1:$value\"'; for value in first second; do set -- \"$value item\"; eval \"$program\"; done; eval echo '\"$1\"'",
+    "files": []
   }
 ]
