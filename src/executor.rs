@@ -437,10 +437,15 @@ fn standalone_options(command: &CompleteCommand) -> bool {
         [WordPart::Literal(s)] => Some(s.as_str()),
         _ => None,
     });
-    if set.words.len() < 2 || words.next() != Some(Some("set")) {
-        return false;
-    }
+    words.next() == Some(Some("set")) && silent_set_flags(words)
+}
+
+/// Share the exact same allowlist between the source and AST probes.
+/// A nonliteral argument is represented by None, never silently skipped.
+pub(crate) fn silent_set_flags<'a>(mut words: impl Iterator<Item = Option<&'a str>>) -> bool {
+    let mut any = false;
     while let Some(word) = words.next() {
+        any = true;
         match word {
             Some("-e" | "-u" | "-eu" | "-ue") => {}
             Some("-o" | "-eo" | "-uo" | "-euo" | "-ueo")
@@ -448,7 +453,7 @@ fn standalone_options(command: &CompleteCommand) -> bool {
             _ => return false,
         }
     }
-    true
+    any
 }
 
 /// A foreground builtin with protected arguments needs no mutable shell
