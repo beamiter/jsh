@@ -61,11 +61,12 @@ fn rotating_lines<'a, const N: usize>(
     let mut slots = [const { None }; 8];
     [slots[0], slots[1]] = first;
     let mut count = 2;
+    let mut start = 0;
     loop {
         // Walk the same slice until a prediction fails. No index or
         // wraparound computation is needed on each successful line.
         'cycle: loop {
-            for slot in &slots[..count] {
+            for slot in &slots[std::mem::take(&mut start)..count] {
                 let Some((values, used)) = slot.as_ref().and_then(|row| row.scan(rest)) else {
                     break 'cycle;
                 };
@@ -81,15 +82,9 @@ fn rotating_lines<'a, const N: usize>(
         let Some(row) = IntegerRow::learn_terminated(rest, names, JsonRecordEnd::Line) else {
             break;
         };
-        // Consume this position exactly once before trying the enlarged
-        // cycle from the first slot. A callback can stop on the new row.
-        let Some((values, used)) = row.scan(rest) else {
-            break;
-        };
-        rest = &rest[used..];
-        if !visit(values) {
-            return rest;
-        }
+        // Use the same validation and callback loop for the new position.
+        // Try only this slot once, then start the enlarged cycle at zero.
+        start = count;
         *slot = Some(row);
         count += 1;
     }
@@ -437,6 +432,7 @@ struct IntegerRow<const N: usize> {
 struct Digits {
     start: u8,
     end: u8,
+    shift: u8,
     negative: bool,
 }
 
@@ -519,11 +515,7 @@ impl<const N: usize> IntegerRow<N> {
                 let negative = input[span.start] == b'-';
                 let start = span.start + usize::from(negative);
                 fields[i] = if matches!(cell, plain::Cell::Int(_)) && span.end - start <= 18 {
-                    Digits {
-                        start: start as u8,
-                        end: span.end as u8,
-                        negative,
-                    }
+                    Digits::new(start as u8, span.end as u8, negative)
                 } else {
                     Digits::default()
                 };
@@ -607,10 +599,32 @@ impl<const N: usize> IntegerRow<N> {
 }
 
 impl Digits {
+    fn new(start: u8, end: u8, negative: bool) -> Self {
+        // Learn the padding once per layout. A full-word shift marks
+        // wider fields, which must use more than one group.
+        let len = end - start;
+        let shift = if len <= 8 { 8 * (8 - len) } else { 64 };
+        Self {
+            start,
+            end,
+            shift,
+            negative,
+        }
+    }
+
+    // Merge eight validated decimal nibbles into pairs, then groups of
+    // four. Each retained lane fits (99, 9999 and 99999999). The discarded
+    // parts of each product may overflow.
+    #[inline(always)]
+    fn merge(digits: u64) -> i64 {
+        let pairs = (digits.wrapping_mul((10 << 8) + 1) >> 8) & 0x00ff_00ff_00ff_00ff;
+        let quads = (pairs.wrapping_mul((100 << 16) + 1) >> 16) & 0x0000_ffff_0000_ffff;
+        (quads.wrapping_mul((10_000 << 32) + 1) >> 32) as i64
+    }
+
     #[inline]
     fn decode(&self, input: &[u8; WINDOW]) -> i64 {
-        let len = self.end - self.start;
-        if len <= 8 {
+        if self.shift < 64 {
             // A single optional lookup lets the run loop hoist the bounds check.
             if let Some(&bytes) = input
                 .get(usize::from(self.start)..)
@@ -619,13 +633,8 @@ impl Digits {
                 // All digits have already been validated. Keep their low
                 // nibbles and shift out any bytes beyond the field, padding
                 // the most significant decimal places with zeroes.
-                let digits = (u64::from_le_bytes(bytes) & 0x0f0f_0f0f_0f0f_0f0f) << (8 * (8 - len));
-                // Merge adjacent digits, then pairs, then groups of four.
-                // Each selected lane fits (99, 9999 and 99999999). The
-                // parts discarded by the shifts and masks may overflow.
-                let pairs = (digits.wrapping_mul((10 << 8) + 1) >> 8) & 0x00ff_00ff_00ff_00ff;
-                let quads = (pairs.wrapping_mul((100 << 16) + 1) >> 16) & 0x0000_ffff_0000_ffff;
-                let number = (quads.wrapping_mul((10_000 << 32) + 1) >> 32) as i64;
+                let digits = (u64::from_le_bytes(bytes) & 0x0f0f_0f0f_0f0f_0f0f) << self.shift;
+                let number = Self::merge(digits);
                 return if self.negative { -number } else { number };
             }
         }
@@ -634,18 +643,17 @@ impl Digits {
 
     #[inline(never)]
     fn decode_groups(&self, input: &[u8; WINDOW]) -> i64 {
-        // The learned range has at most 18 digits, all checked above.
-        // Decode groups of four to shorten the chain of multiplications.
-        // Subtract the ASCII offset for all four positions together.
+        // At most 18 digits. Decode any leading remainder byte by byte,
+        // then reuse the short decoder for each full eight-digit group.
         let mut number = 0i64;
-        let (chunks, tail) = input[usize::from(self.start)..usize::from(self.end)].as_chunks::<4>();
-        for &[a, b, c, d] in chunks {
-            let group = i64::from(a) * 1000 + i64::from(b) * 100 + i64::from(c) * 10 + i64::from(d)
-                - 1111 * i64::from(b'0');
-            number = number * 10_000 + group;
-        }
-        for &digit in tail {
+        let (head, chunks) =
+            input[usize::from(self.start)..usize::from(self.end)].as_rchunks::<8>();
+        for &digit in head {
             number = number * 10 + i64::from(digit - b'0');
+        }
+        for &chunk in chunks {
+            let digits = u64::from_le_bytes(chunk) & 0x0f0f_0f0f_0f0f_0f0f;
+            number = number * 100_000_000 + Self::merge(digits);
         }
         if self.negative {
             -number
@@ -751,16 +759,36 @@ mod tests {
                     let mut bytes = [0xff; WINDOW];
                     bytes[start..start + len].copy_from_slice(text.as_bytes());
                     for negative in [false, true] {
-                        let field = Digits {
-                            start: start as u8,
-                            end: (start + len) as u8,
-                            negative,
-                        };
+                        let field = Digits::new(start as u8, (start + len) as u8, negative);
                         assert_eq!(field.decode(&bytes), if negative { -value } else { value });
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn rotating_widths_reuse_digit_groups_and_leave_overwide_rows_unread() {
+        let widths = [7, 8, 9, 15, 16, 17, 18];
+        let mut text = String::new();
+        let mut expected = Vec::new();
+        for cycle in 0..4 {
+            for width in widths {
+                let n = 10_i64.pow(width - 1) + cycle;
+                let n = if width % 2 == 0 { n } else { -n };
+                text.push_str(&format!("{{\"n\":0, \"n\":{n}}}\r\n"));
+                expected.push(n);
+            }
+        }
+        let tail = "{\"n\":0, \"n\":1000000000000000000}\r\n".repeat(8);
+        text.push_str(&tail);
+        let mut seen = Vec::new();
+        let rest = integer_rows(text.as_bytes(), ["n"], JsonRecordEnd::Line, |[n]| {
+            seen.push(n);
+            true
+        });
+        assert_eq!(seen, expected);
+        assert_eq!(rest, tail.as_bytes());
     }
 
     #[test]
