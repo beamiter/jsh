@@ -209,6 +209,26 @@ fn group_by_field() {
 }
 
 #[test]
+fn integer_field_totals_survive_refills_and_a_float_between_runs() {
+    // Each integer run exceeds both the read window and an i64 subtotal.
+    // Converting either to f64 before cancellation loses the low bits.
+    let left = "{\"n\":9007199254740993}\n".repeat(8192);
+    let right = "{\"n\":0,\"n\":-9007199254740991}\r\n".repeat(8192);
+    let mut data = format!("{left}{{\"n\":null}}\n{{}}\n{right}");
+    for (sum, mean) in [("16384\n", "1\n"), ("16386\n", "1\n")] {
+        for (op, expected) in [("sum", sum), ("avg", mean)] {
+            let query = format!("from-ndjson --strict | math {op} n");
+            assert_eq!(run(&query, &data), (expected.to_owned(), String::new(), 0));
+        }
+        data = format!("{left}{{\"n\":0.25}}\n{{\"n\":1.75}}\n{right}");
+    }
+    data.push_str("{bad}\n");
+    let (out, err, status) = run("from-ndjson --strict | math sum n", &data);
+    assert_eq!((out.as_str(), status), ("", 1));
+    assert!(err.contains("line 16387,"), "{err}");
+}
+
+#[test]
 fn one_shot_numeric_streams_match_the_stateful_pipeline() {
     // Adding a second command forces normal shell execution. The one-shot
     // path must preserve source and math diagnostics, including their order.

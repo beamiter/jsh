@@ -672,13 +672,29 @@ impl LineParser {
         line_number: &mut usize,
     ) -> usize {
         let visitor = numbers.visitor();
-        let mut push = fold.number_sink();
         let mut rows = 0;
-        let mut rest = visitor.integer_rows(bytes, JsonRecordEnd::Line, |number| {
-            push(number.map(NumericValue::Int));
-            rows += 1;
-            crate::signal::pending_status().is_none()
-        });
+        let mut rest =
+            if let (StreamProjection::Field(_), Some((sum, n))) = (numbers, fold.integer_total()) {
+                // The field scanner only accepts rows with a matching integer.
+                // Keep the subtotal local and poll for interruption at every row.
+                let mut subtotal = 0i128;
+                let tail = visitor.integer_rows(bytes, JsonRecordEnd::Line, |number| {
+                    subtotal += i128::from(number.expect("integer field"));
+                    rows += 1;
+                    crate::signal::pending_status().is_none()
+                });
+                *sum += subtotal;
+                *n += rows as u64;
+                tail
+            } else {
+                let mut push = fold.number_sink();
+                visitor.integer_rows(bytes, JsonRecordEnd::Line, |number| {
+                    push(number.map(NumericValue::Int));
+                    rows += 1;
+                    crate::signal::pending_status().is_none()
+                })
+            };
+        let mut push = fold.number_sink();
         let mut scan = visitor.buffered_objects();
         while !rest.is_empty() && crate::signal::pending_status().is_none() {
             let Some((number, used)) = scan(rest) else {

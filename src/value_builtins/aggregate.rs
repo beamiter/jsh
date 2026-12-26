@@ -459,6 +459,20 @@ impl JsonReduction {
         }
     }
 
+    /// A validated integer prefix can update the total and sample count
+    /// once. After the first float all additions must use the mixed total.
+    pub(super) fn integer_total(&mut self) -> Option<(&mut i128, &mut u64)> {
+        let Reduction::Numeric(NumericReduction { acc, .. }) = &mut self.0 else {
+            return None;
+        };
+        match &mut acc.fold {
+            Fold::Sum(Total::Integer(sum)) | Fold::Average(Total::Integer(sum)) => {
+                Some((sum, &mut acc.n))
+            }
+            _ => None,
+        }
+    }
+
     /// Resolve the numeric accumulator once per buffer. Count includes
     /// nulls and missing fields, whereas other operations ignore them.
     #[inline]

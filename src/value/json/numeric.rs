@@ -30,10 +30,11 @@ fn integer_rows<'a, const N: usize>(
             break;
         };
         let before = rest.len();
-        let (tail, keep_going) = row.consume_run(rest, &mut visit);
-        rest = tail;
-        if !keep_going {
-            return rest;
+        while let Some((values, used)) = row.scan(rest) {
+            rest = &rest[used..];
+            if !visit(values) {
+                return rest;
+            }
         }
         if rest.len() == before {
             break;
@@ -428,24 +429,6 @@ struct Digits {
 }
 
 impl<const N: usize> IntegerRow<N> {
-    // Keep the template immutable throughout the run. This lets the
-    // compiler hoist its validation masks and digit bounds out of the
-    // loop even when the caller switches templates between runs.
-    #[inline(never)]
-    fn consume_run<'a>(
-        &self,
-        mut rest: &'a [u8],
-        visit: &mut impl FnMut([i64; N]) -> bool,
-    ) -> (&'a [u8], bool) {
-        while let Some((values, used)) = self.scan(rest) {
-            rest = &rest[used..];
-            if !visit(values) {
-                return (rest, false);
-            }
-        }
-        (rest, true)
-    }
-
     fn learn_row(input: &[u8], names: [&str; N], boundary: JsonRecordEnd) -> Option<Self> {
         let row = Self::learn_terminated(input, names, boundary)?;
         // A single validated line can be the end of a run at a buffer
