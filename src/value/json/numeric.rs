@@ -370,6 +370,22 @@ struct Digits {
 
 impl<const N: usize> IntegerRow<N> {
     fn learn_row(input: &[u8], names: [&str; N], boundary: JsonRecordEnd) -> Option<Self> {
+        let row = Self::learn_terminated(input, names, boundary)?;
+        let next = &input[usize::from(row.used)..];
+        if row.scan(next).is_none() {
+            // A streamed array can alternate two layouts. Require A/B/A
+            // before admitting A. The second slot verifies B/A/B in turn.
+            // No lookahead advances the reader or contributes to the fold.
+            if !matches!(boundary, JsonRecordEnd::Comma) {
+                return None;
+            }
+            let other = Self::learn_terminated(next, names, boundary)?;
+            row.scan(&next[usize::from(other.used)..])?;
+        }
+        Some(row)
+    }
+
+    fn learn_terminated(input: &[u8], names: [&str; N], boundary: JsonRecordEnd) -> Option<Self> {
         let mut row = Self::learn(input, names)?;
         let end = usize::from(row.used);
         let len = match boundary {
@@ -396,9 +412,6 @@ impl<const N: usize> IntegerRow<N> {
         // an exact terminator within the window.
         row.width.get_mut(end..end + len)?.fill(0);
         row.used += len as u8;
-        // Leave rotating layouts to the ordinary sequence predictor unless
-        // the next record actually repeats this shape.
-        row.scan(&input[usize::from(row.used)..])?;
         Some(row)
     }
 
@@ -632,6 +645,43 @@ mod tests {
                     assert_eq!(rest, &bytes[expected * len..]);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn array_rows_confirm_both_layouts_without_consuming_lookahead() {
+        let a = r#"{"n":42,"flag":true},"#;
+        let b = r#"{"flag":false,"n":-7} , "#;
+        let prefix = format!("{a}{b}").repeat(32);
+        let bad = r#"{"n":01,"flag":true},"#;
+        let data = format!("{prefix}{bad}{prefix}");
+        let field = NumberProjection::Field("n");
+        let mut values = Vec::new();
+        let tail = field.integer_rows(data.as_bytes(), JsonRecordEnd::Comma, |n| {
+            values.push(n.unwrap());
+            true
+        });
+        assert_eq!(values, [42, -7].repeat(32));
+        assert_eq!(tail, &data.as_bytes()[prefix.len()..]);
+
+        let mut first = None;
+        let tail = field.integer_rows(data.as_bytes(), JsonRecordEnd::Comma, |n| {
+            first = n;
+            false
+        });
+        assert_eq!(first, Some(42));
+        assert_eq!(tail, &data.as_bytes()[a.len()..]);
+
+        // Invalid separators and a third, unrelated layout cannot confirm A.
+        let other = r#"{"x":1,"n":11},"#;
+        for text in [
+            format!("{a}{}{a}{prefix}", b.replace(" , ", " ; ")),
+            format!("{a}{b}{other}{prefix}"),
+        ] {
+            let rest = field.integer_rows(text.as_bytes(), JsonRecordEnd::Comma, |_| {
+                panic!("an unconfirmed layout must stay in the ordinary reader")
+            });
+            assert_eq!(rest, text.as_bytes());
         }
     }
 

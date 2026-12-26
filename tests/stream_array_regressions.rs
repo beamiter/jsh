@@ -137,3 +137,64 @@ fn projected_text_counts_include_nonnumeric_cells_at_buffer_boundaries() {
         check(data.as_bytes(), consumer, "4\n0 0 0 0\n", "");
     }
 }
+
+#[test]
+fn alternating_integer_layouts_preserve_field_offsets_and_validate_both_separators() {
+    let a = r#"{"p":0,"p":7,"n":3,"n":-4},"#;
+    let b = "{\"n\":123,\"n\":507,\"p\":9,\"p\":0,\"q\":\"xy\"} \t,\r\n";
+    let pair = format!("{a}{b}");
+    let filtered = "where p -ge 5 | math sum n";
+
+    // Put B's comma at the very start of a refill. An escaped duplicate
+    // key then forces general decoding before the two layouts resume.
+    let prefix_pairs = WINDOW / pair.len();
+    let suffix_pairs = 128;
+    let prefix = pair.repeat(prefix_pairs);
+    let pad = " ".repeat(WINDOW + 2 - prefix.len());
+    let middle = r#"{"n":9,"\u006e":0.25,"p":0,"p":7},"#;
+    let data = format!("[{pad}{prefix}{middle}{}null]", pair.repeat(suffix_pairs));
+    assert_eq!(&data.as_bytes()[WINDOW..WINDOW + 3], b",\r\n");
+    // Each pair adds -4 + 507, of which the predicate only accepts -4.
+    let pairs = prefix_pairs + suffix_pairs;
+    check(
+        data.as_bytes(),
+        "count",
+        &format!("{}\n0 0 0\n", 2 * pairs + 2),
+        "",
+    );
+    check(
+        data.as_bytes(),
+        "math sum n",
+        &format!("{}\n0 0 0\n", 503.0 * pairs as f64 + 0.25),
+        "",
+    );
+    check(
+        data.as_bytes(),
+        filtered,
+        &format!("{}\n0 0 0 0\n", -4.0 * pairs as f64 + 0.25),
+        "",
+    );
+
+    // Both slots have repeated several times, with full lookahead after
+    // the error. B is rejected, but even its overwritten n must be valid.
+    for (broken, error) in [
+        (pair.replace("},", "}]"), "array element 9: trailing data"),
+        (
+            pair.replace("123", "023"),
+            "array element 10: invalid number",
+        ),
+        (
+            pair.replace("xy", r"\q"),
+            "array element 10: invalid escape",
+        ),
+        (
+            pair.replace(",\r\n", " \r\n"),
+            "array element 10: trailing characters",
+        ),
+    ] {
+        let data = format!("[{}{broken}{}null]", pair.repeat(4), pair.repeat(8));
+        check(data.as_bytes(), filtered, "1 1 1 1\n", error);
+        check(data.as_bytes(), "count", "1 1 1\n", error);
+        check(data.as_bytes(), "take 2 | math sum n", "503\n0 0 0 0\n", "");
+    }
+}

@@ -532,8 +532,8 @@ def filtered_metrics(directory: Path, n: int) -> dict[str, Case]:
     return queries
 
 
-# These arrays exercise layouts where the integer run reader should fall
-# back. Use a fixed pair of records so the expected reduction is independent
+# Exercise alternating layouts and values that require the regular reader.
+# Use a fixed pair of records so the expected reduction is independent
 # of both implementations, including when the row count is odd.
 ARRAY_CONTROLS = {
     "json_stream_text_count": (
