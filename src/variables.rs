@@ -390,6 +390,14 @@ impl PackedRecords {
     }
 }
 
+/// A printf run whose separators can be emitted in place or replaced
+/// byte for byte. A replacement never touches bytes inside a value.
+#[derive(Debug, PartialEq)]
+pub(crate) struct JoinedRecords<'a> {
+    pub bytes: &'a [u8],
+    pub replace: Option<(u8, u8)>,
+}
+
 /// A bash indexed array. Bash arrays are sparse: `unset 'a[1]'` leaves a hole
 /// that `${!a[@]}` shows, and `a=([2]=x [5]=y)` has exactly two elements.
 #[derive(Debug, Clone, Default)]
@@ -434,11 +442,17 @@ impl IndexedArray {
         }
     }
 
-    /// Borrow the complete sequence when the requested suffix is already
-    /// present after every record, including the last one.
-    pub(crate) fn joined_records(&self, suffix: &[u8]) -> Option<&[u8]> {
+    pub(crate) fn joined_records(&self, suffix: &[u8]) -> Option<JoinedRecords<'_>> {
         let records = self.records.as_deref()?;
-        (suffix == records.suffix()).then_some(records.text.as_bytes())
+        let replace = match (records.suffix(), suffix) {
+            (stored, requested) if stored == requested => None,
+            ([from], [to]) => Some((*from, *to)),
+            _ => return None,
+        };
+        Some(JoinedRecords {
+            bytes: records.text.as_bytes(),
+            replace,
+        })
     }
 
     fn unpack(&mut self) {
@@ -3552,7 +3566,10 @@ mod tests {
             assert_eq!(array.remove(i64::MAX), None);
             assert!(array.indices().rev().eq((0..4).rev()));
             let output = format!("雪{delimiter}{delimiter}{delimiter}last{delimiter}");
-            assert_eq!(array.joined_records(&[byte]), Some(output.as_bytes()));
+            assert_eq!(
+                array.joined_records(&[byte]).unwrap().bytes,
+                output.as_bytes()
+            );
             let RecordEnds::Delimited(rows) = &array.records.as_ref().unwrap().ends else {
                 panic!("expected a lazy index");
             };
@@ -3603,7 +3620,14 @@ mod tests {
         assert!(array.string_values().eq(["雪", "", "two", "�", "last"]));
         assert_eq!(
             array.joined_records(b":"),
-            Some("雪::two:�:last:".as_bytes())
+            Some(JoinedRecords {
+                bytes: "雪::two:�:last:".as_bytes(),
+                replace: None
+            })
+        );
+        assert_eq!(
+            array.joined_records(b"\0").unwrap().replace,
+            Some((b':', 0))
         );
         assert!(array.joined_records(b"").is_none());
         assert!(array.joined_records(b"::").is_none());
@@ -3615,7 +3639,10 @@ mod tests {
         assert!(array.string_values().eq(["雪", "two", "�", "last"]));
         assert_eq!(
             original.joined_records(b":"),
-            Some("雪::two:�:last:".as_bytes())
+            Some(JoinedRecords {
+                bytes: "雪::two:�:last:".as_bytes(),
+                replace: None
+            })
         );
     }
 

@@ -3789,22 +3789,36 @@ pub(crate) fn printf_array(
     runs: &crate::printf::StringRuns,
     array: &crate::variables::IndexedArray,
 ) -> i32 {
-    if let Some(mut bytes) = runs.single_suffix().and_then(|s| array.joined_records(s)) {
-        // Already contiguous. Keep the usual stdout flush and error handling,
-        // but avoid copying each value and separator through the buffer.
+    if let Some(records) = runs.single_suffix().and_then(|s| array.joined_records(s)) {
+        // Already contiguous. Only changing the separator needs scratch
+        // space, bounded independently of the number and size of records.
         return buffered_printf(std::io::BufWriter::with_capacity(0, StdoutFd), |output| {
             use std::io::{ErrorKind, Write};
-            while !bytes.is_empty() {
+            const BLOCK: usize = 64 * 1024;
+            let mut scratch = records
+                .replace
+                .map(|(from, to)| (from, to, vec![0; BLOCK.min(records.bytes.len())]));
+            for chunk in records.bytes.chunks(BLOCK) {
+                let mut bytes = if let Some((from, to, buf)) = &mut scratch {
+                    for (out, &input) in buf.iter_mut().zip(chunk) {
+                        *out = if input == *from { *to } else { input };
+                    }
+                    &buf[..chunk.len()]
+                } else {
+                    chunk
+                };
                 // A full pipe can return a short write or EINTR. Check for
                 // cancellation before writing again in either case.
-                if let Some(status) = crate::signal::pending_status() {
-                    return Ok(status);
-                }
-                match output.write(&bytes[..bytes.len().min(64 * 1024)]) {
-                    Ok(0) => return Err(std::io::Error::from(ErrorKind::WriteZero).into()),
-                    Ok(n) => bytes = &bytes[n..],
-                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                    Err(error) => return Err(error.into()),
+                while !bytes.is_empty() {
+                    if let Some(status) = crate::signal::pending_status() {
+                        return Ok(status);
+                    }
+                    match output.write(bytes) {
+                        Ok(0) => return Err(std::io::Error::from(ErrorKind::WriteZero).into()),
+                        Ok(n) => bytes = &bytes[n..],
+                        Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                        Err(error) => return Err(error.into()),
+                    }
                 }
             }
             Ok(0)

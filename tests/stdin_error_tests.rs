@@ -194,6 +194,26 @@ fn mapfile_printf_preserves_empty_rows_delimiters_and_the_last_argument() {
 }
 
 #[test]
+fn mapfile_printf_replaces_only_boundaries_across_output_blocks() {
+    let mut data = b"head:\n:2::4:5:6:7:".to_vec();
+    data.resize(64 * 1024 - 1, b'x');
+    data.extend_from_slice("雪::last".as_bytes());
+    let output = run_with_input(
+        r#"mapfile -td : a; printf '%s\0' "${a[@]}"; printf '%s:' "${a[@]}""#,
+        &data,
+    );
+    assert!(output.status.success(), "{:?}", output.stderr);
+    data.push(b':');
+    let mut expected = data.clone();
+    expected
+        .iter_mut()
+        .filter(|b| **b == b':')
+        .for_each(|b| *b = 0);
+    expected.extend_from_slice(&data);
+    assert_eq!(output.stdout, expected);
+}
+
+#[test]
 fn mapfile_printf_reports_a_closed_output_descriptor() {
     let output = run_with_input(
         r#"mapfile -t a; { printf '%s\n' "${a[@]}"; } >&-; echo "$?""#,
