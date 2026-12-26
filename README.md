@@ -649,10 +649,13 @@ comment after the last argument can end the line. A whole double-quoted
 argument can be `"$0"`, `"$#"` or a supplied `"$1"` through `"$9"`.
 A final `"$@"` reuses the argument strings. Formats such as `printf "%s\n" "$@"`
 can take the same shortcut when double quoting leaves the backslash intact.
-Jsh can join double-quoted values such as `"$1:$2"` or `"$HOST:$PORT"`
-without constructing a syntax tree. This shortcut handles up to eight
+Jsh can join double-quoted values such as `"$1:$2"`, `"$HOST:$PORT"`
+or `"${HOST}:${PORT}"` without constructing a syntax tree.
+This shortcut handles up to eight
 plain parameters per joined word and eight inherited lookups across
-the command. Inherited values come from a single environment snapshot.
+the command. During single-threaded CLI startup Jsh scans the inherited
+environment without copying unrelated values. For duplicate names it
+uses the last valid UTF-8 value. Embedded callers use an owned snapshot.
 Typed paths and more complex words go through the parser. Unset
 variables, names initialized by the shell, parameter operators,
 substitutions and unquoted expansions still use normal dispatch.
@@ -738,7 +741,7 @@ a missing interpreter, matching Bash 5.3. This includes a Windows line
 ending that makes a carriage return part of the interpreter name.
 The diagnostic displays the carriage return as `^M`. Set
 `JSH_EXEC_COMPAT=5.2` to keep Bash 5.2's status of 127 for this case.
-This Jsh setting affects only the missing interpreter check in `exec`.
+This setting also selects the older background signal behavior described below.
 A missing program or a dangling link still returns 127.
 
 If the kernel reports an unrecognized executable format, the CLI can
@@ -918,11 +921,12 @@ records in the current buffer together. On a regular file,
 leaves the next record for another reader on the same descriptor.
 Dense loads without callbacks can use ASCII delimiters as record boundaries,
 including when the delimiter is part of the value. A trimmed delimiter
-uses at most one extra byte per record outside the text limit. Untrimmed
-records that lose their delimiter, for example after a NUL, require explicit
-offsets. For a dense regular file without a count limit, the reader can
-use its remaining size to reserve up to 8 MiB of text after validating a
-block. This hint does not change the input limits.
+uses at most one extra byte per record outside the text limit. A final
+record without a delimiter can still use the sparse index. If a NUL
+truncates a record before its delimiter and more records follow, Jsh
+can switch to explicit offsets. For a dense regular file without a count
+limit, the reader can use its remaining size to reserve up to 8 MiB of
+text after validating a block. This hint does not change the input limits.
 
 With delimiter boundaries, the length and first and last values are available
 directly. For occasional interior lookups Jsh searches within a block
@@ -1014,13 +1018,16 @@ can catch `PIPE` and `trap - PIPE` restores termination on a broken pipe.
 An inherited ignore remains visible in `trap -p PIPE` and survives `exec`.
 
 With job control off, background programs and pipelines start with
-`INT` and `QUIT` ignored. For `true && program &` the background job
-is the entire AND list. As in Bash 5.2, `program` runs in the foreground
-of that job with default interrupt and quit actions unless an inherited
-or explicit ignore applies. As in Bash 5.2, an explicit `exec` in a
-background job also removes the job's temporary `INT` and `QUIT` ignores.
-In a background shell group, `trap - INT`
-restores the default interrupt action and `trap - QUIT` keeps quit ignored.
+`INT` and `QUIT` ignored. As in Bash 5.3, these temporary ignores also
+reach the program in `true && program &` and survive an explicit
+`exec` in a background job. Start Jsh with `JSH_EXEC_COMPAT=5.2` to
+drop the temporary ignores in those two cases. Inherited ignores
+and explicit `trap ''` settings apply in either mode.
+
+In a background shell group, `trap - INT` restores the default interrupt
+action for the shell and `trap - QUIT` keeps quit ignored by the shell.
+Resetting a temporary ignore directly removes it for subsequent programs.
+Resetting a handler installed over it restores the temporary ignore.
 Bash's `trap -p INT` in such a group can also expose an implicit ignore
 and affect descendants. Jsh does not emulate that side effect.
 
@@ -1884,6 +1891,9 @@ streamed array reductions and interactive editing.
 The [script checks, bounded reads and completion report](docs/PERFORMANCE_CHECKS_2026-12-25.md)
 compares syntax checks, NDJSON counts and filters, partial file reads
 and live terminal completion with raw results from two rounds.
+The [large environment and output report](docs/PERFORMANCE_ENVIRONMENT_2026-12-26.md)
+compares startup with 2,048 extra variables, NDJSON memory and array output
+with and without a final newline against `9e3139e`.
 The [streaming, floating-point and startup report](docs/PERFORMANCE_FORMATS_2026-12-26.md)
 compares parameterized queries, rotating fields and both forms of full
 array output against `7918156`, with a separate repeat of the earlier
@@ -1977,18 +1987,24 @@ or the three-record query with `-euo pipefail`. Use `--case strict_header`
 for `set -euo pipefail` inside the script and `--case parameter_query`
 or `--case parameter_script` for quoted arguments in a query.
 Use `--case quoted_fields` for joined positional values, `--case env_script`
-for two quoted values from a large environment and `--case env_state`
-to require an assignment with the same input. In the pipeline harness
+for two quoted values from a large environment in a `-c` command and
+`--case env_file` for a script file with braced names. Use `--case env_state`
+to require an assignment with the same input. With `--method inherited`
+the launcher prepares the environment once per case. This avoids rebuilding
+the environment in Python on every launch. In the pipeline harness
 `mapfile_index` reads four interior elements including a repeat,
 `mapfile_distributed` reads 1,000 positions spread across the array
 and `mapfile_nul_output` changes the output separator.
 Compare `mapfile_lines` with `mapfile_verbatim` to measure removing and
-restoring newlines versus keeping them in the array.
+restoring newlines versus keeping them in the array. Use
+`mapfile_verbatim_unterminated` to check the same output without a final LF.
 Use `scripts/summarize_startup.py` and `scripts/summarize_pipelines.py` to pool
 paired reports from the same builds. The first estimates the change in P99
 launch latency. The second estimates changes in both P95 and P99 pipeline
 time and in the gap between them. A narrower gap means the slowest
-percentiles are closer together. Use `--case ndjson_dynamic_file_sum`
+percentiles are closer together. For GNU time reports it also estimates
+the difference in median peak RSS and a paired 95% interval in KiB.
+Use `--case ndjson_dynamic_file_sum`
 to read a named file or `--case ndjson_irregular_layout_sum` for
 shuffled field layouts.
 When comparing two builds, use `--order-seed 3301` to shuffle which
@@ -2062,7 +2078,8 @@ byte-valued scalars. Add `--version-cases` for 367 extra probes and
 `--float-cases` for 412 floating-point comparisons. The
 following commands assume that `/bin/bash` is 5.2. For 5.3 specify
 `--bash /path/to/bash-5.3` and omit `--printf-compat 5.2`.
-The signal comparison targets Bash 5.2, including on Bash 5.3 hosts.
+The signal comparison selects the reference shell's behavior automatically.
+Use `--exec-compat default` to test Jsh with `JSH_EXEC_COMPAT` unset.
 The numeric checks independently verify the sum or input error.
 Add `--shuffled` to `check_numeric_rows.py` to exercise unordered records.
 Pass `--baseline` for an additional byte comparison against an earlier
@@ -2072,6 +2089,7 @@ also checks redirection effects.
 ```sh
 python3 scripts/check_printf.py --jsh target/release/jsh --byte-cases --version-cases --format-cases --float-cases --printf-compat 5.2
 python3 scripts/check_background_signals.py --jsh target/release/jsh
+python3 scripts/check_background_signals.py --jsh target/release/jsh --bash /path/to/bash-5.3
 python3 scripts/check_numeric_rows.py --jsh target/release/jsh --baseline /path/to/old/jsh
 python3 scripts/check_literal_startup.py --jsh target/release/jsh --baseline /path/to/old/jsh
 python3 scripts/check_stream_startup.py --candidate target/release/jsh --baseline /path/to/old/jsh

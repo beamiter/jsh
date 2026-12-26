@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### 2026-12-26 — large environments, stream memory and background signals
+
+- Read quoted startup variables, including `"${HOST}:${PORT}"`, without
+  copying unrelated values in the single-threaded CLI.
+- Resume NDJSON integer scans after a change in field width. Defer the
+  layout cache for other rows and skip it for short tails.
+- Count and validate ASCII records together in `mapfile`. Keep a sparse
+  index when the last line lacks a delimiter.
+- Follow Bash 5.3 for temporary background ignores of `INT` and `QUIT`
+  across `exec` and nested commands. Use `JSH_EXEC_COMPAT=5.2` to select
+  the older behavior. Update `help exec` and `help mapfile`.
+- Add [paired startup, peak memory and full output measurements](docs/PERFORMANCE_ENVIRONMENT_2026-12-26.md)
+  including same-build controls and a launcher that inherits its environment.
+
 ### 2026-12-26 — parameterized queries, full array output and floating-point precision
 
 - Scan recurring integer layouts in order and reuse validation across rows.

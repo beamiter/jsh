@@ -1,0 +1,21 @@
+KiB. medians by column. non-ELF excludes only mappings of the tested executable.
+allAnon = smaps Anonymous across all mappings, not an additive component.
+mode      bin    phase   total     ELF non-ELF    text    heap   stack allAnon
+dynamic   old    idle     6892    5982     908    4234      12      12     452
+dynamic   old    full     7236    6252     980    4486      80      16     524
+dynamic   old    delta     328     256      72     256      68       4      72
+dynamic   new    idle     7272    6364     910    4790      12      14     454
+dynamic   new    full     7596    6620     980    5046      80      16     524
+dynamic   new    delta     324     256      68     256      68       0      68
+dynamic   twin   idle     7496    6588     908    5044      12      12     452
+dynamic   twin   full     7822    6844     978    5304      80      14     522
+dynamic   twin   delta     324     256      68     256      68       0      68
+rotating  old    idle     6896    5986     908    4324      12      12     452
+rotating  old    full     7238    6258     984    4568      80      20     528
+rotating  old    delta     330     256      76     256      68       8      76
+rotating  new    idle     7268    6358     912    4800      12      16     456
+rotating  new    full     7600    6620     980    5040      80      16     524
+rotating  new    delta     328     256      72     256      68       4      72
+rotating  twin   idle     7156    6248     908    4692      12      12     452
+rotating  twin   full     7424    6446     980    4908      80      16     524
+rotating  twin   delta     328     256      72     256      68       4      72
