@@ -451,6 +451,9 @@ fn fallback_detail(name: &str) -> Option<&'static str> {
             "Use -n COUNT to read at most COUNT records. Zero reads all remaining records.\n\n",
             "  mapfile -t rows < input.txt\n",
             "  printf '%s\\n' \"${rows[@]}\"\n\n",
+            "This adds a newline to an unterminated last line. To preserve line endings, use\n\n",
+            "  mapfile rows < input.txt\n",
+            "  printf '%s' \"${rows[@]}\"\n\n",
             "An empty array still runs the printf format once. Check ${#rows[@]} to skip it."
         ),
         "from-ndjson" => concat!(

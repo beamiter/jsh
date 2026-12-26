@@ -127,6 +127,8 @@ fn help_includes_examples_in_text_and_in_record_details() {
         ("from-ndjson", "where status -ge 500 | math sum ms"),
         ("mapfile", "mapfile -t rows"),
         ("readarray", "mapfile -t rows"),
+        ("mapfile", "printf '%s' \"${rows[@]}\""),
+        ("exec", "JSH_EXEC_COMPAT=5.2"),
         ("printf", "JSH_PRINTF_COMPAT=5.2"),
         ("printf", "printf '%a\\n' 1.5"),
     ] {
