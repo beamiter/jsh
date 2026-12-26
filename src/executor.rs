@@ -2632,9 +2632,12 @@ fn execute_simple_body(
     if let Some((runs, array)) = borrowed_printf_array(cmd, state) {
         // Aliases and DEBUG have already run. As for a normal byte builtin,
         // notify the next pipeline stage before the first potentially blocking write.
-        // Borrow the last slice for $_. The public &String iterator
-        // would materialize every packed mapfile record just to read one.
-        *last_argument = array.string_values().next_back().map(str::to_owned);
+        // A packed mapfile array tracks its last value directly. Reading
+        // $_ must not build offsets or materialize the other arguments.
+        *last_argument = array
+            .max_index()
+            .and_then(|index| array.get(index))
+            .map(str::to_owned);
         value_stage.byte_output();
         let code = builtins::printf_array(&runs, array);
         if !fork_external {
