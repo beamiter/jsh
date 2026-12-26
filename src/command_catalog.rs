@@ -405,7 +405,18 @@ fn fallback_detail(name: &str) -> Option<&'static str> {
         "disown" => "Disowned jobs are removed from the table and do not receive shell SIGHUP.",
         "hash" => "Without names, lists remembered command locations. -r forgets them, -d forgets one, -t prints a location, -p records one.",
         "getopts" => "Each call stores the next option letter in NAME, its argument in OPTARG and the next index in OPTIND. A leading ':' in OPTSTRING selects silent error reporting.",
-        "mapfile" => "Reads into MAPFILE when no array is named. -t strips the delimiter; -d '' reads NUL-terminated records.",
+        "mapfile" | "readarray" => concat!(
+            "Reads into MAPFILE by default. -t strips the delimiter. -d '' reads NUL-terminated records.\n",
+            "Use -n COUNT to read at most COUNT records. Zero reads all remaining records.\n\n",
+            "  mapfile -t rows < input.txt\n",
+            "  printf '%s\\n' \"${rows[@]}\"\n\n",
+            "An empty array still runs the printf format once. Check ${#rows[@]} to skip it."
+        ),
+        "from-ndjson" => concat!(
+            "Use --strict to stop on malformed input. Use -- before a path starting with '-'.\n\n",
+            "  from-ndjson --strict requests.jsonl | where status -ge 500 | math sum ms\n",
+            "  from-ndjson --strict | count"
+        ),
         "enable" => "-n disables a builtin so its name runs a function or file instead; -a lists all builtins.",
         "kill" => "Job specs such as %1 signal the job's process group. -l lists signal names.",
         _ => return None,

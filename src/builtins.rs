@@ -5807,96 +5807,93 @@ fn builtin_workflow(args: &[String], state: &ShellState) -> i32 {
 }
 
 fn builtin_help(args: &[String], state: &ShellState) -> i32 {
-    if args.is_empty() {
-        println!("jsh ; a Bash-inspired shell with structured data pipelines\n");
-        println!("Commands:");
-        for command in crate::command_catalog::entries() {
-            println!("  {:18} {}", command.name, command.summary());
-        }
-        if !state.user_signatures.is_empty() {
-            let mut user: Vec<&str> = state.user_signatures.keys().map(|s| s.as_str()).collect();
-            user.sort_unstable();
-            println!("\nUser-defined functions:");
-            for chunk in user.chunks(6) {
-                println!("  {}", chunk.join("  "));
-            }
-        }
-        println!("\nType 'help <command>' for details on a specific command.");
-        return 0;
-    }
+    use std::io::{self, Write};
 
-    // -r / --record asks for the signature as a JSON record on stdout.
     let mut as_record = false;
-    let mut cmd: Option<&str> = None;
-    for a in args {
-        match a.as_str() {
+    let mut name = None;
+    for arg in args {
+        match arg.as_str() {
             "-r" | "--record" => as_record = true,
-            other => {
-                if cmd.is_none() {
-                    cmd = Some(other);
-                }
-            }
+            other if name.is_none() => name = Some(other),
+            _ => {}
         }
     }
-    let cmd = match cmd {
-        Some(c) => c,
-        None => {
-            return builtin_help(&[], state);
+    // Resolve user overrides before looking up the static command.
+    let user = name.and_then(|n| state.user_signatures.get(n));
+    let command = name
+        .filter(|_| user.is_none())
+        .and_then(crate::command_catalog::get);
+    if let Some(name) = name {
+        if user.is_none() && command.is_none() {
+            let _ = writeln!(io::stderr(), "jsh: help: no help for '{name}'");
+            return 1;
         }
-    };
-
-    // Phase 15c: user-defined signatures take precedence so re-defs are visible.
-    if let Some(rsig) = state.user_signatures.get(cmd) {
-        if as_record {
-            match serde_json::to_string_pretty(&rsig.to_record().to_json()) {
-                Ok(rendered) => println!("{}", rendered),
-                Err(error) => {
-                    eprintln!("jsh: help: failed to render help: {}", error);
-                    return 1;
-                }
-            }
-        } else {
-            print!("{}", rsig.render_help());
-        }
-        return 0;
     }
 
-    if let Some(command) = crate::command_catalog::get(cmd) {
+    // Use the same checked descriptor writer as the other builtin outputs.
+    // A closed stdout must fail, and a failed write must not panic or retry.
+    let result = write_value_builtin_output(ValuePipeStage::default(), false, |out| {
         if as_record {
-            let json = command.help_record().to_json();
-            match serde_json::to_string_pretty(&json) {
-                Ok(rendered) => println!("{}", rendered),
-                Err(error) => {
-                    eprintln!("jsh: help: failed to render help: {}", error);
-                    return 1;
+            if let Some(record) = user
+                .map(|sig| sig.to_record())
+                .or_else(|| command.map(|cmd| cmd.help_record()))
+            {
+                serde_json::to_writer_pretty(&mut *out, &record.to_json())?;
+                return writeln!(out);
+            }
+        }
+        if let Some(sig) = user {
+            return write!(out, "{}", sig.render_help());
+        }
+        if let Some(command) = command {
+            if let Some(signature) = command.signature() {
+                write!(out, "{}", signature.render_help())?;
+                if command.name != command.canonical_name {
+                    writeln!(out, "Alias: {} -> {}", command.name, command.canonical_name)?;
                 }
-            }
-        } else if let Some(signature) = command.signature() {
-            print!("{}", signature.render_help());
-            if command.name != command.canonical_name {
-                println!("Alias: {} -> {}", command.name, command.canonical_name);
-            }
-        } else {
-            let alias = if command.name != command.canonical_name {
-                format!(" (alias of {})", command.canonical_name)
             } else {
-                String::new()
-            };
-            println!("{}{}\n  {}", command.name, alias, command.summary());
-            if let Some(usage) = command.usage() {
-                println!("\nUsage: {usage}");
+                write!(out, "{}", command.name)?;
+                if command.name != command.canonical_name {
+                    write!(out, " (alias of {})", command.canonical_name)?;
+                }
+                writeln!(out, "\n  {}", command.summary())?;
+                if let Some(usage) = command.usage() {
+                    writeln!(out, "\nUsage: {usage}")?;
+                }
             }
             if let Some(detail) = command.detail() {
-                println!("\n{detail}");
+                writeln!(out, "\n{detail}")?;
             }
-        }
-        if !as_record {
             if let Some(note) = command.shadow_note() {
-                println!("\n{note}");
+                writeln!(out, "\n{note}")?;
+            }
+            return Ok(());
+        }
+
+        writeln!(
+            out,
+            "jsh, a Bash-inspired shell with structured data pipelines\n"
+        )?;
+        writeln!(out, "Commands:")?;
+        for command in crate::command_catalog::entries() {
+            writeln!(out, "  {:18} {}", command.name, command.summary())?;
+        }
+        if !state.user_signatures.is_empty() {
+            let mut names: Vec<_> = state.user_signatures.keys().map(String::as_str).collect();
+            names.sort_unstable();
+            writeln!(out, "\nUser-defined functions:")?;
+            for chunk in names.chunks(6) {
+                writeln!(out, "  {}", chunk.join("  "))?;
             }
         }
-        return 0;
+        writeln!(
+            out,
+            "\nType 'help <command>' for details or 'help -r <command>' for a JSON record."
+        )
+    });
+    if let Err(error) = result {
+        let _ = writeln!(io::stderr(), "jsh: help: write error: {error}");
+        return 1;
     }
-    eprintln!("jsh: help: no help for '{}'", cmd);
-    1
+    0
 }

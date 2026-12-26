@@ -120,3 +120,42 @@ fn user_defined_record_help_has_one_schema_on_both_routes() {
     assert!(classic["params"].is_array());
     assert_eq!(classic["params"][0]["name"], "value");
 }
+
+#[test]
+fn help_includes_examples_in_text_and_in_record_details() {
+    for (name, example) in [
+        ("from-ndjson", "where status -ge 500 | math sum ms"),
+        ("mapfile", "mapfile -t rows"),
+        ("readarray", "mapfile -t rows"),
+        ("printf", "JSH_PRINTF_COMPAT=5.2"),
+    ] {
+        let (text, error, status) = run(&format!("help {name}"));
+        assert_eq!(status, 0, "{error}");
+        assert!(text.contains(example), "{text}");
+        let (raw, error, status) = run(&format!("help -r {name}"));
+        assert_eq!(status, 0, "{error}");
+        let record: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(
+            record["detail"].as_str().unwrap().contains(example),
+            "{raw}"
+        );
+    }
+    let (out, _, code) = run("help -r unknown_name");
+    assert!(out.is_empty());
+    assert_eq!(code, 1);
+}
+
+#[test]
+fn help_write_failures_are_recoverable() {
+    for cmd in ["help", "help printf", "help -r mapfile", "help from-ndjson"] {
+        let (out, err, code) = run(&format!(r#"{cmd} >&-; echo "status=$?""#));
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out, "status=1\n", "{cmd}");
+        assert!(err.contains("help: write error"), "{cmd} {err}");
+        #[cfg(target_os = "linux")]
+        {
+            let (out, err, code) = run(&format!("{cmd} >/dev/full 2>/dev/full"));
+            assert_eq!((out, err, code), (String::new(), String::new(), 1));
+        }
+    }
+}
