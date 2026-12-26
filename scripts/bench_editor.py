@@ -9,6 +9,7 @@ import json
 import os
 import platform
 import pty
+import re
 import select
 import statistics
 import struct
@@ -65,12 +66,14 @@ def exchange(fd: int, data: bytes = b"", marker: bytes = READY) -> tuple[bytes, 
 def measure(
     binary: Path, keys: bytes, expected: bytes, env: dict[str, str],
     menu_candidates: int = 0, history_entries: int = 0,
+    expected_counts: list[int] | None = None,
 ) -> tuple[float, float, int]:
     with tempfile.TemporaryDirectory() as home, contextlib.ExitStack() as stack:
         # Prepare the directory outside the measured interval. Equal-length
         # names leave exactly the typed common prefix on the first Tab.
+        digits = len(str(menu_candidates - 1))
         for index in range(menu_candidates):
-            Path(home, f"demo_{index:03d}").touch()
+            Path(home, f"demo_{index:0{digits}d}").touch()
         if history_entries:
             # Every fixture is a harmless printf, including false matches.
             prefixes = ("git switch task-", "npm test -- case-", "cargo clippy -p api-",
@@ -98,6 +101,12 @@ def measure(
             result = result.partition(b"\x07")[2].partition(b"\x1b]133;D;0;")
             if submitted is None or not result[1] or result[0] != expected:
                 raise RuntimeError(f"{binary} returned unexpected output {result[0][:100]!r}")
+            if expected_counts is not None:
+                # The final selection alone could hide a skipped filter or erase.
+                frames = output.partition(SUBMIT)[0]
+                counts = [int(n) for n in re.findall(rb"1/(\d+) matches", frames)]
+                if counts != expected_counts:
+                    raise RuntimeError(f"{binary} returned unexpected menu counts {counts}")
             exchange(master, b"\x04", b"")
             if child.wait(timeout=3):
                 raise RuntimeError(f"{binary} exited with status {child.returncode}")
@@ -114,7 +123,8 @@ def main() -> None:
     parser.add_argument("--candidate", required=True, type=Path)
     parser.add_argument("--samples", type=int, default=10)
     parser.add_argument(
-        "--case", action="append", choices=(*CASES, "completion", "history", "history-arguments"),
+        "--case", action="append",
+        choices=(*CASES, "completion", "completion-filter", "history", "history-arguments"),
         help="repeat to select workloads (default: all four cursor-editing cases)",
     )
     parser.add_argument(
@@ -141,6 +151,8 @@ def main() -> None:
             "including submission to printf. Cursor edits send 600 Ctrl-B, 100 Right and X. "
             "The optional completion case opens a 1000-file menu, advances 200 times "
             "with Tab and accepts demo_200 with Enter. "
+            "The completion-filter case narrows and widens a 4096-file menu "
+            "40 times, then filters for 1 and accepts demo_0001. "
             "The optional history case opens Ctrl-R on 10000 entries, types clippy8412 "
             "and accepts the fuzzy match for cargo clippy -p api-8412. "
             "The history-arguments case completes a quoted argument with two Tabs "
@@ -157,6 +169,7 @@ def main() -> None:
         "cases": cases,
     }
     for name in args.case or CASES:
+        expected_counts = None
         if name == "history":
             keys = b"\x12clippy8412" + enter * 2
             expected = b"cargo clippy -p api-8412\r\n"
@@ -167,6 +180,18 @@ def main() -> None:
             keys = b"\x1b[200~printf '%s\\n' 'cargo clippy -p api-\x1b[201~\t\t" + enter * 2
             expected = b"cargo clippy -p api-9997\r\n"
             workload = {"history_entries": 10000}
+        elif name == "completion-filter":
+            candidates, cycles = 4096, 40
+            keys = (
+                b"\x1b[200~printf '%s\\n' demo_\x1b[201~\t"
+                + b"0\x7f" * cycles + b"1" + enter * 2
+            )
+            expected = b"demo_0001\r\n"
+            workload = {"menu_candidates": candidates, "filter_cycles": cycles}
+            suffixes = [f"{i:04d}" for i in range(candidates)]
+            zeros = sum("0" in s for s in suffixes)
+            ones = sum("1" in s for s in suffixes)
+            expected_counts = [candidates] + [zeros, candidates] * cycles + [ones]
         elif name == "completion":
             keys = b"\x1b[200~printf '%s\\n' demo_\x1b[201~" + b"\t" * 201 + enter * 2
             expected = b"demo_200\r\n"
@@ -188,6 +213,7 @@ def main() -> None:
                 sample = measure(
                     binaries[key], keys, expected, env,
                     workload.get("menu_candidates", 0), workload.get("history_entries", 0),
+                    expected_counts,
                 )
                 if run:
                     runs[key].append(sample)

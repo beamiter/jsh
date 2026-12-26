@@ -1,6 +1,7 @@
 /// Prompt rendering with colors, git branch, exit code.
 use crate::environment::{PromptStyle, ShellState};
 use crossterm::style::{Color, Stylize};
+use std::borrow::Cow;
 use std::env;
 use std::fmt::Write;
 use std::path::Path;
@@ -112,17 +113,26 @@ pub fn render_prompt(state: &ShellState) -> String {
     prompt
 }
 
-pub fn get_short_cwd(state: &ShellState) -> String {
-    let cwd = env::current_dir()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|_| String::from("?"));
+/// Compare path components before converting potentially non-UTF-8 names
+/// for display. A sibling such as /home/amy2 is not under /home/amy.
+pub(crate) fn abbreviated_cwd<'a>(cwd: &'a Path, home: Option<&Path>) -> Cow<'a, str> {
+    if let Some(home) = home.filter(|p| p.is_absolute() && p.parent().is_some()) {
+        if let Ok(relative) = cwd.strip_prefix(home) {
+            return if relative.as_os_str().is_empty() {
+                Cow::Borrowed("~")
+            } else {
+                Cow::Owned(format!("~/{}", relative.display()))
+            };
+        }
+    }
+    cwd.to_string_lossy()
+}
 
-    let home = state.home_dir.to_string_lossy();
-    let short = if cwd.starts_with(home.as_ref()) {
-        format!("~{}", &cwd[home.len()..])
-    } else {
-        cwd
+pub fn get_short_cwd(state: &ShellState) -> String {
+    let Ok(cwd) = env::current_dir() else {
+        return "?".into();
     };
+    let short = abbreviated_cwd(&cwd, Some(&state.home_dir));
     crate::terminal_text::escape_inline(&short, 16 * 1024)
 }
 
@@ -297,6 +307,18 @@ mod tests {
     use std::sync::Mutex;
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn home_abbreviation_uses_complete_path_components() {
+        use super::abbreviated_cwd;
+        use std::path::Path;
+        let home = Some(Path::new("/home/a/"));
+        assert_eq!(abbreviated_cwd(Path::new("/home/a"), home), "~");
+        assert_eq!(abbreviated_cwd(Path::new("/home/a/雪"), home), "~/雪");
+        for base in [home, None, Some(Path::new("")), Some(Path::new("/"))] {
+            assert_eq!(abbreviated_cwd(Path::new("/home/ab"), base), "/home/ab");
+        }
+    }
 
     #[test]
     fn branch_probe_lists_this_repositorys_branches() {

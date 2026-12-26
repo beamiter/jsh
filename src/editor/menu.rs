@@ -16,6 +16,7 @@ impl CompletionMenu {
         completions: Vec<Completion>,
         word_start: usize,
         original_word: String,
+        common_prefix: String,
     ) -> Self {
         Self {
             matches: (0..completions.len()).collect(),
@@ -23,6 +24,7 @@ impl CompletionMenu {
             selected: 0,
             word_start,
             original_word,
+            common_prefix,
         }
     }
 
@@ -39,11 +41,18 @@ impl CompletionMenu {
             self.matches.clear();
             self.matches.extend(0..self.completions.len());
         }
-        if !self.original_word.is_empty() {
-            self.matches.retain(|&i| {
-                completer::matches_subsequence(&self.completions[i].text, &self.original_word)
-            });
+        // A greedy subsequence consumes an identical prefix byte for byte.
+        // Backspace can shorten or replace it, so check the current spelling.
+        if self.common_prefix.starts_with(&self.original_word) {
+            return;
         }
+        let (skip, pattern) = match self.original_word.strip_prefix(&self.common_prefix) {
+            Some(tail) => (self.common_prefix.len(), tail),
+            None => (0, self.original_word.as_str()),
+        };
+        self.matches.retain(|&i| {
+            completer::matches_subsequence(&self.completions[i].text[skip..], pattern)
+        });
     }
 
     fn visible(&self, term_height: u16) -> usize {

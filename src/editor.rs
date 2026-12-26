@@ -297,6 +297,9 @@ struct CompletionMenu {
     // Indices into the original ranked response. Never rerun a completion
     // function while the user is filtering or backing up in a menu.
     matches: Vec<usize>,
+    // Every insertion starts with this literal prefix, even when the
+    // displayed filename differs from its shell-escaped spelling.
+    common_prefix: String,
     selected: usize,
     word_start: usize,
     original_word: String,
@@ -784,6 +787,24 @@ impl Editor {
         if panel
             && key.code != KeyCode::Enter
             && !(key.code == KeyCode::Char('d') && key.modifiers.contains(KeyModifiers::CONTROL))
+        {
+            return self.dispatch_key(key, state, history);
+        }
+
+        // Tab can miss, open a preview or edit the word. Only handle_tab
+        // knows which, so it checkpoints the actual edits itself.
+        if self.vi_pending.is_none() && matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+            return self.dispatch_key(key, state, history);
+        }
+
+        // A menu preview changes only the displayed spelling. In particular,
+        // do not drop earlier undo history when a draft exceeds the byte cap.
+        if self.completion_menu.is_some()
+            && matches!(
+                (key.code, key.modifiers),
+                (KeyCode::Up | KeyCode::Down | KeyCode::Esc, _)
+                    | (KeyCode::Char('p' | 'n' | 'r' | 'g'), KeyModifiers::CONTROL)
+            )
         {
             return self.dispatch_key(key, state, history);
         }
@@ -1875,6 +1896,16 @@ impl Editor {
             1 => {
                 let text = &completions[0].text;
                 self.record_accepted_completion(word_start, text, state);
+                let typed = &self.buffer[word_start..self.cursor];
+                let unchanged = if completions[0].is_dir {
+                    typed == text
+                } else {
+                    typed.strip_suffix(' ') == Some(text.as_str())
+                };
+                if unchanged {
+                    return;
+                }
+                self.record_edit(self.draft());
                 self.buffer.replace_range(word_start..self.cursor, text);
                 self.cursor = word_start + text.len();
                 if !completions[0].is_dir {
@@ -1885,12 +1916,17 @@ impl Editor {
             _ => {
                 let common = common_prefix(&completions);
                 if common.len() > self.cursor - word_start {
+                    self.record_edit(self.draft());
                     self.buffer.replace_range(word_start..self.cursor, &common);
                     self.cursor = word_start + common.len();
                 } else {
                     let original_word = self.buffer[word_start..self.cursor].to_string();
-                    self.completion_menu =
-                        Some(CompletionMenu::new(completions, word_start, original_word));
+                    self.completion_menu = Some(CompletionMenu::new(
+                        completions,
+                        word_start,
+                        original_word,
+                        common,
+                    ));
                     self.step_completion_menu(0);
                 }
             }
@@ -2422,9 +2458,8 @@ impl Editor {
                     String::new()
                 };
                 let (cwd_str, cwd_width) = match cwd {
-                    Some(path) if tw >= 36 => history_panel_cwd(
-                        path,
-                        home.as_deref().and_then(|p| p.to_str()).unwrap_or_default(),
+                    Some(path) if tw >= 36 => history_panel_text(
+                        &prompt::abbreviated_cwd(std::path::Path::new(path), home.as_deref()),
                         (tw / 3).min(40),
                     ),
                     _ => (String::new(), 0),
@@ -3689,20 +3724,6 @@ fn history_panel_fragments(
     (fragments, width)
 }
 
-fn history_panel_cwd(cwd: &str, home: &str, max_width: usize) -> (String, usize) {
-    let home = home.trim_end_matches('/');
-    if !home.is_empty() {
-        match cwd.strip_prefix(home) {
-            Some("") => return history_panel_text("~", max_width),
-            Some(rest) if rest.starts_with('/') => {
-                return history_panel_text(&format!("~{rest}"), max_width);
-            }
-            _ => {}
-        }
-    }
-    history_panel_text(cwd, max_width)
-}
-
 fn history_panel_text(value: &str, max_width: usize) -> (String, usize) {
     // Most menu names and labels fit in one row of printable ASCII.
     // Avoid allocating a separate escaped fragment for every letter.
@@ -4900,6 +4921,66 @@ mod tests {
     }
 
     #[test]
+    fn unsuccessful_tab_keeps_the_undo_step_before_an_oversized_paste() {
+        let (dir, mut editor, mut state, mut history) = vi_test_editor("echo ", 5);
+        editor.vi_mode = ViMode::Insert;
+        editor.paste_command(format!(
+            "{}/no_match {}",
+            dir.path().display(),
+            "x".repeat(MAX_EDIT_BYTES)
+        ));
+        editor.cursor = 5 + dir.path().as_os_str().len() + "/no_match".len();
+        for code in [KeyCode::Tab, KeyCode::BackTab] {
+            editor
+                .handle_key(code.into(), &mut state, &mut history)
+                .unwrap();
+            assert!(editor.completion_menu.is_none());
+            assert_eq!(editor.edits.undo.states.len(), 1);
+        }
+        editor
+            .handle_key(
+                KeyEvent::new(KeyCode::Char('_'), KeyModifiers::CONTROL),
+                &mut state,
+                &mut history,
+            )
+            .unwrap();
+        assert_eq!(editor.buffer, "echo ");
+    }
+
+    #[test]
+    fn preview_navigation_preserves_undo_after_an_oversized_paste() {
+        let (dir, mut editor, mut state, mut history) = vi_test_editor("echo ", 5);
+        state.editing_mode = crate::environment::EditingMode::Emacs;
+        editor.vi_mode = ViMode::Insert;
+        for name in ["demo_a", "demo_b"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        let prefix = dir.path().join("demo_").display().to_string();
+        editor.paste_command(format!("{prefix} {}", "x".repeat(MAX_EDIT_BYTES)));
+        editor.cursor = 5 + prefix.len();
+
+        for code in [KeyCode::Tab, KeyCode::Down, KeyCode::Tab, KeyCode::BackTab] {
+            editor
+                .handle_key(code.into(), &mut state, &mut history)
+                .unwrap();
+            assert!(editor.completion_menu.is_some());
+            assert_eq!(editor.edits.undo.states.len(), 1);
+        }
+        editor
+            .handle_key(KeyCode::Esc.into(), &mut state, &mut history)
+            .unwrap();
+        assert!(editor.completion_menu.is_none());
+        editor
+            .handle_key(
+                KeyEvent::new(KeyCode::Char('_'), KeyModifiers::CONTROL),
+                &mut state,
+                &mut history,
+            )
+            .unwrap();
+        assert_eq!(editor.buffer, "echo ");
+    }
+
+    #[test]
     fn undo_discards_previews_and_only_restores_committed_completion_text() {
         // Complete the command itself so accepting a preview here cannot
         // teach the shared ranking database a preference for a git argument.
@@ -5844,7 +5925,7 @@ mod tests {
     }
 
     fn menu_of(texts: &[&str], word: &str) -> CompletionMenu {
-        let completions = texts
+        let completions: Vec<_> = texts
             .iter()
             .map(|text| Completion {
                 text: (*text).to_string(),
@@ -5854,7 +5935,8 @@ mod tests {
                 is_dir: false,
             })
             .collect();
-        CompletionMenu::new(completions, 4, word.to_string())
+        let common = common_prefix(&completions);
+        CompletionMenu::new(completions, 4, word.to_string(), common)
     }
 
     #[test]
@@ -6233,6 +6315,29 @@ mod tests {
         editor.narrow_completion_menu(KeyCode::Backspace);
         editor.narrow_completion_menu(KeyCode::Backspace);
         assert_eq!(editor.completion_menu.as_ref().unwrap().matches, [0, 1, 2]);
+    }
+
+    #[test]
+    fn menu_filter_agrees_with_highlights_after_erasing_a_shared_prefix() {
+        // Distinct emoji share leading UTF-8 bytes beyond the real prefix.
+        let emoji = menu_of(&["雪_🦀", "雪_🦂"], "雪_");
+        assert_eq!(emoji.common_prefix, "雪_");
+        let mut menu = menu_of(&["雪_Doc9", "雪_da10", "雪_İdea"], "雪_");
+        for word in [
+            "雪_D", "雪_D0", "雪_D", "雪_", "雪_i", "雪_", "雪", "雪D", "雪D9",
+        ] {
+            let widen = !word.starts_with(&menu.original_word);
+            menu.original_word = word.into();
+            menu.refilter(widen);
+            let expected: Vec<_> = menu
+                .completions
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| !completer::match_positions(&c.text, word).is_empty())
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(menu.matches, expected, "{word}");
+        }
     }
 
     #[test]
@@ -6697,15 +6802,6 @@ mod tests {
                 ("cd".into(), false)
             ]
         );
-    }
-
-    #[test]
-    fn history_panel_abbreviates_only_home_and_its_descendants() {
-        assert_eq!(history_panel_cwd("/home/a", "/home/a", 80).0, "~");
-        assert_eq!(history_panel_cwd("/home/a/b", "/home/a/", 80).0, "~/b");
-        for home in ["/home/a", "", "/"] {
-            assert_eq!(history_panel_cwd("/home/ab", home, 80).0, "/home/ab");
-        }
     }
 
     #[test]

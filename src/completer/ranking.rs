@@ -12,20 +12,24 @@ pub fn common_prefix(completions: &[Completion]) -> String {
     let Some(first) = completions.first() else {
         return String::new();
     };
-    let mut prefix: Vec<char> = first.text.chars().collect();
+    let mut prefix = first.text.as_str();
     for completion in &completions[1..] {
-        let common_chars = prefix
-            .iter()
-            .copied()
-            .zip(completion.text.chars())
+        if completion.text.starts_with(prefix) {
+            continue;
+        }
+        // The common byte prefix may end inside a scalar, e.g. two
+        // different emoji can share their first three bytes.
+        let shared = prefix
+            .bytes()
+            .zip(completion.text.bytes())
             .take_while(|(left, right)| left == right)
             .count();
-        prefix.truncate(common_chars);
+        prefix = &prefix[..prefix.floor_char_boundary(shared)];
         if prefix.is_empty() {
             break;
         }
     }
-    prefix.into_iter().collect()
+    prefix.to_owned()
 }
 
 /// Fuzzy match score: higher is better
@@ -146,6 +150,12 @@ pub fn match_positions(text: &str, pattern: &str) -> Vec<usize> {
 /// Filter the menu without allocating highlight positions for offscreen
 /// candidates. An empty query restores all candidates from the original Tab.
 pub(crate) fn matches_subsequence(text: &str, pattern: &str) -> bool {
+    if text.is_ascii() && pattern.is_ascii() {
+        let mut bytes = text.bytes();
+        return pattern
+            .bytes()
+            .all(|wanted| bytes.any(|ch| ch.eq_ignore_ascii_case(&wanted)));
+    }
     walk_matches(text, pattern, |_| {})
 }
 
