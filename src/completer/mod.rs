@@ -3818,6 +3818,12 @@ fn complete_by_type(
     rank_prefix_then_fuzzy(candidates, prefix)
 }
 
+/// Preserve quoted and escaped spaces in compgen -W without executing
+/// the word list as a command.
+pub(crate) fn literal_completion_words(text: &str) -> impl Iterator<Item = String> + '_ {
+    quote_aware_words(text).into_iter().map(unescape_shell_word)
+}
+
 /// One completion action — `complete -A <action>`, `compgen -A <action>`,
 /// and the short flags that stand for one — resolved to the source this
 /// shell already has for it.
@@ -4247,6 +4253,14 @@ fn format_file_size(bytes: u64) -> String {
 }
 
 fn complete_path(prefix: &str, state: &ShellState) -> Vec<Completion> {
+    let mut completions = scan_completion_paths(prefix, state);
+    completions.sort_by(|a, b| a.text.cmp(&b.text));
+    completions
+}
+
+/// Bash compgen keeps directory enumeration order. Only the interactive
+/// menu sorts the candidates by their escaped insertion text.
+pub(crate) fn scan_completion_paths(prefix: &str, state: &ShellState) -> Vec<Completion> {
     if prefix.len() > MAX_COMPLETION_TEXT_BYTES {
         return Vec::new();
     }
@@ -4394,13 +4408,11 @@ fn complete_path(prefix: &str, state: &ShellState) -> Vec<Completion> {
         }
     }
 
-    let mut completions = if completions.is_empty() {
+    if completions.is_empty() {
         case_fallback
     } else {
         completions
-    };
-    completions.sort_by(|a, b| a.text.cmp(&b.text));
-    completions
+    }
 }
 
 thread_local! {

@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Check source, compgen and redirected read against Bash 5.2 or 5.3.
+
+Run with --jsh <candidate> [--bash <reference>]. Each case compares the
+exit status and both byte streams. Version-specific options run only when
+the reference supports them. Shell-specific diagnostics are redirected.
+"""
+import argparse
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+def cases(modern):
+    for flag in ("-r", "-e", "-ri seed", "-n3", "-N4", "-d,", "-a items"):
+        for data in (b"word one,tail\nnext\n", b"x\\ y abc,def", b""):
+            for editor in (("", "-E") if modern else ("",)):
+                read = f"read {editor} {flag} left right"
+                yield (read + '; st=$?; echo "$st:$left:$right:${items[*]}"; '
+                       'read -r rest; echo "$?:$rest"'), data
+
+    for name in ("source", "."):
+        for options in ("", "shopt -u sourcepath; ", "set -o posix; "):
+            for arg in ("part", "./part", "lib/part", "-- -part", "missing"):
+                yield f'{options}{name} {arg} "one two" three 2>/dev/null; echo status=$?', b""
+            if modern:
+                for arg in (
+                    "-p alt part", "-p alt:lib part", "-p missing:lib/ part",
+                    "-p missing part", "-p '' part", "-p :lib part", "-p missing: part",
+                    "-p alt ./part", "-p alt lib/part", "-p alt -- -part",
+                    "-palt part", "-p lib -p alt part", "-p '~' part",
+                    "-p 'space dir' part", "-p alt part -p lib",
+                ):
+                    yield f'{options}{name} {arg} "one two" three 2>/dev/null; echo status=$?', b""
+        if modern:
+            for args in ("-p", "-p lib", "-p lib --", "-p alt -part"):
+                yield f"{name} {args} 2>/dev/null; echo status=$?", b""
+
+    for args in (
+        "-W 'red blue red' r", "-W 'red blue' z", "-W 'a b' a extra",
+        "-W 'a b' -P pre -S suf", "-W 'a b' -X a", "-W 'aa ab z' -X '!&?' a",
+        r"""-W '"a b" c\ d'""", "-W '-one -two' -- -o", "-W'abc def' def",
+        "-G 'glob*' other", "-f glob", "-d glob", "-f lib/pa",
+        "-k f", "-A keyword fo", "-A function probe", "-A variable probe",
+        "-A bad", "-W", "-z", "-W 'red blue' -X 'r*' -P start -S end",
+    ):
+        setup = "probe() { :; }; probe_a=yes; probe_b=no; "
+        yield setup + f"compgen {args} 2>/dev/null; echo status=$?", b""
+        if modern:
+            yield (setup + f"hits=(old); compgen -V hits {args} 2>/dev/null; "
+                   'echo status=$?; declare -p hits'), b""
+    for redirect in (">&-", ">/dev/full 2>&1") if Path("/dev/full").exists() else (">&-",):
+        yield f"compgen -W 'one two' {redirect}; echo status=$?", b""
+    if modern:
+        for before in (
+            ":", "hits=scalar", "hits=(old older)", "readonly hits=old",
+            "declare -A hits=([key]=old)", "declare -n hits=dest",
+            "declare -u hits", "declare -i hits",
+        ):
+            for prefix in ("a", "no"):
+                yield (before + f"; compgen -Vhits -W 'a ab a' {prefix} 2>/dev/null; "
+                       'echo "$?:${#hits[@]}:${hits[*]}:${dest[*]}"'), b""
+        # Verify an invalid nameref leaves the binding alone. Inspect the
+        # binding itself, not the length of a missing array element.
+        for prefix in ("a", "no"):
+            yield ("declare -n hits='dest[1]'; compgen -Vhits -W 'a ab a' "
+                   + prefix + ' 2>/dev/null; echo "$?:${dest[*]}"; declare -p hits'), b""
+        for args in ("-V", "-V bad-name", "-V ''", "-V 'hits[2]'", "-V a -V hits -k f", "-kVhits f"):
+            yield f"hits=old; compgen {args} 2>/dev/null; echo status=$?; declare -p hits", b""
+
+
+def audit(root, bash, jsh):
+    for directory in ("", "lib", "alt", "space dir"):
+        path = root / directory
+        path.mkdir(exist_ok=True)
+        for filename in ("part", "-part"):
+            (path / filename).write_text('echo "${BASH_SOURCE[0]}:$#:$1:$2"; return 7\n')
+    (root / "glob dir").mkdir()
+    (root / "glob file").touch()
+    env = {"HOME": str(root / "alt"), "PATH": "lib:/usr/bin:/bin", "LC_ALL": "C"}
+
+    def run(shell, code, data=b""):
+        r = subprocess.run([shell, "--norc", "-c", code, "probe"], cwd=root, env=env,
+                           capture_output=True, input=data, timeout=5)
+        return r.returncode, r.stdout, r.stderr
+
+    version = run(bash, 'echo "$BASH_VERSION"')[1].decode().strip()
+    if not version.startswith(("5.2.", "5.3.")):
+        raise ValueError("expected a Bash 5.2 or 5.3 reference")
+    total = differences = 0
+    for code, data in cases(version.startswith("5.3.")):
+        total += 1
+        a = run(bash, code, data)
+        b = run(jsh, code, data)
+        if a != b:
+            differences += 1
+            if differences <= 12:
+                print(f"{code!r} {data!r}\n  Bash {a!r}\n  Jsh  {b!r}", file=sys.stderr)
+    print(f"Bash {version} total={total} matched={total - differences} differences={differences}")
+    return int(bool(differences))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--jsh", type=Path, required=True)
+    parser.add_argument("--bash", type=Path, default=Path("/bin/bash"))
+    args = parser.parse_args()
+    try:
+        with tempfile.TemporaryDirectory(prefix="jsh-builtin-options-") as root:
+            return audit(Path(root), args.bash.resolve(strict=True), args.jsh.resolve(strict=True))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

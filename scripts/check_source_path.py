@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare source and dot lookup, argument passing and failures with Bash 5.2."""
+"""Compare source and dot lookup, argument passing and failures with Bash 5.2 or 5.3."""
 
 import argparse
 from itertools import product
@@ -12,7 +12,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def programs():
+def programs(explicit=False):
     paths = (
         "first:second", "second:first", ":first", "first:", "first//", "./first",
         "dir:first", "denied:first", "missing", "missing:", "", None, "~/first", "~+/first",
@@ -26,6 +26,15 @@ def programs():
     ):
         assign = "unset PATH" if path is None else f"PATH='{path}'"
         yield f'{assign}; {option}; {command} {operand} arg; echo "after=$?"'
+
+    if explicit:
+        # Neither PATH nor a local duplicate can rescue a failed -p search.
+        for option, path, operand, command in product(
+            (":", "shopt -u sourcepath", "set -o posix"),
+            ("first", "second:first", ":second", "missing", "missing:", ""),
+            ("one", "./one", "other", "first/one"), (".", "source")
+        ):
+            yield f'PATH=second; {option}; {command} -p "{path}" {operand} arg; echo "after=$?"'
 
 
 def check(work: Path, bash: Path, jsh: Path) -> int:
@@ -52,7 +61,8 @@ def check(work: Path, bash: Path, jsh: Path) -> int:
         if run(shell, ["-c", ". ./one arg"]) != (0, b"./one|arg\n", False):
             raise RuntimeError(f"{shell} failed to load the control fixture")
     total = differences = 0
-    for program in programs():
+    version = run(bash, ["-c", 'echo "$BASH_VERSION"'])[1]
+    for program in programs(version.startswith(b"5.3.")):
         (work / "main").write_text(program + "\n")
         for argv in (["-c", program], ["./main"]):
             expected = run(bash, argv)

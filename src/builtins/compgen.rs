@@ -1,0 +1,234 @@
+//! Generate completions without applying the interactive editor's quoting.
+use super::{read_array_target, short_flag_action, StdoutFd};
+use crate::environment::ShellState;
+use std::io::Write;
+
+/// Bash lists keywords in table order.
+const BASH_KEYWORDS: &[&str] = &[
+    "if", "then", "else", "elif", "fi", "case", "esac", "for", "select", "while", "until", "do",
+    "done", "in", "function", "time", "{", "}", "!", "[[", "]]", "coproc",
+];
+
+const ACTIONS: &[&str] = &[
+    "alias",
+    "arrayvar",
+    "binding",
+    "builtin",
+    "command",
+    "directory",
+    "disabled",
+    "enabled",
+    "export",
+    "file",
+    "filename",
+    "function",
+    "group",
+    "helptopic",
+    "hostname",
+    "job",
+    "keyword",
+    "running",
+    "service",
+    "setopt",
+    "shopt",
+    "signal",
+    "stopped",
+    "user",
+    "variable",
+];
+
+#[derive(Default)]
+struct Options<'a> {
+    actions: Vec<&'a str>,
+    words: Option<&'a str>,
+    glob: Option<&'a str>,
+    filter: Option<&'a str>,
+    prefix: &'a str,
+    suffix: &'a str,
+    array: Option<&'a str>,
+    word: &'a str,
+}
+
+fn parse(mut args: &[String]) -> Result<Option<Options<'_>>, String> {
+    let mut opts = Options::default();
+    let mut any = false;
+    while let Some((option, rest)) = args.split_first() {
+        if option == "--" {
+            args = rest;
+            break;
+        }
+        let Some(flags) = option.strip_prefix('-').filter(|s| !s.is_empty()) else {
+            break;
+        };
+        args = rest;
+        any = true;
+        let mut flags = flags.chars();
+        while let Some(flag) = flags.next() {
+            let action = short_flag_action(flag);
+            if !action.is_empty() {
+                if !opts.actions.contains(&action) {
+                    opts.actions.push(action);
+                }
+                continue;
+            }
+            if !"VAWGPXSFoC".contains(flag) {
+                return Err(format!("-{flag}: invalid option"));
+            }
+            let value = if !flags.as_str().is_empty() {
+                flags.as_str()
+            } else {
+                let Some((value, rest)) = args.split_first() else {
+                    return Err(format!("-{flag}: option requires an argument"));
+                };
+                args = rest;
+                value.as_str()
+            };
+            match flag {
+                'V' => {
+                    if !crate::environment::is_valid_identifier(value) {
+                        return Err(format!("`{value}': not a valid identifier"));
+                    }
+                    opts.array = Some(value);
+                }
+                'A' => {
+                    if !ACTIONS.contains(&value) {
+                        return Err(format!("{value}: invalid action name"));
+                    }
+                    if !opts.actions.contains(&value) {
+                        opts.actions.push(value);
+                    }
+                }
+                'W' => opts.words = Some(value),
+                'G' => opts.glob = Some(value),
+                'P' => opts.prefix = value,
+                'S' => opts.suffix = value,
+                'X' => opts.filter = Some(value),
+                // Do not run a shell function or command to generate matches.
+                'F' | 'C' | 'o' => {}
+                _ => unreachable!(),
+            }
+            break;
+        }
+    }
+    opts.word = args.first().map_or("", String::as_str);
+    Ok(any.then_some(opts))
+}
+
+fn matches(opts: &Options<'_>, state: &mut ShellState) -> Vec<String> {
+    let mut results = Vec::new();
+    for &action in &opts.actions {
+        if action == "keyword" {
+            results.extend(
+                BASH_KEYWORDS
+                    .iter()
+                    .filter(|s| s.starts_with(opts.word))
+                    .map(|s| s.to_string()),
+            );
+            continue;
+        }
+        if matches!(action, "file" | "filename" | "directory") {
+            let dir = opts.word.rfind('/').map_or("", |i| &opts.word[..=i]);
+            results.extend(
+                crate::completer::scan_completion_paths(opts.word, state)
+                    .into_iter()
+                    .filter(|c| action != "directory" || c.is_dir)
+                    .map(|c| format!("{dir}{}", c.display.trim_end_matches('/')))
+                    .filter(|s| s.starts_with(opts.word)),
+            );
+            continue;
+        }
+        let mut found: Vec<String> = crate::completer::action_candidates(action, opts.word, state)
+            .into_iter()
+            .map(|candidate| candidate.text)
+            .filter(|value| value.starts_with(opts.word))
+            .collect();
+        found.sort();
+        found.dedup();
+        results.extend(found);
+    }
+
+    // -G supplies its own pattern, independent of the typed word.
+    if let Some(pattern) = opts.glob {
+        if let Ok(paths) = glob::glob(pattern) {
+            results.extend(
+                paths
+                    .flatten()
+                    .filter_map(|path| path.into_os_string().into_string().ok()),
+            );
+        }
+    }
+    if let Some(words) = opts.words {
+        results.extend(
+            crate::completer::literal_completion_words(words).filter(|s| s.starts_with(opts.word)),
+        );
+    }
+    if let Some(filter) = opts.filter {
+        let mut pattern = String::new();
+        let mut chars = filter.strip_prefix('!').unwrap_or(filter).chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '&' => pattern.push_str(opts.word),
+                '\\' => {
+                    pattern.push(ch);
+                    if let Some(next) = chars.next() {
+                        pattern.push(next);
+                    }
+                }
+                _ => pattern.push(ch),
+            }
+        }
+        results.retain(|s| {
+            crate::expand::pattern_matches(&pattern, s, state) == filter.starts_with('!')
+        });
+    }
+    if !opts.prefix.is_empty() || !opts.suffix.is_empty() {
+        for word in &mut results {
+            word.insert_str(0, opts.prefix);
+            word.push_str(opts.suffix);
+        }
+    }
+    results
+}
+
+pub(super) fn run(args: &[String], state: &mut ShellState) -> i32 {
+    let opts = match parse(args) {
+        Ok(Some(options)) => options,
+        Ok(None) => return 0,
+        Err(error) => {
+            crate::io_guard::diagnostic(format_args!("jsh: compgen: {error}"));
+            return 2;
+        }
+    };
+    let results = matches(&opts, state);
+    let status = i32::from(results.is_empty());
+    if let Some(name) = opts.array {
+        let name = match read_array_target("compgen", name, state) {
+            Ok(name) => name,
+            Err(status) => return status,
+        };
+        // Bash replaces the array even on no match. Install literal data:
+        // integer or case attributes must not reinterpret filenames.
+        state.set_array(&name, Vec::new());
+        let Some(var) = state
+            .slot_of(&name)
+            .and_then(|slot| state.var_at_mut(slot, &name))
+        else {
+            return 1;
+        };
+        var.value = crate::variables::VarValue::Indexed(
+            crate::variables::IndexedArray::from_values(results),
+        );
+        state.sync_env(&name);
+    } else {
+        // Both Bash versions return the match status even on a failed
+        // write. Keep this buffer local so it cannot escape redirection.
+        let _ = std::io::stdout().flush();
+        let mut output = std::io::BufWriter::new(StdoutFd);
+        let _ = results
+            .iter()
+            .try_for_each(|s| writeln!(output, "{s}"))
+            .and_then(|()| output.flush());
+        let _ = output.into_parts();
+    }
+    status
+}

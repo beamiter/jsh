@@ -8,6 +8,7 @@ use std::io::IsTerminal;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
+mod compgen;
 mod conditional;
 pub(crate) use conditional::run_words as run_conditional;
 mod getopts;
@@ -577,7 +578,7 @@ pub(crate) fn run_builtin_in_pipeline(
         "z" => builtin_z(args, state),
         "hook" => builtin_hook(args, state),
         "complete" => builtin_complete(args, state),
-        "compgen" => builtin_compgen(args, state),
+        "compgen" => compgen::run(args, state),
         "disown" => builtin_disown(args, state),
         "wait" => builtin_wait(args, state),
         "shopt" => builtin_shopt(args, state),
@@ -2017,19 +2018,38 @@ builtin exit "$1"
 /// A sourced file needs read permission, not the execute bit. Search the
 /// shell's PATH (including unexported changes) before trying a bare name
 /// in the current directory. Keep the selected spelling for BASH_SOURCE.
-fn source_path<'a>(filename: &'a str, state: &ShellState) -> Option<std::borrow::Cow<'a, str>> {
+fn source_path<'a>(
+    filename: &'a str,
+    state: &ShellState,
+    explicit_path: Option<&str>,
+) -> Option<std::borrow::Cow<'a, str>> {
     use std::borrow::Cow;
     let direct = || {
         Path::new(filename)
             .is_file()
             .then_some(Cow::Borrowed(filename))
     };
-    if filename.contains('/') {
-        return direct();
-    }
     let posix = shell_option_enabled(state, "posix");
-    if shopt_enabled(state, "sourcepath") {
-        let Some(path) = state.get_var("PATH").filter(|path| !path.is_empty()) else {
+    if filename.contains('/') {
+        // With -p, Bash 5.3 bypasses the search for /, ./ and ../ paths.
+        // POSIX mode treats every name containing a slash as a direct path.
+        return if explicit_path.is_none()
+            || posix
+            || filename.starts_with('/')
+            || filename.starts_with("./")
+            || filename.starts_with("../")
+        {
+            direct()
+        } else {
+            None
+        };
+    }
+    // -p is independent of sourcepath and never falls back to PATH or
+    // an implicit working directory. An empty component still names ".".
+    if explicit_path.is_some() || shopt_enabled(state, "sourcepath") {
+        let Some(path) =
+            explicit_path.or_else(|| state.get_var("PATH").filter(|path| !path.is_empty()))
+        else {
             return direct();
         };
         let mut candidate = String::new();
@@ -2057,36 +2077,60 @@ fn source_path<'a>(filename: &'a str, state: &ShellState) -> Option<std::borrow:
             }
         }
     }
-    if posix {
+    if posix || explicit_path.is_some() {
         None
     } else {
         direct()
     }
 }
 
-fn builtin_source(name: &str, args: &[String], state: &mut ShellState) -> i32 {
-    let args = match args {
-        [first, rest @ ..] if first == "--" => rest,
-        [first, ..] if first == "--help" => {
+fn builtin_source(name: &str, mut args: &[String], state: &mut ShellState) -> i32 {
+    let mut path = None;
+    while let Some((option, rest)) = args.split_first() {
+        if option == "--" {
+            args = rest;
+            break;
+        }
+        if option == "--help" {
             builtin_help(&["source".to_owned()], state);
             return 2;
         }
-        [first, ..] if first.starts_with('-') && first.len() > 1 => {
-            eprintln!("jsh: {name}: {first}: invalid option");
+        if let Some(attached) = option.strip_prefix("-p") {
+            args = rest;
+            path = if attached.is_empty() {
+                let Some((value, rest)) = args.split_first() else {
+                    crate::io_guard::diagnostic(format_args!(
+                        "jsh: {name}: -p: option requires an argument"
+                    ));
+                    return 2;
+                };
+                args = rest;
+                Some(value.as_str())
+            } else {
+                Some(attached)
+            };
+        } else if option.starts_with('-') && option.len() > 1 {
+            crate::io_guard::diagnostic(format_args!("jsh: {name}: {option}: invalid option"));
             return 2;
+        } else {
+            break;
         }
-        _ => args,
-    };
+    }
     let [filename, additional_args @ ..] = args else {
-        eprintln!("jsh: {name}: filename argument required");
+        crate::io_guard::diagnostic(format_args!("jsh: {name}: filename argument required"));
         return 2;
     };
 
     // Bash starts tracking argument changes before resolving the file,
     // even when the lookup fails.
     state.call_stack.reset_parameter_changes();
-    let Some(resolved_path) = source_path(filename, state) else {
-        eprintln!("jsh: {name}: {filename}: No such file or directory");
+    let Some(resolved_path) = source_path(filename, state, path) else {
+        let reason = if path.is_some() {
+            "file not found"
+        } else {
+            "No such file or directory"
+        };
+        crate::io_guard::diagnostic(format_args!("jsh: {name}: {filename}: {reason}"));
         if !state.interactive && shell_option_enabled(state, "posix") {
             EXIT_CODE.store(1, Ordering::SeqCst);
             EXIT_REQUESTED.store(true, Ordering::SeqCst);
@@ -2122,14 +2166,17 @@ fn builtin_source(name: &str, args: &[String], state: &mut ShellState) -> i32 {
                     last
                 }
                 Err(e) => {
-                    eprintln!("jsh: source: {}: parse error: {}", resolved_path, e);
+                    crate::io_guard::diagnostic(format_args!(
+                        "jsh: source: {}: parse error: {}",
+                        resolved_path, e
+                    ));
                     // Try bash as fallback only for complex scripts
                     source_via_bash(&resolved_path, state)
                 }
             }
         }
         Err(e) => {
-            eprintln!("jsh: source: {}: {}", resolved_path, e);
+            crate::io_guard::diagnostic(format_args!("jsh: source: {}: {}", resolved_path, e));
             1
         }
     };
@@ -2178,7 +2225,7 @@ fn builtin_eval(args: &[String], state: &mut ShellState) -> i32 {
 /// beats exhausting memory.
 const MAX_READ_BYTES: usize = 256 * 1024 * 1024;
 
-const READ_USAGE: &str = "read: usage: read [-ers] [-a array] [-d delim] [-i text] [-n nchars] [-N nchars] [-p prompt] [-t timeout] [-u fd] [name ...]";
+const READ_USAGE: &str = "read: usage: read [-Eers] [-a array] [-d delim] [-i text] [-n nchars] [-N nchars] [-p prompt] [-t timeout] [-u fd] [name ...]";
 
 /// Parsed `read` options.
 struct ReadOptions {
@@ -2241,10 +2288,10 @@ fn parse_read_options(args: &[String], state: &ShellState) -> Result<(ReadOption
             match flag {
                 'r' => options.raw = true,
                 's' => options.silent = true,
-                // Readline editing (-e) and its initial text (-i) only apply
-                // when reading from a terminal through readline, which jsh's
-                // `read` does not use; they are accepted and ignored.
-                'e' => {}
+                // Readline editing (-e or Bash 5.3 -E) and initial text (-i)
+                // have no effect on nonterminal input. jsh's terminal read
+                // currently also uses the ordinary read loop.
+                'e' | 'E' => {}
                 'a' | 'd' | 'i' | 'n' | 'N' | 'p' | 't' | 'u' => {
                     let attached = &flags[at + flag.len_utf8()..];
                     let value = if !attached.is_empty() {
@@ -2305,35 +2352,43 @@ fn parse_read_options(args: &[String], state: &ShellState) -> Result<(ReadOption
     Ok((options, index))
 }
 
-/// `read -a` and `mapfile` require a writable indexed array. Resolve
+/// `read -a`, `compgen -V` and `mapfile` require a writable indexed array. Resolve
 /// namerefs before clearing anything, especially element references.
 fn read_array_target(builtin: &str, name: &str, state: &mut ShellState) -> Result<String, i32> {
     use crate::variables::VarAttrs;
     if !crate::environment::is_valid_identifier(name) {
-        eprintln!("jsh: {builtin}: `{name}': not a valid identifier");
+        crate::io_guard::diagnostic(format_args!(
+            "jsh: {builtin}: `{name}': not a valid identifier"
+        ));
         return Err(1);
     }
     let target = state.resolve_nameref(name).map_err(|message| {
-        eprintln!("jsh: {builtin}: {message}");
+        crate::io_guard::diagnostic(format_args!("jsh: {builtin}: {message}"));
         1
     })?;
     let name = target.name;
     if let Some(index) = target.subscript {
-        eprintln!("jsh: {builtin}: `{name}[{index}]': not a valid identifier");
+        crate::io_guard::diagnostic(format_args!(
+            "jsh: {builtin}: `{name}[{index}]': not a valid identifier"
+        ));
         return Err(1);
     }
     if let Some(var) = state.find_variable(&name) {
         if var.attrs.contains(VarAttrs::READONLY) {
-            eprintln!("jsh: {name}: readonly variable");
+            crate::io_guard::diagnostic(format_args!("jsh: {name}: readonly variable"));
             return Err(1);
         }
         if var.is_assoc() {
-            eprintln!("jsh: {builtin}: {name}: not an indexed array");
+            crate::io_guard::diagnostic(format_args!(
+                "jsh: {builtin}: {name}: not an indexed array"
+            ));
             return Err(1);
         }
         // With an unbound nameref the destination is the declaration itself.
         if var.attrs.contains(VarAttrs::NAMEREF) {
-            eprintln!("jsh: warning: {name}: removing nameref attribute");
+            crate::io_guard::diagnostic(format_args!(
+                "jsh: warning: {name}: removing nameref attribute"
+            ));
             state.set_attrs(&name, VarAttrs::NONE, VarAttrs::NAMEREF);
         }
     }
@@ -4622,18 +4677,20 @@ fn builtin_hook(args: &[String], state: &mut ShellState) -> i32 {
 // ============================================================
 
 /// The action each short `complete` flag stands for, as bash defines them.
-fn short_flag_action(flag: &str) -> &'static str {
+fn short_flag_action(flag: char) -> &'static str {
     match flag {
-        "-a" => "alias",
-        "-b" => "builtin",
-        "-c" => "command",
-        "-e" => "export",
-        "-g" => "group",
-        "-j" => "job",
-        "-k" => "keyword",
-        "-s" => "service",
-        "-u" => "user",
-        "-v" => "variable",
+        'a' => "alias",
+        'b' => "builtin",
+        'c' => "command",
+        'd' => "directory",
+        'f' => "file",
+        'e' => "export",
+        'g' => "group",
+        'j' => "job",
+        'k' => "keyword",
+        's' => "service",
+        'u' => "user",
+        'v' => "variable",
         _ => "",
     }
 }
@@ -4697,7 +4754,7 @@ fn builtin_complete(args: &[String], state: &mut ShellState) -> i32 {
             "-D" | "-E" | "-I" => fallback_spec = true,
             // The short spellings of the same actions, as bash defines them.
             "-a" | "-b" | "-c" | "-e" | "-g" | "-j" | "-k" | "-s" | "-u" | "-v" => {
-                actions.push(short_flag_action(&args[i]).to_string());
+                actions.push(short_flag_action(char::from(args[i].as_bytes()[1])).to_string());
             }
             // `-p` prints specs rather than naming an action.
             "-p" => {}
@@ -4787,109 +4844,6 @@ fn builtin_complete(args: &[String], state: &mut ShellState) -> i32 {
         );
     }
     0
-}
-
-/// Bash's reserved words, in the order `compgen -k` lists them.
-const BASH_KEYWORDS: &[&str] = &[
-    "if", "then", "else", "elif", "fi", "case", "esac", "for", "select", "while", "until", "do",
-    "done", "in", "function", "time", "{", "}", "!", "[[", "]]", "coproc",
-];
-
-fn builtin_compgen(args: &[String], state: &mut ShellState) -> i32 {
-    if args.is_empty() {
-        return 0;
-    }
-    let mut word_list: Vec<String> = Vec::new();
-    let mut action: Option<&str> = None;
-    let mut prefix = "";
-    let mut glob_pattern: Option<&str> = None;
-    let mut i = 0;
-
-    while i < args.len() {
-        match args[i].as_str() {
-            "-W" => {
-                i += 1;
-                if i < args.len() {
-                    word_list = args[i].split_whitespace().map(|s| s.to_string()).collect();
-                }
-            }
-            "-A" => {
-                i += 1;
-                if i < args.len() {
-                    action = Some(args[i].as_str());
-                }
-            }
-            "-d" => action = Some("directory"),
-            "-f" => action = Some("file"),
-            flag @ ("-a" | "-b" | "-c" | "-e" | "-g" | "-j" | "-k" | "-s" | "-u" | "-v") => {
-                action = Some(short_flag_action(flag));
-            }
-            "-G" => {
-                i += 1;
-                if i < args.len() {
-                    glob_pattern = Some(args[i].as_str());
-                }
-            }
-            s if !s.starts_with('-') => {
-                prefix = s;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-
-    let mut results: Vec<String> = Vec::new();
-
-    // One implementation of what each action names, shared with the Tab
-    // completer and with `complete -A`: `compgen -A user` and a `complete -A
-    // user` spec must not be able to disagree about what a user is. Bash lists
-    // keywords in its own table order and everything else sorted.
-    if let Some(action) = action {
-        if action == "keyword" {
-            results.extend(
-                BASH_KEYWORDS
-                    .iter()
-                    .filter(|keyword| keyword.starts_with(prefix))
-                    .map(|keyword| keyword.to_string()),
-            );
-        } else {
-            let mut found: Vec<String> = crate::completer::action_candidates(action, prefix, state)
-                .into_iter()
-                .map(|completion| completion.text)
-                .collect();
-            found.sort();
-            found.dedup();
-            results.extend(found);
-        }
-    }
-
-    if let Some(pat) = glob_pattern {
-        if let Ok(paths) = glob::glob(pat) {
-            for path in paths.flatten() {
-                if let Some(s) = path.to_str() {
-                    if prefix.is_empty() || s.starts_with(prefix) {
-                        results.push(s.to_string());
-                    }
-                }
-            }
-        }
-    }
-
-    // `-W` words keep their order (and repeats), as in bash.
-    for word in &word_list {
-        if word.starts_with(prefix) {
-            results.push(word.clone());
-        }
-    }
-
-    for r in &results {
-        println!("{}", r);
-    }
-    if results.is_empty() {
-        1
-    } else {
-        0
-    }
 }
 
 // ============================================================

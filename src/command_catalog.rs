@@ -361,9 +361,9 @@ fn fallback_usage(name: &str) -> Option<&'static str> {
         "alias" => "alias [name[=value]...]",
         "unalias" => "unalias [-a] name...",
         "type" => "type [-afptP] name...",
-        "source" => "source [--] file [args...]",
+        "source" => "source [-p path] [--] file [args...]",
         "eval" => "eval [args...]",
-        "read" => "read [-ers] [-a array] [-d delim] [-i text] [-n nchars] [-N nchars] [-p prompt] [-t timeout] [-u fd] [name ...]",
+        "read" => "read [-Eers] [-a array] [-d delim] [-i text] [-n nchars] [-N nchars] [-p prompt] [-t timeout] [-u fd] [name ...]",
         "test" => "test expr",
         "set" => "set [-/+euxo option]",
         "local" => "local [option] name[=value] ...",
@@ -394,7 +394,7 @@ fn fallback_usage(name: &str) -> Option<&'static str> {
         "kill" => "kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... or kill -l [sigspec]",
         "enable" => "enable [-a] [-nps] [name ...]",
         "complete" => "complete [-W words] [-F func] cmd",
-        "compgen" => "compgen [-abcdfv] [-A action] [-W words] [-G glob] [prefix]",
+        "compgen" => "compgen [-V array] [-abcdefgjksuv] [-A action] [-W words] [-G glob] [-X filter] [-P prefix] [-S suffix] [word]",
         "disown" => "disown [-a] [%N]",
         "shopt" => "shopt [-su] opt...",
         "exec" => "exec [-cl] [-a name] [--] [command [args...]]",
@@ -411,6 +411,9 @@ fn fallback_usage(name: &str) -> Option<&'static str> {
 
 fn fallback_detail(name: &str) -> Option<&'static str> {
     Some(match name {
+        "source" => "Use source -p lib:shared setup to search only the specified directories for a bare filename. An empty entry searches the current directory. Explicit ./, ../ and absolute paths bypass the search.",
+        "compgen" => "Use compgen -V hits -W 'red rose blue' r to store matches in an indexed array without printing them. No matches clears the array and returns 1. Word lists support quoted and escaped spaces without running shell code.",
+        "read" => "Use read -Er name for Bash 5.3 scripts reading from a pipe or file. Jsh accepts -E, -e and -i but does not run Readline during read.",
         "cd" => "Use `cd -` to return to the previous directory.",
         "exit" => "Without N, exits with the most recent command status.",
         "exec" => concat!(
