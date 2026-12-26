@@ -5,8 +5,8 @@ This mandatory 60-case Linux CI gate is separate from the host-dependent
 including function attributes, EXIT redirections, errexit, arithmetic,
 read field splitting, integer whitespace, option flags, literal output,
 NUL delimiters, quoted arrays and mapfile input consumption. It also checks
-source argument scopes, repeated eval, getopts terminators and file offsets
-after counted reads. The printf
+source argument scopes and search paths, repeated eval, getopts terminators,
+local exports, predicates and file offsets after counted reads. The printf
 cases check quoting precision, binary output, assignment, closed descriptors, byte counts and dynamic widths.
 Array fixtures also cover appends after deletions and the highest signed index.
 Bash must identify as 5.2.x or the gate fails (Ubuntu 24.04); its exact patch banner
