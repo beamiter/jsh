@@ -8,6 +8,9 @@ NUL delimiters, quoted arrays and mapfile input consumption. It also checks
 source argument scopes and search paths, repeated eval, getopts terminators,
 local exports, predicates and file offsets after counted reads. The printf
 cases check quoting precision, binary output, assignment, closed descriptors, byte counts and dynamic widths.
+The integer overflow case selects `JSH_PRINTF_COMPAT=5.2` for one call.
+The separate `scripts/check_printf.py --version-cases` audit also covers
+the default Bash 5.3 behavior.
 Array fixtures also cover appends after deletions and the highest signed index.
 Bash must identify as 5.2.x or the gate fails (Ubuntu 24.04); its exact patch banner
 is printed. Both shells receive the same clean environment and isolated working
