@@ -7,6 +7,7 @@ Compare both shells as-is unless --printf-compat explicitly sets the Jsh mode.
 Use --printf-compat 5.2 with a Bash 5.2 reference. Add --version-cases to
 exercise wide fields, quoting, empty numbers and numeric overflow.
 Add --format-cases for nested timestamps, grouping flags and escapes.
+Add --float-cases for hexadecimal floats, rounding and extended precision.
 A difference exits 1, including intentional behavior. Setup errors exit 2.
 """
 
@@ -259,7 +260,36 @@ def format_cases():
             ]
 
 
-def cases(byte_cases: bool = False, versions: bool = False, formats: bool = False):
+def float_cases():
+    """Check rounding, range and each target's long double representation."""
+    operands = (
+        "0", "-0", "-0.0", "+1.25", "0.1", "0x1.8p-3", "-0x1.8p+5", "0x1.fp+0",
+        "1.0000000000000000001", "9007199254740993", "18446744073709551615",
+        "inf", "-Infinity", "nan", "-NaN", "NaN(42)", "'A", '"雪',
+    )
+    for fmt in ("%a", "%A", "%#.0a", "%-16.1A", "%+020.5La", "% .19la", "%'A"):
+        for value in operands:
+            yield "hex_floats", 'printf "$@"', [f"[{fmt}]", value, "-0.5"]
+            yield "hex_floats", 'printf -v x "$@"; echo "$?:$n:$x"', [fmt + "%n", value, "n"]
+    for fmt in ("%a", "%A", "%.24g", "%.30e"):
+        for value in (
+            "", "bad", "0x1p", "-1.75tail", "0b11", "1e309", "1e-340", "-1e4932",
+            "0x1p-16445", "0x1p-16446", "1e99999", "-1e-99999", "1e99999!",
+        ):
+            yield "float_range", 'printf "$@"', [f"[{fmt}]:%s", value, "after"]
+            yield "float_range", 'printf -v x "$@"; echo "$?:$n:$x"', [fmt + "%n", value, "n"]
+    for conv in "aAfFeEgG":
+        yield "float_rounding", 'printf "$@"', ["%" + conv]
+        for prec in ("-1", "0", "1", "15", "22", "200"):
+            yield "float_rounding", 'printf "$@"', [
+                "%#+0*.*" + conv, "20", prec, "0x1.ffffp+1",
+                "-16", prec, "0.1", "3", prec, "9007199254740993.5",
+            ]
+
+
+def cases(
+    byte_cases: bool = False, versions: bool = False, formats: bool = False, floats: bool = False,
+):
     for script in STATE:
         yield "state", script, []
     for width, precision in FIELDS:
@@ -281,11 +311,14 @@ def cases(byte_cases: bool = False, versions: bool = False, formats: bool = Fals
         yield from version_cases()
     if formats:
         yield from format_cases()
+    if floats:
+        yield from float_cases()
 
 
 def check(
     work: Path, bash: Path, jsh: Path, byte_cases: bool = False,
     versions: bool = False, printf_compat: str | None = None, formats: bool = False,
+    floats: bool = False,
 ) -> int:
     env = {"HOME": str(work), "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "TZ": "UTC"}
 
@@ -301,7 +334,7 @@ def check(
         return proc.returncode, proc.stdout, bool(proc.stderr)
 
     counts, failures = Counter(), Counter()
-    for group, script, argv in cases(byte_cases, versions, formats):
+    for group, script, argv in cases(byte_cases, versions, formats, floats):
         reference = run(bash, script, argv, env)
         actual = run(jsh, script, argv, jsh_env)
         counts[group] += 1
@@ -333,6 +366,10 @@ def main() -> int:
         help="exercise parenthesized timestamps, grouping flags and locale-specific escapes",
     )
     parser.add_argument(
+        "--float-cases", action="store_true",
+        help="exercise hexadecimal and decimal floats, rounding, precision and range errors",
+    )
+    parser.add_argument(
         "--printf-compat", choices=("5.2", "5.3"),
         help="set JSH_PRINTF_COMPAT for Jsh only (default: leave it unset)",
     )
@@ -346,7 +383,7 @@ def main() -> int:
             return check(
                 Path(temp), args.bash.resolve(strict=True), args.jsh.resolve(strict=True),
                 byte_cases=args.byte_cases, versions=args.version_cases,
-                printf_compat=args.printf_compat, formats=args.format_cases,
+                printf_compat=args.printf_compat, formats=args.format_cases, floats=args.float_cases,
             )
     except (OSError, subprocess.TimeoutExpired) as error:
         print(f"check failed: {error}", file=sys.stderr)

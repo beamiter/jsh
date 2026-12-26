@@ -45,6 +45,9 @@ toml = "1.1"
 quick-xml = { version = "0.42", features = ["serialize"] }
 tempfile = "3"
 
+[build-dependencies]
+cc = "1"
+
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }
 flate2 = "1"

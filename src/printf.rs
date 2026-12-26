@@ -3,8 +3,9 @@
 //! printf format. (`%(fmt)T` hands `fmt` to strftime, which has no varargs and
 //! so cannot read or write memory it was not given.)
 use std::borrow::Cow;
-use std::ffi::CString;
+use std::ffi::{c_char, c_int, CString};
 use std::io::{self, Write};
+use std::mem::MaybeUninit;
 
 const MAX_FIELD: usize = 1_048_576;
 
@@ -272,6 +273,8 @@ fn parse_spec<'a>(
             | 'o'
             | 'x'
             | 'X'
+            | 'a'
+            | 'A'
             | 'f'
             | 'F'
             | 'e'
@@ -378,10 +381,27 @@ fn wide_text(
     Ok(padded_text(output, bytes, count, spec)?)
 }
 
+// Rust has no portable equivalent of C long double. Only the C helpers
+// interpret these bytes. The representation can contain uninitialized
+// padding, and its size is checked at compile time in printf_float.c.
+#[repr(transparent)]
+struct LongDouble([MaybeUninit<u8>; 16]);
+
+unsafe extern "C" {
+    fn jsh_printf_strtold(result: *mut LongDouble, text: *const c_char, end: *mut *mut c_char);
+    fn jsh_printf_from_code(result: *mut LongDouble, code: u32);
+    fn jsh_printf_format_float(
+        dst: *mut c_char,
+        size: usize,
+        format: *const c_char,
+        value: *const LongDouble,
+    ) -> c_int;
+}
+
 enum Numeric {
     Signed(i64),
     Unsigned(u64),
-    Float(f64),
+    Float(LongDouble),
 }
 
 enum NumberStatus {
@@ -421,11 +441,14 @@ fn parse_number(
     context: &mut Context<'_>,
     missing: bool,
 ) -> (Numeric, NumberStatus) {
-    let float = matches!(conversion, 'f' | 'F' | 'e' | 'E' | 'g' | 'G');
+    let float = matches!(conversion, 'a' | 'A' | 'f' | 'F' | 'e' | 'E' | 'g' | 'G');
     let signed = matches!(conversion, 'd' | 'i' | 'T');
     let from_code = |n: u32| {
         if float {
-            Numeric::Float(n as f64)
+            let mut result = LongDouble([MaybeUninit::uninit(); 16]);
+            // SAFETY: the helper copies a long double into the writable slot.
+            unsafe { jsh_printf_from_code(&mut result, n) };
+            Numeric::Float(result)
         } else if signed {
             Numeric::Signed(n as i64)
         } else {
@@ -477,7 +500,9 @@ fn parse_number(
     // These parsers accept data, not format strings, and report range errors.
     let result = unsafe {
         if float {
-            Numeric::Float(nix::libc::strtod(start, &mut end))
+            let mut result = LongDouble([MaybeUninit::uninit(); 16]);
+            jsh_printf_strtold(&mut result, start, &mut end);
+            Numeric::Float(result)
         } else if signed {
             Numeric::Signed(nix::libc::strtoll(start, &mut end, base))
         } else {
@@ -510,14 +535,17 @@ fn numeric(
     if let Some(precision) = spec.precision {
         format.push_str(&format!(".{precision}"));
     }
-    if !matches!(value, Numeric::Float(_)) {
-        format.push_str("ll");
-    }
+    format.push_str(if matches!(value, Numeric::Float(_)) {
+        "L"
+    } else {
+        "ll"
+    });
     format.push(conversion);
     let format = CString::new(format).expect("validated printf format is ASCII");
     // SAFETY: format is constructed only from validated flags, bounded decimal
     // fields and the conversion whitelist. Integer conversions carry `ll` and
-    // receive the matching C long long type; float conversions receive double.
+    // receive the matching C long long type. Float conversions carry L and
+    // receive a long double previously stored by one of the C helpers.
     // No user-controlled string or `%n` can become a conversion here.
     let render = |buffer: *mut nix::libc::c_char, size: usize| unsafe {
         match value {
@@ -527,9 +555,7 @@ fn numeric(
             Numeric::Unsigned(n) => {
                 nix::libc::snprintf(buffer, size, format.as_ptr(), n as nix::libc::c_ulonglong)
             }
-            Numeric::Float(n) => {
-                nix::libc::snprintf(buffer, size, format.as_ptr(), n as nix::libc::c_double)
-            }
+            Numeric::Float(ref n) => jsh_printf_format_float(buffer, size, format.as_ptr(), n),
         }
     };
     // Avoid a sizing pass and a heap allocation for ordinary fields.

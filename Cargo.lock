@@ -604,6 +604,7 @@ dependencies = [
 name = "jsh"
 version = "0.2.0"
 dependencies = [
+ "cc",
  "criterion",
  "crossterm",
  "dirs",

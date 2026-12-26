@@ -64,6 +64,75 @@ fn numeric_width_precision_and_flags_match_bash() {
 }
 
 #[test]
+fn hexadecimal_floats_match_the_hosts_long_double_format() {
+    // The leading digit and the number of significant digits depend on
+    // the target's long double representation and C library.
+    for fmt in ["%a", "%A", "%#012.0a", "%-+15.3A", "%.La", "%.19la"] {
+        matches_bash(
+            "printf",
+            &[
+                fmt,
+                "0",
+                "-0.0",
+                "0.1",
+                "-0x1.8p+5",
+                "0x1.fp-5",
+                "0x1.ffffp+3",
+                "'A",
+                "inf",
+                "NaN",
+            ],
+        );
+    }
+    matches_bash("printf", &["[%a][%A]"]);
+    matches_bash(
+        "printf",
+        &["[%*.*a]", "-12", "-1", "-1.5", "30", "14", "3.25"],
+    );
+}
+
+#[test]
+fn float_precision_and_range_survive_the_parse_format_boundary() {
+    // Passing through f64 would lose the low bit of 2^53 + 1 on hosts
+    // where Bash can keep it in a long double.
+    matches_bash(
+        "printf",
+        &[
+            "%.30g:%.21f:%.25e",
+            "9007199254740993",
+            "0.1",
+            "1.0000000000000000001",
+        ],
+    );
+    for script in [
+        r#"printf -v out '[%#.200a]%n[%+.20G]%n' 0.1 x 1.125 y; echo "$?:$x:$y:$out""#,
+        r#"printf -v out '%a%n:%A%n:%s' 0x1.4p+3tail x error y next; echo "$?:$x:$y:$out""#,
+        r#"printf '%a:%A:%f:%s' 0x1.p+3 0x1p-64 0x1.000000000000001p+1 ok"#,
+        r#"printf '%a' 0.1; builtin printf '%a' 0.1; command printf '%a' 0.1"#,
+    ] {
+        matches_bash(script, &[]);
+    }
+}
+
+#[test]
+fn float_overflow_continues_and_respects_printf_compat() {
+    for (command, status) in [("printf", 1), ("JSH_PRINTF_COMPAT=5.2 printf", 0)] {
+        let out = run(
+            env!("CARGO_BIN_EXE_jsh"),
+            command,
+            &["%A:%s", "-1e99999", "next"],
+        );
+        assert_eq!(out.status.code(), Some(status));
+        assert_eq!(out.stdout, b"-INF:next");
+        assert!(!out.stderr.is_empty());
+        let out = run(env!("CARGO_BIN_EXE_jsh"), command, &["%a:%s", "", "next"]);
+        assert_eq!(out.status.code(), Some(status));
+        assert_eq!(out.stdout, b"0x0p+0:next");
+        assert_eq!(out.stderr.is_empty(), status == 0);
+    }
+}
+
+#[test]
 fn dynamic_fields_and_format_reuse_match_bash() {
     matches_bash(
         "printf",
