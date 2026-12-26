@@ -24,7 +24,7 @@ CASES = (
     "commented_script", "strict_script", "strict_query", "stream_query", "quoted_script",
     "short_script", "arguments", "many_positionals", "getopts", "read_counted",
     "source_args", "eval_dispatch", "check_file", "check_function", "run_file",
-    "predicate", "file_predicate", "env_script", "env_file", "env_predicate", "env_state",
+    "predicate", "file_predicate", "env_script", "env_file", "env_joined", "env_predicate", "env_state",
     "quoted_fields", "predicate_loop", "strict_header", "parameter_query", "parameter_script",
 )
 
@@ -114,6 +114,15 @@ def invocation(case: str, directory: Path) -> tuple[list[str], bytes]:
         source = directory / "env.jsh"
         source.write_bytes(b'#!/usr/bin/env jsh\necho "${ITEM_0}:${ITEM_2047}"\n')
         return [source.name], b"value-0:value-2047\n"
+    if case == "env_joined":
+        # One protected word at the startup lookup limit. Deliberately
+        # request the entries in a different order from their environment.
+        indices = (2047, 0, 1700, 128, 1023, 16, 64, 512)
+        source = directory / "joined.jsh"
+        names = ":".join(f"$ITEM_{i}" for i in indices)
+        source.write_text(f'#!/usr/bin/env jsh\necho "{names}"\n')
+        expected = ":".join(f"value-{i}" for i in indices)
+        return [source.name], (expected + "\n").encode()
     if case == "env_state":
         # Assignments still need shell state. Read the same two variables.
         return ["-c", 'x=$ITEM_0; echo "$x:$ITEM_2047"'], b"value-0:value-2047\n"
@@ -234,7 +243,7 @@ def main() -> None:
             argv, expected = invocation(case, Path(tmp))
             commands = {k: ([str(v), "--norc", *argv], None) for k, v in binaries.items()}
             extra_env = None
-            if case in ("env_script", "env_file", "env_predicate", "env_state"):
+            if case in ("env_script", "env_file", "env_joined", "env_predicate", "env_state"):
                 extra_env = {f"ITEM_{i}": f"value-{i}" for i in range(2048)}
             first = None
             if args.order_seed is not None:

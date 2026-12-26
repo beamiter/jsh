@@ -102,6 +102,11 @@ def cases():
 
     # Concatenated quoted scalars and constructs that must use full expansion.
     scalars = (
+        '"雪${ITEM}${EMPTY}ü$1:${HOME}${ITEM}${EMPTY}"',
+        '"$ITEM$EMPTY$HOME$PATH$LC_ALL$TZ$TMPDIR$ITEM"',
+        '"$ITEM$EMPTY$HOME$PATH$LC_ALL$TZ$TMPDIR$ITEM$HOME"',
+        '"$ITEM$EMPTY$HOME$PATH" "$LC_ALL$TZ$TMPDIR$ITEM" "$HOME"',
+        '"$ITEM$EMPTY$HOME$PATH$LC_ALL$TZ$TMPDIR$NOT_SET"',
         '"$HOME"', '"$HOME:$PATH"', '"$HOME/$1:$2:$#"', '"$HOME $2" "$@"',
         '"$1$2:$#=$ITEM/$0" "$@"', '"$1[-1]:$2"', '"$1$10"', '"$1:$-"',
         '"$1:$2.field"', '"$1:$(false)"', '"$1/$2 = $ITEM,$3"', '"$HOME$HOME:$ITEM"',
