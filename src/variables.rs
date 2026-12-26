@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::unix::ffi::OsStrExt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::environment::{remove_env_checked, set_env_checked, AbortKind, ShellState};
@@ -190,18 +190,71 @@ pub(crate) const MAX_MAPFILE_BYTES: usize = 256 * 1024 * 1024;
 /// Even empty records require indices and can later become owned strings.
 pub(crate) const MAX_MAPFILE_RECORDS: usize = MAX_MAPFILE_BYTES / size_of::<(i64, String)>();
 
+/// A checkpoint between complete records. Both fields fit within
+/// mapfile's byte and record limits, including the retained separators.
+#[derive(Debug)]
+struct RecordPage {
+    first: u32,
+    start: u32,
+}
+
 /// Trimmed ASCII delimiters never occur inside values, even after
-/// replacing malformed UTF-8. Keeping one after each value lets us count
-/// complete blocks and defer allocating the end offsets until a middle
-/// element is read. Cache the two edges for O(1) reads of the first and
-/// last value, including $_ after a full-array printf.
+/// replacing malformed UTF-8. Cache both edges for constant-time access,
+/// including $_ after a full-array printf. Use sparse page boundaries
+/// for occasional interior lookups, then index all rows for heavy use.
 #[derive(Debug, Default)]
 struct DelimitedRecords {
     byte: u8,
     count: usize,
     first_end: usize,
     last_start: usize,
+    pages: Vec<RecordPage>,
+    probes: AtomicUsize,
     offsets: OnceLock<Vec<u32>>,
+}
+
+impl DelimitedRecords {
+    fn append(&mut self, start: usize, end: usize, count: usize) {
+        // Reuse the record count from each complete input block. Coalesce
+        // short reads and individually decoded records up to 64 KiB.
+        if self
+            .pages
+            .last()
+            .is_none_or(|page| end - page.start as usize > 64 * 1024)
+        {
+            self.pages.push(RecordPage {
+                first: self.count as u32,
+                start: start as u32,
+            });
+        }
+        self.count += count;
+        self.offsets.take();
+    }
+
+    fn probe<'a>(&self, text: &'a str, index: usize) -> Option<&'a str> {
+        let next = self.pages.partition_point(|p| p.first as usize <= index);
+        let page = &self.pages[next - 1];
+        let (end, limit) = self.pages.get(next).map_or((text.len(), self.count), |p| {
+            (p.start as usize, p.first as usize)
+        });
+        let block = &text[page.start as usize..end];
+        let count = limit - page.first as usize;
+        // A record larger than the page budget occupies its own page.
+        if count == 1 {
+            return Some(&block[..block.len() - 1]);
+        }
+        if count == block.len() {
+            return Some("");
+        }
+        let local = index - page.first as usize;
+        let mut ends = memchr::memchr_iter(self.byte, block.as_bytes());
+        let start = if local == 0 {
+            0
+        } else {
+            ends.nth(local - 1)? + 1
+        };
+        Some(&block[start..ends.next()?])
+    }
 }
 
 #[derive(Debug)]
@@ -279,8 +332,7 @@ impl PackedRecords {
                 }
                 rows.last_start = base
                     + memchr::memrchr(delimiter, &bytes[..bytes.len() - 1]).map_or(0, |i| i + 1);
-                rows.count += delimiters.count();
-                rows.offsets.take();
+                rows.append(base, self.text.len(), delimiters.count());
             }
         }
     }
@@ -301,10 +353,9 @@ impl PackedRecords {
                     rows.first_end = len;
                 }
                 rows.last_start = self.text.len() - len;
-                rows.count += 1;
-                rows.offsets.take();
                 // Individual reads also include the final unterminated record.
                 self.text.push(char::from(rows.byte));
+                rows.append(rows.last_start, self.text.len(), 1);
             }
         }
     }
@@ -370,11 +421,22 @@ impl PackedRecords {
             return None;
         }
         if let RecordEnds::Delimited(rows) = &self.ends {
+            if let Some(ends) = rows.offsets.get() {
+                return Some(self.value_at(ends, index));
+            }
             if index == 0 {
                 return Some(&self.text[..rows.first_end]);
             }
             if index + 1 == rows.count {
                 return Some(&self.text[rows.last_start..self.text.len() - 1]);
+            }
+            if rows.count == self.text.len() {
+                return Some("");
+            }
+            // Bound rescans even for repeated reads of the same page.
+            // Clones share this budget. Only OnceLock publishes any data.
+            if rows.probes.fetch_add(1, Ordering::Relaxed) < rows.pages.len().div_ceil(8) {
+                return rows.probe(&self.text, index);
             }
         }
         Some(self.value_at(self.offsets(), index))
@@ -3576,9 +3638,74 @@ mod tests {
             assert!(rows.offsets.get().is_none());
             let clone = array.clone();
             assert_eq!(clone.get(1), Some(""));
+            assert!(rows.offsets.get().is_none());
+            assert_eq!(array.get(2), Some(""));
             assert_eq!(rows.offsets.get().unwrap().len(), 4);
             assert!(array.string_values().rev().eq(["last", "", "", "雪"]));
         }
+    }
+
+    #[test]
+    fn sparse_probes_find_records_on_both_sides_of_page_boundaries() {
+        let mut records = PackedRecords::new(b'\n', true);
+        let block = "é\n\n".repeat(16_384);
+        let oversized = "雪".repeat(30_000);
+        for _ in 0..24 {
+            records.push_block(&block, b'\n');
+        }
+        records.push(&oversized);
+        records.push("");
+        records.push("next");
+        records.push_block("last\n", b'\n');
+        let RecordEnds::Delimited(rows) = &records.ends else {
+            panic!("expected delimited records");
+        };
+        assert_eq!(rows.pages.len(), 26);
+        let boundary = 24 * 32_768;
+        for (index, value) in [
+            (0, "é"),
+            (32_767, ""),
+            (32_768, "é"),
+            (boundary - 1, ""),
+            (boundary, oversized.as_str()),
+            (boundary + 1, ""),
+            (boundary + 2, "next"),
+            (boundary + 3, "last"),
+        ] {
+            assert_eq!(rows.probe(&records.text, index), Some(value));
+        }
+        assert_eq!(records.get(boundary), Some(oversized.as_str()));
+        assert_eq!(records.get(32_767), Some(""));
+        assert_eq!(records.get(32_768), Some("é"));
+        assert_eq!(records.get(boundary + 2), Some("next"));
+        assert!(rows.offsets.get().is_none());
+        // Frequent random reads must stop scanning within pages.
+        assert_eq!(records.get(boundary - 2), Some("é"));
+        assert!(rows.offsets.get().is_some());
+        assert_eq!(records.get(boundary), Some(oversized.as_str()));
+        assert_eq!(records.get(boundary + 1), Some(""));
+        assert_eq!(records.get(boundary + 2), Some("next"));
+    }
+
+    #[test]
+    fn empty_records_need_no_offsets_even_for_repeated_interior_reads() {
+        let mut records = PackedRecords::new(0, false);
+        records.push_block(&"\0".repeat(65_536), 0);
+        for _ in 0..1024 {
+            records.push("");
+        }
+        for index in [1, 32_768, 65_535, 65_536, 66_558, 32_768] {
+            assert_eq!(records.get(index), Some(""));
+        }
+        let RecordEnds::Delimited(rows) = &records.ends else {
+            panic!("expected delimited records");
+        };
+        assert_eq!(rows.pages.len(), 2);
+        assert!(rows.offsets.get().is_none());
+        records.push("nonempty");
+        records.push("");
+        assert_eq!(records.get(65_535), Some(""));
+        assert_eq!(records.get(66_560), Some("nonempty"));
     }
 
     #[test]
