@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### 2026-12-26 — stream startup, array lookup and printf formatting
+
+- Validate repeated numeric NDJSON rows with precomputed byte ranges.
+  Accumulate integer totals by block and align large reads from seekable
+  inputs when the buffer has room, including across split records.
+- Skip the syntax tree for plain one-line stream queries and simple
+  quoted scalar joins. Keep the existing planner and input checks.
+- Read isolated elements from a trimmed `mapfile` array using sparse
+  checkpoints. Share a complete offset table after repeated lookups.
+- Handle nested timestamp formats, partial numeric timestamps, grouping
+  flags and escape diagnostics in `printf`. Stream unpadded `%b` output
+  when no precision is set.
+- Add [paired measurements and Bash checks](docs/PERFORMANCE_PROBES_2026-12-26.md).
+
 ### 2026-12-26 — rotating NDJSON, dense arrays and Bash 5.3 printf
 
 - Validate recurring NDJSON layouts including line endings and decode

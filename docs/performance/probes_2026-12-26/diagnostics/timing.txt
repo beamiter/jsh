@@ -1,0 +1,8 @@
+09:26:52 direct 1 cpu=3 nr_throttled=9838 throttled_usec=660037078
+09:27:54 tmpfs 1 cpu=3 nr_throttled=9838 throttled_usec=660037078
+09:28:09 rss 1 cpu=3 nr_throttled=9838 throttled_usec=660037078
+09:28:40 same 1 cpu=3 nr_throttled=9838 throttled_usec=660037078
+09:28:46 extra 1 cpu=3 nr_throttled=9838 throttled_usec=660037078
+09:28:59 startup 1 cpu=3 nr_throttled=9838 throttled_usec=660037078
+09:29:17 finished 1 cpu=3 nr_throttled=9838 throttled_usec=660037078
+09:29:17 extra 2 cpu=0 nr_throttled=9838 throttled_usec=660037078

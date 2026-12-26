@@ -639,11 +639,14 @@ comment after the last argument can end the line. A whole double-quoted
 argument can be `"$0"`, `"$#"` or a supplied `"$1"` through `"$9"`.
 A final `"$@"` reuses the argument strings. Formats such as `printf "%s\n" "$@"`
 can take the same shortcut when double quoting leaves the backslash intact.
-After parsing, a single builtin can also use a quoted argument such
-as `"$1:$2"` or `"$HOST:$PORT"`. A few inherited values can come from
-one environment snapshot. Unset variables, names initialized by the
-shell, parameter operators, substitutions and unquoted expansions
-still use normal dispatch. So do assignments, redirections, `printf -v`,
+Jsh can join double-quoted values such as `"$1:$2"` or `"$HOST:$PORT"`
+without constructing a syntax tree. This shortcut handles up to eight
+plain parameters per joined word and eight inherited lookups across
+the command. Inherited values come from a single environment snapshot.
+Typed paths and more complex words go through the parser. Unset
+variables, names initialized by the shell, parameter operators,
+substitutions and unquoted expansions still use normal dispatch.
+So do assignments, redirections, `printf -v`,
 `printf %n` and supervised Workspace commands.
 Syntax checks of a bare script name use the same
 current-directory and PATH search as execution.
@@ -658,9 +661,12 @@ jsh -c 'from-ndjson --strict examples/pipelines/requests.jsonl | where status -g
 
 This applies to `from-ndjson`, `from-csv` and `from-json --stream`,
 an optional field comparison with `where`, and a final `math` reduction,
-`count` or `length`. Jsh parses the whole program and checks command
-signatures before taking this path. Use literal arguments. Variable
-expansion, redirection and additional commands use normal execution.
+`count` or `length`. Jsh checks all stages and their signatures before
+opening the input. A single line up to 4,096 bytes long with plain
+words and at most four arguments per stage can skip the syntax tree.
+Literal queries outside this subset can still use the same stream
+plan after parsing. Variable expansion, redirection and additional
+commands use normal execution.
 A malformed line under `--strict` still fails the entire query.
 
 Both shortcuts work with `-e`, `-u` and `-o pipefail`, including combinations
@@ -780,8 +786,9 @@ typed binding.
 `printf` supports field flags, width and precision, dynamic `*` fields, and
 `%s`, `%b`, `%c`, `%S`, `%C`, `%n`, `%q`, `%Q`, `%d`, `%i`, `%u`, `%o`, `%x`, `%X`,
 `%f`, `%F`, `%e`, `%E`, `%g`, `%G` and `%(FORMAT)T`. Formats repeat over
-remaining arguments. `%b`
-decodes escapes; `\c` in a `%b` argument stops output. `%q` quotes its argument
+remaining arguments. `%b` decodes escapes and stops output at `\c`.
+With zero field width and no precision, it writes decoded bytes
+directly into the output buffer. `%q` quotes its argument
 for reuse as shell input, as bash does (`''`, backslash escapes, or `$'...'` for
 control characters). `%Q` applies precision to the input
 before quoting. For example, `printf '%.2Q' 'a b'` prints `a` followed by a
@@ -789,6 +796,10 @@ backslash and a space. With `%.2q` the space falls outside the two output
 bytes. `%(FORMAT)T` formats an epoch time with strftime in the local time zone
 (`TZ` is honored). Use `-1` or a missing argument for now, and `-2` for the
 shell's start time, including time spent waiting for input.
+Balanced parentheses are allowed inside the format. For example,
+`TZ=UTC printf '%(%Y-%m-%d (%H:%M:%S))T\n' 0` prints
+`1970-01-01 (00:00:00)`. The apostrophe flag in `%'d` is accepted.
+The C and C.UTF-8 locales print numbers without grouping separators.
 
 By default `printf` follows Bash 5.3 for these conversions. Set
 `JSH_PRINTF_COMPAT=5.2` in the environment or before one call to select
@@ -887,7 +898,10 @@ leaves the next record for another reader on the same descriptor.
 Dense loads without callbacks can keep a trimmed ASCII delimiter,
 at most one extra byte per record outside the text limit. In this
 representation, the length and first and last values are available
-directly. The first interior lookup builds a shared offset table.
+directly. For occasional interior lookups Jsh searches within a block
+of complete records using checkpoints saved while reading. Repeated
+indexed reads and general iteration can build a shared offset table.
+The lookup strategy does not change the returned strings.
 A single `%s` followed by the same separator can write complete blocks.
 Changing to another one-byte suffix, such as `\0`, uses at most 64 KiB
 of scratch space. For more details, run `help mapfile`.
@@ -1841,6 +1855,9 @@ streamed array reductions and interactive editing.
 The [script checks, bounded reads and completion report](docs/PERFORMANCE_CHECKS_2026-12-25.md)
 compares syntax checks, NDJSON counts and filters, partial file reads
 and live terminal completion with raw results from two rounds.
+The [stream startup and array lookup report](docs/PERFORMANCE_PROBES_2026-12-26.md)
+compares dynamic and rotating NDJSON, sparse and distributed array
+lookups, full output, startup time and peak memory with `9080814`.
 The [rotating NDJSON and mapfile measurements](docs/PERFORMANCE_CYCLES_2026-12-26.md)
 include P95, P99 and the gap between them. Separate peak memory
 comparisons cover three earlier builds. The direct comparison also
@@ -1927,8 +1944,9 @@ or the three-record query with `-euo pipefail`.
 Use `--case quoted_fields` for joined positional values, `--case env_script`
 for two quoted values from a large environment and `--case env_state`
 to require an assignment with the same input. In the pipeline harness
-`mapfile_index` reads interior elements and `mapfile_nul_output` changes
-the output separator.
+`mapfile_index` reads four interior elements including a repeat,
+`mapfile_distributed` reads 1,000 positions spread across the array
+and `mapfile_nul_output` changes the output separator.
 Use `scripts/summarize_startup.py` and `scripts/summarize_pipelines.py` to pool
 paired reports from the same builds. The first estimates the change in P99
 launch latency. The second estimates changes in both P95 and P99 pipeline
@@ -2002,7 +2020,8 @@ python3 scripts/bash_compat_gate.py --jsh target/debug/jsh
 ```
 
 For a deeper Linux check, use the 500-case `printf` comparison including
-byte-valued scalars. Add `--version-cases` for 367 extra probes. The
+byte-valued scalars. Add `--version-cases` for 367 extra probes and
+`--format-cases` for 339 timestamp, grouping and escape probes. The
 following commands assume that `/bin/bash` is 5.2. For 5.3 specify
 `--bash /path/to/bash-5.3` and omit `--printf-compat 5.2`.
 The signal comparison targets Bash 5.2, including on Bash 5.3 hosts.
@@ -2013,7 +2032,7 @@ release. The script startup comparison requires that reference and
 also checks redirection effects.
 
 ```sh
-python3 scripts/check_printf.py --jsh target/release/jsh --byte-cases --version-cases --printf-compat 5.2
+python3 scripts/check_printf.py --jsh target/release/jsh --byte-cases --version-cases --format-cases --printf-compat 5.2
 python3 scripts/check_background_signals.py --jsh target/release/jsh
 python3 scripts/check_numeric_rows.py --jsh target/release/jsh --baseline /path/to/old/jsh
 python3 scripts/check_literal_startup.py --jsh target/release/jsh --baseline /path/to/old/jsh

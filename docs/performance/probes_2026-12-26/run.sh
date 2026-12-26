@@ -2,7 +2,7 @@
 # Linux. Use the benchmark scripts from the revision containing this file.
 set -euo pipefail
 if (( $# != 7 )); then
-  echo "usage: bash $0 JSH_9080814 JSH_56d4651 CPU_A CPU_B CPU_C CPU_D OUT" >&2
+  echo "usage: bash $0 JSH_9080814 JSH_d0c06f3 CPU_A CPU_B CPU_C CPU_D OUT" >&2
   exit 2
 fi
 old=$1
@@ -34,7 +34,7 @@ measure() {
   case "$label" in
     rss) method=blocking ;;
     tmpfs) dir=/dev/shm ;;
-    same) baseline=$new; ref=56d4651 ;;
+    same) baseline=$new; ref=d0c06f3 ;;
   esac
   for name in "$@"; do flags+=(--case "$name"); done
   mark "$label"

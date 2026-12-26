@@ -1,0 +1,9 @@
+09:53:32 same 1 cpu=4 nr_throttled=12532 throttled_usec=838670840
+09:53:40 direct 1 cpu=4 nr_throttled=12532 throttled_usec=838670840
+09:54:08 direct 2 cpu=2 nr_throttled=12532 throttled_usec=838670840
+09:54:34 same 2 cpu=2 nr_throttled=12532 throttled_usec=838670840
+09:54:40 same 3 cpu=0 nr_throttled=12532 throttled_usec=838670840
+09:54:47 direct 3 cpu=0 nr_throttled=12532 throttled_usec=838670840
+09:55:15 direct 4 cpu=3 nr_throttled=12532 throttled_usec=838670840
+09:55:42 same 4 cpu=3 nr_throttled=12532 throttled_usec=838670840
+09:55:49 finished
