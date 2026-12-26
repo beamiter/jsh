@@ -198,13 +198,15 @@ struct RecordPage {
     start: u32,
 }
 
-/// Trimmed ASCII delimiters never occur inside values, even after
-/// replacing malformed UTF-8. Cache both edges for constant-time access,
+/// ASCII delimiters identify whole records even after replacing malformed
+/// UTF-8. A retained delimiter is part of the value, while a trimmed one
+/// serves only as a boundary. Cache both edges for constant-time access,
 /// including $_ after a full-array printf. Use sparse page boundaries
 /// for occasional interior lookups, then index all rows for heavy use.
 #[derive(Debug, Default)]
 struct DelimitedRecords {
     byte: u8,
+    trim: bool,
     count: usize,
     first_end: usize,
     last_start: usize,
@@ -231,6 +233,15 @@ impl DelimitedRecords {
         self.offsets.take();
     }
 
+    fn index(&self, text: &str) -> Vec<u32> {
+        // A retained but unterminated record needs one additional end
+        // offset. Do not double a full table just to add this last entry.
+        let mut ends = Vec::with_capacity(self.count + usize::from(!self.trim));
+        ends.extend(memchr::memchr_iter(self.byte, text.as_bytes()).map(|pos| (pos + 1) as u32));
+        debug_assert_eq!(ends.len(), self.count);
+        ends
+    }
+
     fn probe<'a>(&self, text: &'a str, index: usize) -> Option<&'a str> {
         let next = self.pages.partition_point(|p| p.first as usize <= index);
         let page = &self.pages[next - 1];
@@ -241,10 +252,10 @@ impl DelimitedRecords {
         let count = limit - page.first as usize;
         // A record larger than the page budget occupies its own page.
         if count == 1 {
-            return Some(&block[..block.len() - 1]);
+            return Some(&block[..block.len() - usize::from(self.trim)]);
         }
         if count == block.len() {
-            return Some("");
+            return Some(&block[..usize::from(!self.trim)]);
         }
         let local = index - page.first as usize;
         let mut ends = memchr::memchr_iter(self.byte, block.as_bytes());
@@ -253,7 +264,7 @@ impl DelimitedRecords {
         } else {
             ends.nth(local - 1)? + 1
         };
-        Some(&block[start..ends.next()?])
+        Some(&block[start..ends.next()? + usize::from(!self.trim)])
     }
 }
 
@@ -284,9 +295,10 @@ pub(crate) struct PackedRecords {
 impl PackedRecords {
     pub(crate) fn new(delimiter: u8, trim: bool) -> Self {
         let mut records = Self::default();
-        if delimiter.is_ascii() && (trim || delimiter == 0) {
+        if delimiter.is_ascii() {
             records.ends = RecordEnds::Delimited(DelimitedRecords {
                 byte: delimiter,
+                trim: trim || delimiter == 0,
                 ..DelimitedRecords::default()
             });
         }
@@ -295,9 +307,18 @@ impl PackedRecords {
 
     fn suffix(&self) -> &[u8] {
         match &self.ends {
-            RecordEnds::Explicit(_) => &[],
-            RecordEnds::Delimited(rows) => std::slice::from_ref(&rows.byte),
+            RecordEnds::Delimited(rows) if rows.trim => std::slice::from_ref(&rows.byte),
+            _ => &[],
         }
+    }
+
+    /// Use the hint only to size storage. The reader still owns framing,
+    /// EOF and both limits, even if the file size changes while reading.
+    pub(crate) fn reserve_input(&mut self, remaining: usize) {
+        let available = MAX_MAPFILE_BYTES + MAX_MAPFILE_RECORDS - self.text.len();
+        // Allow for the boundary of a final unterminated record.
+        let additional = remaining.saturating_add(self.suffix().len()).min(available);
+        let _ = self.text.try_reserve_exact(additional);
     }
 
     fn reserve(&mut self, additional: usize) {
@@ -328,7 +349,8 @@ impl PackedRecords {
             RecordEnds::Delimited(rows) => {
                 debug_assert_eq!(rows.byte, delimiter);
                 if rows.count == 0 {
-                    rows.first_end = memchr::memchr(delimiter, bytes).unwrap();
+                    rows.first_end =
+                        memchr::memchr(delimiter, bytes).unwrap() + usize::from(!rows.trim);
                 }
                 rows.last_start = base
                     + memchr::memrchr(delimiter, &bytes[..bytes.len() - 1]).map_or(0, |i| i + 1);
@@ -349,12 +371,26 @@ impl PackedRecords {
                 ends.push(u32::try_from(self.text.len()).expect("bounded mapfile input"));
             }
             RecordEnds::Delimited(rows) => {
+                // A NUL may truncate a retained record before its delimiter.
+                // A final line can also lack a delimiter. Preserve every byte
+                // and switch to explicit offsets before appending that value.
+                if !rows.trim && (len == 0 || self.text.as_bytes().last() != Some(&rows.byte)) {
+                    let start = self.text.len() - len;
+                    let mut ends = rows
+                        .offsets
+                        .take()
+                        .unwrap_or_else(|| rows.index(&self.text[..start]));
+                    ends.push(self.text.len() as u32);
+                    self.ends = RecordEnds::Explicit(ends);
+                    return;
+                }
                 if rows.count == 0 {
                     rows.first_end = len;
                 }
                 rows.last_start = self.text.len() - len;
-                // Individual reads also include the final unterminated record.
-                self.text.push(char::from(rows.byte));
+                if rows.trim {
+                    self.text.push(char::from(rows.byte));
+                }
                 rows.append(rows.last_start, self.text.len(), 1);
             }
         }
@@ -394,15 +430,7 @@ impl PackedRecords {
     fn offsets(&self) -> &[u32] {
         match &self.ends {
             RecordEnds::Explicit(ends) => ends,
-            RecordEnds::Delimited(rows) => rows.offsets.get_or_init(|| {
-                let mut ends = Vec::with_capacity(rows.count);
-                ends.extend(
-                    memchr::memchr_iter(rows.byte, self.text.as_bytes())
-                        .map(|pos| (pos + 1) as u32),
-                );
-                debug_assert_eq!(ends.len(), rows.count);
-                ends
-            }),
+            RecordEnds::Delimited(rows) => rows.offsets.get_or_init(|| rows.index(&self.text)),
         }
     }
 
@@ -428,10 +456,10 @@ impl PackedRecords {
                 return Some(&self.text[..rows.first_end]);
             }
             if index + 1 == rows.count {
-                return Some(&self.text[rows.last_start..self.text.len() - 1]);
+                return Some(&self.text[rows.last_start..self.text.len() - usize::from(rows.trim)]);
             }
             if rows.count == self.text.len() {
-                return Some("");
+                return Some(&self.text[..usize::from(!rows.trim)]);
             }
             // Bound rescans even for repeated reads of the same page.
             // Clones share this budget. Only OnceLock publishes any data.
@@ -3722,6 +3750,53 @@ mod tests {
         assert_eq!(rows.push_lossy(b"\xff", 3), Some(3));
         assert_eq!(rows.get(5), Some("�"));
         assert!(rows.values().eq(["�", "two", "three", "", "four", "�"]));
+    }
+
+    #[test]
+    fn retained_delimiters_share_the_text_without_hiding_the_last_byte() {
+        let mut records = PackedRecords::new(b':', false);
+        records.push("snow:");
+        records.push_block("::雪:", b':');
+        assert_eq!(records.push_lossy(b"\xff:", 4), Some(4));
+        let mut array = IndexedArray::from_records(records);
+        assert_eq!(array.get(0), Some("snow:"));
+        assert_eq!(array.get(2), Some(":"));
+        assert_eq!(array.get(4), Some("�:"));
+        let RecordEnds::Delimited(rows) = &array.records.as_ref().unwrap().ends else {
+            panic!("retained delimiters are recoverable");
+        };
+        assert!(rows.offsets.get().is_none());
+        assert_eq!(
+            array.joined_records(b"").unwrap().bytes,
+            "snow:::雪:�:".as_bytes()
+        );
+        // A printf suffix is extra text in this mode, never a replacement.
+        assert!(array.joined_records(b":").is_none());
+        assert!(array.joined_records(b"\0").is_none());
+        assert!(array.string_values().eq(["snow:", ":", ":", "雪:", "�:"]));
+        let copy = array.clone();
+        array.set(4, "changed".into());
+        assert_eq!(copy.get(4), Some("�:"));
+        assert_eq!(array.get(4), Some("changed"));
+        assert_eq!(array.get(3), Some("雪:"));
+    }
+
+    #[test]
+    fn retained_empty_and_unterminated_records_keep_distinct_offsets() {
+        for tail in ["", "partial"] {
+            let mut records = PackedRecords::new(b'\n', false);
+            records.push_block(&"\n".repeat(65_536), b'\n');
+            assert_eq!(records.get(1234), Some("\n"));
+            records.push("a\n");
+            records.push(tail);
+            records.push_block("\nlast\n", b'\n');
+            assert_eq!(records.len(), 65_540);
+            assert_eq!(records.get(65_535), Some("\n"));
+            assert_eq!(records.get(65_536), Some("a\n"));
+            assert_eq!(records.get(65_537), Some(tail));
+            assert_eq!(records.get(65_538), Some("\n"));
+            assert_eq!(records.get(65_539), Some("last\n"));
+        }
     }
 
     #[test]

@@ -77,6 +77,39 @@ impl RecordReader {
         }
     }
 
+    /// A bounded allocation hint for a dense, seekable regular file. Exclude
+    /// sparse files and virtual sources. Never use the hint to bound a read.
+    pub(crate) fn remaining_file_bytes(&self) -> Option<usize> {
+        if !self.seekable {
+            return None;
+        }
+        let mut stat = std::mem::MaybeUninit::uninit();
+        // SAFETY: fstat initializes stat on success, even when the file
+        // is empty. A descriptor that has been closed simply yields EBADF.
+        let stat = unsafe {
+            if libc::fstat(self.fd, stat.as_mut_ptr()) != 0 {
+                return None;
+            }
+            stat.assume_init()
+        };
+        let size = u64::try_from(stat.st_size).ok()?;
+        if stat.st_mode & libc::S_IFMT != libc::S_IFREG
+            || size == 0
+            || u64::try_from(stat.st_blocks).ok()?.checked_mul(512)? < size
+        {
+            return None;
+        }
+        // SAFETY: lseek with SEEK_CUR and zero leaves the position intact.
+        let offset = unsafe { libc::lseek(self.fd, 0, libc::SEEK_CUR) };
+        let remaining = usize::try_from(size.checked_sub(u64::try_from(offset).ok()?)?).ok()?;
+        // Reserve at most 8 MiB on a hint, even if the metadata is stale.
+        Some(
+            remaining
+                .saturating_add(self.buffer().len())
+                .min(8 * 1024 * 1024),
+        )
+    }
+
     /// A single shell read can use the same rewind guard as mapfile.
     /// Leave devices, pipes and virtual files without a known size on
     /// the exact-byte path. The builtin produces no stdout while reading.
@@ -666,6 +699,36 @@ mod tests {
             file.read_to_end(&mut tail).unwrap();
             assert_eq!(tail, b"tail");
         }
+    }
+
+    #[test]
+    fn file_size_hint_never_advances_or_limits_the_stream() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"short\nnext\n").unwrap();
+        file.rewind().unwrap();
+        let mut reader = RecordReader::new(file.as_raw_fd(), true, usize::MAX);
+        assert_eq!(
+            reader.next_record_slice(b'\n').unwrap().unwrap(),
+            b"short\n"
+        );
+        // Filesystems may report fewer allocated bytes than the file's
+        // logical size. A missing hint must be harmless.
+        if let Some(bytes) = reader.remaining_file_bytes() {
+            assert_eq!(bytes, 5);
+        }
+        assert_eq!(file.stream_position().unwrap(), 11);
+        file.write_all(b"later\n").unwrap();
+        file.seek(std::io::SeekFrom::Start(11)).unwrap();
+        assert_eq!(reader.next_record_slice(b'\n').unwrap().unwrap(), b"next\n");
+        assert_eq!(
+            reader.next_record_slice(b'\n').unwrap().unwrap(),
+            b"later\n"
+        );
+        drop(reader);
+
+        let (input, _writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let reader = RecordReader::new(input.as_raw_fd(), true, usize::MAX);
+        assert_eq!(reader.remaining_file_bytes(), None);
     }
 
     #[test]

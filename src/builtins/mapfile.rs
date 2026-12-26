@@ -81,6 +81,13 @@ fn load_buffered(
     let Ok(text) = std::str::from_utf8(block) else {
         return false;
     };
+    // A bulk load starts by reading one ordinary record. Ask for a size
+    // hint only once, after seeing a substantial, usable block of text.
+    if *stored == 1 && max_records.is_none() && block.len() >= 32 * 1024 {
+        if let Some(remaining) = reader.remaining_file_bytes() {
+            array.reserve_input(remaining);
+        }
+    }
     let remove = usize::from(trim || delimiter == 0);
     array.push_block(text, delimiter);
     *stored_bytes += block.len() - remove * (array.len() - *stored);
@@ -371,6 +378,49 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].len(), 100_001);
         assert_eq!(got[1], b"tail\n");
+    }
+
+    #[test]
+    fn retained_records_cover_file_growth_boundaries_and_binary_tails() {
+        use std::io::Seek;
+        use std::os::fd::AsRawFd;
+        let mut state = ShellState::new(false);
+        for (suffix, expected) in [
+            (b"last:".as_slice(), vec!["last:"]),
+            (b"last", vec!["last"]),
+            (b"a\0bad:\0also bad:last", vec!["a", "", "last"]),
+        ] {
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(b"skip:").unwrap();
+            file.write_all(&b"line::".repeat(20_000)).unwrap();
+            file.write_all(suffix).unwrap();
+            file.rewind().unwrap();
+            let args = [
+                "-s1".into(),
+                "-d:".into(),
+                "-u".into(),
+                file.as_raw_fd().to_string(),
+                "rows".into(),
+            ];
+            assert_eq!(builtin_mapfile("mapfile", &args, &mut state), 0);
+            assert_eq!(state.array_length("rows"), 40_000 + expected.len());
+            assert_eq!(
+                state.get_array_element("rows", "0").as_deref(),
+                Some("line:")
+            );
+            assert_eq!(
+                state.get_array_element("rows", "39999").as_deref(),
+                Some(":")
+            );
+            for (i, value) in expected.iter().enumerate() {
+                assert_eq!(
+                    state
+                        .get_array_element("rows", &(40_000 + i).to_string())
+                        .as_deref(),
+                    Some(*value)
+                );
+            }
+        }
     }
 
     #[test]
