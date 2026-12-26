@@ -1,6 +1,6 @@
-//! Recognize flat JSON records used in common log files.
-//! Validate every byte of the object, including ignored fields. Escapes,
-//! nesting, exponents and long numbers use the normal serde parser.
+//! Recognize flat JSON records and validate shallow values for counting.
+//! Check every byte, including ignored fields. Escapes, deep nesting,
+//! exponents and long numbers use the normal serde parser.
 use super::{NumericValue, Value};
 
 pub(super) enum Cell<'a> {
@@ -269,6 +269,58 @@ pub(super) fn skip_spaces(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
+/// Count has no selected cells. Validate a run without constructing rows,
+/// leaving the last member and closing bracket to the stream reader. A
+/// split, unsupported or invalid member stays intact for normal decoding.
+pub(super) fn count_prefix(mut input: &[u8], mut visit: impl FnMut() -> bool) -> &[u8] {
+    // Bound recursion well below serde_json's nesting limit. Each level
+    // consumes one array or object, including the member itself.
+    const MAX_CONTAINERS: u8 = 8;
+    while let Some(end) = skip_value(input, MAX_CONTAINERS) {
+        let Some(next) = skip_spaces(end).strip_prefix(b",") else {
+            break;
+        };
+        input = skip_spaces(next);
+        if !visit() {
+            break;
+        }
+    }
+    input
+}
+
+#[inline]
+fn skip_value(input: &[u8], remaining: u8) -> Option<&[u8]> {
+    match input {
+        [b'{', rest @ ..] => skip_container(rest, b'}', remaining.checked_sub(1)?),
+        [b'[', rest @ ..] => skip_container(rest, b']', remaining.checked_sub(1)?),
+        _ => plain_cell(input).map(|(_, tail)| tail),
+    }
+}
+
+fn skip_container(input: &[u8], close: u8, remaining: u8) -> Option<&[u8]> {
+    let mut rest = skip_spaces(input);
+    if rest.first() == Some(&close) {
+        return Some(&rest[1..]);
+    }
+    loop {
+        if close == b'}' {
+            let (_, after_key) = plain_string(rest.strip_prefix(b"\"")?)?;
+            rest = skip_spaces(skip_spaces(after_key).strip_prefix(b":")?);
+        }
+        let end = skip_value(rest, remaining)?;
+        let (&delimiter, tail) = skip_spaces(end).split_first()?;
+        if delimiter == close {
+            return Some(tail);
+        }
+        if delimiter != b',' {
+            return None;
+        }
+        // Require another key or value. Only the initial check above can
+        // accept a closing delimiter before parsing an item.
+        rest = skip_spaces(tail);
+    }
+}
+
 /// Stage a row in scratch space until all its fields and its delimiter
 /// have been checked. A failed scan can leave a partial row in scratch.
 pub(super) fn array_fields<'a, R>(
@@ -421,6 +473,68 @@ fn decimal(mut value: u64, fraction: &[u8]) -> Option<(f64, &[u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn count_prefix_stops_at_the_first_incomplete_member_or_interrupt() {
+        let mut input = String::new();
+        let mut ends = Vec::new();
+        for member in [
+            r#"{"k":{"t":[1,false,"λ,]",{}]},"n":47}"#,
+            r#"[[],{},null,true,0.5]"#,
+            "[[[[[[[[0]]]]]]]]",
+            "-0.25",
+            r#""text""#,
+            "false",
+        ] {
+            input.push_str(member);
+            input.push_str(" \t,");
+            ends.push(input.len());
+            input.push_str("\r\n");
+        }
+        input.push_str("null]");
+        let bytes = input.as_bytes();
+        for cut in 0..=bytes.len() {
+            let mut n = 0;
+            let rest = count_prefix(&bytes[..cut], || {
+                n += 1;
+                true
+            });
+            let expected = ends.partition_point(|&end| end <= cut);
+            assert_eq!(n, expected, "cut {cut}");
+            let used = ends[..expected].last().copied().unwrap_or(0);
+            assert_eq!(rest, skip_spaces(&bytes[used..cut]), "cut {cut}");
+        }
+        assert_eq!(
+            count_prefix(bytes, || false),
+            skip_spaces(&bytes[ends[0]..])
+        );
+    }
+
+    #[test]
+    fn count_prefix_leaves_unsupported_or_malformed_nested_values_unconsumed() {
+        for value in [
+            r#"{"k":"\u0061"}"#,
+            "[[[[[[[[[0]]]]]]]]]",
+            r#"{"n":1e999}"#,
+            "[1,]",
+            r#"{"x":1,}"#,
+            r#"{"x" 1}"#,
+            "[true false]",
+            "[0\x0b]",
+            r#"{"t":[1,2}}"#,
+            "[01]",
+            "[12345678901234567890]",
+        ] {
+            let input = format!("[0], {value}, null]");
+            let mut n = 0;
+            let rest = count_prefix(input.as_bytes(), || {
+                n += 1;
+                true
+            });
+            assert_eq!(n, 1, "{value}");
+            assert_eq!(rest, &input.as_bytes()[5..], "{value}");
+        }
+    }
 
     #[test]
     fn prefix_comparison_covers_every_byte_and_never_reads_past_input() {

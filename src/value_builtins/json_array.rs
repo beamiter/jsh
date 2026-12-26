@@ -1,9 +1,12 @@
 //! Pull one member of a top-level JSON array from a buffered file.
 //!
 //! Validate complete elements before publishing them. Numeric projections
-//! recognize a subset of flat JSON records and defer all other forms to
-//! serde_json. Keep framing state across reads to avoid rescanning split rows.
-use super::{order::RecordOrder, readers::RowProjection, PipelineData, Value, MAX_OPEN_FILE_BYTES};
+//! recognize flat records and counts can skip shallow nested values.
+//! Keep framing state across reads to avoid rescanning split rows.
+use super::{
+    aggregate::StreamProjection, order::RecordOrder, readers::RowProjection, PipelineData, Value,
+    MAX_OPEN_FILE_BYTES,
+};
 use crate::pipeline_data::{record_stream_failure, ValueStream};
 use crate::value::{JsonRecordEnd, JsonValueInput, NumericValue};
 use std::io::{self, BufRead};
@@ -68,22 +71,20 @@ impl ArrayFold {
     // On mixed inputs limit unsuccessful layout probes to one per
     // 4 KiB. A refill or a matched run lets us retry immediately.
     #[inline]
-    fn should_probe(&self, window: &[u8]) -> bool {
-        window.starts_with(b"{")
+    fn should_probe(&self, projection: &RowProjection, window: &[u8]) -> bool {
+        (window.starts_with(b"{")
+            || matches!(projection, RowProjection::Reduce(StreamProjection::Count)))
             && (window.len() > self.previous_window || self.previous_window - window.len() >= 4096)
     }
 
     fn consume(&mut self, projection: &RowProjection, window: &[u8], element: &mut usize) -> usize {
         let mut push = self.reducer.number_sink();
         let rest = match projection {
-            RowProjection::Reduce(plan) => {
-                plan.visitor()
-                    .integer_rows(window, JsonRecordEnd::Comma, |n| {
-                        *element += 1;
-                        push(n.map(NumericValue::Int));
-                        crate::signal::pending_status().is_none()
-                    })
-            }
+            RowProjection::Reduce(plan) => plan.visitor().array_rows(window, |n| {
+                *element += 1;
+                push(n.map(NumericValue::Int));
+                crate::signal::pending_status().is_none()
+            }),
             RowProjection::Columns(plan) => {
                 plan.fold_integer_rows(window, JsonRecordEnd::Comma, element, push)
             }
@@ -277,7 +278,10 @@ impl<R: BufRead> ArrayReader<R> {
             // On compact objects the scanner finds the member end as
             // it validates the fields. A split delimiter still needs framing.
             if let Some(projection) = &mut self.projection {
-                if let Some(fold) = fold.as_deref_mut().filter(|f| f.should_probe(window)) {
+                if let Some(fold) = fold
+                    .as_deref_mut()
+                    .filter(|f| f.should_probe(projection, window))
+                {
                     let used = fold.consume(projection, window, &mut self.element);
                     if used != 0 {
                         self.reader.consume(spaces + used);

@@ -82,6 +82,21 @@ impl NumberProjection<'_> {
         }
     }
 
+    /// Prefer the fast flat layouts. On a miss only a count can consume
+    /// mixed or nested values without decoding any of their fields.
+    pub(crate) fn array_rows(
+        self,
+        bytes: &[u8],
+        mut visit: impl FnMut(Option<i64>) -> bool,
+    ) -> &[u8] {
+        let rest = self.integer_rows(bytes, JsonRecordEnd::Comma, &mut visit);
+        if rest.len() == bytes.len() && matches!(self, Self::Skip) {
+            plain::count_prefix(bytes, || visit(None))
+        } else {
+            rest
+        }
+    }
+
     /// First try records where only the selected cell changes. If other
     /// values change, keep just the key spellings and separators. Try
     /// predicting a sequence of layouts only after a key mismatch.

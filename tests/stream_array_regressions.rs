@@ -198,3 +198,40 @@ fn alternating_integer_layouts_preserve_field_offsets_and_validate_both_separato
         check(data.as_bytes(), "take 2 | math sum n", "503\n0 0 0 0\n", "");
     }
 }
+
+#[test]
+fn mixed_counts_validate_nested_members_before_and_across_a_refill() {
+    let rows = r#"{"n":9007199254740993,"k":{"t":[1,false,"x,]",{}]}},[null,{"k":"λ"}],{"n":-9007199254740993},false,{},[],null,"#;
+    // Seven members per run. Deep nesting, exponents and escapes use the
+    // full decoder. Only count can discard the projected integers.
+    let tail = r#"[[[[[[[[[0]]]]]]]]],1e3,{"n":0.25,"k":"a\nb"}]"#;
+    let valid = format!("[{}{tail}", rows.repeat(1024));
+    for consumer in ["count", "length"] {
+        check(valid.as_bytes(), consumer, "7171\n0 0 0\n", "");
+    }
+    check(valid.as_bytes(), "math sum n", "0.25\n0 0 0\n", "");
+
+    let prefix = format!("[{}", rows.repeat(17));
+    for pad in [0, WINDOW - prefix.len() - 7] {
+        for (bad, error) in [
+            (r#"{"k":{"t":[1,]}}"#, "trailing comma"),
+            (r#"{"k":[1e999]}"#, "number out of range"),
+            (r#"{"k":[1,"\uD800"]}"#, "unexpected end of hex escape"),
+            (r#"{"k":[{"x":01}]}"#, "invalid number"),
+        ] {
+            let input = format!("{prefix}{}{bad},{rows}null]", " ".repeat(pad));
+            check(
+                input.as_bytes(),
+                "count",
+                "1 1 1\n",
+                &format!("array element 120: {error}"),
+            );
+            check(
+                input.as_bytes(),
+                "take 1 | math sum n",
+                "9007199254740993\n0 0 0 0\n",
+                "",
+            );
+        }
+    }
+}
