@@ -2,15 +2,16 @@
 //! one NDJSON buffer or one JSON document. Never retain a reader's bytes
 //! across refills.
 use super::plain::consume_prefix;
-use super::{plain, JsonFields, NumberProjection, NumericValue};
+use super::{plain, JsonFields, JsonRecordEnd, NumberProjection, NumericValue};
 
-/// Consume runs of equal-width integer records. Check the entire line
+/// Consume runs of equal-width integer records. Check the entire row
 /// (including its terminator) in the same window as the selected fields.
 /// Keep two widths, leaving churn and the short tail to the caller.
 #[inline(never)]
-fn integer_lines<'a, const N: usize>(
+fn integer_rows<'a, const N: usize>(
     mut rest: &'a [u8],
     names: [&str; N],
+    end: JsonRecordEnd,
     mut visit: impl FnMut([i64; N]) -> bool,
 ) -> &'a [u8] {
     if rest.len() < WINDOW * 2 {
@@ -21,7 +22,7 @@ fn integer_lines<'a, const N: usize>(
     loop {
         let slot = &mut slots[next];
         if slot.is_none() {
-            *slot = IntegerRow::learn_line(rest, names);
+            *slot = IntegerRow::learn_row(rest, names, end);
         }
         let Some(row) = slot else {
             break;
@@ -44,9 +45,10 @@ fn integer_lines<'a, const N: usize>(
 impl JsonFields<'_> {
     /// A filter may test the output field itself, or have no output
     /// field at all (count). Learn each distinct field only once.
-    pub(crate) fn filtered_integer_lines(
+    pub(crate) fn filtered_integer_rows(
         self,
         bytes: &[u8],
+        end: JsonRecordEnd,
         output: Option<usize>,
         mut visit: impl FnMut(i64, Option<i64>) -> bool,
     ) -> &[u8] {
@@ -56,26 +58,27 @@ impl JsonFields<'_> {
         let names = self.columns.keys();
         let test = &names[required];
         if let Some(slot) = output.filter(|&i| i != required) {
-            integer_lines(bytes, [test, &names[slot]], |[key, value]| {
+            integer_rows(bytes, [test, &names[slot]], end, |[key, value]| {
                 visit(key, Some(value))
             })
         } else {
-            integer_lines(bytes, [test], |[key]| visit(key, output.map(|_| key)))
+            integer_rows(bytes, [test], end, |[key]| visit(key, output.map(|_| key)))
         }
     }
 }
 
 impl NumberProjection<'_> {
-    pub(crate) fn integer_lines(
+    pub(crate) fn integer_rows(
         self,
         bytes: &[u8],
+        end: JsonRecordEnd,
         mut visit: impl FnMut(Option<i64>) -> bool,
     ) -> &[u8] {
         match self {
-            Self::Field(name) => integer_lines(bytes, [name], |[value]| visit(Some(value))),
+            Self::Field(name) => integer_rows(bytes, [name], end, |[value]| visit(Some(value))),
             // A count needs only a validated boundary. An object is
             // never itself a numeric scalar.
-            Self::Skip | Self::Scalar => integer_lines(bytes, [], |[]| visit(None)),
+            Self::Skip | Self::Scalar => integer_rows(bytes, [], end, |[]| visit(None)),
         }
     }
 
@@ -366,16 +369,31 @@ struct Digits {
 }
 
 impl<const N: usize> IntegerRow<N> {
-    fn learn_line(input: &[u8], names: [&str; N]) -> Option<Self> {
+    fn learn_row(input: &[u8], names: [&str; N], boundary: JsonRecordEnd) -> Option<Self> {
         let mut row = Self::learn(input, names)?;
         let end = usize::from(row.used);
-        let len = match &input[end..] {
-            [b'\n', ..] => 1,
-            [b'\r', b'\n', ..] => 2,
-            _ => return None,
+        let len = match boundary {
+            JsonRecordEnd::Line => match &input[end..] {
+                [b'\n', ..] => 1,
+                [b'\r', b'\n', ..] => 2,
+                _ => return None,
+            },
+            JsonRecordEnd::Comma => {
+                // Include spaces around the comma in the exact match.
+                // Never scan beyond the fixed window looking for a separator.
+                let tail = &input[end..WINDOW];
+                let spaces = |s: &[u8]| {
+                    s.iter()
+                        .take_while(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                        .count()
+                };
+                let before = spaces(tail);
+                let after = tail[before..].strip_prefix(b",")?;
+                before + 1 + spaces(after)
+            }
         };
         // lower still contains the original bytes after the object. Require
-        // the same line ending and reject a terminator outside the window.
+        // an exact terminator within the window.
         row.width.get_mut(end..end + len)?.fill(0);
         row.used += len as u8;
         // Leave rotating layouts to the ordinary sequence predictor unless
@@ -583,16 +601,21 @@ mod tests {
     }
 
     #[test]
-    fn integer_lines_require_complete_terminators_within_the_window() {
+    fn integer_rows_require_complete_terminators_within_the_window() {
         let field = NumberProjection::Field("n");
-        for ending in ["\n", "\r\n"] {
+        for (end, ending) in [
+            (JsonRecordEnd::Line, "\n"),
+            (JsonRecordEnd::Line, "\r\n"),
+            (JsonRecordEnd::Comma, ","),
+            (JsonRecordEnd::Comma, " \t,"),
+        ] {
             for len in [63, 64, 65, WINDOW - 1, WINDOW, WINDOW + 1] {
                 let prefix = r#"{"n":-1,"n":42"#;
                 let pad = " ".repeat(len - prefix.len() - 1 - ending.len());
                 let line = format!("{prefix}{pad}}}{ending}");
                 let input = line.repeat(5);
                 let mut seen = 0;
-                let rest = field.integer_lines(input.as_bytes(), |n| {
+                let rest = field.integer_rows(input.as_bytes(), end, |n| {
                     assert_eq!(n, Some(42));
                     seen += 1;
                     seen < 2
@@ -600,12 +623,12 @@ mod tests {
                 let expected = if len <= WINDOW { 2 } else { 0 };
                 assert_eq!(seen, expected);
                 assert_eq!(rest, &input.as_bytes()[expected * len..]);
-                // A change to either byte of a learned CRLF or LF must fail,
+                // Changing any byte in a learned terminator must fail,
                 // even if the next object and its own terminator are intact.
                 for i in len - ending.len()..len {
                     let mut bytes = input.as_bytes().to_vec();
                     bytes[2 * len + i] = b'x';
-                    let rest = field.integer_lines(&bytes, |_| true);
+                    let rest = field.integer_rows(&bytes, end, |_| true);
                     assert_eq!(rest, &bytes[expected * len..]);
                 }
             }
@@ -613,7 +636,7 @@ mod tests {
     }
 
     #[test]
-    fn integer_lines_keep_final_fields_and_stop_before_unmatched_records() {
+    fn integer_rows_keep_final_fields_and_stop_before_unmatched_records() {
         let a = "{\"n\":0,\"n\":42,\"t\":\"a\"}\n";
         let b = "{\"n\":1,\"n\":-123,\"t\":\"bb\"}\r\n";
         let prefix = format!("{a}{a}{b}{b}{a}{a}");
@@ -628,17 +651,21 @@ mod tests {
         ] {
             let input = format!("{prefix}{other}\n{}", a.repeat(8));
             let mut values = Vec::new();
-            let rest = NumberProjection::Field("n").integer_lines(input.as_bytes(), |n| {
-                values.push(n.unwrap());
-                true
-            });
+            let rest = NumberProjection::Field("n").integer_rows(
+                input.as_bytes(),
+                JsonRecordEnd::Line,
+                |n| {
+                    values.push(n.unwrap());
+                    true
+                },
+            );
             assert_eq!(values, [42, 42, -123, -123, 42, 42]);
             assert_eq!(rest, &input.as_bytes()[prefix.len()..]);
         }
     }
 
     #[test]
-    fn integer_lines_validate_ignored_bytes_even_with_zero_or_two_projected_cells() {
+    fn integer_rows_validate_ignored_bytes_even_with_zero_or_two_projected_cells() {
         let accepted = "{\"p\":0,\"x\":11,\"p\":7,\"n\":99,\"n\":-3}\r\n";
         let rejected = "{\"p\":7,\"x\":22,\"p\":0,\"n\":42,\"n\":-5}\r\n";
         let bad = rejected.replace("22", "02");
@@ -646,7 +673,7 @@ mod tests {
         let unconsumed = &input.as_bytes()[2 * accepted.len() + rejected.len()..];
         for projection in [NumberProjection::Skip, NumberProjection::Scalar] {
             let mut count = 0;
-            let rest = projection.integer_lines(input.as_bytes(), |value| {
+            let rest = projection.integer_rows(input.as_bytes(), JsonRecordEnd::Line, |value| {
                 assert!(value.is_none());
                 count += 1;
                 true
@@ -665,10 +692,15 @@ mod tests {
             (Some(0), Some(-3), Some(-5)),
         ] {
             let mut rows = Vec::new();
-            let rest = fields.filtered_integer_lines(input.as_bytes(), output, |key, value| {
-                rows.push((key, value));
-                true
-            });
+            let rest = fields.filtered_integer_rows(
+                input.as_bytes(),
+                JsonRecordEnd::Line,
+                output,
+                |key, value| {
+                    rows.push((key, value));
+                    true
+                },
+            );
             assert_eq!(rows, [(7, first), (0, second), (7, first)]);
             assert_eq!(rest, unconsumed);
         }

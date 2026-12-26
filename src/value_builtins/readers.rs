@@ -5,7 +5,7 @@ use super::order::RecordOrder;
 use super::{PipelineData, ShellState, Value, ValueStream, MAX_OPEN_FILE_BYTES};
 use crate::executor::PrivateFd;
 use crate::pipeline_data::record_stream_failure;
-use crate::value::{JsonValueInput, NumericValue};
+use crate::value::{JsonRecordEnd, JsonValueInput, NumericValue};
 use indexmap::IndexMap;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
@@ -166,6 +166,17 @@ pub(crate) trait ReadTarget {
     type Output;
     fn accept(self, rows: impl Iterator<Item = Value> + Send + 'static) -> Self::Output;
 
+    fn accept_array(
+        self,
+        reader: impl BufRead + Send + 'static,
+        projection: RowProjection,
+    ) -> Self::Output
+    where
+        Self: Sized,
+    {
+        self.accept(super::json_array::members(reader, Some(projection)))
+    }
+
     fn accept_lines(
         self,
         parser: LineParser,
@@ -196,6 +207,20 @@ pub(crate) type ReadReduction = Box<dyn FnOnce() -> Result<super::JsonReduction,
 
 impl ReadTarget for ReduceRows {
     type Output = ReadReduction;
+
+    fn accept_array(
+        self,
+        reader: impl BufRead + Send + 'static,
+        projection: RowProjection,
+    ) -> ReadReduction {
+        if !self.reducer.is_numeric() || projection.needs_record() {
+            return self.accept(super::json_array::members(reader, Some(projection)));
+        }
+        Box::new(move || {
+            super::json_array::reduce(reader, projection, self.reducer)
+                .inspect_err(|_| crate::pipeline_data::attribute_stream_failure(self.stage))
+        })
+    }
 
     fn accept_lines(
         self,
@@ -253,18 +278,15 @@ pub(crate) fn projected_stream<T: ReadTarget>(
             None => target.accept_lines(parser, stdin_source(read_ahead)),
         });
     }
-    let columns = Some(projection);
     Ok(match (name, options.path) {
-        ("from-csv", Some(path)) => target.accept(csv_members(file_reader(name, path)?, columns)),
-        ("from-csv", None) => target.accept(csv_members(stdin_reader(read_ahead), columns)),
-        (_, Some(path)) => target.accept(super::json_array::members(
-            file_reader(name, path)?,
-            columns,
-        )),
-        (_, None) => target.accept(super::json_array::members(
-            stdin_reader(read_ahead),
-            columns,
-        )),
+        ("from-csv", Some(path)) => {
+            target.accept(csv_members(file_reader(name, path)?, Some(projection)))
+        }
+        ("from-csv", None) => {
+            target.accept(csv_members(stdin_reader(read_ahead), Some(projection)))
+        }
+        (_, Some(path)) => target.accept_array(file_reader(name, path)?, projection),
+        (_, None) => target.accept_array(stdin_reader(read_ahead), projection),
     })
 }
 
@@ -652,7 +674,7 @@ impl LineParser {
         let visitor = numbers.visitor();
         let mut push = fold.number_sink();
         let mut rows = 0;
-        let mut rest = visitor.integer_lines(bytes, |number| {
+        let mut rest = visitor.integer_rows(bytes, JsonRecordEnd::Line, |number| {
             push(number.map(NumericValue::Int));
             rows += 1;
             crate::signal::pending_status().is_none()
@@ -695,7 +717,12 @@ impl LineParser {
         if let RowProjection::Columns(columns) = plan {
             let mut push = self.fold.as_mut().map(|fold| fold.number_sink());
             let mut rest = match &mut push {
-                Some(push) => columns.fold_integer_lines(bytes, &mut self.line_number, push),
+                Some(push) => columns.fold_integer_rows(
+                    bytes,
+                    JsonRecordEnd::Line,
+                    &mut self.line_number,
+                    push,
+                ),
                 None => bytes,
             };
             while !rest.is_empty() && crate::signal::pending_status().is_none() {

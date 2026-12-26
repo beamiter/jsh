@@ -5,7 +5,7 @@
 //! serde_json. Keep framing state across reads to avoid rescanning split rows.
 use super::{order::RecordOrder, readers::RowProjection, PipelineData, Value, MAX_OPEN_FILE_BYTES};
 use crate::pipeline_data::{record_stream_failure, ValueStream};
-use crate::value::JsonValueInput;
+use crate::value::{JsonRecordEnd, JsonValueInput, NumericValue};
 use std::io::{self, BufRead};
 
 /// Match the buffered stdin window for array files. A member larger than
@@ -32,6 +32,66 @@ pub(super) fn members(
     .fuse()
 }
 
+/// Numeric consumers drain the array. Keep the usual framing and errors,
+/// but fold runs of complete comma-terminated objects in one buffer borrow.
+pub(super) fn reduce(
+    reader: impl BufRead,
+    projection: RowProjection,
+    reducer: super::JsonReduction,
+) -> Result<super::JsonReduction, i32> {
+    let mut array = ArrayReader::new(reader);
+    array.projection = Some(projection);
+    let mut fold = ArrayFold {
+        reducer,
+        previous_window: 0,
+    };
+    loop {
+        match array.read_or_retain(Some(&mut fold), |_| None) {
+            Ok(Some(row)) => fold.reducer.number_sink()(row.as_number()),
+            Ok(None) => break,
+            Err(error) => {
+                array.report(error);
+                break;
+            }
+        }
+    }
+    crate::pipeline_data::check_stream_completion()?;
+    Ok(fold.reducer)
+}
+
+struct ArrayFold {
+    reducer: super::JsonReduction,
+    previous_window: usize,
+}
+
+impl ArrayFold {
+    fn consume(&mut self, projection: &RowProjection, window: &[u8], element: &mut usize) -> usize {
+        // On mixed inputs limit unsuccessful layout probes to one per
+        // 4 KiB. A refill or a matched run lets us retry immediately.
+        if self.previous_window >= window.len() && self.previous_window - window.len() < 4096 {
+            return 0;
+        }
+        let mut push = self.reducer.number_sink();
+        let rest = match projection {
+            RowProjection::Reduce(plan) => {
+                plan.visitor()
+                    .integer_rows(window, JsonRecordEnd::Comma, |n| {
+                        *element += 1;
+                        push(n.map(NumericValue::Int));
+                        crate::signal::pending_status().is_none()
+                    })
+            }
+            RowProjection::Columns(plan) => {
+                plan.fold_integer_rows(window, JsonRecordEnd::Comma, element, push)
+            }
+            RowProjection::Filter(_) => window,
+        };
+        let used = window.len() - rest.len();
+        self.previous_window = if used == 0 { window.len() } else { 0 };
+        used
+    }
+}
+
 pub(super) fn ordered_rows(
     reader: impl BufRead + Send + 'static,
     mut order: RecordOrder,
@@ -39,7 +99,7 @@ pub(super) fn ordered_rows(
     let rows = std::iter::once_with(move || {
         let mut array = ArrayReader::new(reader);
         loop {
-            let member = array.read_or_retain(|window| {
+            let member = array.read_or_retain(None, |window| {
                 order.compact_member(window, |used| delimiter(window, used))
             });
             match member {
@@ -131,9 +191,9 @@ impl<R: BufRead> ArrayReader<R> {
             .projection
             .take_if(|projection| projection.needs_record())
         {
-            while let Some(row) =
-                self.read_or_retain(|window| delimiter(window, plan.rejected_prefix(window)?))?
-            {
+            while let Some(row) = self.read_or_retain(None, |window| {
+                delimiter(window, plan.rejected_prefix(window)?)
+            })? {
                 if let Some(first) = plan.first_record(row) {
                     self.projection = Some(RowProjection::Columns(plan));
                     return Ok(Some(first));
@@ -145,13 +205,14 @@ impl<R: BufRead> ArrayReader<R> {
     }
 
     fn next_member(&mut self) -> io::Result<Option<Value>> {
-        self.read_or_retain(|_| None)
+        self.read_or_retain(None, |_| None)
     }
 
     /// An ordered reader can retain a validated slice without building a
     /// row. Ordinary projections and unprojected reads never retain bytes.
     fn read_or_retain(
         &mut self,
+        mut fold: Option<&mut ArrayFold>,
         mut retain: impl FnMut(&[u8]) -> Option<usize>,
     ) -> io::Result<Option<Value>> {
         let mut opening = self.element == 0;
@@ -213,6 +274,13 @@ impl<R: BufRead> ArrayReader<R> {
             // On compact objects the scanner finds the member end as
             // it validates the fields. A split delimiter still needs framing.
             if let Some(projection) = &mut self.projection {
+                if let Some(fold) = fold.as_deref_mut() {
+                    let used = fold.consume(projection, window, &mut self.element);
+                    if used != 0 {
+                        self.reader.consume(spaces + used);
+                        continue;
+                    }
+                }
                 if let Some((value, used)) = projection.compact_prefix(window) {
                     let end = used + whitespace(&window[used..]);
                     if let Some(delimiter @ (b',' | b']')) = window.get(end) {

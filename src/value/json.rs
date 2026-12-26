@@ -144,6 +144,14 @@ pub(crate) fn json_slice(bytes: &[u8], limit: usize, tail: bool, rows: &mut Vec<
     )
 }
 
+/// The last member of a JSON array stays with the ordinary reader, which
+/// owns the closing bracket and any trailing data.
+#[derive(Clone, Copy)]
+pub(crate) enum JsonRecordEnd {
+    Line,
+    Comma,
+}
+
 /// Decode only the requested numeric scalar. Even an unselected value
 /// must pass serde_json's ordinary Unicode, number and nesting checks.
 /// IgnoredAny would accept some malformed strings and out-of-range numbers.

@@ -83,3 +83,48 @@ fn split_numbers_and_long_whitespace_keep_the_exact_end_of_the_array() {
         "array element 6: trailing data",
     );
 }
+
+#[test]
+fn integer_runs_keep_duplicate_keys_filtered_positions_and_final_member_validation() {
+    let pair =
+        "{\"p\":0,\"p\":7,\"n\":10,\"n\":12} \t,\r\n{\"p\":7,\"p\":0,\"n\":17,\"n\":88} \t,\r\n";
+    let prefix = format!("[{}", pair.repeat(2048));
+    let valid = format!(r#"{prefix}{{"p":7,"n":0.25}}]"#);
+    let filtered = "where p -ge 5 | math sum n";
+    check(valid.as_bytes(), filtered, "24576.25\n0 0 0 0\n", "");
+    check(valid.as_bytes(), "math sum n", "204800.25\n0 0 0\n", "");
+    check(valid.as_bytes(), "count", "4097\n0 0 0\n", "");
+    // Corrupt a repeated layout while a full lookahead is still available.
+    // Even the rejected row's overwritten n and the bytes after its comma
+    // must be validated before any partial result can become visible.
+    for (corrupt, error) in [
+        (pair.replace("17", "07"), "array element 4: invalid number"),
+        (
+            pair.replacen(",\r", "\n\r", 1),
+            "array element 3: trailing characters",
+        ),
+        (
+            pair.replacen(",\r", ",\x0b", 1),
+            "array element 4: expected value",
+        ),
+        (
+            pair.replacen(",\r", "]\r", 1),
+            "array element 3: trailing data",
+        ),
+    ] {
+        let input = format!("[{pair}{corrupt}{}null]", pair.repeat(8));
+        check(input.as_bytes(), filtered, "1 1 1 1\n", error);
+        check(input.as_bytes(), "math sum n", "1 1 1\n", error);
+    }
+    for (suffix, error) in [
+        ("]", "trailing comma"),
+        (r#"{"p":0,"n":09}]"#, "invalid number"),
+        (r#"{"p":7,"n":13}]junk"#, "trailing data"),
+    ] {
+        let input = format!("{prefix}{suffix}");
+        let message = format!("array element 4097: {error}");
+        check(input.as_bytes(), filtered, "1 1 1 1\n", &message);
+        check(input.as_bytes(), "count", "1 1 1\n", &message);
+        check(input.as_bytes(), "take 1 | math sum n", "12\n0 0 0 0\n", "");
+    }
+}
