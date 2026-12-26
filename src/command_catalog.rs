@@ -390,6 +390,13 @@ fn fallback_detail(name: &str) -> Option<&'static str> {
         "readonly" => "Use -f to prevent a function from being redefined or unset.",
         "declare" | "typeset" => "Use -F to list functions, -fr to protect a function, -ft to inherit DEBUG and RETURN traps, and -fx to export it to Bash children.",
         "echo" => "Use -n to omit the newline and -e to interpret escapes.",
+        "printf" => concat!(
+            "Write to stdout or assign with -v NAME. %q quotes a shell word, ",
+            "%Q applies precision before quoting, and %n stores the byte count ",
+            "for this pass. In UTF-8 locales, %lc and %ls count characters.\n\n",
+            "Set JSH_PRINTF_COMPAT=5.2 to keep the older behavior for wide ",
+            "characters, quoting, empty numeric arguments and overflow."
+        ),
         "unalias" => "Use -a to remove all aliases.",
         "set" => "Use -e to enable errexit; a leading + disables an option.",
         "shift" => "N defaults to 1.",

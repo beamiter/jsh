@@ -65,7 +65,7 @@
   },
   {
     "name": "printf_overflow_bash52",
-    "script": "printf \"%d\" 18446744073709551615 2>warning; rc=$?; printf \":status=%s\\n\" \"$rc\"; if test -s warning; then printf \"warning\\n\"; fi",
+    "script": "JSH_PRINTF_COMPAT=5.2 printf \"%d\" 18446744073709551615 2>warning; rc=$?; printf \":status=%s\\n\" \"$rc\"; if test -s warning; then printf \"warning\\n\"; fi",
     "files": []
   },
   {

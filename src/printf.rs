@@ -53,6 +53,23 @@ pub(crate) struct Context<'a> {
     /// A standalone command can consult the process locale on demand.
     /// Other calls may have unexported or temporary locale variables.
     pub(crate) byte_locale: Option<bool>,
+    pub(crate) bash52: Option<bool>,
+}
+
+impl Context<'_> {
+    // Most standalone calls only need plain strings. Resolve process
+    // settings at most once, and only for fields that depend on them.
+    fn byte_locale(&mut self) -> bool {
+        *self
+            .byte_locale
+            .get_or_insert_with(|| byte_locale(|k| std::env::var(k).ok()))
+    }
+
+    fn bash52(&mut self) -> bool {
+        *self.bash52.get_or_insert_with(|| {
+            std::env::var_os("JSH_PRINTF_COMPAT").is_some_and(|v| v == "5.2")
+        })
+    }
 }
 
 fn argument<'a>(args: &'a [String], index: &mut usize) -> &'a str {
@@ -122,7 +139,7 @@ pub(crate) fn may_store_count(format: &str) -> bool {
 
 fn star(
     args: &[String],
-    context: &Context<'_>,
+    context: &mut Context<'_>,
     index: &mut usize,
     invalid: &mut impl FnMut(&str),
 ) -> Result<i64, Error> {
@@ -132,7 +149,8 @@ fn star(
         value,
         context.raw.bytes(remaining, value),
         'd',
-        context.byte_locale,
+        context,
+        remaining == 0,
     ) {
         (Numeric::Signed(n), status) if n.unsigned_abs() <= MAX_FIELD as u64 => {
             if matches!(status, NumberStatus::Invalid) {
@@ -151,7 +169,7 @@ fn star(
 fn parse_spec(
     chars: &mut Cursor<'_>,
     args: &[String],
-    context: &Context<'_>,
+    context: &mut Context<'_>,
     index: &mut usize,
     mut invalid: impl FnMut(&str),
 ) -> Result<(Spec, char), Error> {
@@ -186,11 +204,12 @@ fn parse_spec(
             Some(field(chars)?)
         };
     }
-    // Bash 5.2 consumes length modifiers without narrowing integers or
-    // changing the byte semantics of %s and %c. Never forward them to
-    // snprintf: numeric() selects the ABI for its own arguments.
+    // Never forward length modifiers to snprintf: numeric() selects the
+    // ABI for its own arguments. Bash 5.3 uses lowercase l to switch
+    // strings and characters to wide fields in multibyte locales.
+    let mut long = false;
     while chars.peek().is_some_and(length_modifier) {
-        chars.next();
+        long |= chars.next() == Some('l');
     }
     if chars.peek() == Some('(') {
         // `%(fmt)T`: the strftime format runs to the first `)`, as in bash.
@@ -217,15 +236,20 @@ fn parse_spec(
         .next()
         .ok_or_else(|| Error::Conversion("incomplete format conversion".into()))?;
     if conversion == 'Q' {
-        // In Bash 5.2, only decimal digits after the dot truncate the
-        // unquoted input. A star consumes an argument, and a bare dot
-        // behaves like %.q (truncate the quoted result to zero bytes).
+        // A bare dot behaves like %.q in both versions. Bash 5.2
+        // consumes a star argument but ignores its precision for %Q.
         if bare_dot {
             return Ok((spec, 'q'));
         }
-        if dynamic_precision {
+        if dynamic_precision && context.bash52() {
             spec.precision = None;
         }
+        return Ok((spec, conversion));
+    }
+    if long && matches!(conversion, 's' | 'c') && !context.bash52() && !context.byte_locale() {
+        return Ok((spec, conversion.to_ascii_uppercase()));
+    }
+    if matches!(conversion, 'S' | 'C') && !context.bash52() {
         return Ok((spec, conversion));
     }
     if !matches!(
@@ -271,7 +295,11 @@ fn padding(output: &mut impl Write, mut count: usize) -> io::Result<()> {
 
 fn text(output: &mut impl Write, bytes: &[u8], spec: &Spec) -> io::Result<()> {
     let bytes = &bytes[..spec.precision.unwrap_or(bytes.len()).min(bytes.len())];
-    let pad = spec.width.saturating_sub(bytes.len());
+    padded_text(output, bytes, bytes.len(), spec)
+}
+
+fn padded_text(output: &mut impl Write, bytes: &[u8], count: usize, spec: &Spec) -> io::Result<()> {
+    let pad = spec.width.saturating_sub(count);
     if !spec.flags.contains('-') {
         padding(output, pad)?;
     }
@@ -280,6 +308,61 @@ fn text(output: &mut impl Write, bytes: &[u8], spec: &Spec) -> io::Result<()> {
         padding(output, pad)?;
     }
     Ok(())
+}
+
+/// Select the prefix and its character count without building a wide
+/// string. CountingWriter still counts output bytes for a later %n.
+fn wide_prefix(bytes: &[u8], limit: usize) -> (&[u8], usize) {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        let mut chars = s.chars();
+        let count = chars.by_ref().take(limit).count();
+        (&bytes[..bytes.len() - chars.as_str().len()], count)
+    } else {
+        // Bash counts malformed strings by byte. Only an ASCII prefix
+        // can be rendered, but width still accounts for the selected span.
+        let n = limit.min(bytes.len());
+        let prefix = &bytes[..n];
+        (if prefix.is_ascii() { prefix } else { &[] }, n)
+    }
+}
+
+fn wide_text(
+    output: &mut impl Write,
+    bytes: &[u8],
+    spec: &Spec,
+    conversion: char,
+    single_byte: bool,
+) -> Result<(), Error> {
+    let limit = spec.precision.unwrap_or(usize::MAX);
+    let (bytes, count) = if single_byte {
+        // In the C locale %lc and %ls keep the ordinary byte path.
+        // Uppercase %C and %S are distinct conversions. Do not pass
+        // a byte string to libc as a pointer to wide characters.
+        match conversion {
+            'S' if limit == 0 => (&[][..], 0),
+            'C' if bytes.first().is_none_or(u8::is_ascii) => (bytes.get(..1).unwrap_or(b"\0"), 1),
+            _ => {
+                return Err(Error::Conversion(
+                    "invalid wide character in byte locale".into(),
+                ))
+            }
+        }
+    } else if limit == 0 {
+        (&[][..], 0)
+    } else if conversion == 'C' {
+        let first = if bytes.is_empty() {
+            &b"\0"[..]
+        } else {
+            // Invalid bytes following the first character are irrelevant.
+            let mut parts = bytes[..bytes.len().min(4)].utf8_chunks();
+            let valid = parts.next().unwrap().valid();
+            &bytes[..valid.chars().next().map_or(0, char::len_utf8)]
+        };
+        (first, 1)
+    } else {
+        wide_prefix(bytes, limit)
+    };
+    Ok(padded_text(output, bytes, count, spec)?)
 }
 
 enum Numeric {
@@ -322,7 +405,8 @@ fn parse_number(
     value: &str,
     bytes: &[u8],
     conversion: char,
-    single_byte: Option<bool>,
+    context: &mut Context<'_>,
+    missing: bool,
 ) -> (Numeric, NumberStatus) {
     let float = matches!(conversion, 'f' | 'F' | 'e' | 'E' | 'g' | 'G');
     let signed = matches!(conversion, 'd' | 'i');
@@ -336,7 +420,14 @@ fn parse_number(
         }
     };
     if value.is_empty() {
-        return (from_code(0), NumberStatus::Valid);
+        // Missing operands default to zero. Bash 5.3 diagnoses a
+        // supplied empty string, including an empty * field.
+        let status = if missing || context.bash52() {
+            NumberStatus::Valid
+        } else {
+            NumberStatus::Invalid
+        };
+        return (from_code(0), status);
     }
     if matches!(bytes.first(), Some(b'\'' | b'"')) {
         // A quoted operand is the first character or, for an incomplete
@@ -345,12 +436,7 @@ fn parse_number(
         let rest = &bytes[1..bytes.len().min(5)];
         let code = match rest.first() {
             None => 0,
-            Some(&first)
-                if first.is_ascii()
-                    || single_byte.unwrap_or_else(|| byte_locale(|k| std::env::var(k).ok())) =>
-            {
-                u32::from(first)
-            }
+            Some(&first) if first.is_ascii() || context.byte_locale() => u32::from(first),
             Some(&first) => rest
                 .utf8_chunks()
                 .next()
@@ -560,7 +646,7 @@ fn quote_octal(out: &mut String, byte: u8) {
 /// A byte precision may cut a UTF-8 character. Quote all invalid spans as
 /// octal escapes inside the same ANSI-C quoted string. In a C/POSIX locale
 /// every non-ASCII byte needs this treatment, even in a valid UTF-8 scalar.
-fn quote_bytes(bytes: &[u8], single_byte: bool) -> Cow<'_, str> {
+fn quote_bytes(bytes: &[u8], single_byte: bool, alternate: bool) -> Cow<'_, str> {
     let Some(text) = std::str::from_utf8(bytes)
         .ok()
         .filter(|s| (!single_byte || s.is_ascii()) && !s.chars().any(char::is_control))
@@ -597,6 +683,14 @@ fn quote_bytes(bytes: &[u8], single_byte: bool) -> Cow<'_, str> {
     };
     if text.is_empty() {
         return Cow::Borrowed("''");
+    }
+    if alternate {
+        // A lone single quote is shorter as a backslash escape.
+        return if text == "'" {
+            Cow::Borrowed("\\'")
+        } else {
+            Cow::Owned(crate::parser::unparse::single_quote(text))
+        };
     }
     // Plain arguments can be printed directly without copying.
     let mut out = String::new();
@@ -843,7 +937,7 @@ pub(crate) fn write_printf(
                 }
                 '%' => {
                     let (spec, conversion) =
-                        parse_spec(&mut chars, args, &context, &mut index, |bad| {
+                        parse_spec(&mut chars, args, &mut context, &mut index, |bad| {
                             status = 1;
                             diagnostic(format!("{bad}: invalid number"));
                         })?;
@@ -853,6 +947,9 @@ pub(crate) fn write_printf(
                     let bytes = context.raw.bytes(remaining, value);
                     match conversion {
                         's' => text(output, bytes, &spec)?,
+                        'S' | 'C' => {
+                            wide_text(output, bytes, &spec, conversion, context.byte_locale())?
+                        }
                         'n' if value.is_empty() => {}
                         'n' => {
                             if !crate::environment::is_valid_identifier(value) {
@@ -873,10 +970,9 @@ pub(crate) fn write_printf(
                             } else {
                                 bytes
                             };
-                            let single_byte = *context
-                                .byte_locale
-                                .get_or_insert_with(|| byte_locale(|k| std::env::var(k).ok()));
-                            text(output, quote_bytes(bytes, single_byte).as_bytes(), &spec)?;
+                            let alternate = spec.flags.contains('#') && !context.bash52();
+                            let quoted = quote_bytes(bytes, context.byte_locale(), alternate);
+                            text(output, quoted.as_bytes(), &spec)?;
                         }
                         'T' => {
                             // -1 (or no argument) is now; -2 is when the shell
@@ -884,7 +980,7 @@ pub(crate) fn write_printf(
                             let seconds = if missing {
                                 -1
                             } else {
-                                match parse_number(value, bytes, 'd', context.byte_locale) {
+                                match parse_number(value, bytes, 'd', &mut context, false) {
                                     (Numeric::Signed(n), NumberStatus::Valid) => n,
                                     _ => {
                                         status = 1;
@@ -931,15 +1027,23 @@ pub(crate) fn write_printf(
                         }
                         _ => {
                             let (number, number_status) =
-                                parse_number(value, bytes, conversion, context.byte_locale);
+                                parse_number(value, bytes, conversion, &mut context, missing);
                             match number_status {
                                 NumberStatus::Invalid => {
                                     status = 1;
                                     diagnostic(format!("invalid numeric argument: {value:?}"));
                                 }
-                                NumberStatus::OutOfRange => diagnostic(format!(
-                                    "warning: numeric argument out of range: {value:?}"
-                                )),
+                                NumberStatus::OutOfRange => {
+                                    let prefix = if context.bash52() {
+                                        "warning: "
+                                    } else {
+                                        status = 1;
+                                        ""
+                                    };
+                                    diagnostic(format!(
+                                        "{prefix}numeric argument out of range: {value:?}"
+                                    ));
+                                }
                                 NumberStatus::Valid => {}
                             }
                             numeric(output, &spec, conversion, number)?;
@@ -975,6 +1079,7 @@ mod tests {
     const CONTEXT: Context<'static> = Context {
         shell_start: 0,
         byte_locale: Some(false),
+        bash52: Some(false),
         store_count: None,
         raw: &crate::expand::EMPTY_BYTE_ARGS,
     };
@@ -1027,7 +1132,11 @@ mod tests {
             ("日本", "日本"),
         ];
         for (input, expected) in cases {
-            assert_eq!(quote_bytes(input.as_bytes(), false), expected, "{input:?}");
+            assert_eq!(
+                quote_bytes(input.as_bytes(), false, false),
+                expected,
+                "{input:?}"
+            );
         }
         assert_eq!(
             render("[%10q][%-6q][%.3q]", &["a b", "x", "abcdef"]).0,

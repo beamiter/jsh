@@ -3,6 +3,9 @@
 
 Bash 5.2 builds can differ on binary numeric inputs such as 0b11. Temporary
 assignments, incomplete UTF-8 in -v and byte counts for %c are also probes.
+Compare both shells as-is unless --printf-compat explicitly sets the Jsh mode.
+Use --printf-compat 5.2 with a Bash 5.2 reference. Add --version-cases to
+exercise wide fields, quoting, empty numbers and numeric overflow.
 A difference exits 1, including intentional behavior. Setup errors exit 2.
 """
 
@@ -188,7 +191,44 @@ BYTE_PROBES = {
 }
 
 
-def cases(byte_cases: bool = False):
+def version_cases():
+    """Version-sensitive probes, independent of the 500-case audit."""
+    # Exercise both the literal shortcut and full dispatch. A missing
+    # operand and an explicit empty operand have different statuses in 5.3.
+    for fmt in ("%d", "%u", "%x", "%.2f", "%(%Y)T", "%*s", "%.*s", "%*.*Q"):
+        for args in ([], [""], ["", ""]):
+            if not args and fmt == "%(%Y)T":
+                continue  # Avoid reading the clock across a year boundary.
+            yield "empty", 'printf "$@"', [f"[{fmt}]", *args]
+    for fmt, arg in (
+        ("%d", "18446744073709551615"), ("%d", "-9223372036854775809"),
+        ("%u", "18446744073709551616"), ("%x", "0x10000000000000000"),
+    ):
+        yield "range", 'printf "$@"', [fmt, arg]
+        yield "range", 'printf -v x "$@"; echo "$?:$x:$n"', [fmt + ":%s%n", arg, "ok", "n"]
+    for fmt, fields in (
+        ("%#q", []), ("%#Q", []), ("%#6.2q", []), ("%#-6.2Q", []),
+        ("%.*Q", ["2"]), ("%#*.*Q", ["-7", "2"]),
+    ):
+        for arg in ("", "'", "can't", "a b", "x\ny", "雪山", "x雪", "👨‍👨‍👧"):
+            yield "quoting", 'printf "$@"', [f"[{fmt}]", *fields, arg]
+            yield "quoting", 'printf -v v "$@"; echo "$?:$n:$v"', [fmt + "%n", *fields, arg, "n"]
+    for precision in ("-3", "0", "1", "3", "bad", ""):
+        yield "quoting", "printf '[%.*Q]' \"$@\"", [precision, "a b", "2", "c d"]
+    for conv in ("lc", "ls", "C", "S", "lls", "Lc"):
+        for prefix in ("", "5.0", "-6.2", "*.*"):
+            fmt = f"[%{prefix}{conv}]"
+            fields = ["-5", "2"] if prefix == "*.*" else []
+            for value in ("", "ascii", "雪x山", "🦀e\u0301"):
+                yield "wide", 'printf "$@"', [fmt, *fields, value]
+                yield "wide", 'printf -v x "$@"; echo "$?:$n:$x"', [fmt + "%n", *fields, value, "n"]
+        for source in BYTE_SOURCES:
+            yield "wide_bytes", f"""{source}; printf '[%4.2{conv}]%n' "$x" n; echo "$?:$n" """, []
+        for locale in ("C", "POSIX"):
+            yield "wide_locale", f"""LC_ALL={locale} printf '[%4.2{conv}]%n' 雪 n; echo "$?:$n" """, []
+
+
+def cases(byte_cases: bool = False, versions: bool = False):
     for script in STATE:
         yield "state", script, []
     for width, precision in FIELDS:
@@ -206,21 +246,31 @@ def cases(byte_cases: bool = False):
                 for probe in probes:
                     yield f"bytes_{group}", f"{source}; {probe}", []
 
+    if versions:
+        yield from version_cases()
 
-def check(work: Path, bash: Path, jsh: Path, byte_cases: bool = False) -> int:
+
+def check(
+    work: Path, bash: Path, jsh: Path, byte_cases: bool = False,
+    versions: bool = False, printf_compat: str | None = None,
+) -> int:
     env = {"HOME": str(work), "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "TZ": "UTC"}
 
-    def run(shell, script, argv):
+    jsh_env = env.copy()
+    if printf_compat is not None:
+        jsh_env["JSH_PRINTF_COMPAT"] = printf_compat
+
+    def run(shell, script, argv, settings):
         proc = subprocess.run(
-            [shell, "--norc", "-c", script, "probe", *argv], cwd=work, env=env,
+            [shell, "--norc", "-c", script, "probe", *argv], cwd=work, env=settings,
             stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
         )
         return proc.returncode, proc.stdout, bool(proc.stderr)
 
     counts, failures = Counter(), Counter()
-    for group, script, argv in cases(byte_cases):
-        reference = run(bash, script, argv)
-        actual = run(jsh, script, argv)
+    for group, script, argv in cases(byte_cases, versions):
+        reference = run(bash, script, argv, env)
+        actual = run(jsh, script, argv, jsh_env)
         counts[group] += 1
         if actual != reference:
             failures[group] += 1
@@ -241,6 +291,14 @@ def main() -> int:
         "--byte-cases", action="store_true",
         help="also check byte-valued scalars, expansion, export and external argv on Linux",
     )
+    parser.add_argument(
+        "--version-cases", action="store_true",
+        help="exercise version differences in quoting, numbers and wide fields",
+    )
+    parser.add_argument(
+        "--printf-compat", choices=("5.2", "5.3"),
+        help="set JSH_PRINTF_COMPAT for Jsh only (default: leave it unset)",
+    )
     args = parser.parse_args()
     if args.byte_cases:
         for program in ("/usr/bin/printf", "/usr/bin/printenv"):
@@ -250,7 +308,8 @@ def main() -> int:
         with tempfile.TemporaryDirectory(prefix="jsh-printf-") as temp:
             return check(
                 Path(temp), args.bash.resolve(strict=True), args.jsh.resolve(strict=True),
-                byte_cases=args.byte_cases,
+                byte_cases=args.byte_cases, versions=args.version_cases,
+                printf_compat=args.printf_compat,
             )
     except (OSError, subprocess.TimeoutExpired) as error:
         print(f"check failed: {error}", file=sys.stderr)

@@ -10,6 +10,7 @@ fn run(shell: &str, command: &str, args: &[&str]) -> Output {
     Command::new(shell)
         .args(["-c", &script])
         .env("LC_ALL", "C.UTF-8")
+        .env_remove("JSH_PRINTF_COMPAT")
         .env_remove("BASH_ENV")
         .env_remove("SHELLOPTS")
         .env_remove("BASHOPTS")
@@ -180,12 +181,149 @@ fn modified_strings_and_characters_count_bytes_like_bash_52() {
     // Bash 5.3 adds wide-character handling to %lc and %ls.
     let result = run(
         env!("CARGO_BIN_EXE_jsh"),
-        r#"printf '%lc:%.2ls:%hhn' 雪 雪 n; echo "$n""#,
+        r#"JSH_PRINTF_COMPAT=5.2 printf '%lc:%.2ls:%hhn' 雪 雪 n; echo "$n""#,
         &[],
     );
     assert!(result.status.success(), "{result:?}");
     assert_eq!(result.stdout, b"\xe9:\xe9\x9b:5\n");
     assert!(result.stderr.is_empty(), "{result:?}");
+}
+
+#[test]
+fn wide_fields_count_characters_and_store_the_byte_count() {
+    let result = run(
+        env!("CARGO_BIN_EXE_jsh"),
+        r#"printf -v x '[%4.2ls][%-4lc][%.1S][%.0C]%n' 雪xy 🦀abc '👨‍👧' 雪 n; printf '%s:%s' "$x" "$n""#,
+        &[],
+    );
+    assert!(
+        result.status.success() && result.stderr.is_empty(),
+        "{result:?}"
+    );
+    assert_eq!(result.stdout, "[  雪x][🦀   ][👨][]:25".as_bytes());
+
+    let result = run(
+        env!("CARGO_BIN_EXE_jsh"),
+        r#"printf -v x '\xff'; printf '[%4lc][%4ls][%.1ls][%.2ls][%C]%n' "$x" "$x" "a$x" "a$x" "雪$x" n; echo "$?:$n""#,
+        &[],
+    );
+    assert!(
+        result.status.success() && result.stderr.is_empty(),
+        "{result:?}"
+    );
+    assert_eq!(result.stdout, "[   ][   ][a][][雪]0:20\n".as_bytes());
+
+    let result = run(
+        env!("CARGO_BIN_EXE_jsh"),
+        r#"LC_ALL=C printf '%lc:%.2ls:%n' 雪 雪 n; echo "$n""#,
+        &[],
+    );
+    assert!(
+        result.status.success() && result.stderr.is_empty(),
+        "{result:?}"
+    );
+    assert_eq!(result.stdout, b"\xe9:\xe9\x9b:5\n");
+}
+
+#[test]
+fn byte_locale_uppercase_fields_are_checked_without_passing_user_text_to_libc() {
+    for (fmt, arg) in [("%C", "雪"), ("%S", "abc")] {
+        let script = format!("LC_ALL=C printf -v x 'before{fmt}after' '{arg}'; echo \"$?:$x\"");
+        let result = run(env!("CARGO_BIN_EXE_jsh"), &script, &[]);
+        assert_eq!(result.stdout, b"1:before\n");
+        assert!(!result.stderr.is_empty());
+    }
+    let result = run(
+        env!("CARGO_BIN_EXE_jsh"),
+        "LC_ALL=C printf '[%C][%2.0S]' abc xyz",
+        &[],
+    );
+    assert!(
+        result.status.success() && result.stderr.is_empty(),
+        "{result:?}"
+    );
+    assert_eq!(result.stdout, b"[a][  ]");
+}
+
+#[test]
+fn empty_number_is_diagnosed_but_missing_operands_still_default_to_zero() {
+    let result = run(
+        env!("CARGO_BIN_EXE_jsh"),
+        r#"printf -v x '[%*.*Q][%d][%.1f]%n' '' '' abc '' '' n; echo "$?:$n:$x""#,
+        &[],
+    );
+    assert_eq!(result.stdout, b"1:12:[''][0][0.0]\n");
+    assert_eq!(
+        result
+            .stderr
+            .split(|&b| b == b'\n')
+            .filter(|line| !line.is_empty())
+            .count(),
+        4
+    );
+    let result = run(
+        env!("CARGO_BIN_EXE_jsh"),
+        r#"printf '[%*.*Q][%d][%.1f]'"#,
+        &[],
+    );
+    assert!(
+        result.status.success() && result.stderr.is_empty(),
+        "{result:?}"
+    );
+    assert_eq!(result.stdout, b"[''][0][0.0]");
+}
+
+#[test]
+fn bash_53_alternate_quotes_and_dynamic_precision_preserve_raw_bytes() {
+    let result = run(
+        env!("CARGO_BIN_EXE_jsh"),
+        r#"printf '%#q|%#q|%#Q|%#.*Q|%.*Q|%.*Q' 'a b' "a'b" $'a\nb' 2 雪人 2 'x y' -2 'x y'"#,
+        &[],
+    );
+    assert!(
+        result.status.success() && result.stderr.is_empty(),
+        "{result:?}"
+    );
+    assert_eq!(
+        result.stdout,
+        br"'a b'|'a'\''b'|$'a\nb'|$'\351\233'|x\ |x\ y"
+    );
+}
+
+#[test]
+fn printf_compatibility_setting_applies_to_literal_and_scoped_invocations() {
+    for (mode, expected) in [
+        (None, br"[x\ ][''][x\ y]".as_slice()),
+        (Some("5.3"), br"[x\ ][''][x\ y]"),
+        (Some("other"), br"[x\ ][''][x\ y]"),
+        (Some("5.2"), br"[x\ y][x\ y][x\ y]"),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_jsh"));
+        command.env_clear().env("LC_ALL", "C.UTF-8");
+        if let Some(mode) = mode {
+            command.env("JSH_PRINTF_COMPAT", mode);
+        }
+        let result = command
+            .args(["-c", "printf '[%.*Q]' 2 'x y' 0 'x y' -1 'x y'"])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success() && result.stderr.is_empty(),
+            "{result:?}"
+        );
+        assert_eq!(result.stdout, expected);
+    }
+
+    let result = run(
+        env!("CARGO_BIN_EXE_jsh"),
+        r#"JSH_PRINTF_COMPAT=5.2 printf '<%#q>' 'x y'; printf '<%#q>' 'x y'; JSH_PRINTF_COMPAT=5.2; printf '%.*Q' 2 'x y'"#,
+        &[],
+    );
+    assert!(
+        result.status.success() && result.stderr.is_empty(),
+        "{result:?}"
+    );
+    assert_eq!(result.stdout, br"<x\ y><'x y'>x\ y");
 }
 
 #[test]
@@ -233,19 +371,23 @@ fn printf_writes_through_its_own_temporary_target_only() {
     }
 }
 
-// jsh targets Bash 5.2: newer host Bash releases may make range warnings
-// fatal. Keep this version-sensitive contract explicit rather than changing
-// jsh semantics according to the runner's /bin/bash.
+// Keep both version-specific statuses independent of the host's /bin/bash.
 #[test]
-fn numeric_overflow_preserves_bash_52_warning_contract() {
-    let actual = run(
-        env!("CARGO_BIN_EXE_jsh"),
-        "printf",
-        &["%d", "18446744073709551615"],
-    );
-    assert_eq!(actual.status.code(), Some(0));
-    assert_eq!(actual.stdout, b"9223372036854775807");
-    assert!(!actual.stderr.is_empty());
+fn numeric_overflow_continues_with_a_version_specific_status() {
+    for (command, status) in [("printf", 1), ("JSH_PRINTF_COMPAT=5.2 printf", 0)] {
+        let actual = run(
+            env!("CARGO_BIN_EXE_jsh"),
+            command,
+            &["%d:%s", "18446744073709551615", "after"],
+        );
+        assert_eq!(actual.status.code(), Some(status));
+        assert_eq!(actual.stdout, b"9223372036854775807:after");
+        assert!(!actual.stderr.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&actual.stderr).contains("warning:"),
+            status == 0
+        );
+    }
 }
 
 #[test]
@@ -253,7 +395,7 @@ fn uppercase_q_quotes_after_slicing_as_in_bash_52() {
     // %Q is version dependent. Keep the 5.2 result even on older Bash hosts.
     let output = run(
         env!("CARGO_BIN_EXE_jsh"),
-        "printf",
+        "JSH_PRINTF_COMPAT=5.2 printf",
         &[
             r"[%Q][%.2Q][%6.2Q][%-6.2Q][%.0Q][%.Q][%.2q][%.2Q][%.2Q][%.*Q][%*.2Q][%Q]",
             "x y",
