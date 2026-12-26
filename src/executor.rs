@@ -1,5 +1,6 @@
 /// AST executor: fork/exec, pipes, redirects, compound commands.
 mod value_plan;
+pub(crate) use value_plan::standalone_line;
 
 use crate::builtins;
 use crate::environment::{AbortKind, ShellState};
@@ -193,7 +194,7 @@ fn exec_error_info(_cmd_name: &str) -> (&'static str, i32) {
 /// A snapshot keeps the same ordering as inherited_variables, even if execve
 /// supplied duplicate names. Only the last valid UTF-8 value is imported.
 #[derive(Default)]
-struct StartupEnv {
+pub(crate) struct StartupEnv {
     entries: Option<Vec<(OsString, OsString)>>,
     probes: u8,
 }
@@ -222,6 +223,39 @@ impl StartupEnv {
             entries.push((key, value));
         }
         Some(entries)
+    }
+
+    /// An unescaped double-quoted word may combine plain scalars with
+    /// separators. A dot or subscript could instead start a typed path.
+    /// Leave those, operators and special parameters to the parser.
+    pub(crate) fn joined(
+        &mut self,
+        text: &str,
+        arg0: &str,
+        positional: &[String],
+    ) -> Option<String> {
+        if text.contains(['\\', '`']) {
+            return None;
+        }
+        let mut parts = text.split('$');
+        let mut arg = parts.next()?.to_owned();
+        for (i, part) in parts.enumerate() {
+            if i >= 8 {
+                return None;
+            }
+            let end = part
+                .find([':', '/', ' ', '\t', '-', '=', ','])
+                .unwrap_or(part.len());
+            let (name, suffix) = part.split_at(end);
+            match name.as_bytes() {
+                b"#" => arg.push_str(&positional.len().to_string()),
+                b"0" => arg.push_str(arg0),
+                [digit @ b'1'..=b'9'] => arg.push_str(positional.get(usize::from(*digit - b'1'))?),
+                _ => arg.push_str(self.get(name)?),
+            }
+            arg.push_str(suffix);
+        }
+        Some(arg)
     }
 
     fn get(&mut self, name: &str) -> Option<&str> {

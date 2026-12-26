@@ -306,68 +306,118 @@ impl Query {
     }
 }
 
-/// A single foreground stream ending in a numeric result needs neither
-/// variables nor jobs. Only accept literal words with known field boundaries.
-/// A fresh CLI has no aliases, function overrides or bound closures. Reject
-/// names subject to system-command routing even if PATH currently looks empty.
-fn literal_stage(command: &Command) -> Option<(&str, Vec<String>)> {
-    use crate::parser::ast::WordPart::{Literal, SingleQuoted};
-    let Command::Simple(simple) = command else {
-        return None;
-    };
-    if !simple.assignments.is_empty() || !simple.redirects.is_empty() {
-        return None;
-    }
-    let (head, words) = simple.words.split_first()?;
-    let [Literal(name)] = head.as_slice() else {
-        return None;
-    };
-    if shadowing::get(name).is_some() || !vb::is_value_aware_in_pipeline(name) {
-        return None;
-    }
-    let mut args = Vec::with_capacity(words.len());
-    for word in words {
-        args.push(match word.as_slice() {
-            [Literal(s)] if !s.is_empty() => s.clone(),
-            [SingleQuoted(s)] => s.clone(),
-            _ => return None,
-        });
-    }
-    crate::signature::standalone_signature(name)?
-        .validate_args(&args)
-        .ok()?;
-    Some((name, args))
+/// Both entry points validate the complete plan before opening any input.
+/// In particular an invalid consumer must keep normal error precedence.
+struct LiteralStage<'a> {
+    name: &'a str,
+    args: Vec<String>,
 }
 
-/// Planning must finish before opening a file or reading fd 0. In particular
-/// an invalid consumer takes the normal path, preserving error precedence.
+impl<'a> LiteralStage<'a> {
+    fn checked(name: &'a str, args: Vec<String>) -> Option<Self> {
+        if shadowing::get(name).is_some() || !vb::is_value_aware_in_pipeline(name) {
+            return None;
+        }
+        crate::signature::standalone_signature(name)?
+            .validate_args(&args)
+            .ok()?;
+        Some(Self { name, args })
+    }
+
+    fn parsed(command: &'a Command) -> Option<Self> {
+        use crate::parser::ast::WordPart::{Literal, SingleQuoted};
+        let Command::Simple(simple) = command else {
+            return None;
+        };
+        if !simple.assignments.is_empty() || !simple.redirects.is_empty() {
+            return None;
+        }
+        let (head, words) = simple.words.split_first()?;
+        let [Literal(name)] = head.as_slice() else {
+            return None;
+        };
+        let mut args = Vec::with_capacity(words.len());
+        for word in words {
+            args.push(match word.as_slice() {
+                [Literal(s)] if !s.is_empty() => s.clone(),
+                [SingleQuoted(s)] => s.clone(),
+                _ => return None,
+            });
+        }
+        Self::checked(name, args)
+    }
+
+    /// Only a horizontal blank or a pipe may delimit a plain word.
+    /// Keep quoted, expanded, redirected and multiline input for the parser.
+    fn plain(text: &'a str) -> Option<Self> {
+        let mut words = text.split([' ', '\t']).filter(|s| !s.is_empty());
+        let name = words.next()?;
+        let mut args = Vec::new();
+        for word in words {
+            if args.len() == 4 || !crate::parser::parse::is_plain_word(word) {
+                return None;
+            }
+            args.push(word.to_owned());
+        }
+        Self::checked(name, args)
+    }
+}
+
+/// Only a fresh foreground CLI can omit shell state. Give the common
+/// two- and three-stage queries a path that doesn't construct an AST.
+pub(crate) fn standalone_line(text: &str) -> Option<i32> {
+    if text.len() > 4096 {
+        return None;
+    }
+    let (reader, tail) = text.split_once('|')?;
+    let (filter, last) = match tail.split_once('|') {
+        Some((middle, last)) => (Some(LiteralStage::plain(middle)?), last),
+        None => (None, tail),
+    };
+    run_standalone(
+        LiteralStage::plain(reader)?,
+        filter,
+        LiteralStage::plain(last)?,
+    )
+}
+
 pub(super) fn standalone(commands: &[Command]) -> Option<i32> {
-    use crate::{pipeline_data, signal};
-    use std::io::IsTerminal;
     let [reader, middle @ .., last] = commands else {
         return None;
     };
-    if middle.len() > 1 || !signal::is_cli() {
+    let filter = match middle {
+        [] => None,
+        [cmd] => Some(LiteralStage::parsed(cmd)?),
+        _ => return None,
+    };
+    run_standalone(
+        LiteralStage::parsed(reader)?,
+        filter,
+        LiteralStage::parsed(last)?,
+    )
+}
+
+fn run_standalone(
+    reader: LiteralStage<'_>,
+    filter: Option<LiteralStage<'_>>,
+    last: LiteralStage<'_>,
+) -> Option<i32> {
+    use crate::{pipeline_data, signal};
+    use std::io::IsTerminal;
+    let name = reader.name;
+    if !signal::is_cli() || !matches!(name, "from-ndjson" | "from-csv" | "from-json") {
         return None;
     }
-    let (name @ ("from-ndjson" | "from-csv" | "from-json"), args) = literal_stage(reader)? else {
-        return None;
-    };
-    let source = vb::reader_args(name, &args).ok()?;
+    let source = vb::reader_args(name, &reader.args).ok()?;
     if (name == "from-json" && !source.stream)
         || (source.path.is_none() && std::io::stdin().is_terminal())
+        || !matches!(last.name, "math" | "count" | "length")
     {
         return None;
     }
-    let (op @ ("math" | "count" | "length"), params) = literal_stage(last)? else {
-        return None;
-    };
-    let mut reducer = JsonReduction::new(op, &params)?;
-    let filter = if let [predicate] = middle {
-        let ("where", args) = literal_stage(predicate)? else {
-            return None;
-        };
-        let [key, op, rhs] = args.as_slice() else {
+    let mut reducer = JsonReduction::new(last.name, &last.args)?;
+    let filter = if let Some(stage) = filter {
+        let ("where", [key, op, rhs]) = (stage.name, stage.args.as_slice()) else {
             return None;
         };
         Some(FieldComparison::new(key, op, rhs)?)
@@ -406,4 +456,37 @@ pub(super) fn standalone(commands: &[Command]) -> Option<i32> {
         }
     };
     Some(signal::take_pending_status().unwrap_or(status))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LiteralStage;
+
+    #[test]
+    fn plain_stages_only_accept_unambiguous_words() {
+        let stage = LiteralStage::plain("  from-ndjson\t--strict -- ./batch.jsonl ").unwrap();
+        assert_eq!(stage.name, "from-ndjson");
+        assert_eq!(stage.args, ["--strict", "--", "./batch.jsonl"]);
+        assert_eq!(
+            LiteralStage::plain("where code -ge 500").unwrap().args,
+            ["code", "-ge", "500"]
+        );
+        for text in [
+            "",
+            "where a -ge",
+            "math sum $name",
+            "math sum 'foo'",
+            "math sum x\n",
+            "count|length",
+            "from-ndjson <file",
+            "from-csv /tmp/*.csv",
+            "from-json f;date",
+            "from-json a\\ b",
+            "math sum x #suffix",
+            "cat",
+            "from-ndjson ~/a",
+        ] {
+            assert!(LiteralStage::plain(text).is_none(), "{text}");
+        }
+    }
 }

@@ -240,15 +240,9 @@ struct SimpleBuiltin<'a> {
     append_positionals: bool,
 }
 
-/// Recognize a whole command of literals and complete, quoted positional
-/// parameters before constructing parser nodes.
-/// Skip the shebang and any other header comments only for this probe.
+/// Ignore the shebang and header comments only for the startup probes.
 /// A fallback must see the original source and line numbers.
-fn simple_builtin<'a>(
-    text: &'a str,
-    arg0: &str,
-    positional: &[String],
-) -> Option<SimpleBuiltin<'a>> {
+fn command_body(text: &str) -> Option<&str> {
     let mut text = text.trim_start_matches([' ', '\t', '\n']);
     while let Some(comment) = text.strip_prefix('#') {
         text = comment
@@ -259,7 +253,15 @@ fn simple_builtin<'a>(
     // One optional semicolon may precede trailing blank lines. Do not
     // trim a newline before the semicolon (a separate empty command).
     let text = text.trim_end_matches([' ', '\t', '\n']);
-    let text = text.strip_suffix(';').unwrap_or(text);
+    Some(text.strip_suffix(';').unwrap_or(text))
+}
+
+/// Recognize a whole command of literals and protected arguments.
+fn literal_builtin<'a>(
+    text: &'a str,
+    arg0: &str,
+    positional: &[String],
+) -> Option<SimpleBuiltin<'a>> {
     // Reject other programs after looking at most one builtin name ahead.
     let end = text
         .as_bytes()
@@ -276,6 +278,7 @@ fn simple_builtin<'a>(
     }
 
     let mut args = Vec::new();
+    let mut env = executor::StartupEnv::default();
     loop {
         rest = rest.trim_start_matches([' ', '\t']);
         // Only a comment at a word boundary on the final line is safe.
@@ -313,7 +316,7 @@ fn simple_builtin<'a>(
                 body
             } else {
                 // Unbraced indices have exactly one digit. Leave missing
-                // arguments, mixed words and all operators to expansion.
+                // arguments and operators to expansion.
                 match body.as_bytes() {
                     b"$@" if tail.trim_matches([' ', '\t']).is_empty() => {
                         return Some(SimpleBuiltin {
@@ -328,6 +331,10 @@ fn simple_builtin<'a>(
                     }
                     b"$0" => arg0,
                     [b'$', digit @ b'1'..=b'9'] => positional.get(usize::from(*digit - b'1'))?,
+                    _ if !printf_format => {
+                        args.push(env.joined(body, arg0, positional)?);
+                        continue;
+                    }
                     _ => return None,
                 }
             };
@@ -343,6 +350,24 @@ fn simple_builtin<'a>(
             return None;
         }
         args.push(word.to_owned());
+    }
+}
+
+fn standalone_source(
+    text: &str,
+    arg0: &str,
+    args: &mut Vec<String>,
+    start: std::time::SystemTime,
+) -> Option<i32> {
+    let text = command_body(text)?;
+    if text.starts_with("from-") {
+        return executor::standalone_line(text);
+    }
+    let builtin = literal_builtin(text, arg0, args)?;
+    if builtin.append_positionals {
+        executor::standalone_with_positionals(builtin.name, builtin.args, args, start)
+    } else {
+        executor::standalone_builtin(builtin.name, &builtin.args, start)
     }
 }
 
@@ -365,20 +390,8 @@ fn run_source(
         let mut buf = [0; SHORT_PROGRAM];
         let parsed = match source.read(&mut buf) {
             Ok(text) => {
-                if let Some(builtin) = simple_builtin(&text, &arg0, &args) {
-                    let status = if builtin.append_positionals {
-                        executor::standalone_with_positionals(
-                            builtin.name,
-                            builtin.args,
-                            &mut args,
-                            start,
-                        )
-                    } else {
-                        executor::standalone_builtin(builtin.name, &builtin.args, start)
-                    };
-                    if let Some(status) = status {
-                        return status;
-                    }
+                if let Some(status) = standalone_source(&text, &arg0, &mut args, start) {
+                    return status;
                 }
                 let mut parser = parser::parse::Parser::new(&text);
                 if let Some(name) = parser.single_command_name() {
@@ -1100,6 +1113,38 @@ fn init_interactive_job_control() {
 mod tests {
     use super::*;
 
+    fn simple_builtin<'a>(
+        text: &'a str,
+        arg0: &str,
+        positional: &[String],
+    ) -> Option<SimpleBuiltin<'a>> {
+        literal_builtin(command_body(text)?, arg0, positional)
+    }
+
+    #[test]
+    fn joined_parameters_are_one_quoted_field_without_typed_paths() {
+        let args = [String::from("a b"), String::new()];
+        let result = simple_builtin(r#"echo "$0:$1/$2-$#" "$1$2""#, "test", &args).unwrap();
+        assert_eq!(result.args, ["test:a b/-2", "a b"]);
+        for source in [
+            r#"echo "$1.field""#,
+            r#"echo "$1[0]""#,
+            r#"echo "$1:$2.foo""#,
+            r#"echo "$1:$3""#,
+            r#"echo "$1:\$2""#,
+            r#"echo "$1:$@""#,
+            r#"echo "$1:$(echo hi)""#,
+            r#"echo "$1:${2:-fallback}""#,
+            r#"echo "$1:$((1+3))""#,
+            r#"echo "$1:$1:$1:$1:$1:$1:$1:$1:$1""#,
+        ] {
+            assert!(
+                simple_builtin(source, "test", &args).is_none(),
+                "{source:?}"
+            );
+        }
+    }
+
     #[test]
     fn standalone_literals_require_a_complete_command() {
         let command = simple_builtin(
@@ -1116,7 +1161,7 @@ mod tests {
             "echo 'x'foo",
             "echo 'x'&",
             "echo ''>log",
-            "echo \"$x\"",
+            "echo \"$PWD\"",
             "echo \"x\\\"\"",
             "echo \"`true`\"",
             "echo $(true)",

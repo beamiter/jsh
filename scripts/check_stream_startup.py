@@ -25,6 +25,18 @@ def data_cases():
         ("from-json --stream", b'[{"n":2,"p":1},{"n":1,"p":"1"}]'),
         ("from-csv", b'n,p\n2,1\n1,1\n'),
     ]:
+        # A single-line plain pipeline can bypass AST construction. Check
+        # adjacent pipes, invalid stages and limits at either end of the line.
+        for template in [
+            "{src}|count", "{src} | \twhere p -gt 0|math sum n",
+            "{src} | where p -gt | count", "{src} missing|where p -gt 2|math typo n",
+            "{src} | math sum n # trailing", "{src} | count ;\n",
+            "{src} | count\n;", "{src} | count |", "{src} || count",
+            "{src} |& count", "{src} | count && echo ok", "{src} | count; false",
+            "{src} | math sum $(echo n)", "{src} | math sum $KEY",
+            "{src} | math sum " + ("x" * 4096),
+        ]:
+            yield template.format(src=src), rows, "data"
         for field in ["n", "''", "'zz'", "'x y'", "--help", "--", "'a.*'", "'n[0]'"]:
             for op in ["sum", "avg", "p50", "variance"]:
                 yield f"{src} | math {op} {field}", rows, "data"

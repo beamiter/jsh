@@ -79,3 +79,62 @@ fn columns_still_sets_the_width_without_a_terminal() {
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains('a'));
 }
+
+#[test]
+fn literal_queries_validate_every_stage_before_reading_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("-requests"),
+        b"{\"code\":500,\"n\":2,\"n\":3}\r\n{\"code\":200,\"n\":4}\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("batch.csv"), "code,n\n500,3\n200,4\n").unwrap();
+    std::fs::write(dir.path().join("list.json"), "[{\"n\":3},{\"n\":4}]").unwrap();
+    let run = |source: &str| {
+        Command::new(env!("CARGO_BIN_EXE_jsh"))
+            .current_dir(dir.path())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .args(["--norc", "-euo", "pipefail", "-c", source])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    for (source, value) in [
+        (
+            "from-ndjson --strict -- -requests|where code -ge 500|math sum n",
+            "3\n",
+        ),
+        (
+            "#!/bin/jsh\n# header\nfrom-ndjson -- -requests\t| count;\n",
+            "2\n",
+        ),
+        ("from-csv batch.csv | length", "2\n"),
+        ("from-json --stream list.json | math sum n", "7\n"),
+        ("from-ndjson -- -requests | math sum 'n'", "7\n"),
+        ("from-ndjson -- -requests | math sum $(echo n)", "7\n"),
+        (
+            "from-ndjson -- -requests | math sum n; echo next",
+            "7\nnext\n",
+        ),
+    ] {
+        let result = run(source);
+        assert_eq!(result, run(&format!(":; {source}")), "{source}");
+        assert!(result.status.success(), "{source}: {result:?}");
+        assert_eq!(result.stdout, value.as_bytes(), "{source}");
+    }
+    for source in [
+        "from-ndjson missing | where x -gt | math sum n",
+        "from-ndjson missing | math sum a b",
+        "from-ndjson --bogus | count",
+        "from-ndjson -- -requests | math sum $UNSET",
+        "from-ndjson -- -requests | where code -ge 500 | math sum n |",
+    ] {
+        let result = run(source);
+        assert!(!result.status.success(), "{source}: {result:?}");
+        assert_eq!(result, run(&format!(":; {source}")), "{source}");
+    }
+    let out = run("from-ndjson -- -requests | math sum n >total");
+    assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
+    assert_eq!(std::fs::read(dir.path().join("total")).unwrap(), b"7\n");
+}
