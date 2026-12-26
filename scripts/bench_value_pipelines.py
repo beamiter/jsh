@@ -586,7 +586,7 @@ def references(cases: dict[str, Case], n: int) -> dict[str, list[str]]:
                 "startup", "arithmetic_loop", "function_loop", "function_dispatch",
                 "assignment_loop", "prefix_loop", "prefix_read", "read_wide", "array_presence",
                 "mapfile_lines", "mapfile_load", "mapfile_counted", "mapfile_skip",
-                "mapfile_index", "mapfile_nul_output",
+                "mapfile_index", "mapfile_distributed", "mapfile_nul_output",
             )
             if name in cases
         },
@@ -991,7 +991,7 @@ def main() -> None:
                 )
             if args.case and {
                 "mapfile_lines", "mapfile_load", "mapfile_counted", "mapfile_skip",
-                "mapfile_index", "mapfile_nul_output",
+                "mapfile_index", "mapfile_distributed", "mapfile_nul_output",
             }.intersection(args.case):
                 # Verify every stored element, including whitespace and backslashes.
                 path = work / "mapfile.txt"
@@ -1018,6 +1018,16 @@ def main() -> None:
                     digest(b"".join(row % i for i in indices)),
                     path.name,
                 )
+                if "mapfile_distributed" in args.case:
+                    # Spread 1,000 reads across the array to exercise the
+                    # transition from sparse lookup to shared offsets.
+                    probes = [(i * 104729 + args.rows // 2) % args.rows for i in range(1000)]
+                    workloads["mapfile_distributed"] = Case(
+                        r"""mapfile -t rows || exit 1; printf '%s\n' """
+                        + " ".join(f'"${{rows[{i}]}}"' for i in probes),
+                        digest(b"".join(row % i for i in probes)),
+                        path.name,
+                    )
                 if "mapfile_nul_output" in args.case:
                     # Change the separator so that output cannot copy input blocks.
                     nul = hashlib.sha256()
