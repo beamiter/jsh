@@ -586,6 +586,7 @@ def references(cases: dict[str, Case], n: int) -> dict[str, list[str]]:
                 "startup", "arithmetic_loop", "function_loop", "function_dispatch",
                 "assignment_loop", "prefix_loop", "prefix_read", "read_wide", "array_presence",
                 "mapfile_lines", "mapfile_load", "mapfile_counted", "mapfile_skip",
+                "mapfile_index", "mapfile_nul_output",
             )
             if name in cases
         },
@@ -989,7 +990,8 @@ def main() -> None:
                     digest(b"".join(b"%d\n" % i for i in range(0, 2048, 2))),
                 )
             if args.case and {
-                "mapfile_lines", "mapfile_load", "mapfile_counted", "mapfile_skip"
+                "mapfile_lines", "mapfile_load", "mapfile_counted", "mapfile_skip",
+                "mapfile_index", "mapfile_nul_output",
             }.intersection(args.case):
                 # Verify every stored element, including whitespace and backslashes.
                 path = work / "mapfile.txt"
@@ -1008,6 +1010,25 @@ def main() -> None:
                     digest(b"%d\n" % args.rows + row % 0 + row % (args.rows - 1)),
                     path.name,
                 )
+                # Require interior records in both directions, with a repeated lookup.
+                indices = [args.rows // 2, 1, args.rows - 2, args.rows // 2]
+                workloads["mapfile_index"] = Case(
+                    r'''mapfile -t rows || exit 1; printf '%s\n' '''
+                    + " ".join(f'"${{rows[{i}]}}"' for i in indices),
+                    digest(b"".join(row % i for i in indices)),
+                    path.name,
+                )
+                if "mapfile_nul_output" in args.case:
+                    # Change the separator so that output cannot copy input blocks.
+                    nul = hashlib.sha256()
+                    with path.open("rb") as stream:
+                        for block in iter(lambda: stream.read(1024 * 1024), b""):
+                            nul.update(block.replace(b"\n", b"\0"))
+                    workloads["mapfile_nul_output"] = Case(
+                        r'''mapfile -t rows || exit 1; printf '%s\0' "${rows[@]}"''',
+                        nul.hexdigest(),
+                        path.name,
+                    )
                 # Separate the costs of loading and skipping. Check that the
                 # next reader starts at the final row in both cases.
                 for name, skip in (("mapfile_counted", 1), ("mapfile_skip", args.rows - 2)):
