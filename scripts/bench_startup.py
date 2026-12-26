@@ -24,6 +24,7 @@ CASES = (
     "commented_script", "strict_script", "strict_query", "stream_query", "quoted_script",
     "short_script", "arguments", "many_positionals", "getopts", "read_counted",
     "source_args", "eval_dispatch", "check_file", "check_function", "run_file",
+    "predicate", "file_predicate", "env_script", "env_predicate", "predicate_loop",
 )
 
 METHODS = {"timed": 10, "blocking": None}
@@ -85,6 +86,18 @@ def invocation(case: str, directory: Path) -> tuple[list[str], bytes]:
         return [source.name], b"<first item>\n<>\n"
     if case == "short_script":
         return ["-c", 'n=21; ((n *= 2)); test "$n" -eq 42'], b""
+    if case in ("predicate", "env_predicate"):
+        return ["-c", '[ "$1" -ge 21 ]', "guard", "42"], b""
+    if case == "file_predicate":
+        (directory / "exists.txt").write_text("present")
+        return ["-c", 'test -s "$1"', "guard", "exists.txt"], b""
+    if case == "env_script":
+        # Force shell initialization and verify both ends of the environment.
+        return ["-c", 'echo "$ITEM_0:$ITEM_2047"'], b"value-0:value-2047\n"
+    if case == "predicate_loop":
+        return [
+            "-c", 'for ((i=0;i<10000;i++)); do [ "$i" -lt 10000 ] || exit 1; done; echo "$i"'
+        ], b"10000\n"
     if case == "arguments":
         return ["-c", 'test "$#" -eq 8192', "bench", *(["x" * 24] * 8192)], b""
     if case == "source_args":
@@ -190,6 +203,9 @@ def main() -> None:
         for case in args.case or ["simple"]:
             argv, expected = invocation(case, Path(tmp))
             commands = {k: ([str(v), "--norc", *argv], None) for k, v in binaries.items()}
+            extra_env = None
+            if case in ("env_script", "env_predicate"):
+                extra_env = {f"ITEM_{i}": f"value-{i}" for i in range(2048)}
             first = None
             if args.order_seed is not None:
                 labels = dict(zip(("baseline", "candidate"), binaries, strict=True))
@@ -202,7 +218,7 @@ def main() -> None:
                 try:
                     result = direct_startup(
                         Path(tmp), commands, args.samples, timeout=timeout,
-                        expected_stdout=expected, first_build=first,
+                        expected_stdout=expected, first_build=first, extra_env=extra_env,
                     )
                 finally:
                     signal.alarm(0)

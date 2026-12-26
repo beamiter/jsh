@@ -88,6 +88,18 @@ def cases():
         code = HEADS[i % len(HEADS)] + indent + name + gap + q + value + q + end
         yield "quoted", MODES[i % 3], code, []
 
+    # Include both pure primaries and forms that need shell state.
+    predicates = (
+        "", "''", "-n", '-n "$1"', '-z "$2"', "-v 1", "-v OPTIND",
+        "-o nounset", "-R HOME", "-e 1.fixture", "-f 2.fixture", "-s 1.fixture",
+        "-t -1", "3 -eq 03", "x -ge 4", "a = b", "']' = ']'", "1.fixture -ef 1.fixture",
+        '"$@"', '"$#" -gt 1', '-n "$9"', '"$3" = "*"', '"" -o ""', "'!' -n x",
+        '-e *.fixture', '-n "$HOME"', 'x -a -n "$1"', '-v "a[0]"', '-n x >side',
+    )
+    for mode, flags, expression in itertools.product(MODES, ([], ["-eu"], ["-x"]), predicates):
+        for code in (f"test {expression}", f"[ {expression} ]", f"[ {expression}"):
+            yield "predicate", mode, code, flags
+
     for i, code in enumerate(COMMANDS):
         for j, mode in enumerate(MODES):
             if mode == "command" and "\0" in code:

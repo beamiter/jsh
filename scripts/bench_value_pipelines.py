@@ -540,6 +540,12 @@ ARRAY_CONTROLS = {
         b'{"n":"' + b'0' * 384 + b'42","p":500}', b'{"n":"' + b'0' * 384 + b'42","p":500}',
         "get -i n | count", 1, 1,
     ),
+    "json_stream_mixed_count": (
+        b'["text",true,false,null,{},{"n":123}]', b'0.125', "length", 1, 1,
+    ),
+    "json_stream_escaped_count": (
+        br'{"k":{"v":"escaped\ntext"}}', br'["\u2603",{"p":-5}]', "count", 1, 1,
+    ),
     "json_stream_nested_count": (
         b'{"k":{"t":[1,0,2]},"n":47}', b'{"k":[null,"xyz"],"n":1}',
         "count", 1, 1,
@@ -703,9 +709,12 @@ def direct_startup(
     timeout: float | None = 10,
     expected_stdout: bytes = b"",
     first_build: list[str] | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> dict[str, object]:
     """Time fresh processes without the fixed overhead of GNU time."""
     env = environment(directory)
+    if extra_env:
+        env.update(extra_env)
     warmups = 6
     timings: dict[str, list[float]] = {label: [] for label in commands}
     cpu: dict[str, list[float]] = {label: [] for label in commands}

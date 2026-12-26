@@ -302,5 +302,35 @@
     "name": "eval_repeated_program",
     "script": "program='echo \"$#:$1:$value\"'; for value in first second; do set -- \"$value item\"; eval \"$program\"; done; eval echo '\"$1\"'",
     "files": []
+  },
+  {
+    "name": "sourcepath_shell_path_precedence",
+    "script": "mkdir lib; echo 'echo \"local:$1\"' > part; echo 'echo \"library:$1\"' > lib/part; export -n PATH; PATH=lib; . part first; shopt -u sourcepath; source part second; shopt -s sourcepath; . ./part third",
+    "files": [
+      "part",
+      "lib/part"
+    ]
+  },
+  {
+    "name": "read_count_options_preserve_input",
+    "script": "printf 'abc\\ndef\\n' > data; { x=old; read -n 2147483648 x 2>/dev/null; echo \"$?:$x\"; read -rN 1 -n 5 x; read -r tail; printf '<%s> <%s>\\n' \"$x\" \"$tail\"; } < data",
+    "files": [
+      "data"
+    ]
+  },
+  {
+    "name": "nested_local_unexport_restores_global",
+    "script": "export V=global; f() { local V=inside; export -n V; sh -c 'echo \"$V\"'; echo \"$V\"; }; f; sh -c 'echo \"$V\"'",
+    "files": []
+  },
+  {
+    "name": "quoted_test_expression",
+    "script": "[ 'two words' = \"two words\" ]",
+    "files": []
+  },
+  {
+    "name": "test_file_is_not_regular",
+    "script": "test -f /dev/null",
+    "files": []
   }
 ]

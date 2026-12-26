@@ -1,6 +1,6 @@
 # Bash 5.2 stable contract
 
-This mandatory 55-case Linux CI gate is separate from the host-dependent
+This mandatory 60-case Linux CI gate is separate from the host-dependent
 1,269-probe corpus. It has no allowlist. It covers byte-level behavior,
 including function attributes, EXIT redirections, errexit, arithmetic,
 read field splitting, integer whitespace, option flags, literal output,
