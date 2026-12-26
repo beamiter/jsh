@@ -8,7 +8,6 @@ import re
 import subprocess
 import sys
 import threading
-import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
@@ -39,7 +38,10 @@ class ModelHandler(BaseHTTPRequestHandler):
             return
         mode = self.server.mode
         if mode == 'delay':
-            time.sleep(2)
+            # Hold the request until teardown, past the native subprocess's
+            # 30-second guard. Only the client can end this exchange early.
+            self.server.release_response.wait(35)
+            return
         if mode == 'redirect':
             self.send_response(307)
             self.send_header('Location', '/must-not-follow')
@@ -81,10 +83,12 @@ class AutoFixture(BridgeFixture):
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), ModelHandler)
         self.server.calls, self.server.auth = [], []
         self.server.mode, self.server.callback = 'valid', None
+        self.server.release_response = threading.Event()
         thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
+        self.addCleanup(self.server.release_response.set)
         self.config = {'schema_version': 1, 'endpoint': 'http://127.0.0.1:%d/v1/chat/completions' % self.server.server_port,
                        'model': 'test-flint', 'source_paths': ['candidate.py'], 'max_attempts': 5, 'max_output_tokens': 4096,
                        'max_tokens_per_call': 256, 'request_timeout_seconds': 5, 'max_seconds': 1000, 'max_failures': 2}
@@ -545,15 +549,23 @@ class AutoNativeTests(AutoFixture):
                 self.store = r.Store(self.base / ('campaign-' + mode))
                 self.bridge = b.Bridge(r, self.store.root)
                 self.loop = a.AutoLoop(r, b, self.store.root, os.environ['JSH_RESEARCH_BINARY'])
-                self.config['request_timeout_seconds'] = 0.4 if mode == 'delay' else 5
+                # The request deadline includes spawning the Python HTTP
+                # client. Allow it to reach the handler even on busy hosts.
+                self.config['request_timeout_seconds'] = 2 if mode == 'delay' else 5
                 self.config['max_failures'] = 1
                 self.server.mode = mode
                 self.ready()
+                calls = len(self.server.calls)
                 result = self.native('auto-run', '--execute')
                 self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
+                self.assertEqual(len(self.server.calls), calls + 1)  # No redirects or retries.
                 self.assertEqual(len(self.store.load()['trials']), 1)
-                self.assertEqual(self.loop.load()['reserved_output_tokens'], 256)
-        self.assertEqual(len(self.server.calls), 5)  # Redirects were not followed.
+                state = self.loop.load()
+                self.assertEqual(state['reserved_output_tokens'], 256)
+                if mode == 'delay':
+                    attempt = state['attempts'][0]
+                    self.assertEqual(attempt['stage'], 'model_request')
+                    self.assertGreaterEqual(attempt['charged_seconds'], self.config['request_timeout_seconds'])
 
     def test_stale_response_never_rebinds_or_submits(self):
         self.ready()
