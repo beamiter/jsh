@@ -1549,6 +1549,72 @@ mod reader_tests {
     }
 
     #[test]
+    fn integer_predicates_agree_with_general_numeric_and_display_comparisons() {
+        use crate::value_builtins::FieldComparison;
+
+        for op in ["==", "!=", "=~", "-gt", "-ge", "-lt", "-le"] {
+            for rhs in [
+                "0",
+                "-0",
+                "01",
+                "+1",
+                "-1",
+                "1.5",
+                "NaN",
+                "text",
+                "9007199254740992.0",
+                "9007199254740993",
+                "-9223372036854775808",
+                "9223372036854775807",
+                "9223372036854775808",
+            ] {
+                let test = FieldComparison::new("key", op, rhs).unwrap();
+                for key in [i64::MIN, -1, 0, 1, 2, 9_007_199_254_740_993, i64::MAX] {
+                    assert_eq!(
+                        test.matches_integer(key),
+                        test.matches_value(&Value::Int(key)),
+                        "{key} {op} {rhs}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn integer_filters_validate_rejected_rows_and_use_both_last_keys() {
+        use crate::value_builtins::{FieldComparison, JsonReduction};
+
+        let accepted = "{\"地区\": \"华东\", \"p\": 200, \"ms\": 99, \"p\": 503, \"ms\": -3}\r\n";
+        let rejected = "{\"地区\": \"华东\", \"p\": 503, \"ms\": 88, \"p\": 200, \"ms\": -4}\r\n";
+        let prefix = format!("{}{}", accepted.repeat(12), rejected.repeat(8));
+        for tail in [
+            rejected.replace("88", "08"),
+            rejected.replace("88", "1e999"),
+            rejected.replace("\r\n", "junk\n"),
+            rejected.trim_end_matches('\n').to_owned(),
+        ] {
+            let filter = FieldComparison::new("p", "-ge", "500").unwrap();
+            let mut reducer = JsonReduction::new("math", &["sum".into(), "ms".into()]).unwrap();
+            let mut parser = LineParser::new(LineFormat::Json {
+                strict: true,
+                projection: reducer.stream_projection(Some(filter)),
+            });
+            parser.fold = Some(Box::new(reducer));
+            let mut input = format!("{prefix}{tail}");
+            if tail.ends_with('\n') {
+                input.push_str(&accepted.repeat(4));
+            }
+            assert_eq!(
+                parser.buffered_projection(input.as_bytes()),
+                Some((None, prefix.len()))
+            );
+            assert_eq!(parser.line_number, 20);
+            let (total, n) = parser.fold.as_mut().unwrap().integer_total().unwrap();
+            assert_eq!((*total, *n), (-36, 12));
+        }
+    }
+
+    #[test]
     fn filtered_folds_consume_multiple_matches_but_leave_a_partial_line_uncommitted() {
         use crate::value_builtins::{FieldComparison, JsonReduction};
 

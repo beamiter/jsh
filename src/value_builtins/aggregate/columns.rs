@@ -95,7 +95,7 @@ impl ColumnProjection {
         self.json()
             .filtered_integer_rows(bytes, end, *output, |key, sample| {
                 *row_number += 1;
-                if test.matches_cell(&Value::Int(key)) {
+                if test.matches_integer(key) {
                     push(sample.map(NumericValue::Int));
                 }
                 crate::signal::pending_status().is_none()

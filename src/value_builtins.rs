@@ -344,6 +344,18 @@ enum Relation {
     LessEqual,
 }
 
+impl Relation {
+    #[inline]
+    fn accepts(&self, cmp: std::cmp::Ordering) -> bool {
+        match self {
+            Self::Greater => cmp.is_gt(),
+            Self::GreaterEqual => cmp.is_ge(),
+            Self::Less => cmp.is_lt(),
+            Self::LessEqual => cmp.is_le(),
+        }
+    }
+}
+
 impl FieldComparison {
     pub(crate) fn new(field: &str, op: &str, rhs: &str) -> Option<Self> {
         let order = |relation| FieldOp::Order(relation, NumericValue::parse(rhs));
@@ -383,6 +395,25 @@ impl FieldComparison {
     }
 
     fn matches_cell(&self, field: &Value) -> bool {
+        match field {
+            Value::Int(n) => self.matches_integer(*n),
+            _ => self.matches_value(field),
+        }
+    }
+
+    /// Validated integer rows can compare directly without constructing
+    /// a Value. Preserve mixed numeric and display-text comparisons.
+    #[inline]
+    fn matches_integer(&self, n: i64) -> bool {
+        match &self.op {
+            FieldOp::Equal { negate, integer } => (*integer == Some(n)) != *negate,
+            FieldOp::Order(relation, Some(NumericValue::Int(rhs))) => relation.accepts(n.cmp(rhs)),
+            _ => self.matches_value(&Value::Int(n)),
+        }
+    }
+
+    #[inline(never)]
+    fn matches_value(&self, field: &Value) -> bool {
         use std::borrow::Cow;
         let text = || match field {
             Value::String(text) => Cow::Borrowed(text.as_str()),
@@ -392,13 +423,7 @@ impl FieldComparison {
             other => Cow::Owned(other.to_display_string()),
         };
         match &self.op {
-            FieldOp::Equal { negate, integer } => {
-                let equal = match field {
-                    Value::Int(n) => integer.as_ref() == Some(n),
-                    _ => text().as_ref() == self.rhs,
-                };
-                equal != *negate
-            }
+            FieldOp::Equal { negate, .. } => (text().as_ref() == self.rhs) != *negate,
             FieldOp::Contains => text().contains(self.rhs.as_str()),
             FieldOp::Order(relation, rhs) => {
                 let order = match rhs.and_then(|right| field.as_number().map(|left| (left, right)))
@@ -406,12 +431,7 @@ impl FieldComparison {
                     Some((left, right)) => left.compare(right),
                     None => Some(text().as_ref().cmp(self.rhs.as_str())),
                 };
-                order.is_some_and(|cmp| match relation {
-                    Relation::Greater => cmp.is_gt(),
-                    Relation::GreaterEqual => cmp.is_ge(),
-                    Relation::Less => cmp.is_lt(),
-                    Relation::LessEqual => cmp.is_le(),
-                })
+                order.is_some_and(|cmp| relation.accepts(cmp))
             }
         }
     }

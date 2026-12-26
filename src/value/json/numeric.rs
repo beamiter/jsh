@@ -595,10 +595,14 @@ impl<const N: usize> IntegerRow<N> {
         if !valid {
             return None;
         }
-        Some((
-            self.fields.each_ref().map(|field| field.decode(input)),
-            usize::from(self.used),
-        ))
+        // Decode directly into the fixed-size result after validating
+        // every byte. This keeps both digit ranges in the run loop for
+        // a two-column filter, avoiding an out-of-line array map.
+        let mut values = [0; N];
+        for (value, field) in values.iter_mut().zip(&self.fields) {
+            *value = field.decode(input);
+        }
+        Some((values, usize::from(self.used)))
     }
 }
 
