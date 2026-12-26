@@ -2100,7 +2100,7 @@ byte-valued scalars. Add `--version-cases` for 367 extra probes and
 following commands assume that `/bin/bash` is 5.2. For 5.3 specify
 `--bash /path/to/bash-5.3` and omit `--printf-compat 5.2`.
 The signal comparison selects the reference shell's behavior automatically
-(114 cases for Bash 5.2 and 126 for Bash 5.3 on Linux with `/dev/full`).
+(116 cases for Bash 5.2 and 129 for Bash 5.3 on Linux with `/dev/full`).
 Use `--exec-compat default` to test Jsh with `JSH_EXEC_COMPAT` unset.
 The numeric checks independently verify the sum or input error.
 Add `--shuffled` to `check_numeric_rows.py` to exercise unordered records.

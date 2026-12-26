@@ -197,15 +197,18 @@ fn bash53_trap_actions_are_printed_verbatim_in_argument_order() {
 
 #[test]
 fn trap_output_errors_never_replay_actions_on_restored_stdout() {
-    let mut destinations = vec![">&-"];
+    let mut destinations = vec![">&- 2>/dev/null"];
     if std::path::Path::new("/dev/full").exists() {
-        destinations.push(">/dev/full");
+        destinations.extend([">/dev/full 2>/dev/null", ">/dev/full 2>&1"]);
+        for (args, status) in [("-P", 2), ("-pP TERM", 2), ("-p BAD", 1), ("-z", 2)] {
+            let script = format!("trap {args} 2>/dev/full; echo result=$?");
+            let expected = format!("result={status}\n");
+            check_modes(&script, &[], &expected, &expected);
+        }
     }
     for redirect in destinations {
         for action in ["-l", "-p TERM", "-P TERM", ""] {
-            let script = format!(
-                "trap 'echo hi' TERM; trap {action} {redirect} 2>/dev/null; echo result=$?"
-            );
+            let script = format!("trap 'echo hi' TERM; trap {action} {redirect}; echo result=$?");
             check_modes(&script, &[], "result=1\n", "result=1\n");
         }
     }

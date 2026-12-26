@@ -211,14 +211,14 @@ def audit(work: Path, bash: Path, jsh: Path, exec_compat: str = "auto") -> int:
             compare(f"action/{name}", run(bash, script), run(jsh, script))
 
     # A failed write must not resume on the caller's restored stdout.
-    destinations = [" >&-"]
+    destinations = [" >&- 2>/dev/null"]
     if Path("/dev/full").exists():
-        destinations.append(" >/dev/full")
+        destinations.extend([" >/dev/full 2>/dev/null", " >/dev/full 2>&1"])
     for action in ("-l", "-p TERM", "-P TERM"):
         if action.startswith("-P") and version.startswith("5.2."):
             continue
         for redirect in destinations:
-            script = f"trap 'echo hi' TERM; trap {action}{redirect} 2>/dev/null; echo result=$?"
+            script = f"trap 'echo hi' TERM; trap {action}{redirect}; echo result=$?"
             compare(f"write/{action}{redirect}", run(bash, script), run(jsh, script))
 
     # Signal the external program itself since /bin/sh may ignore QUIT.
