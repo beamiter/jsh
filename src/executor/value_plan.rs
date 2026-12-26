@@ -308,24 +308,23 @@ impl Query {
 
 /// Both entry points validate the complete plan before opening any input.
 /// In particular an invalid consumer must keep normal error precedence.
-struct StartupStage<'a> {
-    name: &'a str,
+struct StartupStage {
+    name: &'static str,
     args: Vec<String>,
 }
 
-impl<'a> StartupStage<'a> {
-    fn checked(name: &'a str, args: Vec<String>) -> Option<Self> {
+impl StartupStage {
+    fn checked(signature: &crate::signature::Signature, args: Vec<String>) -> Option<Self> {
+        let name = signature.name;
         if shadowing::get(name).is_some() || !vb::is_value_aware_in_pipeline(name) {
             return None;
         }
-        crate::signature::standalone_signature(name)?
-            .validate_args(&args)
-            .ok()?;
+        signature.validate_args(&args).ok()?;
         Some(Self { name, args })
     }
 
     fn parsed(
-        command: &'a Command,
+        command: &Command,
         env: &mut super::StartupEnv,
         arg0: &str,
         positional: &[String],
@@ -342,7 +341,7 @@ impl<'a> StartupStage<'a> {
             return None;
         };
         // Do not snapshot the environment for an unrelated shell pipeline.
-        crate::signature::standalone_signature(name)?;
+        let signature = crate::signature::standalone_signature(name)?;
         let mut args = Vec::with_capacity(words.len());
         for word in words {
             args.push(match word.as_slice() {
@@ -352,45 +351,76 @@ impl<'a> StartupStage<'a> {
                 _ => return None,
             });
         }
-        Self::checked(name, args)
+        Self::checked(signature, args)
     }
 
-    /// Only a horizontal blank or a pipe may delimit a plain word.
-    /// Keep quoted, expanded, redirected and multiline input for the parser.
-    fn plain(text: &'a str) -> Option<Self> {
-        let mut words = text.split([' ', '\t']).filter(|s| !s.is_empty());
-        let name = words.next()?;
+    /// A stage from a single line, split at pipes. A pipe inside quotes
+    /// leaves an incomplete word and sends the original source to the parser.
+    /// Never split a value produced by expansion into words or stages.
+    fn short(
+        text: &str,
+        env: &mut super::StartupEnv,
+        arg0: &str,
+        positional: &[String],
+    ) -> Option<Self> {
+        let text = text.trim_start_matches([' ', '\t']);
+        let (name, mut rest) = text.split_at(text.find([' ', '\t']).unwrap_or(text.len()));
+        let signature = crate::signature::standalone_signature(name)?;
         let mut args = Vec::new();
-        for word in words {
-            if args.len() == 4 || !crate::parser::parse::is_plain_word(word) {
+        loop {
+            rest = rest.trim_start_matches([' ', '\t']);
+            let Some(&first) = rest.as_bytes().first() else {
+                return Self::checked(signature, args);
+            };
+            if args.len() == 4 {
                 return None;
             }
-            args.push(word.to_owned());
+            if matches!(first, b'\'' | b'"') {
+                let (body, tail) = rest[1..].split_once(char::from(first))?;
+                if !tail.is_empty() && !tail.starts_with([' ', '\t']) {
+                    return None;
+                }
+                args.push(if first == b'\'' {
+                    body.to_owned()
+                } else {
+                    env.joined(body, arg0, positional)?
+                });
+                rest = tail;
+            } else {
+                let (word, tail) = rest.split_at(rest.find([' ', '\t']).unwrap_or(rest.len()));
+                if !crate::parser::parse::is_plain_word(word) {
+                    return None;
+                }
+                args.push(word.to_owned());
+                rest = tail;
+            }
         }
-        Self::checked(name, args)
     }
 }
 
-/// Only a fresh foreground CLI can omit shell state. Give the common
-/// two- and three-stage queries a path that doesn't construct an AST.
-pub(crate) fn standalone_line(text: &str) -> Option<i32> {
-    if text.len() > 4096 {
+/// Only a fresh foreground CLI can omit shell state. Validate every stage
+/// before opening the input, including in the presence of quoted parameters.
+pub(crate) fn standalone_line(
+    text: &str,
+    arg0: &str,
+    positional: &[String],
+    mut env: super::StartupEnv,
+) -> Option<i32> {
+    if text.len() > 4096 || text.contains(['\0', '\n', '\r']) {
         return None;
     }
     let (reader, tail) = text.split_once('|')?;
+    let mut stage = |s| StartupStage::short(s, &mut env, arg0, positional);
+    let reader = stage(reader)?;
     let (filter, last) = match tail.split_once('|') {
-        Some((middle, last)) => (Some(StartupStage::plain(middle)?), last),
+        Some((middle, last)) => (Some(stage(middle)?), last),
         None => (None, tail),
     };
-    run_standalone(
-        StartupStage::plain(reader)?,
-        filter,
-        StartupStage::plain(last)?,
-    )
+    run_standalone(reader, filter, stage(last)?)
 }
 
-pub(super) fn standalone<'a>(
-    commands: &'a [Command],
+pub(super) fn standalone(
+    commands: &[Command],
     arg0: &str,
     positional: &[String],
     mut env: super::StartupEnv,
@@ -401,7 +431,7 @@ pub(super) fn standalone<'a>(
     if middle.len() > 1 {
         return None;
     }
-    let mut stage = |cmd: &'a Command| StartupStage::parsed(cmd, &mut env, arg0, positional);
+    let mut stage = |cmd: &Command| StartupStage::parsed(cmd, &mut env, arg0, positional);
     let reader = stage(reader)?;
     let filter = match middle {
         [cmd] => Some(stage(cmd)?),
@@ -411,9 +441,9 @@ pub(super) fn standalone<'a>(
 }
 
 fn run_standalone(
-    reader: StartupStage<'_>,
-    filter: Option<StartupStage<'_>>,
-    last: StartupStage<'_>,
+    reader: StartupStage,
+    filter: Option<StartupStage>,
+    last: StartupStage,
 ) -> Option<i32> {
     use crate::{pipeline_data, signal};
     use std::io::IsTerminal;
@@ -476,19 +506,38 @@ mod tests {
     use super::StartupStage;
 
     #[test]
-    fn plain_stages_only_accept_unambiguous_words() {
-        let stage = StartupStage::plain("  from-ndjson\t--strict -- ./batch.jsonl ").unwrap();
+    fn short_stages_only_accept_unambiguous_words() {
+        let positional = ["a b | count".to_owned(), "".to_owned()];
+        let short = |s| StartupStage::short(s, &mut Default::default(), "fixture", &positional);
+        let stage = short("  from-ndjson\t--strict -- ./batch.jsonl ").unwrap();
         assert_eq!(stage.name, "from-ndjson");
         assert_eq!(stage.args, ["--strict", "--", "./batch.jsonl"]);
         assert_eq!(
-            StartupStage::plain("where code -ge 500").unwrap().args,
+            short("where code -ge 500").unwrap().args,
             ["code", "-ge", "500"]
         );
+        assert_eq!(
+            short(r#"from-ndjson --strict -- "$1""#).unwrap().args,
+            ["--strict", "--", "a b | count"]
+        );
+        assert_eq!(
+            short(r#"where 'field name' = "$0/$2-$#""#).unwrap().args,
+            ["field name", "=", "fixture/-2"]
+        );
+        assert_eq!(short("math sum '$1'").unwrap().args, ["sum", "$1"]);
         for text in [
             "",
             "where a -ge",
             "math sum $name",
-            "math sum 'foo'",
+            "math sum 'foo",
+            r#"math sum "$9""#,
+            r#"math sum "$1"x"#,
+            r#"math sum "$1.field""#,
+            r#"math sum "$@""#,
+            r#"math sum "${1:-n}""#,
+            r#"math sum "$(echo n)""#,
+            r#"math sum "a\"b""#,
+            r#"math sum "$1">log"#,
             "math sum x\n",
             "count|length",
             "from-ndjson <file",
@@ -499,7 +548,7 @@ mod tests {
             "cat",
             "from-ndjson ~/a",
         ] {
-            assert!(StartupStage::plain(text).is_none(), "{text}");
+            assert!(short(text).is_none(), "{text}");
         }
     }
 }

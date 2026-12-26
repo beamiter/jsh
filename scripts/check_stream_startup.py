@@ -19,6 +19,22 @@ import time
 
 
 def data_cases():
+    # Values containing whitespace and shell operators must stay a single
+    # argument. A malformed or unsupported suffix must still reach the parser.
+    for header in ["", "set -eu; ", "set\t-euo pipefail\n# query\n"]:
+        for source in ["'input file.jsonl'", '"$SOURCE"', '"${STEM}.jsonl"',
+                       '"${SOURCE}"', '"$PIPE_FILE"', "'pipe | file.jsonl'"]:
+            for tail in [
+                'where "$2" -ge "$3" | math sum "$1"',
+                'where \'p\' -ge "1" | math sum "${KEY}"',
+                'where "field name" = "$QUOTED" | count',
+                'math sum "$1"; false',
+                'math sum "${missing:-n}"',
+                'math sum "$1"suffix',
+                'math sum "$9"',
+                'math bad "$1"',
+            ]:
+                yield header + f"from-ndjson --strict -- {source} | {tail}", b"", "data"
     for src, rows in [
         ("from-ndjson", b'{"n":2,"p":1}\n{"n":1,"p":"1"}\n'),
         ("from-ndjson --strict", b'{\n'),
@@ -103,7 +119,8 @@ def wait_for_input(child):
 
 def run(shell, query, rows, mode, work, full):
     env = {"HOME": work, "PATH": ".", "LC_ALL": "C.UTF-8"}
-    env.update(KEY="n", EMPTY="", QUOTED="1*[a] b")
+    env.update(KEY="n", EMPTY="", QUOTED="1*[a] b", SOURCE="input file.jsonl",
+               STEM="input file", PIPE_FILE="pipe | file.jsonl")
     argv = [shell, "-c", query, "fixture", "n", "p", "1", "-missing [*]"]
     if mode == "data":
         result = subprocess.run(argv, input=rows, cwd=work, capture_output=True,
@@ -140,6 +157,10 @@ def main():
     candidate, baseline = args.candidate.resolve(strict=True), args.baseline.resolve(strict=True)
     totals, against_state, against_base = Counter(), Counter(), Counter()
     with tempfile.TemporaryDirectory(prefix="jsh-standalone-diff-") as work, open("/dev/full", "wb") as full:
+        for name in ("input file.jsonl", "pipe | file.jsonl"):
+            Path(work, name).write_bytes(
+                b'{"n":2,"p":1,"field name":"1*[a] b"}\n{"p":0,"n":12}\n'
+            )
         for group, cases in [("data", data_cases()), ("io", io_cases())]:
             if args.group not in ("all", group):
                 continue

@@ -242,13 +242,31 @@ struct SimpleBuiltin<'a> {
 
 /// Ignore the shebang and header comments only for the startup probes.
 /// A fallback must see the original source and line numbers.
-fn command_body(text: &str) -> Option<&str> {
+fn skip_header(text: &str) -> Option<&str> {
     let mut text = text.trim_start_matches([' ', '\t', '\n']);
     while let Some(comment) = text.strip_prefix('#') {
         text = comment
             .split_once('\n')?
             .1
             .trim_start_matches([' ', '\t', '\n']);
+    }
+    Some(text)
+}
+
+fn command_body(text: &str) -> Option<&str> {
+    let mut text = skip_header(text)?;
+    // Inspect one literal set command only. The ordinary parser handles
+    // substitutions, option changes with side effects and compound lists.
+    if let Some(flags) = text
+        .strip_prefix("set ")
+        .or_else(|| text.strip_prefix("set\t"))
+    {
+        let (flags, remaining) = flags.split_once([';', '\n'])?;
+        let words = flags.split([' ', '\t']).filter(|s| !s.is_empty()).map(Some);
+        if !executor::silent_set_flags(words) {
+            return None;
+        }
+        text = skip_header(remaining)?;
     }
     // One optional semicolon may precede trailing blank lines. Do not
     // trim a newline before the semicolon (a separate empty command).
@@ -362,7 +380,7 @@ fn standalone_source(
 ) -> Option<i32> {
     let text = command_body(text)?;
     if text.starts_with("from-") {
-        return executor::standalone_line(text);
+        return executor::standalone_line(text, arg0, args, env);
     }
     let builtin = literal_builtin(text, arg0, args, env)?;
     if builtin.append_positionals {
@@ -1181,6 +1199,35 @@ mod tests {
             "true;;",
             "echo 'abc'&&false",
             "echo 'x'\\\n",
+        ] {
+            assert!(simple_builtin(source, "", &[]).is_none(), "{source:?}");
+        }
+    }
+
+    #[test]
+    fn short_programs_allow_one_silent_strict_header() {
+        for prefix in [
+            "set -eu; ",
+            "set\t-uo pipefail\n",
+            "#!jsh\nset -euo pipefail\n# header\n",
+            "set -e -o pipefail -u; # ready\n",
+        ] {
+            let source = format!("{prefix}printf '%s' \"$1\";\n");
+            let builtin = simple_builtin(&source, "test", &["a b".into()]).unwrap();
+            assert_eq!(builtin.args, ["%s", "a b"]);
+        }
+        for source in [
+            "set; echo x",
+            "set -e -o; echo x",
+            "set -e -x; echo x",
+            "set -eo pipefail extra; echo x",
+            "set -u; set -e; echo x",
+            "set -e;; echo x",
+            "set -e && echo x",
+            "set -e >log; echo x",
+            "set -e; echo x; date",
+            "set -u; echo \"$9\"",
+            "set -eu; printf '%n' x",
         ] {
             assert!(simple_builtin(source, "", &[]).is_none(), "{source:?}");
         }

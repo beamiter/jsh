@@ -151,6 +151,8 @@ def cases():
         "set -e", "set -u", "set -eu", "set -ueo pipefail", "set -e -u -o pipefail",
         "set -exo pipefail", "set -o nounset", "set -eu --", "set -u >side",
         "set -e && false", "set -q", "set -u; set +u",
+        "set -euo pipefail; # header", "set\t-u -e -o pipefail\n# note", "set -u;;",
+        "set -e; # comment\n:", "set -eu; false", "set -o pipefail -u;",
     )
     for mode, setup, body in itertools.product(MODES, preambles, (
         'printf "%s\\n" "$@"', 'echo "$1:$2/$#"', 'echo "$UNSET"', 'echo "$LINENO"',
