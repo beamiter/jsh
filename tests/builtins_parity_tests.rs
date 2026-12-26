@@ -69,6 +69,8 @@ PATH=:lib
 . setup e
 PATH=missing
 . setup f
+# Bash 5.2 retains the bare name here. Bash 5.3 uses ./setup.
+JSH_EXEC_COMPAT=5.2
 PATH=
 . setup g
 unset PATH
