@@ -6,7 +6,8 @@ use super::{plain, JsonFields, JsonRecordEnd, NumberProjection, NumericValue};
 
 /// Consume runs of equal-width integer records. Check the entire row
 /// (including its terminator) in the same window as the selected fields.
-/// Keep two widths, leaving churn and the short tail to the caller.
+/// Keep two widths for contiguous runs. If the first two lines each
+/// have a different layout from the next, try a bounded cycle instead.
 #[inline(never)]
 fn integer_rows<'a, const N: usize>(
     mut rest: &'a [u8],
@@ -19,6 +20,7 @@ fn integer_rows<'a, const N: usize>(
     }
     let mut slots = [None, None];
     let mut next = 0;
+    let mut alternating = matches!(end, JsonRecordEnd::Line);
     loop {
         let slot = &mut slots[next];
         if slot.is_none() {
@@ -37,7 +39,50 @@ fn integer_rows<'a, const N: usize>(
         if rest.len() == before {
             break;
         }
+        alternating &= before - rest.len() == usize::from(row.used);
+        if alternating && next == 1 {
+            return rotating_lines(rest, names, slots, visit);
+        }
         next ^= 1;
+    }
+    rest
+}
+
+/// Reuse the first two validated lines, then try one expected position
+/// per line. On a miss, append one more layout and restart at the first
+/// position. A short tail, unsupported line or ninth layout remains
+/// unconsumed. Keep this extra scratch space off the ordinary run path.
+#[inline(never)]
+fn rotating_lines<'a, const N: usize>(
+    mut rest: &'a [u8],
+    names: [&str; N],
+    first: [Option<IntegerRow<N>>; 2],
+    mut visit: impl FnMut([i64; N]) -> bool,
+) -> &'a [u8] {
+    let mut slots = [const { None }; 8];
+    [slots[0], slots[1]] = first;
+    let mut count = 2;
+    let mut next = 0;
+    loop {
+        while let Some((values, used)) = slots[next].as_ref().and_then(|row| row.scan(rest)) {
+            rest = &rest[used..];
+            if !visit(values) {
+                return rest;
+            }
+            next += 1;
+            if next == count {
+                next = 0;
+            }
+        }
+        let Some(slot) = slots.get_mut(count) else {
+            break;
+        };
+        let Some(row) = IntegerRow::learn_terminated(rest, names, JsonRecordEnd::Line) else {
+            break;
+        };
+        *slot = Some(row);
+        next = count;
+        count += 1;
     }
     rest
 }
@@ -386,14 +431,16 @@ struct Digits {
 impl<const N: usize> IntegerRow<N> {
     fn learn_row(input: &[u8], names: [&str; N], boundary: JsonRecordEnd) -> Option<Self> {
         let row = Self::learn_terminated(input, names, boundary)?;
+        // A single validated line can be the end of a run at a buffer
+        // boundary. Let the next line establish its own width.
+        if matches!(boundary, JsonRecordEnd::Line) {
+            return Some(row);
+        }
         let next = &input[usize::from(row.used)..];
         if row.scan(next).is_none() {
             // A streamed array can alternate two layouts. Require A/B/A
             // before admitting A. The second slot verifies B/A/B in turn.
             // No lookahead advances the reader or contributes to the fold.
-            if !matches!(boundary, JsonRecordEnd::Comma) {
-                return None;
-            }
             let other = Self::learn_terminated(next, names, boundary)?;
             row.scan(&next[usize::from(other.used)..])?;
         }
@@ -525,6 +572,27 @@ impl<const N: usize> IntegerRow<N> {
 impl Digits {
     #[inline]
     fn decode(self, input: &[u8; WINDOW]) -> i64 {
+        let len = self.end - self.start;
+        if len <= 8 {
+            if let Some(&bytes) = input[usize::from(self.start)..].first_chunk::<8>() {
+                // All digits have already been validated. Keep their low
+                // nibbles and shift out any bytes beyond the field, padding
+                // the most significant decimal places with zeroes.
+                let digits = (u64::from_le_bytes(bytes) & 0x0f0f_0f0f_0f0f_0f0f) << (8 * (8 - len));
+                // Merge adjacent digits, then pairs, then groups of four.
+                // Each selected lane fits (99, 9999 and 99999999). The
+                // parts discarded by the shifts and masks may overflow.
+                let pairs = (digits.wrapping_mul((10 << 8) + 1) >> 8) & 0x00ff_00ff_00ff_00ff;
+                let quads = (pairs.wrapping_mul((100 << 16) + 1) >> 16) & 0x0000_ffff_0000_ffff;
+                let number = (quads.wrapping_mul((10_000 << 32) + 1) >> 32) as i64;
+                return if self.negative { -number } else { number };
+            }
+        }
+        self.decode_groups(input)
+    }
+
+    #[inline(never)]
+    fn decode_groups(self, input: &[u8; WINDOW]) -> i64 {
         // The learned range has at most 18 digits, all checked above.
         // Decode groups of four to shorten the chain of multiplications.
         // Subtract the ASCII offset for all four positions together.
@@ -626,6 +694,78 @@ mod tests {
         let mut bytes = [0xff; WINDOW];
         bytes[..input.len()].copy_from_slice(input);
         bytes
+    }
+
+    #[test]
+    fn validated_digits_ignore_neighbors_at_every_offset_and_width() {
+        for len in 1..=18 {
+            for text in [
+                "987654321098765432",
+                "100000000000000000",
+                "999999999999999999",
+            ] {
+                let text = &text[..len];
+                let value = text.parse::<i64>().unwrap();
+                for start in 0..=WINDOW - len {
+                    let mut bytes = [0xff; WINDOW];
+                    bytes[start..start + len].copy_from_slice(text.as_bytes());
+                    for negative in [false, true] {
+                        let field = Digits {
+                            start: start as u8,
+                            end: (start + len) as u8,
+                            negative,
+                        };
+                        assert_eq!(field.decode(&bytes), if negative { -value } else { value });
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rotating_lines_validate_duplicates_and_stop_at_exact_row_boundaries() {
+        for period in 2..=8 {
+            let mut input = String::new();
+            let mut expected = Vec::new();
+            let mut offsets = Vec::new();
+            for i in 0..period * 4 {
+                let slot = i % period;
+                let tag = i % 10;
+                let key = 100 + i;
+                let n = -10 - i;
+                if slot % 2 == 0 {
+                    input.push_str(&format!(
+                        r#"{{"n":123,"k{slot}":"{tag}","p":{key},"n":{n}}}"#
+                    ));
+                    input.push('\n');
+                } else {
+                    input.push_str(&format!(
+                        r#"{{"p":99, "n":{n}, "k{slot}":"{tag}", "p":{key}}}"#
+                    ));
+                    input.push_str("\r\n");
+                }
+                expected.push([key, n]);
+                offsets.push(input.len());
+            }
+            let bad = "{\"p\":111,\"n\":01}\n".repeat(12);
+            input.push_str(&bad);
+            for (i, offset) in offsets.iter().enumerate() {
+                let mut seen = Vec::new();
+                let tail = integer_rows(input.as_bytes(), ["p", "n"], JsonRecordEnd::Line, |row| {
+                    seen.push(row);
+                    seen.len() <= i
+                });
+                assert_eq!(seen, expected[..=i]);
+                assert_eq!(tail, &input.as_bytes()[*offset..]);
+            }
+            let mut count = 0;
+            let tail = integer_rows(input.as_bytes(), [], JsonRecordEnd::Line, |[]| {
+                count += 1;
+                true
+            });
+            assert_eq!(count, expected.len());
+            assert_eq!(tail, bad.as_bytes());
+        }
     }
 
     #[test]
