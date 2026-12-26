@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### 2026-12-26 — strict scripts, integer filters and trap queries
+
+- Skip parsing eligible short queries with quoted parameters and scripts
+  with one leading `set -euo pipefail`. Keep quoted paths intact.
+- Compare NDJSON integers directly in filtered reductions and validate
+  both fields even on rows that the filter rejects.
+- On Linux, prepare full destination pages for large validated `mapfile`
+  blocks when the kernel supports it.
+- Add Bash 5.3 `trap -P SIGNAL...` and report failed trap output without
+  retrying it after redirection. Match the effect of listing traps in
+  background groups under `JSH_EXEC_COMPAT=5.2`.
+
 ### 2026-12-26 — large environments, stream memory and background signals
 
 - Read quoted startup variables, including `"${HOST}:${PORT}"`, without

@@ -675,18 +675,21 @@ jsh -c 'from-ndjson --strict examples/pipelines/requests.jsonl | where status -g
 This applies to `from-ndjson`, `from-csv` and `from-json --stream`,
 an optional field comparison with `where`, and a final `math` reduction,
 `count` or `length`. Jsh checks all stages and their signatures before
-opening the input. A single line up to 4,096 bytes long with plain
-words and at most four arguments per stage can skip the syntax tree.
-After parsing, the planner also accepts double-quoted scalar arguments
-such as a positional parameter or a value inherited from the environment.
+opening the input. A one-line query of at most 4,096 bytes with up to
+four arguments per stage can skip the syntax tree. This works with
+plain words, single-quoted literals and double-quoted scalar parameters.
+A double-quoted parameter can expand to a value containing spaces
+or a pipe without splitting the argument. A pipe written directly
+inside a quoted reader argument takes the normal parsing path.
 For example, this prints `40` with the sample input.
 
 ```sh
 jsh -c 'set -euo pipefail; from-ndjson --strict -- "$1" | where status -ge "$2" | math sum "$3"' query examples/pipelines/requests.jsonl 500 ms
 ```
 
-A single leading `set` that just enables `-e`, `-u` or `-o pipefail` can
-precede an eligible builtin or query. Unset parameters, substitutions,
+A single literal `set` command enabling only `-e`, `-u` or `-o pipefail`
+can precede an eligible builtin or query. Separate it from the command
+with a semicolon or a newline. Unset parameters, substitutions,
 redirections and other commands use normal execution. A malformed line
 under `--strict` still fails the entire query.
 
@@ -927,6 +930,9 @@ truncates a record before its delimiter and more records follow, Jsh
 can switch to explicit offsets. For a dense regular file without a count
 limit, the reader can use its remaining size to reserve up to 8 MiB of
 text after validating a block. This hint does not change the input limits.
+On Linux, when copying a validated block of at least 32 KiB, Jsh can ask
+the kernel to prepare the full pages it is about to write. If that request
+fails, the array continues to use ordinary writes.
 
 With delimiter boundaries, the length and first and last values are available
 directly. For occasional interior lookups Jsh searches within a block
@@ -1017,6 +1023,19 @@ records `PIPE` before Rust startup. With a default disposition, a script
 can catch `PIPE` and `trap - PIPE` restores termination on a broken pipe.
 An inherited ignore remains visible in `trap -p PIPE` and survives `exec`.
 
+Use `trap -P` to read just the action text, as in Bash 5.3. This example
+prints `echo stopping` without running it.
+
+```sh
+trap 'echo stopping' TERM
+trap -P TERM
+trap - TERM
+```
+
+Give at least one signal name. Actions print in the requested order.
+An ignored signal prints a blank line and an unset trap prints nothing.
+Use `trap -p` separately for commands you can run to restore the traps.
+
 With job control off, background programs and pipelines start with
 `INT` and `QUIT` ignored. As in Bash 5.3, these temporary ignores also
 reach the program in `true && program &` and survive an explicit
@@ -1028,8 +1047,10 @@ In a background shell group, `trap - INT` restores the default interrupt
 action for the shell and `trap - QUIT` keeps quit ignored by the shell.
 Resetting a temporary ignore directly removes it for subsequent programs.
 Resetting a handler installed over it restores the temporary ignore.
-Bash's `trap -p INT` in such a group can also expose an implicit ignore
-and affect descendants. Jsh does not emulate that side effect.
+In `JSH_EXEC_COMPAT=5.2` mode, listing traps in a background group
+can turn the temporary `INT` ignore into an inherited ignore, even when
+the listing asks for a different signal. In the default 5.3 mode, listing
+traps leaves that temporary setting alone.
 
 Subshells and command substitutions reset caught signals and the `EXIT` trap
 but still show the parent's traps to `trap -p` until they set their own; a
@@ -2078,10 +2099,15 @@ byte-valued scalars. Add `--version-cases` for 367 extra probes and
 `--float-cases` for 412 floating-point comparisons. The
 following commands assume that `/bin/bash` is 5.2. For 5.3 specify
 `--bash /path/to/bash-5.3` and omit `--printf-compat 5.2`.
-The signal comparison selects the reference shell's behavior automatically.
+The signal comparison selects the reference shell's behavior automatically
+(114 cases for Bash 5.2 and 126 for Bash 5.3 on Linux with `/dev/full`).
 Use `--exec-compat default` to test Jsh with `JSH_EXEC_COMPAT` unset.
 The numeric checks independently verify the sum or input error.
 Add `--shuffled` to `check_numeric_rows.py` to exercise unordered records.
+Use `check_ndjson_filters.py` for numeric boundaries, duplicate keys and
+malformed rows rejected by a filter. On Linux with `strace` fault
+injection support, `check_mapfile_pages.py` checks that full output
+and file offsets survive a failed page preparation request.
 Pass `--baseline` for an additional byte comparison against an earlier
 release. The script startup comparison requires that reference and
 also checks redirection effects.
@@ -2091,6 +2117,8 @@ python3 scripts/check_printf.py --jsh target/release/jsh --byte-cases --version-
 python3 scripts/check_background_signals.py --jsh target/release/jsh
 python3 scripts/check_background_signals.py --jsh target/release/jsh --bash /path/to/bash-5.3
 python3 scripts/check_numeric_rows.py --jsh target/release/jsh --baseline /path/to/old/jsh
+python3 scripts/check_ndjson_filters.py --jsh target/release/jsh --baseline /path/to/old/jsh
+python3 scripts/check_mapfile_pages.py --jsh target/release/jsh --baseline /path/to/old/jsh
 python3 scripts/check_literal_startup.py --jsh target/release/jsh --baseline /path/to/old/jsh
 python3 scripts/check_stream_startup.py --candidate target/release/jsh --baseline /path/to/old/jsh
 ```
