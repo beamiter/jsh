@@ -2,6 +2,7 @@
 use crate::environment::ShellState;
 use crate::parser;
 use crate::pipeline_data::{ValuePipeOutput, ValuePipeStage};
+use crate::stream::RecordReadError;
 use std::env;
 use std::io::IsTerminal;
 use std::path::Path;
@@ -1958,6 +1959,13 @@ builtin exit "$1"
     };
     let mut command = std::process::Command::new(bash);
     let prior_environment = state.configure_command_environment(&mut command);
+    // The helper must open the file we selected even when sourcepath is
+    // disabled in jsh or its shell-local PATH differs from the export.
+    let path = if path.contains('/') {
+        std::borrow::Cow::Borrowed(path)
+    } else {
+        std::borrow::Cow::Owned(format!("./{path}"))
+    };
     command
         .arg("--norc")
         .arg("--noprofile")
@@ -1965,7 +1973,7 @@ builtin exit "$1"
         .arg("-c")
         .arg(bash_script)
         .arg("jsh-source")
-        .arg(path)
+        .arg(path.as_ref())
         .args(&state.positional_params)
         .env("HISTFILE", "/dev/null");
     match crate::io_guard::bounded_command_output_detached(
@@ -2006,6 +2014,56 @@ builtin exit "$1"
     }
 }
 
+/// A sourced file needs read permission, not the execute bit. Search the
+/// shell's PATH (including unexported changes) before trying a bare name
+/// in the current directory. Keep the selected spelling for BASH_SOURCE.
+fn source_path<'a>(filename: &'a str, state: &ShellState) -> Option<std::borrow::Cow<'a, str>> {
+    use std::borrow::Cow;
+    let direct = || {
+        Path::new(filename)
+            .is_file()
+            .then_some(Cow::Borrowed(filename))
+    };
+    if filename.contains('/') {
+        return direct();
+    }
+    let posix = shell_option_enabled(state, "posix");
+    if shopt_enabled(state, "sourcepath") {
+        let Some(path) = state.get_var("PATH").filter(|path| !path.is_empty()) else {
+            return direct();
+        };
+        let mut candidate = String::new();
+        for dir in path.split(':') {
+            candidate.clear();
+            // A quoted PATH can still contain a literal tilde prefix.
+            let (head, suffix) = dir.split_at(dir.find('/').unwrap_or(dir.len()));
+            let expanded = match head {
+                "~" if !posix => typed_home(state),
+                "~+" if !posix => state.get_var("PWD").map(str::to_owned),
+                "~-" if !posix => state.get_var("OLDPWD").map(str::to_owned),
+                _ => None,
+            };
+            candidate.push_str(expanded.as_deref().unwrap_or(head));
+            candidate.push_str(suffix);
+            if candidate.is_empty() {
+                candidate.push('.');
+            }
+            if !candidate.ends_with('/') {
+                candidate.push('/');
+            }
+            candidate.push_str(filename);
+            if Path::new(&candidate).is_file() && is_readable(&candidate) {
+                return Some(Cow::Owned(candidate));
+            }
+        }
+    }
+    if posix {
+        None
+    } else {
+        direct()
+    }
+}
+
 fn builtin_source(name: &str, args: &[String], state: &mut ShellState) -> i32 {
     let args = match args {
         [first, rest @ ..] if first == "--" => rest,
@@ -2027,16 +2085,12 @@ fn builtin_source(name: &str, args: &[String], state: &mut ShellState) -> i32 {
     // Bash starts tracking argument changes before resolving the file,
     // even when the lookup fails.
     state.call_stack.reset_parameter_changes();
-    // Check the given path once before searching PATH for a bare name.
-    let resolved_path = if Path::new(filename).is_file() {
-        Some(filename.to_owned())
-    } else if !filename.contains('/') {
-        find_in_path(filename)
-    } else {
-        None
-    };
-    let Some(resolved_path) = resolved_path else {
-        eprintln!("jsh: source: {}: No such file or directory", filename);
+    let Some(resolved_path) = source_path(filename, state) else {
+        eprintln!("jsh: {name}: {filename}: No such file or directory");
+        if !state.interactive && shell_option_enabled(state, "posix") {
+            EXIT_CODE.store(1, Ordering::SeqCst);
+            EXIT_REQUESTED.store(true, Ordering::SeqCst);
+        }
         return 1;
     };
 
@@ -2047,7 +2101,7 @@ fn builtin_source(name: &str, args: &[String], state: &mut ShellState) -> i32 {
 
     state.return_depth += 1;
     let result = match crate::io_guard::read_regular_text(
-        std::path::Path::new(&resolved_path),
+        Path::new(resolved_path.as_ref()),
         16 * 1024 * 1024,
     ) {
         Ok(content) => {
@@ -2142,10 +2196,22 @@ struct ReadOptions {
     fd: std::os::fd::RawFd,
 }
 
+// Bash reads a signed decimal first (so -0 is legal), then checks the
+// unsigned int range. Only spaces and tabs may follow the number.
+fn parse_read_count(value: &str) -> Option<u32> {
+    value
+        .trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r'])
+        .trim_end_matches([' ', '\t'])
+        .parse::<i64>()
+        .ok()?
+        .try_into()
+        .ok()
+}
+
 /// `read`'s options, which may cluster (`-rn 2`) or carry their value in the
 /// same word (`-d,`, `-n2`), as with bash's getopt. Returns the options and
 /// the index of the first name, or the exit status for a usage error.
-fn parse_read_options(args: &[String]) -> Result<(ReadOptions, usize), i32> {
+fn parse_read_options(args: &[String], state: &ShellState) -> Result<(ReadOptions, usize), i32> {
     let mut options = ReadOptions {
         raw: false,
         silent: false,
@@ -2159,6 +2225,10 @@ fn parse_read_options(args: &[String]) -> Result<(ReadOptions, usize), i32> {
     };
     let mut index = 0;
     while let Some(arg) = args.get(index) {
+        if arg == "--help" {
+            builtin_help(&["read".to_owned()], state);
+            return Err(2);
+        }
         if arg == "--" {
             index += 1;
             break;
@@ -2178,39 +2248,42 @@ fn parse_read_options(args: &[String]) -> Result<(ReadOptions, usize), i32> {
                 'a' | 'd' | 'i' | 'n' | 'N' | 'p' | 't' | 'u' => {
                     let attached = &flags[at + flag.len_utf8()..];
                     let value = if !attached.is_empty() {
-                        attached.to_string()
+                        attached
                     } else if let Some(next) = args.get(index) {
                         index += 1;
-                        next.clone()
+                        next.as_str()
                     } else {
                         eprintln!("jsh: read: -{flag}: option requires an argument");
                         eprintln!("{READ_USAGE}");
                         return Err(2);
                     };
                     match flag {
-                        'a' => options.array = Some(value),
+                        'a' => options.array = Some(value.to_owned()),
                         'd' => options.delimiter = value.chars().next().unwrap_or('\0'),
                         'i' => {}
-                        'p' => options.prompt = Some(value),
-                        'n' | 'N' => match value.parse::<usize>() {
-                            Ok(count) => {
-                                options.count = Some(count);
-                                options.exact = flag == 'N';
+                        'p' => options.prompt = Some(value.to_owned()),
+                        'n' | 'N' => {
+                            match parse_read_count(value).and_then(|n| i32::try_from(n).ok()) {
+                                Some(count) => {
+                                    options.count = Some(count as usize);
+                                    // -N disables delimiter checks for the rest of this read.
+                                    options.exact |= flag == 'N';
+                                }
+                                None => {
+                                    eprintln!("jsh: read: {value}: invalid number");
+                                    return Err(1);
+                                }
                             }
-                            Err(_) => {
-                                eprintln!("jsh: read: {value}: invalid number");
-                                return Err(1);
-                            }
-                        },
-                        't' => match parse_read_timeout(&value) {
+                        }
+                        't' => match parse_read_timeout(value) {
                             Some(timeout) => options.timeout = Some(timeout),
                             None => {
                                 eprintln!("jsh: read: {value}: invalid timeout specification");
                                 return Err(1);
                             }
                         },
-                        _ => match value.parse::<std::os::fd::RawFd>() {
-                            Ok(fd) if fd >= 0 => options.fd = fd,
+                        _ => match parse_read_count(value).and_then(|n| i32::try_from(n).ok()) {
+                            Some(fd) => options.fd = fd,
                             _ => {
                                 eprintln!(
                                     "jsh: read: {value}: invalid file descriptor specification"
@@ -2268,7 +2341,7 @@ fn read_array_target(builtin: &str, name: &str, state: &mut ShellState) -> Resul
 }
 
 fn builtin_read(args: &[String], state: &mut ShellState) -> i32 {
-    let (options, first_name) = match parse_read_options(args) {
+    let (options, first_name) = match parse_read_options(args, state) {
         Ok(parsed) => parsed,
         Err(status) => return status,
     };
@@ -2334,8 +2407,16 @@ fn builtin_read(args: &[String], state: &mut ShellState) -> i32 {
         || state.last_bg_pid.is_some()
         || !state.jobs.jobs.is_empty()
         || state.shell_opts.lastpipe;
-    let (input, status) = read_input(&options, deadline, may_share_offset);
+    let result = read_input(&options, deadline, may_share_offset);
     drop(mode_guard);
+    // EOF assigns a partial line. An I/O error must leave every target intact.
+    let (input, status) = match result {
+        Ok(result) => result,
+        Err(error) => {
+            eprintln!("jsh: read: read error: {fd}: {}", os_error_text(&error));
+            return 1;
+        }
+    };
 
     if status != 0 && status != 1 && status != READ_TIMEOUT_STATUS {
         // An error or a signal: nothing is assigned.
@@ -2479,7 +2560,15 @@ fn read_input(
     options: &ReadOptions,
     deadline: Option<std::time::Instant>,
     may_share_offset: bool,
-) -> (ReadLine, i32) {
+) -> std::io::Result<(ReadLine, i32)> {
+    if options.count == Some(0) {
+        // Bash probes the descriptor with a zero-byte read and still
+        // assigns the empty string on failure.
+        // SAFETY: builtin_read validated the descriptor for this call.
+        let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(options.fd) };
+        let status = i32::from(nix::unistd::read(fd, &mut []).is_err());
+        return Ok((ReadLine::default(), status));
+    }
     // A regular file can be read in blocks. Drop the reader here, before
     // any assignments can invoke shell code that reads the same descriptor.
     // Short counted reads cost less than probing and rewinding the file.
@@ -2488,18 +2577,13 @@ fn read_input(
         // SAFETY: builtin_read validated the descriptor for this call.
         let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(options.fd) };
         if let Some(mut reader) = crate::stream::RecordReader::for_read(fd) {
-            if options.count.is_none() && options.raw && options.delimiter.is_ascii() {
-                let (input, status) =
-                    read_raw_record(&mut reader, options.delimiter as u8, MAX_READ_BYTES);
-                return (input, crate::signal::pending_status().unwrap_or(status));
-            }
-            let (input, status) = read_chars(options, || {
-                reader.next_byte().map_err(|error| match error {
-                    crate::stream::RecordReadError::Signal(status) => status,
-                    _ => 1,
-                })
-            });
-            return (input, crate::signal::pending_status().unwrap_or(status));
+            let (input, status) =
+                if options.count.is_none() && options.raw && options.delimiter.is_ascii() {
+                    read_raw_record(&mut reader, options.delimiter as u8, MAX_READ_BYTES)?
+                } else {
+                    read_chars(options, || reader.next_byte())?
+                };
+            return Ok((input, crate::signal::pending_status().unwrap_or(status)));
         }
     }
     read_chars(options, || {
@@ -2515,8 +2599,7 @@ fn read_raw_record(
     reader: &mut crate::stream::RecordReader,
     delimiter: u8,
     limit: usize,
-) -> (ReadLine, i32) {
-    use crate::stream::RecordReadError;
+) -> std::io::Result<(ReadLine, i32)> {
     let decode = |bytes: &[u8]| {
         let mut text = String::from_utf8_lossy(bytes).into_owned();
         if delimiter != 0 && memchr::memchr(0, bytes).is_some() {
@@ -2527,7 +2610,7 @@ fn read_raw_record(
             escaped: Vec::new(),
         }
     };
-    match reader.next_record_bounded(delimiter, limit) {
+    Ok(match reader.next_record_bounded(delimiter, limit) {
         Ok(Some(bytes)) => match bytes.strip_suffix(&[delimiter]) {
             Some(line) => (decode(line), 0),
             None => (decode(bytes), 1),
@@ -2538,18 +2621,21 @@ fn read_raw_record(
             // read consumes the prefix even on failure, including the byte
             // that proved the record too long.
             let consumed = reader.buffer().len().min(limit.saturating_add(1));
-            let result = if let RecordReadError::Signal(status) = error {
-                (ReadLine::default(), status)
-            } else {
-                if matches!(error, RecordReadError::Limit) {
-                    eprintln!("jsh: read: input exceeds {limit} bytes");
+            let result = match error {
+                RecordReadError::Signal(status) => (ReadLine::default(), status),
+                RecordReadError::Io(error) => {
+                    reader.consume(consumed);
+                    return Err(error);
                 }
-                (decode(&reader.buffer()[..consumed.min(limit)]), 1)
+                RecordReadError::Limit => {
+                    eprintln!("jsh: read: input exceeds {limit} bytes");
+                    (decode(&reader.buffer()[..consumed.min(limit)]), 1)
+                }
             };
             reader.consume(consumed);
             result
         }
-    }
+    })
 }
 
 #[test]
@@ -2561,16 +2647,16 @@ fn raw_read_over_limit_consumes_the_overflow_byte_once() {
     file.write_all(b"abcXtail\n").unwrap();
     file.rewind().unwrap();
     let mut reader = crate::stream::RecordReader::for_read(file.as_fd()).unwrap();
-    let (line, status) = read_raw_record(&mut reader, b'\n', 3);
+    let (line, status) = read_raw_record(&mut reader, b'\n', 3).unwrap();
     assert_eq!((line.text.as_str(), status), ("abc", 1));
-    let (line, status) = read_raw_record(&mut reader, b'\n', 5);
+    let (line, status) = read_raw_record(&mut reader, b'\n', 5).unwrap();
     assert_eq!((line.text.as_str(), status), ("tail", 0));
 }
 
 fn read_chars(
     options: &ReadOptions,
-    mut next: impl FnMut() -> Result<Option<u8>, i32>,
-) -> (ReadLine, i32) {
+    mut next: impl FnMut() -> Result<Option<u8>, RecordReadError>,
+) -> std::io::Result<(ReadLine, i32)> {
     let mut line = ReadLine::default();
     let mut count = 0usize;
     let mut pending_byte = None;
@@ -2586,7 +2672,9 @@ fn read_chars(
                 c
             }
             Ok(None) => break 1,
-            Err(status) => break status,
+            Err(RecordReadError::Signal(status)) => break status,
+            Err(RecordReadError::Io(error)) => return Err(error),
+            Err(RecordReadError::Limit) => break 1,
         };
         if bytes_read > MAX_READ_BYTES {
             eprintln!("jsh: read: input exceeds {MAX_READ_BYTES} bytes");
@@ -2624,7 +2712,7 @@ fn read_chars(
             line.text.truncate(end);
         }
     }
-    (line, status)
+    Ok((line, status))
 }
 
 /// Read one character. Both file and pipe paths use the same UTF-8 rules.
@@ -2632,9 +2720,9 @@ fn read_chars(
 /// as U+FFFD. Returns the character and its width in bytes, or `None` at end
 /// of input.
 fn read_char(
-    next: &mut impl FnMut() -> Result<Option<u8>, i32>,
+    next: &mut impl FnMut() -> Result<Option<u8>, RecordReadError>,
     pending: &mut Option<u8>,
-) -> Result<Option<(char, usize)>, i32> {
+) -> Result<Option<(char, usize)>, RecordReadError> {
     let first = match pending.take() {
         Some(byte) => byte,
         None => match next()? {
@@ -2774,25 +2862,25 @@ fn read_fd_interruptibly(
     fd: std::os::fd::RawFd,
     buffer: &mut [u8],
     deadline: Option<std::time::Instant>,
-) -> Result<usize, i32> {
+) -> Result<usize, RecordReadError> {
     loop {
         if let Some(status) = crate::signal::pending_status() {
-            return Err(status);
+            return Err(RecordReadError::Signal(status));
         }
         if let Some(deadline) = deadline {
             let now = std::time::Instant::now();
             if now >= deadline {
-                return Err(READ_TIMEOUT_STATUS);
+                return Err(RecordReadError::Signal(READ_TIMEOUT_STATUS));
             }
             let remaining = deadline.duration_since(now);
             let millis = remaining
                 .as_millis()
                 .saturating_add(u128::from(remaining.subsec_nanos() % 1_000_000 != 0));
-            if !poll_read_fd(fd, millis.min(100) as i32)? {
+            if !poll_read_fd(fd, millis.min(100) as i32).map_err(RecordReadError::Signal)? {
                 continue;
             }
             if std::time::Instant::now() >= deadline {
-                return Err(READ_TIMEOUT_STATUS);
+                return Err(RecordReadError::Signal(READ_TIMEOUT_STATUS));
             }
         }
         let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
@@ -2800,10 +2888,10 @@ fn read_fd_interruptibly(
             Ok(read) => return Ok(read),
             Err(nix::errno::Errno::EINTR) => {
                 if let Some(status) = crate::signal::pending_status() {
-                    return Err(status);
+                    return Err(RecordReadError::Signal(status));
                 }
             }
-            Err(_) => return Err(1),
+            Err(error) => return Err(RecordReadError::Io(error.into())),
         }
     }
 }
@@ -3272,7 +3360,7 @@ fn is_executable(path: &str) -> bool {
 /// substitution enforces its ERR-trap inheritance effect. Remembered but not
 /// otherwise enforced today: allexport, braceexpand, functrace, hashall,
 /// histexpand, history, ignoreeof, interactive-comments, keyword, monitor,
-/// noclobber, noexec, nolog, notify, onecmd, physical, posix, privileged,
+/// noclobber, noexec, nolog, notify, onecmd, physical, privileged,
 /// verbose. Rejecting them instead would be worse: bash accepts them, so
 /// `set -a` in a real script must not become a hard error.
 pub(crate) const SET_OPTIONS: &[(&str, Option<char>)] = &[
@@ -5200,7 +5288,7 @@ fn builtin_wait(args: &[String], state: &mut ShellState) -> i32 {
 /// Every `shopt` name bash knows, in the order bash lists them, paired with the
 /// value a fresh bash reports for it.
 ///
-/// jsh enforces the globbing and navigation options; the rest are remembered in
+/// jsh enforces globbing, navigation and sourcepath. Other options are remembered in
 /// `shell_opts.shopt_opts` so a `.bashrc` that opens with `shopt -s histappend`
 /// starts a shell instead of an error, and `shopt histappend` still answers
 /// with what was set. Rejecting them would be worse than remembering them: the

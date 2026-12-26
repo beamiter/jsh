@@ -1,6 +1,7 @@
 //! `mapfile` / `readarray`: read lines (or `-d`-delimited records) from a
 //! file descriptor into an indexed array.
 
+use super::parse_read_count as parse_count;
 use crate::environment::ShellState;
 use crate::stream::{RecordReadError, RecordReader};
 use crate::variables::{IndexedArray, PackedRecords, MAX_MAPFILE_BYTES, MAX_MAPFILE_RECORDS};
@@ -11,18 +12,6 @@ use std::os::fd::RawFd;
 const DEFAULT_CALLBACK_QUANTUM: usize = 5000;
 
 const USAGE: &str = "mapfile: usage: mapfile [-d delim] [-n count] [-O origin] [-s count] [-t] [-u fd] [-C callback] [-c quantum] [array]";
-
-// Bash reads a signed decimal first (so -0 is legal), then checks the
-// unsigned int range. Only spaces and tabs may follow the number.
-fn parse_count(value: &str) -> Option<u32> {
-    value
-        .trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r'])
-        .trim_end_matches([' ', '\t'])
-        .parse::<i64>()
-        .ok()?
-        .try_into()
-        .ok()
-}
 
 fn read_record(reader: &mut RecordReader, delimiter: u8) -> Result<Option<&[u8]>, i32> {
     match reader.next_record_slice(delimiter) {
@@ -111,6 +100,10 @@ pub(super) fn builtin_mapfile(name: &str, args: &[String], state: &mut ShellStat
     let mut quantum = DEFAULT_CALLBACK_QUANTUM;
     let mut index = 0;
     while let Some(arg) = args.get(index) {
+        if arg == "--help" {
+            super::builtin_help(&[name.to_owned()], state);
+            return 2;
+        }
         if arg == "--" {
             index += 1;
             break;
@@ -132,10 +125,10 @@ pub(super) fn builtin_mapfile(name: &str, args: &[String], state: &mut ShellStat
             // The option's value is the rest of this word, or the next word.
             let attached = &arg[1 + at + flag.len_utf8()..];
             let value = if !attached.is_empty() {
-                attached.to_string()
+                attached
             } else if let Some(next) = args.get(index) {
                 index += 1;
-                next.clone()
+                next.as_str()
             } else {
                 eprintln!("jsh: {name}: -{flag}: option requires an argument");
                 eprintln!("{USAGE}");
@@ -144,7 +137,7 @@ pub(super) fn builtin_mapfile(name: &str, args: &[String], state: &mut ShellStat
             match flag {
                 // `-d ''` reads NUL-terminated records.
                 'd' => delimiter = value.bytes().next().unwrap_or(0),
-                'n' => match parse_count(&value) {
+                'n' => match parse_count(value) {
                     Some(0) => max_records = None,
                     Some(count) => max_records = Some(count as usize),
                     None => {
@@ -152,29 +145,29 @@ pub(super) fn builtin_mapfile(name: &str, args: &[String], state: &mut ShellStat
                         return 1;
                     }
                 },
-                'O' => match parse_count(&value) {
+                'O' => match parse_count(value) {
                     Some(start) => origin = Some(start),
                     None => {
                         eprintln!("jsh: {name}: {value}: invalid array origin");
                         return 1;
                     }
                 },
-                's' => match parse_count(&value) {
+                's' => match parse_count(value) {
                     Some(count) => skip = count as usize,
                     None => {
                         eprintln!("jsh: {name}: {value}: invalid line count");
                         return 1;
                     }
                 },
-                'u' => match parse_count(&value).and_then(|n| RawFd::try_from(n).ok()) {
+                'u' => match parse_count(value).and_then(|n| RawFd::try_from(n).ok()) {
                     Some(number) => fd = number,
                     _ => {
                         eprintln!("jsh: {name}: {value}: invalid file descriptor specification");
                         return 1;
                     }
                 },
-                'C' => callback = Some(value),
-                _ => match parse_count(&value) {
+                'C' => callback = Some(value.to_owned()),
+                _ => match parse_count(value) {
                     Some(count) if count > 0 => quantum = count as usize,
                     _ => {
                         eprintln!("jsh: {name}: {value}: invalid callback quantum");

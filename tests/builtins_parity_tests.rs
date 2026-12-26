@@ -48,6 +48,86 @@ fn check(cases: &[(&str, &str, i32)]) {
 }
 
 #[test]
+fn source_searches_readable_files_using_the_shell_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("lib")).unwrap();
+    std::fs::create_dir_all(root.join("skip/setup")).unwrap();
+    for file in ["setup", "lib/setup"] {
+        std::fs::write(root.join(file), r#"echo "${BASH_SOURCE[0]}|$1""#).unwrap();
+    }
+    let script = r#"
+source setup a
+. ./setup b
+export -n PATH
+PATH=missing:lib/
+. setup c
+shopt -u sourcepath
+. setup d
+shopt -s sourcepath
+PATH=:lib
+. setup e
+PATH=missing
+. setup f
+PATH=
+. setup g
+unset PATH
+. setup h
+"#;
+    let (stdout, status) = run_in(root, "skip:lib", script);
+    assert_eq!(status, 0);
+    assert_eq!(
+        stdout,
+        "lib/setup|a\n./setup|b\nlib/setup|c\nsetup|d\n./setup|e\nsetup|f\nsetup|g\nsetup|h\n"
+    );
+
+    // POSIX mode disables the implicit current-directory fallback.
+    let (stdout, status) = run_in(root, "missing", "set -o posix; . setup; echo reached");
+    assert_eq!((stdout.as_str(), status), ("", 1));
+    let (stdout, status) = run_in(root, "missing", "set -o posix; . ./setup i");
+    assert_eq!((stdout.as_str(), status), ("./setup|i\n", 0));
+}
+
+#[test]
+fn read_count_validation_and_io_errors_preserve_targets() {
+    check(&[
+        // A rejected count consumes no input.
+        (
+            r#"{ v=old; read -n 2147483648 v; echo "$?:$v"; read -r next; echo "$next"; } <<< payload"#,
+            "1:old\npayload\n",
+            0,
+        ),
+        (
+            r#"read -n ' +2 ' v <<< abcd; echo "$?:$v"; read -N -0 v <<< abcd; echo "$?:$v""#,
+            "0:ab\n0:\n",
+            0,
+        ),
+        // -N remains in force when -n updates the requested count.
+        (
+            r#"read -N 2 -n 4 v <<< $'ab\ncd'; printf '<%s>' "$v""#,
+            "<ab\nc>",
+            0,
+        ),
+        // Unlike EOF, a failed read cannot overwrite the old value.
+        (
+            r#"exec 3>/dev/null; v=old; read -r -u 3 v; echo "$?:$v"; read -n 0 -u 3 v; echo "$?:$v""#,
+            "1:old\n1:\n",
+            0,
+        ),
+        (
+            r#"exec 3<.; a=(old); read -u 3 -a a; echo "$?:${a[*]}""#,
+            "1:old\n",
+            0,
+        ),
+        (
+            r#"read -r --help >/dev/null; echo $?; mapfile -t --help >/dev/null; echo $?; readarray --help >/dev/null; echo $?"#,
+            "2\n2\n2\n",
+            0,
+        ),
+    ]);
+}
+
+#[test]
 fn getopts_resets_inherited_values_but_keeps_them_exported() {
     let output = Command::new(env!("CARGO_BIN_EXE_jsh"))
         .args([
