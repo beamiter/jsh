@@ -486,14 +486,14 @@ fn run_standalone(
             Ok(()) => 0,
             Err(error) => {
                 if error.kind() != std::io::ErrorKind::Interrupted {
-                    eprintln!("jsh: {error}");
+                    crate::io_guard::diagnostic(format_args!("jsh: {error}"));
                 }
                 1
             }
         },
         Err(status) => {
             if let Some(error) = pipeline_data::take_stream_error() {
-                eprintln!("jsh: {error}");
+                crate::io_guard::diagnostic(format_args!("jsh: {error}"));
             }
             status
         }

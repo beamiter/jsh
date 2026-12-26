@@ -42,7 +42,7 @@ pub(crate) fn reader_args<'a>(name: &str, args: &'a [String]) -> Result<ReaderAr
 }
 
 fn usage(message: String) -> i32 {
-    eprintln!("{message}");
+    crate::io_guard::diagnostic(format_args!("{message}"));
     2
 }
 
@@ -301,7 +301,7 @@ fn stdin_reader(read_ahead: bool) -> crate::stream::BoundedFdReader {
 pub(super) fn read_document(name: &str, path: &str) -> Result<Vec<u8>, i32> {
     crate::io_guard::read_regular_file_following(Path::new(path), MAX_OPEN_FILE_BYTES).map_err(
         |error| {
-            eprintln!("{name}: {path}: {error}");
+            crate::io_guard::diagnostic(format_args!("{name}: {path}: {error}"));
             1
         },
     )
@@ -320,7 +320,7 @@ fn file_reader(name: &str, path: &str) -> Result<BufReader<io::Take<PrivateFd>>,
             _ => BufReader::new(file),
         })
         .map_err(|error| {
-            eprintln!("{name}: {path}: {error}");
+            crate::io_guard::diagnostic(format_args!("{name}: {path}: {error}"));
             1
         })
 }
@@ -337,7 +337,7 @@ pub(crate) fn document_bytes(
         PipelineData::Empty => Ok(Vec::new()),
         PipelineData::Bytes(bytes) => Ok(bytes),
         _ => {
-            eprintln!("{name}: expected text input");
+            crate::io_guard::diagnostic(format_args!("{name}: expected text input"));
             Err(1)
         }
     }
@@ -955,15 +955,15 @@ pub(super) fn vb_from_csv(
     }
     let bytes = document_bytes("from-csv", input, &[])?;
     let s = std::str::from_utf8(&bytes).map_err(|error| {
-        eprintln!(
+        crate::io_guard::diagnostic(format_args!(
             "from-csv: invalid UTF-8 at byte {}",
             error.valid_up_to() + 1
-        );
+        ));
         1
     })?;
     let mut rows = crate::structured::csv_records(s);
     let report_error = |error| {
-        eprintln!("from-csv: {error}");
+        crate::io_guard::diagnostic(format_args!("from-csv: {error}"));
         1
     };
     let Some(headers) = rows.next().transpose().map_err(report_error)? else {

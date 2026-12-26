@@ -17,6 +17,13 @@ use std::time::{Duration, Instant};
 const SAFE_READ_FLAGS: i32 = nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// The user's stderr may share a failing destination with stdout.
+/// Keep the command's exit status even when reporting its error fails.
+#[cold]
+pub(crate) fn diagnostic(message: std::fmt::Arguments<'_>) {
+    let _ = writeln!(io::stderr().lock(), "{message}");
+}
+
 /// When a stream reads the same regular file that stdout appends to,
 /// stop at the size observed before producing any rows. Compare open
 /// descriptors so that hard links and inherited redirects work too.

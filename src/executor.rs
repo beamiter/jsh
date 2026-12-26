@@ -1339,13 +1339,16 @@ fn execute_value_pipeline(cmds: &[Command], state: &mut ShellState) -> Result<()
         let f = match crate::value_builtins::value_builtin(name) {
             Some(f) => f,
             None => {
-                eprintln!("jsh: {}: not value-aware (shouldn't happen)", name);
+                crate::io_guard::diagnostic(format_args!(
+                    "jsh: {}: not value-aware (shouldn't happen)",
+                    name
+                ));
                 return Err((i, 1));
             }
         };
         if let Some(sig) = crate::signature::SIGNATURES.get(name.as_str()) {
             if let Err(msg) = sig.validate_args(args) {
-                eprintln!("jsh: {}", msg);
+                crate::io_guard::diagnostic(format_args!("jsh: {}", msg));
                 state.set_error(msg, 2);
                 return Err((i, 2));
             }
@@ -1367,7 +1370,9 @@ fn execute_value_pipeline(cmds: &[Command], state: &mut ShellState) -> Result<()
                     Ok(bytes) if !bytes.is_empty() => data = PipelineData::Bytes(bytes),
                     Ok(_) => {}
                     Err(error) => {
-                        eprintln!("jsh: value pipeline stdin: {error}");
+                        crate::io_guard::diagnostic(format_args!(
+                            "jsh: value pipeline stdin: {error}"
+                        ));
                         state.last_exit_code = 1;
                         return Err((i, 1));
                     }
@@ -1388,7 +1393,7 @@ fn execute_value_pipeline(cmds: &[Command], state: &mut ShellState) -> Result<()
                 // A lazy upstream stage that failed explains why this stage
                 // saw a truncated input; nothing else has reported it.
                 if let Some(error) = crate::pipeline_data::take_stream_error() {
-                    eprintln!("jsh: {error}");
+                    crate::io_guard::diagnostic(format_args!("jsh: {error}"));
                     state.set_error(error.message, code);
                     return Err((error.stage.unwrap_or(i), code));
                 }
@@ -1403,7 +1408,7 @@ fn execute_value_pipeline(cmds: &[Command], state: &mut ShellState) -> Result<()
                 if e.kind() == std::io::ErrorKind::Interrupted {
                     return Err((i, crate::signal::pending_status().unwrap_or(1)));
                 }
-                eprintln!("jsh: {}", e);
+                crate::io_guard::diagnostic(format_args!("jsh: {}", e));
                 let stage = e
                     .get_ref()
                     .and_then(|error| error.downcast_ref::<crate::pipeline_data::StreamFailure>())
@@ -3037,7 +3042,7 @@ fn execute_simple_body(
                     other => crate::pipeline_data::PipelineData::Values(vec![other]),
                 };
                 if let Err(e) = pd.write_to_stdout() {
-                    eprintln!("jsh: {}", e);
+                    crate::io_guard::diagnostic(format_args!("jsh: {}", e));
                     return 1;
                 }
                 return 0;

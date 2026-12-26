@@ -558,7 +558,7 @@ fn numeric_sample(row: &Value, field: Option<&str>) -> Option<NumericValue> {
 }
 
 fn no_numbers() -> Result<PipelineData, i32> {
-    eprintln!("math: no numeric values");
+    crate::io_guard::diagnostic(format_args!("math: no numeric values"));
     Err(1)
 }
 
@@ -568,7 +568,7 @@ pub(super) fn vb_math(
     state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
     let Some(op) = args.first().map(String::as_str) else {
-        eprintln!("Usage: math <op> [field]  (aggregations: sum|avg|min|max|stddev|variance|median|p0..p100|product;  per-element: abs|ceil|floor|round|sqrt|log|log2|log10)");
+        crate::io_guard::diagnostic(format_args!("Usage: math <op> [field]  (aggregations: sum|avg|min|max|stddev|variance|median|p0..p100|product;  per-element: abs|ceil|floor|round|sqrt|log|log2|log10)"));
         return Err(1);
     };
     if let Some(apply) = elementwise(op) {
@@ -592,7 +592,7 @@ pub(super) fn vb_math(
         });
     }
     let Some(fold) = Fold::new(op).filter(|f| !matches!(f, Fold::Count)) else {
-        eprintln!("math: unknown op '{op}'");
+        crate::io_guard::diagnostic(format_args!("math: unknown op '{op}'"));
         return Err(1);
     };
     let field = args.get(1).map(String::as_str);
@@ -614,7 +614,7 @@ fn math_result(
         return no_numbers();
     }
     let result = accumulator.finish().map_err(|message| {
-        eprintln!("{message}");
+        crate::io_guard::diagnostic(format_args!("{message}"));
         if let Some(state) = state {
             state.set_error(message.to_owned(), 1);
         }
@@ -822,7 +822,7 @@ impl Summary {
 
     fn finish_group(&self, group: Group, state: &mut ShellState) -> Result<Value, i32> {
         self.finish(group).map_err(|msg| {
-            eprintln!("{msg}");
+            crate::io_guard::diagnostic(format_args!("{msg}"));
             state.set_error(msg, 1);
             1
         })
@@ -964,7 +964,7 @@ pub(super) fn vb_summarize(
 ) -> Result<PipelineData, i32> {
     let plan = Summary::parse(args).map_err(|detail| {
         let msg = format!("summarize: {detail}");
-        eprintln!("{msg}");
+        crate::io_guard::diagnostic(format_args!("{msg}"));
         state.set_error(msg, 2);
         2
     })?;

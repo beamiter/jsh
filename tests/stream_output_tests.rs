@@ -712,3 +712,42 @@ fn to_ndjson_flushes_a_complete_record_before_the_next_input_arrives() {
         assert_eq!(transcript, "{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n", "{script}");
     }
 }
+
+#[test]
+fn a_failing_diagnostic_does_not_abort_numeric_queries() {
+    if !std::path::Path::new("/dev/full").exists() {
+        return;
+    }
+    let work = tempfile::tempdir().unwrap();
+    let path = work.path().join("input");
+    for (query, input) in [
+        ("from-ndjson --strict | count", "{}\n"),
+        ("from-ndjson --strict | math sum n", "{\"n\":7}\n"),
+        ("from-ndjson --strict | math sum n", "{\n"),
+        ("from-ndjson --strict | math sum n", ""),
+        (
+            "from-ndjson --strict | math sum n",
+            "{\"n\":9223372036854775807}\n{\"n\":1}\n",
+        ),
+        ("from-ndjson --strict missing | count", ""),
+        ("from-csv | math sum n", "n\n1\n"),
+        ("from-json --stream | count", "[]"),
+    ] {
+        std::fs::write(&path, input).unwrap();
+        for prefix in ["", ":; "] {
+            let full = std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap();
+            let status = Command::new(env!("CARGO_BIN_EXE_jsh"))
+                .current_dir(work.path())
+                .args(["--norc", "-c", &format!("{prefix}{query}")])
+                .stdin(std::fs::File::open(&path).unwrap())
+                .stdout(full.try_clone().unwrap())
+                .stderr(full)
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(1), "{prefix}{query}, {input:?}");
+        }
+    }
+}

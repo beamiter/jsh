@@ -308,12 +308,6 @@ fn set_trap(state: &mut ShellState, target: TrapTarget, action: Option<&str>) {
 
 const TRAP_USAGE: &str = "trap: usage: trap [-Plp] [[action] signal_spec ...]";
 
-// stderr can point at the same failing destination as stdout. A second
-// write error must not abort the shell or replace the builtin's status.
-fn trap_diagnostic(message: std::fmt::Arguments<'_>) {
-    let _ = writeln!(std::io::stderr().lock(), "{message}");
-}
-
 /// The `trap` builtin.
 pub fn builtin_trap(args: &[String], state: &mut ShellState) -> i32 {
     let mut args = args;
@@ -333,8 +327,10 @@ pub fn builtin_trap(args: &[String], state: &mut ShellState) -> i32 {
                         'p' => print = true,
                         'P' => actions_only = true,
                         _ => {
-                            trap_diagnostic(format_args!("jsh: trap: -{flag}: invalid option"));
-                            trap_diagnostic(format_args!("{TRAP_USAGE}"));
+                            crate::io_guard::diagnostic(format_args!(
+                                "jsh: trap: -{flag}: invalid option"
+                            ));
+                            crate::io_guard::diagnostic(format_args!("{TRAP_USAGE}"));
                             return 2;
                         }
                     }
@@ -345,11 +341,11 @@ pub fn builtin_trap(args: &[String], state: &mut ShellState) -> i32 {
         }
     }
     if actions_only && print {
-        trap_diagnostic(format_args!("jsh: trap: cannot specify both -p and -P"));
+        crate::io_guard::diagnostic(format_args!("jsh: trap: cannot specify both -p and -P"));
         return 2;
     }
     if actions_only && args.is_empty() {
-        trap_diagnostic(format_args!(
+        crate::io_guard::diagnostic(format_args!(
             "jsh: trap: -P requires at least one signal name"
         ));
         return 2;
@@ -374,7 +370,7 @@ pub fn builtin_trap(args: &[String], state: &mut ShellState) -> i32 {
         return print_traps(state, args, actions_only);
     }
     if matches!(args, [only] if only == "-") {
-        trap_diagnostic(format_args!("{TRAP_USAGE}"));
+        crate::io_guard::diagnostic(format_args!("{TRAP_USAGE}"));
         return 2;
     }
 
@@ -395,7 +391,7 @@ pub fn builtin_trap(args: &[String], state: &mut ShellState) -> i32 {
                 set_trap(state, target, action);
             }
             None => {
-                trap_diagnostic(format_args!(
+                crate::io_guard::diagnostic(format_args!(
                     "jsh: trap: {spec}: invalid signal specification"
                 ));
                 status = 1;
@@ -460,7 +456,7 @@ fn print_traps(state: &ShellState, specs: &[String], actions_only: bool) -> i32 
                 }
             }
             None => {
-                trap_diagnostic(format_args!(
+                crate::io_guard::diagnostic(format_args!(
                     "jsh: trap: {spec}: invalid signal specification"
                 ));
                 status = 1;
@@ -475,7 +471,7 @@ fn print_traps(state: &ShellState, specs: &[String], actions_only: bool) -> i32 
 
 fn trap_output_status(result: std::io::Result<()>, status: i32) -> i32 {
     if let Err(error) = result {
-        trap_diagnostic(format_args!("jsh: trap: write error: {error}"));
+        crate::io_guard::diagnostic(format_args!("jsh: trap: write error: {error}"));
         return 1;
     }
     status
