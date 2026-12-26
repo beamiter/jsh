@@ -294,6 +294,8 @@ impl Default for RecordEnds {
 pub(crate) struct PackedRecords {
     text: String,
     ends: RecordEnds,
+    #[cfg(target_os = "linux")]
+    prefault_failed: bool,
     // Preserve the public &String iterator for callers that require it.
     // Shell reads and printf can use slices without populating this cache.
     owned: OnceLock<Vec<Option<String>>>,
@@ -356,6 +358,35 @@ impl PackedRecords {
         }
     }
 
+    // Batch first-write faults for the pages this validated block will
+    // overwrite. A file size hint alone must never populate pages. Older
+    // kernels can reject the advice; push_str works unchanged either way.
+    #[cfg(target_os = "linux")]
+    fn prepare_pages(&mut self, bytes: usize) {
+        use nix::libc;
+        // SAFETY: sysconf reads a process constant and takes no pointers.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        if !page.is_power_of_two() || bytes < page {
+            return;
+        }
+        // SAFETY: borrowing only the spare capacity leaves the string's
+        // length and initialized UTF-8 bytes untouched.
+        let spare = unsafe { self.text.as_mut_vec().spare_capacity_mut() };
+        let dst = &mut spare[..bytes];
+        let pad = dst.as_ptr().align_offset(page);
+        let Some(aligned) = dst.get_mut(pad..) else {
+            return;
+        };
+        let len = aligned.len() & !(page - 1);
+        if len != 0 {
+            // SAFETY: only whole pages within this exclusive destination
+            // are advised. MADV_POPULATE_WRITE preserves their contents.
+            self.prefault_failed = unsafe {
+                libc::madvise(aligned.as_mut_ptr().cast(), len, libc::MADV_POPULATE_WRITE) != 0
+            };
+        }
+    }
+
     /// Append a validated block ending at a complete ASCII delimiter.
     pub(crate) fn push_block(&mut self, text: &str, delimiter: u8, count: usize) {
         debug_assert!(delimiter.is_ascii() && text.as_bytes().last() == Some(&delimiter));
@@ -365,6 +396,10 @@ impl PackedRecords {
         );
         let base = self.text.len();
         self.prepare_append(text.len());
+        #[cfg(target_os = "linux")]
+        if !self.prefault_failed && text.len() >= 32 * 1024 {
+            self.prepare_pages(text.len());
+        }
         self.text.push_str(text);
         let bytes = text.as_bytes();
         match &mut self.ends {
@@ -3642,6 +3677,25 @@ mod tests {
         assert!(globals.is_empty());
         assert!(may_be_in_env(first));
         assert!(may_be_in_env(second));
+    }
+
+    #[test]
+    fn packed_blocks_preserve_unaligned_prefixes_and_exact_reservations() {
+        for trim in [true, false] {
+            for prefix in [1, 4095, 4096, 4097] {
+                let first = format!("{}\n", "x".repeat(prefix - 1));
+                let block = "雪\n".repeat(16_383);
+                let input = format!("{first}{block}");
+                let mut records = PackedRecords::new(b'\n', trim);
+                records.reserve_input(input.len());
+                let capacity = records.text.capacity();
+                records.push_block(&first, b'\n', 1);
+                records.push_block(&block, b'\n', 16_383);
+                assert_eq!(records.text.capacity(), capacity);
+                assert_eq!(records.text, input);
+                assert_eq!(records.get(16_383), Some(if trim { "雪" } else { "雪\n" }));
+            }
+        }
     }
 
     #[test]
