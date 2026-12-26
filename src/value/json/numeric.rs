@@ -30,11 +30,10 @@ fn integer_rows<'a, const N: usize>(
             break;
         };
         let before = rest.len();
-        while let Some((values, used)) = row.scan(rest) {
-            rest = &rest[used..];
-            if !visit(values) {
-                return rest;
-            }
+        let (tail, keep_going) = row.consume_run(rest, &mut visit);
+        rest = tail;
+        if !keep_going {
+            return rest;
         }
         if rest.len() == before {
             break;
@@ -415,8 +414,8 @@ const _: () = assert!(WINDOW <= u8::MAX as usize);
 /// each byte. Exact bytes have width zero. This lets the compiler compare
 /// a whole row in parallel, without skipping validation of ignored fields.
 struct IntegerRow<const N: usize> {
-    lower: [u8; WINDOW],
-    width: [u8; WINDOW],
+    offset: [u8; WINDOW],
+    limit: [i8; WINDOW],
     used: u8,
     fields: [Digits; N],
 }
@@ -429,6 +428,24 @@ struct Digits {
 }
 
 impl<const N: usize> IntegerRow<N> {
+    // Keep the template immutable throughout the run. This lets the
+    // compiler hoist its validation masks and digit bounds out of the
+    // loop even when the caller switches templates between runs.
+    #[inline(never)]
+    fn consume_run<'a>(
+        &self,
+        mut rest: &'a [u8],
+        visit: &mut impl FnMut([i64; N]) -> bool,
+    ) -> (&'a [u8], bool) {
+        while let Some((values, used)) = self.scan(rest) {
+            rest = &rest[used..];
+            if !visit(values) {
+                return (rest, false);
+            }
+        }
+        (rest, true)
+    }
+
     fn learn_row(input: &[u8], names: [&str; N], boundary: JsonRecordEnd) -> Option<Self> {
         let row = Self::learn_terminated(input, names, boundary)?;
         // A single validated line can be the end of a run at a buffer
@@ -470,9 +487,9 @@ impl<const N: usize> IntegerRow<N> {
                 before + 1 + spaces(after)
             }
         };
-        // lower still contains the original bytes after the object. Require
-        // an exact terminator within the window.
-        row.width.get_mut(end..end + len)?.fill(0);
+        // Offsets beyond the object still encode the original input.
+        // Zero width (encoded as i8::MIN) requires an exact terminator.
+        row.limit.get_mut(end..end + len)?.fill(i8::MIN);
         row.used += len as u8;
         Some(row)
     }
@@ -535,9 +552,13 @@ impl<const N: usize> IntegerRow<N> {
         // Bytes after the closing brace belong to the caller, which still
         // checks LF/CRLF or the array delimiter before committing a row.
         width[used..].fill(u8::MAX);
+        // Bias both operands once when learning the row. Subtracting
+        // (lower ^ 128) modulo 256 flips the high bit of (byte - lower),
+        // mapping unsigned 0..=255 to signed -128..=127 in order. This
+        // permits a direct signed SIMD compare even with SSE2.
         Some(Self {
-            lower,
-            width,
+            offset: lower.map(|min| min ^ 0x80),
+            limit: width.map(|span| (span ^ 0x80) as i8),
             used: used as u8,
             fields,
         })
@@ -552,11 +573,11 @@ impl<const N: usize> IntegerRow<N> {
         // are unconstrained, so short rows need only the first 64 bytes.
         let mut valid = true;
         for (i, &byte) in input[..64].iter().enumerate() {
-            valid &= byte.wrapping_sub(self.lower[i]) <= self.width[i];
+            valid &= (byte.wrapping_sub(self.offset[i]) as i8) <= self.limit[i];
         }
         if self.used > 64 {
             for (i, &byte) in input[64..].iter().enumerate() {
-                valid &= byte.wrapping_sub(self.lower[64 + i]) <= self.width[64 + i];
+                valid &= (byte.wrapping_sub(self.offset[64 + i]) as i8) <= self.limit[64 + i];
             }
         }
         if !valid {
@@ -574,7 +595,11 @@ impl Digits {
     fn decode(self, input: &[u8; WINDOW]) -> i64 {
         let len = self.end - self.start;
         if len <= 8 {
-            if let Some(&bytes) = input[usize::from(self.start)..].first_chunk::<8>() {
+            // A single optional lookup lets the run loop hoist the bounds check.
+            if let Some(&bytes) = input
+                .get(usize::from(self.start)..)
+                .and_then(|tail| tail.first_chunk::<8>())
+            {
                 // All digits have already been validated. Keep their low
                 // nibbles and shift out any bytes beyond the field, padding
                 // the most significant decimal places with zeroes.
@@ -765,6 +790,64 @@ mod tests {
             });
             assert_eq!(count, expected.len());
             assert_eq!(tail, bad.as_bytes());
+        }
+    }
+
+    #[test]
+    fn dynamic_width_runs_stop_on_the_exact_record_requested() {
+        let mut data = String::new();
+        let mut ends = Vec::new();
+        for i in 0..48 {
+            data.push_str(&format!(
+                "{{\"tag\":\"s{}\",\"n\":{},\"other\":{}}}\r\n",
+                i % 16,
+                100 + i,
+                i % 10
+            ));
+            ends.push(data.len());
+        }
+        data.push_str(&" ".repeat(WINDOW));
+        for (stop, &end) in ends.iter().enumerate() {
+            let mut seen = 0;
+            let tail = integer_rows(data.as_bytes(), ["n"], JsonRecordEnd::Line, |[n]| {
+                assert_eq!(n, 100 + seen as i64);
+                seen += 1;
+                seen <= stop
+            });
+            assert_eq!(seen, stop + 1);
+            assert_eq!(tail, &data.as_bytes()[end..]);
+        }
+    }
+
+    #[test]
+    fn biased_ranges_accept_all_and_only_the_learned_bytes() {
+        let text = "{\"key\":\" !#[]a华\",\"n\":42}\r\n";
+        let mut bytes = padded(text.as_bytes());
+        let row = IntegerRow::learn_terminated(&bytes, ["n"], JsonRecordEnd::Line).unwrap();
+        let tag = text.find(' ').unwrap();
+        let number = text.find("42").unwrap();
+        for i in 0..WINDOW {
+            let original = bytes[i];
+            for byte in 0..=255 {
+                bytes[i] = byte;
+                let valid = if i >= text.len() {
+                    true
+                } else if (tag..tag + 6).contains(&i) {
+                    match (i - tag) / 2 {
+                        0 => (b' '..=b'!').contains(&byte),
+                        1 => (b'#'..=b'[').contains(&byte),
+                        _ => (b']'..=127).contains(&byte),
+                    }
+                } else if i == number {
+                    (b'1'..=b'9').contains(&byte)
+                } else if i == number + 1 {
+                    byte.is_ascii_digit()
+                } else {
+                    byte == original
+                };
+                assert_eq!(row.scan(&bytes).is_some(), valid, "offset {i}, byte {byte}");
+            }
+            bytes[i] = original;
         }
     }
 
