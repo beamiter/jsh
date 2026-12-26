@@ -639,11 +639,13 @@ comment after the last argument can end the line. A whole double-quoted
 argument can be `"$0"`, `"$#"` or a supplied `"$1"` through `"$9"`.
 A final `"$@"` reuses the argument strings. Formats such as `printf "%s\n" "$@"`
 can take the same shortcut when double quoting leaves the backslash intact.
-Mixed words, missing parameters, escaped quotes and operators still go
-through the parser. Commands that
-need shell state, including `printf -v` and `printf %n`, use normal dispatch.
-Other expansions, redirects, assignments and supervised Workspace commands
-also use normal dispatch. Syntax checks of a bare script name use the same
+After parsing, a single builtin can also use a quoted argument such
+as `"$1:$2"` or `"$HOST:$PORT"`. A few inherited values can come from
+one environment snapshot. Unset variables, names initialized by the
+shell, parameter operators, substitutions and unquoted expansions
+still use normal dispatch. So do assignments, redirections, `printf -v`,
+`printf %n` and supervised Workspace commands.
+Syntax checks of a bare script name use the same
 current-directory and PATH search as execution.
 
 A fresh CLI can also run a complete numeric stream query without
@@ -776,22 +778,38 @@ evaluates each argument. `let NAME = EXPR`, with a bare `=`, remains jsh's
 typed binding.
 
 `printf` supports field flags, width and precision, dynamic `*` fields, and
-`%s`, `%b`, `%c`, `%n`, `%q`, `%Q`, `%d`, `%i`, `%u`, `%o`, `%x`, `%X`, `%f`, `%F`, `%e`,
-`%E`, `%g`, `%G` and `%(FORMAT)T`. Formats repeat over remaining arguments. `%b`
+`%s`, `%b`, `%c`, `%S`, `%C`, `%n`, `%q`, `%Q`, `%d`, `%i`, `%u`, `%o`, `%x`, `%X`,
+`%f`, `%F`, `%e`, `%E`, `%g`, `%G` and `%(FORMAT)T`. Formats repeat over
+remaining arguments. `%b`
 decodes escapes; `\c` in a `%b` argument stops output. `%q` quotes its argument
 for reuse as shell input, as bash does (`''`, backslash escapes, or `$'...'` for
-control characters). Bash 5.2's `%Q` applies a literal precision to the input
+control characters). `%Q` applies precision to the input
 before quoting. For example, `printf '%.2Q' 'a b'` prints `a` followed by a
 backslash and a space. With `%.2q` the space falls outside the two output
 bytes. `%(FORMAT)T` formats an epoch time with strftime in the local time zone
 (`TZ` is honored). Use `-1` or a missing argument for now, and `-2` for the
 shell's start time, including time spent waiting for input.
 
-Length modifiers `h`, `l`, `L`, `j`, `z` and `t` are accepted after width
-and precision. Jsh follows Bash 5.2 here. `printf '%hhd' 65537` prints
-`65537`, and `%lc` and `%ls` retain the byte behavior of `%c` and `%s`.
-Bash 5.3 handles wide characters differently. Its handling of empty
-dynamic fields and `%Q` dynamic precision also differs from Jsh.
+By default `printf` follows Bash 5.3 for these conversions. Set
+`JSH_PRINTF_COMPAT=5.2` in the environment or before one call to select
+Bash 5.2 behavior. Run `help printf` for a reminder.
+
+- `%.*Q` takes the precision from an argument. Bash 5.2 consumes this
+  argument but ignores its value. In the default mode, `%#q` and `%#Q`
+  request single quotes.
+- An explicit empty numeric argument or an overflowing integer reports
+  an error and sets a failing status. Missing numeric arguments still
+  default to zero. In 5.2 mode an empty number is zero and integer
+  overflow can produce a warning with status zero.
+- In UTF-8 locales `%lc` and `%C` select one character, and `%ls` and
+  `%S` measure width and precision in characters. `%n` still counts
+  bytes. In `C` and `POSIX` locales `%lc` and `%ls` retain byte behavior.
+  Use `%c` and `%s` for bytes. In those locales `%C` accepts ASCII
+  and `%S` requires zero precision. In 5.2 mode `%lc` and `%ls` use
+  bytes in every locale, and `%C` and `%S` are unsupported.
+- Length modifiers `h`, `l`, `L`, `j`, `z` and `t` do not narrow integer
+  arguments. For example, `printf '%hhd' 65537` prints `65537`.
+
 Use `printf --` before a format beginning with `-`.
 `printf -v NAME` (or `NAME[SUBSCRIPT]`) assigns up to the first NUL and
 limits formatted output to 64 MiB. Standard output retains embedded NULs.
@@ -815,7 +833,7 @@ and several plain `%s` conversions. A prefix assignment, redirection,
 xtrace or stateful format uses ordinary expansion.
 
 Width and precision are capped at 1,048,576 per field. Floating-point
-formatting uses `f64`. String precision counts bytes. As in Bash,
+formatting uses `f64`. Precision on `%s` counts bytes. As in Bash,
 `%c` writes just the first byte, even for a multibyte character. A scalar
 assigned by `printf -v` retains incomplete UTF-8 for direct use in
 `printf '%s' "$x"`, `echo`, plain copies like `y=$x`, exported values and
@@ -866,10 +884,15 @@ When filling an empty array sequentially, `mapfile` can validate complete
 records in the current buffer together. On a regular file,
 `mapfile -t -s 1 -n 10 rows` skips the first record, loads up to ten and
 leaves the next record for another reader on the same descriptor.
-Dense loads without callbacks store the text and end offsets together.
-Jsh may keep a trimmed ASCII delimiter in storage, at most one extra
-byte per record outside the text limit. When `printf` repeats the same separator, Jsh can write whole
-blocks. For example, to pass lines through the array, run
+Dense loads without callbacks can keep a trimmed ASCII delimiter,
+at most one extra byte per record outside the text limit. In this
+representation, the length and first and last values are available
+directly. The first interior lookup builds a shared offset table.
+A single `%s` followed by the same separator can write complete blocks.
+Changing to another one-byte suffix, such as `\0`, uses at most 64 KiB
+of scratch space. For more details, run `help mapfile`.
+
+For example, to pass lines through the array, run
 
 ```sh
 jsh -c 'mapfile -t rows || exit 1; printf "%s\n" "${rows[@]}"' < input.txt
@@ -1818,6 +1841,10 @@ streamed array reductions and interactive editing.
 The [script checks, bounded reads and completion report](docs/PERFORMANCE_CHECKS_2026-12-25.md)
 compares syntax checks, NDJSON counts and filters, partial file reads
 and live terminal completion with raw results from two rounds.
+The [rotating NDJSON and mapfile measurements](docs/PERFORMANCE_CYCLES_2026-12-26.md)
+include P95, P99 and the gap between them. Separate peak memory
+comparisons cover three earlier builds. The direct comparison also
+records context switches.
 The [dynamic NDJSON and mapfile report](docs/PERFORMANCE_TAILS_2026-12-25.md)
 compares direct launches, GNU time and a same-binary control.
 The [streaming query report](docs/PERFORMANCE_STREAMING_2026-12-25.md)
@@ -1897,6 +1924,11 @@ Use `--case commented_script` for a script with header and trailing comments,
 or `--case stream_query` for a filtered sum over a three-record file.
 Use `--case strict_script` or `--case strict_query` for the literal script
 or the three-record query with `-euo pipefail`.
+Use `--case quoted_fields` for joined positional values, `--case env_script`
+for two quoted values from a large environment and `--case env_state`
+to require an assignment with the same input. In the pipeline harness
+`mapfile_index` reads interior elements and `mapfile_nul_output` changes
+the output separator.
 Use `scripts/summarize_startup.py` and `scripts/summarize_pipelines.py` to pool
 paired reports from the same builds. The first estimates the change in P99
 launch latency. The second estimates changes in both P95 and P99 pipeline
@@ -1951,8 +1983,10 @@ comparison checks 1,120 combinations of search paths, shell options,
 filenames, builtins and input modes. It compares output, exit status
 and the presence of diagnostics with Bash 5.2. A separate
 60-case Linux gate checks stdout, stderr, status and selected files with
-no exceptions. The optional `python3 scripts/check_printf.py --jsh target/debug/jsh`
-audit compares stdout bytes, exit status and the presence of diagnostics.
+no exceptions. The optional `scripts/check_printf.py` audit compares
+stdout bytes, exit status and the presence of diagnostics. Choose the
+same version as your reference Bash using `--printf-compat 5.2` or
+`--printf-compat 5.3`. Without this flag the audit uses Jsh's default.
 It includes binary widths, byte counts and incomplete UTF-8, and exits with
 status 1 for any mismatch. Run the standard comparisons with
 
@@ -1967,8 +2001,10 @@ python3 scripts/check_source_path.py --jsh target/debug/jsh
 python3 scripts/bash_compat_gate.py --jsh target/debug/jsh
 ```
 
-For a deeper Linux check, add the 500-case `printf` comparison
-(including byte-valued scalars) and 59 background and inherited signal probes below.
+For a deeper Linux check, use the 500-case `printf` comparison including
+byte-valued scalars. Add `--version-cases` for 367 extra probes. The
+following commands assume that `/bin/bash` is 5.2. For 5.3 specify
+`--bash /path/to/bash-5.3` and omit `--printf-compat 5.2`.
 The signal comparison targets Bash 5.2, including on Bash 5.3 hosts.
 The numeric checks independently verify the sum or input error.
 Add `--shuffled` to `check_numeric_rows.py` to exercise unordered records.
@@ -1977,7 +2013,7 @@ release. The script startup comparison requires that reference and
 also checks redirection effects.
 
 ```sh
-python3 scripts/check_printf.py --jsh target/release/jsh --byte-cases
+python3 scripts/check_printf.py --jsh target/release/jsh --byte-cases --version-cases --printf-compat 5.2
 python3 scripts/check_background_signals.py --jsh target/release/jsh
 python3 scripts/check_numeric_rows.py --jsh target/release/jsh --baseline /path/to/old/jsh
 python3 scripts/check_literal_startup.py --jsh target/release/jsh --baseline /path/to/old/jsh

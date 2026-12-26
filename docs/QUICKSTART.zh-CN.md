@@ -170,19 +170,29 @@ python3 scripts/bench_startup.py --binary old /path/to/old/jsh \
 
 [动态 NDJSON 与 mapfile 尾延迟复测](PERFORMANCE_TAILS_2026-12-25.md)对每项主负载用两种方法各跑了 4,096 对。直接启动时，30 万行动态 NDJSON 求和的 P95 缩短了 9.0%，P99 缩短了 4.8%。`mapfile -t` 读入并用 `printf` 完整输出 30 万行的 P95 缩短了 26.0%，P99 缩短了 49.8%。两种计时方式下，数组完整输出的 P99 与 P95 更接近了。动态查询的 P99 变化区间仍跨过零。峰值内存中位数分别减少 460 KiB、增加 412 KiB。
 
-在仓库根目录运行以下命令可复算变化区间。区间以毫秒为单位，负数表示耗时缩短或 P99 与 P95 的间距缩小。如果区间跨过零，现有样本还不足以判断方向。`direct` 直接启动 jsh，`wrapped` 另用 GNU time 记录峰值内存，`same` 用同一个新版程序做对照。`tmpfs` 把测试输入和输出放在内存文件系统里，单独复测。
+[语法检查、分段读取与补全实测](PERFORMANCE_CHECKS_2026-12-25.md)包含两轮对照数据。检查带 1 万条流水线的函数时，峰值内存中位数从 34.5 MiB 降至约 3.6 MiB。对 30 万行 NDJSON 计数时，耗时中位数下降了 64% 至 69%。实际执行算术脚本时峰值内存略有增加，详见报告。
+
+[字段轮换、动态查询与数组内存复测](PERFORMANCE_CYCLES_2026-12-26.md)以 `76317aa` 为基线。交付版直接启动处理 30 万行时，字段轮换 NDJSON 的 P99 从 29.47 毫秒降至 22.43 毫秒。动态查询的 P99 从 34.79 毫秒降至 26.62 毫秒，变化区间仍跨过零。两项查询的峰值内存中位数分别增加 154 和 136 KiB。`mapfile` 完整输出的峰值内存中位数从 14,152 降至 13,256 KiB。主测和交付复测中，工作区文件上的完整输出 P99 都下降，tmpfs 上的结果方向相反。
+
+在仓库根目录运行下面的命令可以复算。`direct` 直接启动 jsh，`wrapped` 和交付复测中的 `blocking` 使用 GNU time 记录峰值内存，`tmpfs` 把输入和输出放在内存文件系统里，`same` 两边都运行新版。`prior` 和 `pretrim` 分别对比 `4daac10` 和 `6643df1`。耗时差和 P99 与 P95 的间距变化都用毫秒表示，负数表示缩短。变化区间跨零时，样本不足以判断方向。
 
 ```sh
-d=docs/performance/tails_2026-12-25
-python3 scripts/summarize_startup.py --case literal_script "$d"/startup-*.json
-python3 scripts/summarize_startup.py --case strict_script "$d"/startup-*.json
-python3 scripts/summarize_startup.py --case strict_query "$d"/startup-*.json
-for name in direct wrapped same additional controls tmpfs; do
+d=docs/performance/cycles_2026-12-26
+# 交付版复测
+for name in direct blocking tmpfs; do
+  python3 scripts/summarize_pipelines.py "$d/delivery/$name"-*.json
+done
+for name in literal_script quoted_fields env_script env_state; do
+  python3 scripts/summarize_startup.py --case "$name" "$d"/delivery/startup-*.json
+done
+# 八批主测
+for name in direct wrapped tmpfs same prior pretrim large controls; do
   python3 scripts/summarize_pipelines.py "$d/$name"-*.json
 done
+for name in literal_script strict_script quoted_fields env_script env_state; do
+  python3 scripts/summarize_startup.py --case "$name" "$d"/startup-*.json
+done
 ```
-
-[语法检查、分段读取与补全实测](PERFORMANCE_CHECKS_2026-12-25.md)包含两轮对照数据。检查带 1 万条流水线的函数时，峰值内存中位数从 34.5 MiB 降至约 3.6 MiB。对 30 万行 NDJSON 计数时，耗时中位数下降了 64% 至 69%。实际执行算术脚本时峰值内存略有增加，详见报告。
 
 ## 启动时启用 Bash 常用选项
 
@@ -211,6 +221,8 @@ printf '<%s>\n' 'first item' ''
 ```
 
 也可以把最后一行换成 `printf "<%s>\n" "$@"`，在终端运行 `jsh --argv0 worker -- ./demo.jsh 'first item' ''`。脚本读取 `./demo.jsh`，`$0` 是 `worker`，`$1` 和 `$2` 分别是带空格的字符串和空字符串。单命令脚本中的双引号格式可以保留传给 `printf` 的 `\n`。
+
+单条内建命令里，双引号可以把位置参数和已设置的环境变量拼成一个参数。例如 `HOST=localhost PORT=8080 jsh -c 'echo "$HOST:$PORT"'` 输出 `localhost:8080`。jsh 可以直接从环境快照中取值。遇到未设置的变量、`$PWD` 等由 Shell 初始化的变量，或带运算符的展开，仍走完整执行流程。
 
 只用参数做判断时，`jsh -c '[ "$1" -ge 21 ]' guard 42` 可以跳过环境变量导入。`test -v name` 和 `test -o nounset` 需要查询 Shell 状态，会走常规执行流程。[条件判断、嵌套数组计数和补全实测](PERFORMANCE_GUARDS_2026-12-26.md)列出了不同负载下的结果。
 
@@ -260,7 +272,7 @@ printf '%s %s\n' "$env_name" "$1"
 
 ## 为命令参数加引号、统计输出字节
 
-用 `printf '%q'` 可以把包含空格的参数转成可重用的 Shell 文本。要先截取输入再加引号，可以用 Bash 5.2 的 `%Q`，精度按字节计算。下面第一行保留 `a b`，第二行只保留 `a` 和紧随其后的空格。
+用 `printf '%q'` 可以把包含空格的参数转成可重用的 Shell 文本。要先截取输入再加引号，可以用 `%Q`，精度按字节计算。下面第一行保留 `a b`，第二行只保留 `a` 和紧随其后的空格。
 
 ```sh
 printf '[%q]\n' 'a b'
@@ -273,7 +285,14 @@ printf '[%.2Q]\n' 'a b'
 
 整数、动态宽度和精度也可以采用二进制写法。例如 `printf '[%*d]' 0b100 0b101` 输出 `[   5]`。
 
-`printf` 接受长度修饰符 `h`、`l`、`L`、`j`、`z`、`t`。和 Bash 5.2 一样，`printf '%hhd' 65537` 仍输出 `65537`。`%lc` 和 `%ls` 沿用 `%c` 和 `%s` 的字节规则，与 Bash 5.3 的宽字符处理有差异。
+`printf` 默认按 Bash 5.3 处理动态精度、引号、宽字符和数值错误。第一行输出字母 a、一个反斜杠和一个空格。第二行仅为这次调用启用 Bash 5.2 行为，末尾还会多输出字母 b。
+
+```sh
+printf '%.*Q\n' 2 'a b'
+JSH_PRINTF_COMPAT=5.2 printf '%.*Q\n' 2 'a b'
+```
+
+在 UTF-8 环境下，`%lc` 和 `%C` 取一个字符，`%ls` 和 `%S` 按字符计算宽度和精度，`%n` 仍统计字节。在 `C` 和 `POSIX` 环境下，`%lc` 和 `%ls` 按字节处理，`%C` 只支持 ASCII，`%S` 要求精度为零。处理原始字节请用 `%c`、`%s`。默认模式下，显式空数值或整数溢出会报错并返回失败，缺少数值参数仍按零处理。`printf '%hhd' 65537` 输出 `65537`。运行 `help printf` 可查看说明。
 
 数值参数以单引号或双引号开头时，`printf` 取引号后第一个字符的数值。字符处理规则由 `LC_ALL`、`LC_CTYPE`、`LANG` 中第一个非空的设置决定。设置为 `C`、`POSIX` 或三者都为空时取首字节。UTF-8 环境下取 Unicode 码点，遇到不完整的字符则取首字节。下面两行分别输出 `195` 和 `233`。
 
@@ -296,6 +315,8 @@ printf -v marker '\xff'
 printf -v result "$marker%*.*s%n" 4 2 abc bytes
 printf '%s\n' "$bytes"
 ```
+
+可运行 `help mapfile`、`help readarray` 或 `help from-ndjson` 查看示例。脚本需要结构化帮助时可用 `help -r mapfile`。标准输出已关闭或写入 Linux 的 `/dev/full` 时，帮助命令返回 1。
 
 ## 读取文件与进程输出
 
@@ -330,7 +351,7 @@ printf '%s\n' "${#paths[@]}"
 
 用 `printf '%s\n' "${paths[@]}"` 输出大型索引数组时，jsh 可以按索引顺序直接读取已有字符串。空元素仍会输出一个换行。若文件名可能包含换行，改用 `printf '%s\0' "${paths[@]}"` 保留边界。
 
-向空数组连续写入时，`mapfile -t` 可以在元素内容之外保留原来的 ASCII 分隔符，每条记录最多额外占用一个字节。用相同分隔符输出时，`printf` 可以整块写入。末行没有换行时，`printf '%s\n'` 仍会补上换行。向已满的非阻塞管道写入可能失败，失败前写入的字节数会随分块位置而变化。
+向空数组连续写入时，`mapfile -t` 可以在元素内容之外保留原来的 ASCII 分隔符，每条记录最多额外占用一个字节。读取元素总数、首尾元素或整块输出时，无需为每一条记录分配下标。首次读取中间元素时才建立偏移表。用相同分隔符输出时，`printf` 可以整块写入。换成单字节分隔符时，最多使用 64 KiB 临时空间。例如 `printf '%s\0' "${rows[@]}"` 可以把按行读取的记录改成 NUL 分隔。末行没有换行时，`printf '%s\n'` 仍会补上换行。向已满的非阻塞管道写入可能失败，失败前写入的字节数会随分块位置而变化。
 
 `mapfile` 和 `readarray` 需要可写的索引数组。每次最多保存 256 MiB 的文本，64 位系统上最多保存 8,388,608 条记录，空记录也计入条数。超过限制会报错，已写入的元素会保留。每条记录只保存首个 NUL 之前的文本，无效 UTF-8 会替换为 `�`。
 

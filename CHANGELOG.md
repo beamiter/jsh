@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### 2026-12-26 — rotating NDJSON, dense arrays and Bash 5.3 printf
+
+- Validate recurring NDJSON layouts including line endings and decode
+  up to eight integer digits together. Resume the regular scanner at the
+  first unconsumed byte.
+- Defer row offsets for trimmed ASCII `mapfile` records. Stream the entire
+  array with a matching or replacement one-byte `printf` separator.
+- Use Bash 5.3 `printf` behavior by default for dynamic `%Q` precision,
+  alternate quoting, wide characters, empty numbers and overflow.
+  Set `JSH_PRINTF_COMPAT=5.2` to keep the earlier behavior.
+- Shorten startup for quoted scalar arguments and leave stateful
+  expansions to the shell. Report help output errors without a panic.
+- Add [paired timings, memory and compatibility checks](docs/PERFORMANCE_CYCLES_2026-12-26.md).
+
 ### 2026-12-26 — conditions, source lookup and nested array counts
 
 - Run simple `test` and `[` commands without initializing shell variables.

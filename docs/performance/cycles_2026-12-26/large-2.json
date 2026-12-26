@@ -1,0 +1,47 @@
+{
+  "baseline_ref": "76317aa",
+  "system": "Linux x86_64",
+  "cpu_affinity_count": 1,
+  "cpu_affinity": [4],
+  "wait_method": "blocking",
+  "method": "Alternate warmups, then randomize first build in balanced blocks of four pairs. Wall and child CPU times include GNU time. Peak RSS uses %M. Verify SHA-256 after every run. Block on GNU time in a new session with a 120-second alarm per run.",
+  "binary_sha256": {
+    "baseline": "d499b9683172bd627e89958caeb7e46b9842a530b841f4f21aacf3c95eab16cf",
+    "candidate": "57750b14a9661edffe24d7f7251f66f54afa9dd0887cc21753d83022ec8439eb"
+  },
+  "rows": 1000000,
+  "warmups_per_binary": 2,
+  "samples_per_binary": 32,
+  "cases": {
+    "mapfile_lines": {
+      "command": "mapfile -t rows || exit 1; printf '%s\\n' \"${rows[@]}\"",
+      "stdin": "mapfile.txt",
+      "saved": null,
+      "candidate_command": "mapfile -t rows || exit 1; printf '%s\\n' \"${rows[@]}\"",
+      "candidate_stdin": "mapfile.txt",
+      "reference_argv": null,
+      "output_sha256": "d74005df9a0ee1cc2809e04ca5a19113499ae2564fbbef376531423a6e9acc55",
+      "baseline": {
+        "median_ms": 34.746,
+        "p95_ms": 56.297,
+        "median_cpu_ms": 33.948,
+        "cpu_ms": [34.136,34.837,28.833,34.856,34.55,28.923,35.344,35.391,34.995,33.759,26.996,29.892,28.168,29.321,27.48,39.464,29.903,30.943,38.361,31.498,29.738,33.421,55.593,30.905,31.543,30.997,35.567,44.729,59.277,42.837,38.659,47.719],
+        "ms": [34.487,35.361,29.184,35.496,35.043,29.28,35.728,35.798,35.405,35.005,27.407,30.213,28.644,29.679,28.443,39.886,30.25,31.304,38.953,31.839,30.083,33.857,56.297,31.353,32.007,31.49,35.962,45.687,59.698,43.286,39.491,48.141],
+        "median_peak_rss_kib": 31892.0,
+        "peak_rss_kib": [31820,31944,31756,31920,31904,31864,32200,31828,32052,31840,31888,31236,31900,31864,31828,32180,32104,32032,31900,31944,32104,31944,31968,31816,31888,31880,31804,32192,31808,31180,31884,31896]
+      },
+      "candidate": {
+        "median_ms": 26.433,
+        "p95_ms": 77.946,
+        "median_cpu_ms": 26.043,
+        "cpu_ms": [25.336,25.983,21.927,25.164,31.126,35.061,28.719,23.205,25.043,27.396,31.255,23.301,26.103,25.089,22.332,21.622,43.998,95.476,26.399,23.014,25.965,24.441,30.812,23.343,24.354,25.83,29.639,30.005,36.225,27.495,35.658,33.917],
+        "ms": [26.23,26.335,22.325,25.624,31.497,35.419,29.07,24.062,25.413,27.746,31.895,23.651,26.502,25.596,22.685,21.997,77.946,99.698,26.844,23.381,26.365,24.845,31.291,23.697,24.732,26.237,30.056,30.466,37.11,27.897,36.076,34.278],
+        "median_peak_rss_kib": 27954.0,
+        "peak_rss_kib": [27896,28116,27964,27356,27812,28028,27812,28004,27944,27960,27868,27948,28028,28260,28124,28236,27360,28104,28004,27760,27360,28104,27940,27920,27992,27784,27892,28036,28032,27748,27928,28032]
+      },
+      "first_build": ["candidate","baseline","baseline","candidate","baseline","candidate","baseline","candidate","baseline","candidate","candidate","baseline","baseline","candidate","candidate","baseline","baseline","candidate","candidate","baseline","baseline","candidate","candidate","baseline","candidate","baseline","baseline","candidate","baseline","baseline","candidate","candidate"]
+    }
+  },
+  "order_seed": 15602,
+  "reference_tools": {}
+}
