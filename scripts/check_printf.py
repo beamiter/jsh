@@ -6,6 +6,7 @@ assignments, incomplete UTF-8 in -v and byte counts for %c are also probes.
 Compare both shells as-is unless --printf-compat explicitly sets the Jsh mode.
 Use --printf-compat 5.2 with a Bash 5.2 reference. Add --version-cases to
 exercise wide fields, quoting, empty numbers and numeric overflow.
+Add --format-cases for nested timestamps, grouping flags and escapes.
 A difference exits 1, including intentional behavior. Setup errors exit 2.
 """
 
@@ -228,7 +229,37 @@ def version_cases():
             yield "wide_locale", f"""LC_ALL={locale} printf '[%4.2{conv}]%n' 雪 n; echo "$?:$n" """, []
 
 
-def cases(byte_cases: bool = False, versions: bool = False):
+def format_cases():
+    """Extra timestamp, grouping flag and escape probes for both versions."""
+    for fmt in (
+        "%(%Y-%m-%d (%H:%M:%S))T", "%((%Y-%m-%d) (%Z))T", "%20.12((%Y (%Z)))T",
+        "%-18.15(%H:(%M):%S)T", "%(%s)T",
+    ):
+        for arg in (
+            "0", "-55", "3600", "123abc", "0x20!", "08", "", "bad", "9223372036854775807",
+            "-9223372036854775808", "9223372036854775808", "-9223372036854775809",
+        ):
+            yield "timestamps", 'printf "$@"', [f"[{fmt}]", arg, "0"]
+            yield "timestamps", 'printf -v out "$@"; echo "$?:$n:$out"', [fmt + "%n", arg, "n"]
+    for conv in "diuoxXfFeEgGsbcqQ":
+        for prefix in ("'", "'-12.4", "+'08"):
+            fmt = f"[%{prefix}{conv}]"
+            yield "grouping", 'printf "$@"', [fmt, "123456", "12"]
+            yield "grouping", 'printf -v out "$@"; echo "$?:$n:$out"', [fmt + "%'n", "42", "n"]
+    for locale in ("C", "POSIX", "C.UTF-8"):
+        command = f"LC_ALL={locale} printf"
+        for escape in (
+            r"\x", r"\u", r"\U", r"\xg", r"\u?", r"\x80", r"\u007f", r"\u0080",
+            r"\u00e9", r"\U0000ffff", r"\U000096ea", r"\U00010000", r"\U0001f642",
+        ):
+            yield "escapes", command + ' "$@"', [escape + "%s", *list("abcdefgh")]
+            yield "escapes", command + ' "$@"', ["[%b][%10.3b]", escape, escape]
+            yield "escapes", command + ' -v out "$@"; echo "$?:$n:$out"', [
+                escape + ":%b%n", escape, "n",
+            ]
+
+
+def cases(byte_cases: bool = False, versions: bool = False, formats: bool = False):
     for script in STATE:
         yield "state", script, []
     for width, precision in FIELDS:
@@ -248,11 +279,13 @@ def cases(byte_cases: bool = False, versions: bool = False):
 
     if versions:
         yield from version_cases()
+    if formats:
+        yield from format_cases()
 
 
 def check(
     work: Path, bash: Path, jsh: Path, byte_cases: bool = False,
-    versions: bool = False, printf_compat: str | None = None,
+    versions: bool = False, printf_compat: str | None = None, formats: bool = False,
 ) -> int:
     env = {"HOME": str(work), "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "TZ": "UTC"}
 
@@ -268,7 +301,7 @@ def check(
         return proc.returncode, proc.stdout, bool(proc.stderr)
 
     counts, failures = Counter(), Counter()
-    for group, script, argv in cases(byte_cases, versions):
+    for group, script, argv in cases(byte_cases, versions, formats):
         reference = run(bash, script, argv, env)
         actual = run(jsh, script, argv, jsh_env)
         counts[group] += 1
@@ -296,6 +329,10 @@ def main() -> int:
         help="exercise version differences in quoting, numbers and wide fields",
     )
     parser.add_argument(
+        "--format-cases", action="store_true",
+        help="exercise parenthesized timestamps, grouping flags and locale-specific escapes",
+    )
+    parser.add_argument(
         "--printf-compat", choices=("5.2", "5.3"),
         help="set JSH_PRINTF_COMPAT for Jsh only (default: leave it unset)",
     )
@@ -309,7 +346,7 @@ def main() -> int:
             return check(
                 Path(temp), args.bash.resolve(strict=True), args.jsh.resolve(strict=True),
                 byte_cases=args.byte_cases, versions=args.version_cases,
-                printf_compat=args.printf_compat,
+                printf_compat=args.printf_compat, formats=args.format_cases,
             )
     except (OSError, subprocess.TimeoutExpired) as error:
         print(f"check failed: {error}", file=sys.stderr)

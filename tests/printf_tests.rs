@@ -674,3 +674,64 @@ fn byte_valued_printf_targets_survive_direct_expansion_and_reassignment() {
         matches_bash(script, &[]);
     }
 }
+
+#[test]
+fn time_conversions_allow_nested_literals_and_keep_the_numeric_prefix() {
+    for script in [
+        r#"TZ=UTC printf '[%(%Y-%m-%d (%Z))T] %s\n' 0 one 86400 two"#,
+        r#"TZ=UTC printf -v out '[%*.*((%Y (%H:%M:%S)))T]%n' -24 18 123abc n; echo "$?:$n:$out""#,
+        r#"TZ=UTC printf '[%(%Y-%m-%d (%H:%M:%S))T]' 123abc -55x 08 0x10 3600"#,
+        r#"TZ=UTC printf -v out '[%(%Y-%m-%d (%H:%M:%S))T]%n' 9223372036854775807 n; echo "$?:$n:$out""#,
+    ] {
+        matches_bash(script, &[]);
+    }
+}
+
+#[test]
+fn apostrophe_flag_keeps_width_and_count_semantics() {
+    matches_bash("printf", &["[%'d][%'09u][%'+.3f]", "123456", "42", "2.5"]);
+    matches_bash("printf", &["%'*.*s:%'q", "-5", "3", "abcdef", "a b"]);
+    matches_bash(r#"printf -v out "[%'d]%'n" 1234 n; echo "$?:$n:$out""#, &[]);
+    // A count conversion must never take the stateless path.
+    matches_bash(r#"printf "xx%'n" result"#, &[]);
+}
+
+#[test]
+fn escaped_unicode_respects_printf_locale_in_formats_and_arguments() {
+    for locale in ["C", "POSIX", "C.UTF-8"] {
+        let command = format!("LC_ALL={locale} printf");
+        let escape = r"\u7fZ\u0080\u00e9\U000096ea\U0001f642\xff";
+        matches_bash(&command, &[escape]);
+        matches_bash(&command, &["[%b][%*.*b]", escape, "20", "8", escape]);
+        matches_bash(
+            &command,
+            &[r"%s\u00e9", "a", "b", "c", "d", "e", "f", "g", "h"],
+        );
+        matches_bash(
+            &format!(r#"{command} -v value '%b%n!' '\u00e9\U0001f642' n; echo "$?:$n:$value""#),
+            &[],
+        );
+    }
+    matches_bash(
+        r#"LC_ALL=C; a=(a b c d e f g h); printf '%s\u96ea' "${a[@]}""#,
+        &[],
+    );
+}
+
+#[test]
+fn missing_escape_digits_warn_without_aborting_or_consuming_the_next_field() {
+    for escape in [r"\x", r"\u", r"\U"] {
+        let format = format!("{escape}%s");
+        matches_bash("printf", &[&format, "a", "b", "c", "d", "e", "f", "g", "h"]);
+        matches_bash("printf", &["[%b][%4.1b]", escape, escape]);
+        matches_bash("echo", &["-ne", escape]);
+    }
+    matches_bash(
+        r#"printf -v out '%b:%b%n!' '\xg' '\u?' n; echo "$?:$n:$out""#,
+        &[],
+    );
+    matches_bash(
+        r#"printf '%b%n:%b%n:%s' '雪\0a' x 'b\c\U' y later; echo "$?:$x:$y""#,
+        &[],
+    );
+}

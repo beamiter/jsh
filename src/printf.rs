@@ -32,12 +32,12 @@ impl From<io::Error> for Error {
 }
 
 #[derive(Default)]
-struct Spec {
+struct Spec<'a> {
     flags: String,
     width: usize,
     precision: Option<usize>,
     /// The strftime format of a `%(fmt)T` conversion.
-    time_format: Option<Vec<u8>>,
+    time_format: Option<&'a [u8]>,
 }
 
 pub(crate) type StoreCount<'a> = &'a mut dyn FnMut(&str, usize) -> Result<(), String>;
@@ -131,7 +131,7 @@ pub(crate) fn may_store_count(format: &str) -> bool {
     format.match_indices('n').any(|(i, _)| {
         format[..i]
             .trim_end_matches(|ch: char| {
-                ch.is_ascii_digit() || length_modifier(ch) || "-+ #.*".contains(ch)
+                ch.is_ascii_digit() || length_modifier(ch) || "-+ #.*'".contains(ch)
             })
             .ends_with('%')
     })
@@ -166,15 +166,15 @@ fn star(
     }
 }
 
-fn parse_spec(
-    chars: &mut Cursor<'_>,
+fn parse_spec<'a>(
+    chars: &mut Cursor<'a>,
     args: &[String],
     context: &mut Context<'_>,
     index: &mut usize,
     mut invalid: impl FnMut(&str),
-) -> Result<(Spec, char), Error> {
+) -> Result<(Spec<'a>, char), Error> {
     let mut spec = Spec::default();
-    while let Some(flag @ ('-' | '+' | ' ' | '#' | '0')) = chars.peek() {
+    while let Some(flag @ ('-' | '+' | ' ' | '#' | '0' | '\'')) = chars.peek() {
         chars.next();
         if !spec.flags.contains(flag) {
             spec.flags.push(flag);
@@ -212,23 +212,31 @@ fn parse_spec(
         long |= chars.next() == Some('l');
     }
     if chars.peek() == Some('(') {
-        // `%(fmt)T`: the strftime format runs to the first `)`, as in bash.
+        // Parentheses inside a timestamp are literal pairs, for example
+        // %(%Y-%m-%d (%Z))T. Scan once, without recursion or copying the
+        // format. An unmatched opening parenthesis still fails the command.
         chars.next();
-        let mut time_format = Vec::new();
-        loop {
+        let body = chars.0;
+        let mut depth = 0;
+        let len = loop {
+            let n = body.len() - chars.0.len();
+            if n > MAX_FIELD {
+                return Err(Error::Format("time format exceeds 1048576 bytes".into()));
+            }
             match chars.next() {
-                Some(')') => break,
-                Some(c) if time_format.len() < MAX_FIELD => time_format.push(c as u8),
-                Some(_) => return Err(Error::Format("time format exceeds 1048576 bytes".into())),
+                Some('(') => depth += 1,
+                Some(')') if depth == 0 => break n,
+                Some(')') => depth -= 1,
+                Some(_) => {}
                 None => return Err(Error::Format("missing `)' in time format".into())),
             }
-        }
+        };
         if chars.next() != Some('T') {
             return Err(Error::Format(
                 "`(' must introduce a %(...)T conversion".into(),
             ));
         }
-        spec.time_format = Some(time_format);
+        spec.time_format = Some(&body[..len]);
         return Ok((spec, 'T'));
     }
     let rest = chars.0;
@@ -293,12 +301,17 @@ fn padding(output: &mut impl Write, mut count: usize) -> io::Result<()> {
     Ok(())
 }
 
-fn text(output: &mut impl Write, bytes: &[u8], spec: &Spec) -> io::Result<()> {
+fn text(output: &mut impl Write, bytes: &[u8], spec: &Spec<'_>) -> io::Result<()> {
     let bytes = &bytes[..spec.precision.unwrap_or(bytes.len()).min(bytes.len())];
     padded_text(output, bytes, bytes.len(), spec)
 }
 
-fn padded_text(output: &mut impl Write, bytes: &[u8], count: usize, spec: &Spec) -> io::Result<()> {
+fn padded_text(
+    output: &mut impl Write,
+    bytes: &[u8],
+    count: usize,
+    spec: &Spec<'_>,
+) -> io::Result<()> {
     let pad = spec.width.saturating_sub(count);
     if !spec.flags.contains('-') {
         padding(output, pad)?;
@@ -329,7 +342,7 @@ fn wide_prefix(bytes: &[u8], limit: usize) -> (&[u8], usize) {
 fn wide_text(
     output: &mut impl Write,
     bytes: &[u8],
-    spec: &Spec,
+    spec: &Spec<'_>,
     conversion: char,
     single_byte: bool,
 ) -> Result<(), Error> {
@@ -409,7 +422,7 @@ fn parse_number(
     missing: bool,
 ) -> (Numeric, NumberStatus) {
     let float = matches!(conversion, 'f' | 'F' | 'e' | 'E' | 'g' | 'G');
-    let signed = matches!(conversion, 'd' | 'i');
+    let signed = matches!(conversion, 'd' | 'i' | 'T');
     let from_code = |n: u32| {
         if float {
             Numeric::Float(n as f64)
@@ -486,7 +499,7 @@ fn parse_number(
 
 fn numeric(
     output: &mut impl Write,
-    spec: &Spec,
+    spec: &Spec<'_>,
     conversion: char,
     value: Numeric,
 ) -> Result<(), Error> {
@@ -544,18 +557,38 @@ pub(crate) enum EscapeMode {
     Echo,
 }
 
+/// Locale and diagnostics apply to printf, including %b arguments. Echo
+/// and predecoded literal segments do not report missing digit warnings.
+struct EscapeSettings<'a, 'b> {
+    context: &'a mut Context<'b>,
+    diagnostic: &'a mut dyn FnMut(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EscapeStep {
+    Continue,
+    Stop,
+    /// The literal fast path has neither the locale nor a diagnostic sink.
+    NeedContext,
+}
+
 /// Write a backslash escape after its initial slash. `%b` and echo recognize
 /// `\c`; only echo requires a leading zero for octal escapes.
-fn escape(output: &mut impl Write, chars: &mut Cursor<'_>, mode: EscapeMode) -> io::Result<bool> {
+fn escape(
+    output: &mut impl Write,
+    chars: &mut Cursor<'_>,
+    mode: EscapeMode,
+    settings: Option<&mut EscapeSettings<'_, '_>>,
+) -> io::Result<EscapeStep> {
     // In a format, a slash before '%' is literal. Leave the percent
     // for the conversion parser, including when it starts a '%%' pair.
     if mode == EscapeMode::Format && chars.peek() == Some('%') {
         output.write_all(b"\\")?;
-        return Ok(false);
+        return Ok(EscapeStep::Continue);
     }
     let Some(ch) = chars.next() else {
         output.write_all(b"\\")?;
-        return Ok(false);
+        return Ok(EscapeStep::Continue);
     };
     let byte = match ch {
         'a' => Some(7),
@@ -568,7 +601,7 @@ fn escape(output: &mut impl Write, chars: &mut Cursor<'_>, mode: EscapeMode) -> 
         'v' => Some(11),
         '\\' => Some(b'\\'),
         '?' | '"' | '\'' if mode == EscapeMode::Format => Some(ch as u8),
-        'c' if mode != EscapeMode::Format => return Ok(true),
+        'c' if mode != EscapeMode::Format => return Ok(EscapeStep::Stop),
         _ => None,
     };
     if let Some(byte) = byte {
@@ -595,28 +628,49 @@ fn escape(output: &mut impl Write, chars: &mut Cursor<'_>, mode: EscapeMode) -> 
             _ => 8,
         };
         let mut value = 0u32;
-        let mut digits = String::new();
+        let start = chars.0;
         for _ in 0..count {
             let Some(digit) = chars.peek().and_then(|c| c.to_digit(16)) else {
                 break;
             };
-            digits.push(chars.next().unwrap());
+            chars.next();
             value = value * 16 + digit;
         }
-        if !digits.is_empty() && ch == 'x' {
-            output.write_all(&[value as u8])?;
-        } else if let Some(value) = (!digits.is_empty())
-            .then(|| char::from_u32(value))
-            .flatten()
+        let len = start.len() - chars.0.len();
+        if mode == EscapeMode::Format
+            && settings.is_none()
+            && (len == 0 || (ch != 'x' && value > 0x7f))
         {
+            return Ok(EscapeStep::NeedContext);
+        }
+        if len == 0 {
+            // A missing digit is a warning only. Keep the literal escape
+            // and leave any following conversion for the main parser.
+            if let Some(settings) = settings {
+                let kind = if ch == 'x' { "hex" } else { "unicode" };
+                (settings.diagnostic)(format!("missing {kind} digit for \\{ch}"));
+            }
+            output.write_all(&[b'\\', ch as u8])?;
+        } else if ch == 'x' || value <= 0x7f {
+            output.write_all(&[value as u8])?;
+        } else if settings.is_some_and(|s| s.context.byte_locale()) {
+            // The C and POSIX locales cannot render non-ASCII characters.
+            // Bash preserves their code points as canonical ASCII escapes.
+            if value <= 0xffff {
+                write!(output, "\\u{value:04X}")?;
+            } else if value <= i32::MAX as u32 {
+                write!(output, "\\U{value:08X}")?;
+            }
+        } else if let Some(value) = char::from_u32(value) {
             output.write_all(value.encode_utf8(&mut [0u8; 4]).as_bytes())?;
         } else {
-            write!(output, "\\{ch}{digits}")?;
+            output.write_all(&[b'\\', ch as u8])?;
+            output.write_all(&start[..len])?;
         }
     } else {
         output.write_all(&[b'\\', ch as u8])?;
     }
-    Ok(false)
+    Ok(EscapeStep::Continue)
 }
 
 pub(crate) fn escaped_bytes(
@@ -624,11 +678,20 @@ pub(crate) fn escaped_bytes(
     value: &[u8],
     mode: EscapeMode,
 ) -> io::Result<bool> {
+    write_escaped(output, value, mode, None)
+}
+
+fn write_escaped(
+    output: &mut impl Write,
+    value: &[u8],
+    mode: EscapeMode,
+    mut settings: Option<&mut EscapeSettings<'_, '_>>,
+) -> io::Result<bool> {
     let mut chars = Cursor(value);
     while let Some(pos) = memchr::memchr(b'\\', chars.0) {
         output.write_all(&chars.0[..pos])?;
         chars.0 = &chars.0[pos + 1..];
-        if escape(output, &mut chars, mode)? {
+        if escape(output, &mut chars, mode, settings.as_deref_mut())? == EscapeStep::Stop {
             return Ok(true);
         }
     }
@@ -763,7 +826,13 @@ fn format_time(format: &[u8], seconds: i64) -> Result<Vec<u8>, Error> {
         nix::libc::localtime_r(&time, &mut broken_down)
     };
     if converted.is_null() {
-        return Err(Error::Format(format!("time out of range: {seconds}")));
+        // Bash retries at the epoch if localtime cannot represent the year.
+        // A numeric range warning or error has already been reported.
+        let epoch = 0;
+        // SAFETY: same initialized tm and time_t arguments as above.
+        if unsafe { nix::libc::localtime_r(&epoch, &mut broken_down) }.is_null() {
+            return Err(Error::Format(format!("time out of range: {seconds}")));
+        }
     }
     // strftime returns 0 both for an empty result and for a buffer that was
     // too small, so grow the buffer (up to the field limit) before accepting
@@ -806,7 +875,11 @@ impl StringRuns {
         while let Some(ch) = chars.next() {
             match ch {
                 '\\' => {
-                    escape(&mut literal, &mut chars, EscapeMode::Format).ok()?;
+                    if escape(&mut literal, &mut chars, EscapeMode::Format, None).ok()?
+                        == EscapeStep::NeedContext
+                    {
+                        return None;
+                    }
                 }
                 '%' => match chars.next()? {
                     '%' => literal.push(b'%'),
@@ -919,9 +992,15 @@ pub(crate) fn write_printf(
             chars.next();
             match ch {
                 '\\' => {
-                    if escape(output, &mut chars, EscapeMode::Format)? {
-                        return Ok(status);
-                    }
+                    escape(
+                        output,
+                        &mut chars,
+                        EscapeMode::Format,
+                        Some(&mut EscapeSettings {
+                            context: &mut context,
+                            diagnostic: &mut diagnostic,
+                        }),
+                    )?;
                 }
                 '%' if chars.peek() == Some('%') => {
                     chars.next();
@@ -974,36 +1053,6 @@ pub(crate) fn write_printf(
                             let quoted = quote_bytes(bytes, context.byte_locale(), alternate);
                             text(output, quoted.as_bytes(), &spec)?;
                         }
-                        'T' => {
-                            // -1 (or no argument) is now; -2 is when the shell
-                            // started.
-                            let seconds = if missing {
-                                -1
-                            } else {
-                                match parse_number(value, bytes, 'd', &mut context, false) {
-                                    (Numeric::Signed(n), NumberStatus::Valid) => n,
-                                    _ => {
-                                        status = 1;
-                                        diagnostic(format!("{value}: invalid number"));
-                                        0
-                                    }
-                                }
-                            };
-                            let seconds = match seconds {
-                                -1 => std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map_or(0, |elapsed| elapsed.as_secs() as i64),
-                                -2 => context.shell_start,
-                                other => other,
-                            };
-                            let formatted = format_time(
-                                spec.time_format.as_deref().unwrap_or_default(),
-                                seconds,
-                            )?;
-                            // Like %s: width pads, precision truncates; the `0`
-                            // flag does not zero-pad.
-                            text(output, &formatted, &spec)?;
-                        }
                         'c' => {
                             // Bash %c emits one byte, even in a multibyte locale.
                             // A missing or empty operand produces a NUL.
@@ -1018,14 +1067,32 @@ pub(crate) fn write_printf(
                             )?;
                         }
                         'b' => {
-                            let mut decoded = Vec::new();
-                            let stop = escaped_bytes(&mut decoded, bytes, EscapeMode::Argument)?;
-                            text(output, &decoded, &spec)?;
+                            // Without padding or truncation %b can stream directly
+                            // to stdout or the bounded -v buffer, including NULs.
+                            let settings = Some(&mut EscapeSettings {
+                                context: &mut context,
+                                diagnostic: &mut diagnostic,
+                            });
+                            let stop = if spec.width == 0 && spec.precision.is_none() {
+                                write_escaped(output, bytes, EscapeMode::Argument, settings)?
+                            } else {
+                                let mut decoded = Vec::new();
+                                let stop = write_escaped(
+                                    &mut decoded,
+                                    bytes,
+                                    EscapeMode::Argument,
+                                    settings,
+                                )?;
+                                text(output, &decoded, &spec)?;
+                                stop
+                            };
                             if stop {
                                 return Ok(status);
                             }
                         }
                         _ => {
+                            // %(...)T reads the same signed integer as %d, including
+                            // a usable numeric prefix and version-specific overflow.
                             let (number, number_status) =
                                 parse_number(value, bytes, conversion, &mut context, missing);
                             match number_status {
@@ -1046,7 +1113,21 @@ pub(crate) fn write_printf(
                                 }
                                 NumberStatus::Valid => {}
                             }
-                            numeric(output, &spec, conversion, number)?;
+                            if let Some(format) = spec.time_format {
+                                let Numeric::Signed(seconds) = number else {
+                                    unreachable!("time conversion requires a signed integer");
+                                };
+                                let seconds = match seconds {
+                                    _ if missing || seconds == -1 => std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map_or(0, |elapsed| elapsed.as_secs() as i64),
+                                    -2 => context.shell_start,
+                                    other => other,
+                                };
+                                text(output, &format_time(format, seconds)?, &spec)?;
+                            } else {
+                                numeric(output, &spec, conversion, number)?;
+                            }
                         }
                     }
                 }
