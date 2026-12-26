@@ -138,3 +138,54 @@ fn literal_queries_validate_every_stage_before_reading_a_file() {
     assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
     assert_eq!(std::fs::read(dir.path().join("total")).unwrap(), b"7\n");
 }
+
+#[test]
+fn strict_scripts_with_quoted_query_parameters_preserve_expansion_and_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = "-data [1]* 三.jsonl";
+    std::fs::write(
+        dir.path().join(file),
+        b"{\"ms\":4,\"s\":500}\n{\"ms\":3,\"s\":200}\n",
+    )
+    .unwrap();
+    let run = |source: &str| {
+        Command::new(env!("CARGO_BIN_EXE_jsh"))
+            .current_dir(dir.path())
+            .env_clear()
+            .env("MIN", "400")
+            .env("FIELD", "ms")
+            .env("EMPTY", "")
+            .args(["--norc", "-c", source, "worker", file, "s", "ms"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let query = r#"from-ndjson --strict -- "$1" | where "$2" -ge "$MIN" | math sum "$FIELD""#;
+    let good = format!("set -euo pipefail\n{query}");
+    let result = run(&good);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"4\n");
+    for text in [
+        query,
+        &good,
+        r#"set -eu; from-ndjson "./$1" | math sum "$3""#,
+        r#"set -e -u -o pipefail; from-ndjson -- "$1" | math sum "$4""#,
+        r#"set -u; from-ndjson -- "$1" | where s -ge "$missing" | count"#,
+        r#"set -u; from-ndjson "$EMPTY" | math sum "$FIELD""#,
+        r#"set -u; from-ndjson -- "$1" | math sum "$@""#,
+        r#"set -eu; from-ndjson -- "$1" | math sum "${NO_KEY:-ms}""#,
+        r#"from-ndjson -- "$1" | math sum "$(echo ms)""#,
+        r#"from-ndjson -- "$1" | math sum "$OPTIND""#,
+        r#"from-ndjson -- "$1" | where s -gt "$#" | math sum "$3""#,
+        r#"set -u; printf '%s\n' "$-""#,
+        r#"set -eu; test -o nounset"#,
+        r#"set -o pipefail; test -o pipefail"#,
+        r#"set -eu; echo "$2:$1:$#""#,
+        r#"set -e; false"#,
+        r#"set -x; echo "$1""#,
+        r#"set -- name; echo "$1""#,
+        r#"set -u; false; echo ok"#,
+    ] {
+        assert_eq!(run(text), run(&format!(":; {text}")), "{text:?}");
+    }
+}

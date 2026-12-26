@@ -258,6 +258,29 @@ impl StartupEnv {
         Some(arg)
     }
 
+    /// Expand only a single, protected scalar. An unset name, dynamic
+    /// parameter or operator still needs the shell and its option state.
+    fn quoted(&mut self, parts: &[WordPart], arg0: &str, positional: &[String]) -> Option<String> {
+        let mut arg = String::new();
+        for part in parts {
+            if let WordPart::Variable(name) = part {
+                match name.as_str() {
+                    "#" => arg.push_str(&positional.len().to_string()),
+                    n if n.as_bytes().first().is_some_and(u8::is_ascii_digit) => {
+                        arg.push_str(match n.parse::<usize>().ok()? {
+                            0 => arg0,
+                            index => positional.get(index - 1)?,
+                        });
+                    }
+                    _ => arg.push_str(self.get(name)?),
+                }
+            } else {
+                append_literal_text(std::slice::from_ref(part), &mut arg)?;
+            }
+        }
+        Some(arg)
+    }
+
     fn get(&mut self, name: &str) -> Option<&str> {
         // Bound linear lookups. Larger commands can use the normal hash map.
         // Shell initialization and the script's main frame can replace these
@@ -294,6 +317,47 @@ impl StartupEnv {
     }
 }
 
+fn foreground_pipeline(command: &CompleteCommand) -> Option<&[Command]> {
+    let pipeline = &command.list.first;
+    if command.background
+        || command.disown
+        || !command.list.rest.is_empty()
+        || pipeline.timed.is_some()
+        || pipeline.negated
+    {
+        return None;
+    }
+    Some(&pipeline.commands)
+}
+
+/// A leading set that only enables these flags has the same effect as
+/// passing them to the CLI for an eligible final command. In particular,
+/// nothing here can print options, replace positionals or enable tracing.
+fn standalone_options(command: &CompleteCommand) -> bool {
+    let Some([Command::Simple(set)]) = foreground_pipeline(command) else {
+        return false;
+    };
+    if !set.assignments.is_empty() || !set.redirects.is_empty() {
+        return false;
+    }
+    let mut words = set.words.iter().map(|word| match word.as_slice() {
+        [WordPart::Literal(s)] => Some(s.as_str()),
+        _ => None,
+    });
+    if set.words.len() < 2 || words.next() != Some(Some("set")) {
+        return false;
+    }
+    while let Some(word) = words.next() {
+        match word {
+            Some("-e" | "-u" | "-eu" | "-ue") => {}
+            Some("-o" | "-eo" | "-uo" | "-euo" | "-ueo")
+                if words.next() == Some(Some("pipefail")) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// A foreground builtin with protected arguments needs no mutable shell
 /// state in a fresh process. Inspect the entire AST before running anything.
 /// Even an argument ignored by the builtin can have expansion side effects.
@@ -306,18 +370,14 @@ pub(crate) fn try_standalone(
     if commands.is_empty() {
         return Some(signal::take_pending_status().unwrap_or(0));
     }
-    let [command] = commands else { return None };
-    let pipeline = &command.list.first;
-    if command.background
-        || command.disown
-        || !command.list.rest.is_empty()
-        || pipeline.timed.is_some()
-        || pipeline.negated
-    {
-        return None;
-    }
-    let [Command::Simple(simple)] = pipeline.commands.as_slice() else {
-        return value_plan::standalone(&pipeline.commands);
+    let command = match commands {
+        [only] => only,
+        [options, last] if standalone_options(options) => last,
+        _ => return None,
+    };
+    let pipeline = foreground_pipeline(command)?;
+    let [Command::Simple(simple)] = pipeline else {
+        return value_plan::standalone(pipeline, arg0, positional);
     };
     if !simple.redirects.is_empty() || !simple.assignments.is_empty() {
         return None;
@@ -335,8 +395,7 @@ pub(crate) fn try_standalone(
     let mut args = Vec::with_capacity(words.len());
     let mut env = StartupEnv::default();
     for (i, word) in words.iter().enumerate() {
-        let mut arg = String::new();
-        if let [WordPart::DoubleQuoted(parts)] = word.as_slice() {
+        let arg = if let [WordPart::DoubleQuoted(parts)] = word.as_slice() {
             // Only a whole "$@" can be expanded as independent arguments.
             if matches!(parts.as_slice(), [WordPart::Variable(name)] if name == "@") {
                 if i + 1 == words.len() {
@@ -345,28 +404,12 @@ pub(crate) fn try_standalone(
                 args.extend_from_slice(positional);
                 continue;
             }
-            // Within one quoted scalar, separators, empty strings and glob
-            // characters are literal. Defer unset names (including under -u),
-            // operators, subscripts and substitutions to normal expansion.
-            for part in parts {
-                if let WordPart::Variable(name) = part {
-                    match name.as_str() {
-                        "#" => arg.push_str(&positional.len().to_string()),
-                        n if n.as_bytes().first().is_some_and(u8::is_ascii_digit) => {
-                            arg.push_str(match n.parse::<usize>().ok()? {
-                                0 => arg0,
-                                index => positional.get(index - 1)?,
-                            });
-                        }
-                        _ => arg.push_str(env.get(name)?),
-                    }
-                } else {
-                    append_literal_text(std::slice::from_ref(part), &mut arg)?;
-                }
-            }
+            env.quoted(parts, arg0, positional)?
         } else {
+            let mut arg = String::new();
             append_literal_text(word, &mut arg)?;
-        }
+            arg
+        };
         args.push(arg);
     }
     standalone_builtin(name, &args, start)
@@ -4974,6 +5017,34 @@ fn apply_redirects(
 #[cfg(test)]
 mod output_tests {
     use super::*;
+
+    #[test]
+    fn only_silent_strict_mode_options_can_precede_a_standalone_command() {
+        for (source, allowed) in [
+            ("set -eu", true),
+            ("set -euo pipefail", true),
+            ("set -u -e -o pipefail", true),
+            ("set -eo pipefail -u", true),
+            ("set", false),
+            ("set -o", false),
+            ("set +o pipefail", false),
+            ("set -ex", false),
+            ("set -eu --", false),
+            ("set -u foo", false),
+            ("set -o pipefail >log", false),
+            ("X=y set -eu", false),
+            ("set -e && echo ok", false),
+            ("set -u | count", false),
+            ("set -e &", false),
+            ("! set -u", false),
+            ("set -o $mode", false),
+        ] {
+            let commands = crate::parser::parse::Parser::new(source)
+                .parse_program()
+                .unwrap();
+            assert_eq!(standalone_options(&commands[0]), allowed, "{source}");
+        }
+    }
 
     #[test]
     fn startup_environment_preserves_import_order_and_bounds_lookups() {

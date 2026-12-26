@@ -33,10 +33,27 @@ def data_cases():
             "{src} | math sum n # trailing", "{src} | count ;\n",
             "{src} | count\n;", "{src} | count |", "{src} || count",
             "{src} |& count", "{src} | count && echo ok", "{src} | count; false",
-            "{src} | math sum $(echo n)", "{src} | math sum $KEY",
+            "{src} | math sum $(echo n)", "{src} | math sum $OTHER",
             "{src} | math sum " + ("x" * 4096),
         ]:
             yield template.format(src=src), rows, "data"
+        # Parameter expansion must preserve single fields and the consumer's
+        # error order, even with strict options in the program itself.
+        for setup in ["", "set -eu; ", "set -euo pipefail\n"]:
+            for suffix in [
+                '| math sum "$1"', '| math sum "$KEY"', '| math sum "$@"',
+                '| math sum "$EMPTY"', '| math sum "$9"', '| math sum "$NOT_SET"',
+                '| math sum "${NOT_SET:-n}"', '| math sum "$SHLVL"',
+                '| math sum "$OPTIND"', '| math sum "$(echo n)"',
+                '| where "$2" -gt "$3" | math sum "$1"',
+                '| where "$2" -ge "$3" | math sum "$KEY"',
+                '| where "$2" -gt "$3" | math sum "$@"',
+                '| where "$2" -ge "$#" | count',
+                '| where p = "$QUOTED" | length',
+                '-- "$4" | math sum "$1"', '-- "$4" | math bad "$1"',
+                '-- "$4" | where "$2" -ge "$NOT_SET" | count',
+            ]:
+                yield setup + src + " " + suffix, rows, "data"
         for field in ["n", "''", "'zz'", "'x y'", "--help", "--", "'a.*'", "'n[0]'"]:
             for op in ["sum", "avg", "p50", "variance"]:
                 yield f"{src} | math {op} {field}", rows, "data"
@@ -86,7 +103,8 @@ def wait_for_input(child):
 
 def run(shell, query, rows, mode, work, full):
     env = {"HOME": work, "PATH": ".", "LC_ALL": "C.UTF-8"}
-    argv = [shell, "-c", query]
+    env.update(KEY="n", EMPTY="", QUOTED="1*[a] b")
+    argv = [shell, "-c", query, "fixture", "n", "p", "1", "-missing [*]"]
     if mode == "data":
         result = subprocess.run(argv, input=rows, cwd=work, capture_output=True,
                                 timeout=5, env=env)

@@ -308,12 +308,12 @@ impl Query {
 
 /// Both entry points validate the complete plan before opening any input.
 /// In particular an invalid consumer must keep normal error precedence.
-struct LiteralStage<'a> {
+struct StartupStage<'a> {
     name: &'a str,
     args: Vec<String>,
 }
 
-impl<'a> LiteralStage<'a> {
+impl<'a> StartupStage<'a> {
     fn checked(name: &'a str, args: Vec<String>) -> Option<Self> {
         if shadowing::get(name).is_some() || !vb::is_value_aware_in_pipeline(name) {
             return None;
@@ -324,8 +324,13 @@ impl<'a> LiteralStage<'a> {
         Some(Self { name, args })
     }
 
-    fn parsed(command: &'a Command) -> Option<Self> {
-        use crate::parser::ast::WordPart::{Literal, SingleQuoted};
+    fn parsed(
+        command: &'a Command,
+        env: &mut super::StartupEnv,
+        arg0: &str,
+        positional: &[String],
+    ) -> Option<Self> {
+        use crate::parser::ast::WordPart::{DoubleQuoted, Literal, SingleQuoted};
         let Command::Simple(simple) = command else {
             return None;
         };
@@ -336,11 +341,14 @@ impl<'a> LiteralStage<'a> {
         let [Literal(name)] = head.as_slice() else {
             return None;
         };
+        // Do not snapshot the environment for an unrelated shell pipeline.
+        crate::signature::standalone_signature(name)?;
         let mut args = Vec::with_capacity(words.len());
         for word in words {
             args.push(match word.as_slice() {
                 [Literal(s)] if !s.is_empty() => s.clone(),
                 [SingleQuoted(s)] => s.clone(),
+                [DoubleQuoted(parts)] => env.quoted(parts, arg0, positional)?,
                 _ => return None,
             });
         }
@@ -371,36 +379,41 @@ pub(crate) fn standalone_line(text: &str) -> Option<i32> {
     }
     let (reader, tail) = text.split_once('|')?;
     let (filter, last) = match tail.split_once('|') {
-        Some((middle, last)) => (Some(LiteralStage::plain(middle)?), last),
+        Some((middle, last)) => (Some(StartupStage::plain(middle)?), last),
         None => (None, tail),
     };
     run_standalone(
-        LiteralStage::plain(reader)?,
+        StartupStage::plain(reader)?,
         filter,
-        LiteralStage::plain(last)?,
+        StartupStage::plain(last)?,
     )
 }
 
-pub(super) fn standalone(commands: &[Command]) -> Option<i32> {
+pub(super) fn standalone<'a>(
+    commands: &'a [Command],
+    arg0: &str,
+    positional: &[String],
+) -> Option<i32> {
     let [reader, middle @ .., last] = commands else {
         return None;
     };
+    if middle.len() > 1 {
+        return None;
+    }
+    let mut env = super::StartupEnv::default();
+    let mut stage = |cmd: &'a Command| StartupStage::parsed(cmd, &mut env, arg0, positional);
+    let reader = stage(reader)?;
     let filter = match middle {
-        [] => None,
-        [cmd] => Some(LiteralStage::parsed(cmd)?),
-        _ => return None,
+        [cmd] => Some(stage(cmd)?),
+        _ => None,
     };
-    run_standalone(
-        LiteralStage::parsed(reader)?,
-        filter,
-        LiteralStage::parsed(last)?,
-    )
+    run_standalone(reader, filter, stage(last)?)
 }
 
 fn run_standalone(
-    reader: LiteralStage<'_>,
-    filter: Option<LiteralStage<'_>>,
-    last: LiteralStage<'_>,
+    reader: StartupStage<'_>,
+    filter: Option<StartupStage<'_>>,
+    last: StartupStage<'_>,
 ) -> Option<i32> {
     use crate::{pipeline_data, signal};
     use std::io::IsTerminal;
@@ -460,15 +473,15 @@ fn run_standalone(
 
 #[cfg(test)]
 mod tests {
-    use super::LiteralStage;
+    use super::StartupStage;
 
     #[test]
     fn plain_stages_only_accept_unambiguous_words() {
-        let stage = LiteralStage::plain("  from-ndjson\t--strict -- ./batch.jsonl ").unwrap();
+        let stage = StartupStage::plain("  from-ndjson\t--strict -- ./batch.jsonl ").unwrap();
         assert_eq!(stage.name, "from-ndjson");
         assert_eq!(stage.args, ["--strict", "--", "./batch.jsonl"]);
         assert_eq!(
-            LiteralStage::plain("where code -ge 500").unwrap().args,
+            StartupStage::plain("where code -ge 500").unwrap().args,
             ["code", "-ge", "500"]
         );
         for text in [
@@ -486,7 +499,7 @@ mod tests {
             "cat",
             "from-ndjson ~/a",
         ] {
-            assert!(LiteralStage::plain(text).is_none(), "{text}");
+            assert!(StartupStage::plain(text).is_none(), "{text}");
         }
     }
 }

@@ -144,6 +144,18 @@ def cases():
             continue
         yield "strict", mode, HEADS[1] + code, flags
 
+    preambles = (
+        "set -e", "set -u", "set -eu", "set -ueo pipefail", "set -e -u -o pipefail",
+        "set -exo pipefail", "set -o nounset", "set -eu --", "set -u >side",
+        "set -e && false", "set -q", "set -u; set +u",
+    )
+    for mode, setup, body in itertools.product(MODES, preambles, (
+        'printf "%s\\n" "$@"', 'echo "$1:$2/$#"', 'echo "$UNSET"', 'echo "$LINENO"',
+        'echo "$-"', 'echo "$_"', 'test -o nounset', 'test -o pipefail', 'false',
+        'printf "%d" bad', 'echo "$ITEM"', 'echo "$1" >side',
+    )):
+        yield "set-options", mode, HEADS[1] + setup + "\n" + body, []
+
     options = ("-x", "-n", "-e", "-u")
     samples = ("echo quoted", "printf '%s\\n' \"hi there\"", 'echo "$UNSET"', "false")
     for opt, code, mode in itertools.product(options, samples, MODES[:2]):
