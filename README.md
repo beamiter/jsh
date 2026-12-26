@@ -653,9 +653,10 @@ Jsh can join double-quoted values such as `"$1:$2"`, `"$HOST:$PORT"`
 or `"${HOST}:${PORT}"` without constructing a syntax tree.
 This shortcut handles up to eight
 plain parameters per joined word and eight inherited lookups across
-the command. During single-threaded CLI startup Jsh scans the inherited
-environment without copying unrelated values. For duplicate names it
-uses the last valid UTF-8 value. Embedded callers use an owned snapshot.
+the command. During single-threaded CLI startup Jsh resolves the
+inherited names in each such word together in one scan, without copying
+unrelated values. For duplicate names it uses the last valid UTF-8 value.
+Embedded callers use an owned snapshot.
 Typed paths and more complex words go through the parser. Unset
 variables, names initialized by the shell, parameter operators,
 substitutions and unquoted expansions still use normal dispatch.
@@ -911,6 +912,8 @@ The last count takes effect when `-n` or `-N` occurs more than once. Once
 An invalid count fails before consuming input. Reading from a closed
 descriptor fails without changing the destination variables.
 On a terminal, `read -n 1` accepts a single key without waiting for Enter.
+For redirected input, `read -Er name` accepts Bash 5.3's `-E` and reads
+a raw line. Jsh accepts `-E`, `-e` and `-i` without invoking Readline.
 A character count or custom delimiter temporarily disables line buffering.
 The original terminal mode is restored on completion, timeout or interrupt.
 
@@ -935,9 +938,11 @@ the kernel to prepare the full pages it is about to write. If that request
 fails, the array continues to use ordinary writes.
 
 With delimiter boundaries, the length and first and last values are available
-directly. For occasional interior lookups Jsh searches within a block
-of complete records using checkpoints saved while reading. Repeated
-indexed reads and general iteration can build a shared offset table.
+directly. For occasional interior lookups Jsh searches from the nearer
+end of a block of complete records. For scattered lookups in short records
+it can index the delimiter count every 512 bytes and search only the
+windows containing the requested boundaries. Heavy indexed reads and
+general iteration can still build a shared offset table.
 The lookup strategy does not change the returned strings.
 A single `%s` followed by the same separator can write complete blocks.
 Changing to another one-byte suffix, such as `\0`, uses at most 64 KiB
@@ -1082,6 +1087,17 @@ permission. By default a failed search also tries the current directory.
 `shopt -u sourcepath` disables the search. POSIX mode disables the extra
 current-directory fallback after a search. Use `source ./setup` to load the
 local file even when `PATH` contains another file named `setup`.
+
+Use Bash 5.3's `source -p lib:shared setup` or `. -p lib:shared setup` to
+search only those two directories for `setup`. This works even with
+`sourcepath` off. A trailing colon adds the current directory. An explicit
+`./`, `../` or absolute path bypasses that search. In non-POSIX mode a
+relative path such as `lib/setup` needs the leading `./` when using `-p`.
+
+For a bare name with `sourcepath` enabled, an empty `PATH` selects the
+current directory and `BASH_SOURCE[0]` includes `./`. Unsetting `PATH`
+retains the bare spelling. `JSH_EXEC_COMPAT=5.2` also keeps that spelling
+when `PATH` is empty. It does not disable `-p`.
 
 `source file` and `. file` execute in the current shell and share its
 positional parameters. A `shift` or `set --` in the file changes what
@@ -1817,11 +1833,22 @@ Helpers inherit the user's configuration, so Docker can contact a remote daemon
 selected by its context or `DOCKER_HOST`. Kubernetes resource names and remote
 `scp` paths are deliberately absent.
 
-`complete` and `compgen` accept the bash spellings, including `-A <action>`,
-which resolves to the sources above, and `-F <function>`, which is called with
-`COMP_WORDS`, `COMP_CWORD`, `COMP_LINE` and `$1`/`$2`/`$3` as bash sets them.
-Both reach one implementation of each action, so a script and a keystroke
-cannot disagree about what a user or a service is.
+`complete` and `compgen` accept `-A action`. For a registered `complete -F`
+function, Jsh supplies `COMP_WORDS`, `COMP_CWORD`, `COMP_LINE` and
+`$1`/`$2`/`$3`. In scripts, `compgen -V` stores the results directly in an
+indexed array. For example, this prints `red` and `rose` on separate lines.
+
+```sh
+if compgen -V hits -W 'red rose blue' r; then
+    printf '%s\n' "${hits[@]}"
+fi
+```
+
+If nothing matches, `compgen` clears the array and returns 1.
+An invalid option returns 2
+and leaves the array intact. `compgen -W` preserves repeated words and
+understands quoting and backslash escapes. Jsh does not evaluate shell
+code from that list or run `compgen -F` or `compgen -C` generators.
 
 Programmable completion keeps quoted/escaped arguments together in
 `COMP_WORDS`, supports function `return`, and restores prior completion arrays,
@@ -2102,6 +2129,10 @@ following commands assume that `/bin/bash` is 5.2. For 5.3 specify
 The signal comparison selects the reference shell's behavior automatically
 (116 cases for Bash 5.2 and 129 for Bash 5.3 on Linux with `/dev/full`).
 Use `--exec-compat default` to test Jsh with `JSH_EXEC_COMPAT` unset.
+The source lookup comparison also selects the version automatically.
+It includes 288 extra `source -p` cases on Bash 5.3. For `compgen -V`,
+`read -E` and other option checks run `check_builtin_options.py` against
+the same reference shell.
 The numeric checks independently verify the sum or input error.
 Add `--shuffled` to `check_numeric_rows.py` to exercise unordered records.
 Use `check_ndjson_filters.py` for numeric boundaries, duplicate keys and
@@ -2116,6 +2147,8 @@ also checks redirection effects.
 python3 scripts/check_printf.py --jsh target/release/jsh --byte-cases --version-cases --format-cases --float-cases --printf-compat 5.2
 python3 scripts/check_background_signals.py --jsh target/release/jsh
 python3 scripts/check_background_signals.py --jsh target/release/jsh --bash /path/to/bash-5.3
+python3 scripts/check_source_path.py --jsh target/release/jsh --bash /path/to/bash-5.3
+python3 scripts/check_builtin_options.py --jsh target/release/jsh --bash /path/to/bash-5.3
 python3 scripts/check_numeric_rows.py --jsh target/release/jsh --baseline /path/to/old/jsh
 python3 scripts/check_ndjson_filters.py --jsh target/release/jsh --baseline /path/to/old/jsh
 python3 scripts/check_mapfile_pages.py --jsh target/release/jsh --baseline /path/to/old/jsh

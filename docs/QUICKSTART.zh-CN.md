@@ -273,6 +273,22 @@ wait "$!"
 
 文件名不含斜杠时，`source` 和 `.` 默认先查当前 Shell 的 `PATH`，即使它没有导出。可读的普通文件不需要执行权限。查找失败后默认再试当前目录，POSIX 模式下省略这一步。用 `shopt -u sourcepath` 可关闭路径搜索。要明确加载本地文件，请写 `source ./setup`。
 
+按 Bash 5.3 的用法，`source -p lib:shared setup` 或 `. -p lib:shared setup` 只在指定的两个目录中查找 `setup`，即使关闭 `sourcepath` 也有效。路径列表末尾加 `:` 会把当前目录也纳入搜索。使用 `-p` 加载相对路径时建议写 `./lib/setup`。
+
+启用 `sourcepath` 后，如果 `PATH=''`，加载当前目录的 `setup` 时，`${BASH_SOURCE[0]}` 会显示 `./setup`。如果执行了 `unset PATH`，则显示 `setup`。设置 `JSH_EXEC_COMPAT=5.2` 后，空 `PATH` 也保留原来的文件名。
+
+`compgen -V` 把候选直接存入数组。下面的示例分两行输出 `red` 和 `rose`。
+
+```sh
+if compgen -V hits -W 'red rose blue' r; then
+    printf '%s\n' "${hits[@]}"
+fi
+```
+
+没有匹配项时，`compgen` 清空数组并返回 1。选项无效时返回 2，保留原数组。`-W` 支持引号和反斜线转义，不运行词表中的 Shell 代码。`compgen` 不调用 `-F` 函数或 `-C` 外部生成器。
+
+从管道或文件读取原始行时可以用 `read -Er name`。jsh 接受 Bash 5.3 的 `-E` 选项，`read` 在终端中仍不提供 Readline 交互补全。
+
 `source file` 和 `. file` 在当前 Shell 中运行。不另传参数时，文件里的 `shift` 和 `set --` 会改变调用方的参数，`$0` 保持不变。运行 `source -- -setup dev` 时，文件名是 `-setup`，文件中的 `$1` 是 `dev`。这时文件内的 `shift` 只影响临时参数。顶层文件执行 `set --` 可以替换调用方的参数，之后调用函数或再次加载文件会重置这个标记。在函数中给 `source` 明确传参，返回时会恢复函数的参数。
 
 下面的脚本用 `getopts` 读取选项。第一个 `--` 结束内建命令的选项解析，参数列表中的 `--` 让后面的 `-report` 保留为文件名。输出是 `dev -report`。

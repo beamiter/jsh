@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### 2026-12-26 — numeric queries, scattered array reads and Bash 5.3 options
+
+- Validate rotating NDJSON layouts in a shared loop. Reuse the eight-digit
+  decoder for wider integers and write standalone scalar results directly.
+- Look up inherited names in one protected startup word together.
+- Use delimiter counts for scattered `mapfile` lookups before building the
+  full offset table. Search from the nearer end for occasional lookups.
+- Support `source -p`, `. -p`, `compgen -V` and redirected `read -E`.
+  Match the Bash 5.3 source filename when `PATH` is empty. Use
+  `JSH_EXEC_COMPAT=5.2` for the earlier spelling.
+- Preserve command status when both output and diagnostics fail in a
+  numeric pipeline. Avoid replaying failed `compgen` output after a redirect.
+
 ### 2026-12-26 — strict scripts, integer filters and trap queries
 
 - Skip parsing eligible short queries with quoted parameters and scripts
