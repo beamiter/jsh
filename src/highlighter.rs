@@ -203,8 +203,10 @@ pub fn highlight(buffer: &str, state: &mut ShellState) -> Vec<StyledSpan> {
         && !trailing.ends_with('\\');
 
     if looks_complete
-        && !crate::parser::is_incomplete(buffer)
-        && crate::parser::parse(buffer).is_err()
+        && matches!(
+            crate::parser::parse::Parser::new(buffer).check_program(),
+            Err(crate::parser::parse::ParseError::Unexpected(_))
+        )
     {
         // Mark the last token/span as error
         if let Some(last_span) = spans.last_mut() {
@@ -255,6 +257,20 @@ fn strip_quotes(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn highlighting_checks_syntax_without_caching_intermediate_edits() {
+        let mut state = ShellState::new(false);
+        crate::parser::cache_clear();
+        for line in ["echo hello", "echo |", "echo 'still typing"] {
+            assert!(
+                !highlight(line, &mut state).last().unwrap().underline,
+                "{line}"
+            );
+        }
+        assert!(highlight("echo )", &mut state).last().unwrap().underline);
+        assert_eq!(crate::parser::cache_stats().unwrap().entries, 0);
+    }
 
     #[test]
     fn context_only_catalog_commands_need_a_multi_stage_pipeline() {

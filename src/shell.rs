@@ -610,7 +610,7 @@ pub(crate) fn run_exit_trap(state: &mut ShellState) -> i32 {
         .cloned()
     {
         state.trap_runtime.exit_status = Some(incoming_status);
-        if let Ok(commands) = parser::parse(&cmd) {
+        if let Ok(commands) = parser::parse_shared(&cmd) {
             // EXIT keeps BASH_COMMAND but numbers its own text from line 1.
             if let Some(context) = &mut frame {
                 context.swap(state);
@@ -938,7 +938,7 @@ impl Shell {
 
                     // Parse and execute
                     let cmd_start = std::time::Instant::now();
-                    match parser::parse(&line) {
+                    match parser::parse_shared(&line) {
                         Ok(commands) => {
                             if let Some(path) =
                                 crate::desktop_open::path_to_open(&line, &commands, &mut self.state)

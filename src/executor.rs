@@ -2093,7 +2093,7 @@ pub fn apply_closure(
     let saved = std::mem::replace(&mut state.let_vars, local_vars);
 
     let result = (|| -> Result<Value, i32> {
-        let parsed = crate::parser::parse(&closure.body_src).map_err(|_| 2_i32)?;
+        let parsed = crate::parser::parse_shared(&closure.body_src).map_err(|_| 2_i32)?;
         // Pure-variable-path body shortcut: `{|r| $r.a}` → return the typed
         // value of that path, not "run $r.a as a command".
         if parsed.len() == 1 {
@@ -2115,7 +2115,7 @@ pub fn apply_closure(
             }
         }
         let mut last: Value = Value::Null;
-        for complete in &parsed {
+        for complete in parsed.iter() {
             // Try the value-aware pipeline path so the closure returns a Value
             // instead of writing to stdout. If the body's first pipeline isn't
             // all-value-aware, fall back to running it for its exit status and
@@ -2254,15 +2254,6 @@ fn alias_head(cmd: &SimpleCommand) -> Option<&str> {
     }
 }
 
-fn parse_cached(source: &str) -> Option<Vec<CompleteCommand>> {
-    if let Some(cached) = crate::parser::cache::cache_get(source) {
-        return Some(cached);
-    }
-    let parsed = crate::parser::parse(source).ok()?;
-    crate::parser::cache::cache_insert(source.to_string(), parsed.clone());
-    Some(parsed)
-}
-
 /// The first / last `Simple` command of a parsed alias body, which is where the
 /// caller's assignment prefix and trailing arguments belong (`alias ll='ls|less'`
 /// plus `ll /tmp` is `ls | less /tmp` in bash).
@@ -2300,36 +2291,33 @@ fn expand_trailing_alias(words: &mut Vec<Word>, mut idx: usize, state: &ShellSta
     while idx < words.len() && steps < 16 {
         steps += 1;
         let name = match words[idx].as_slice() {
-            [WordPart::Literal(s)] => s.clone(),
+            [WordPart::Literal(s)] => s,
             _ => return,
         };
-        let body = match state.aliases.get(&name) {
-            Some(b) => b.clone(),
+        let body = match state.aliases.get(name) {
+            Some(b) => b,
             None => return,
         };
-        let _guard = match AliasGuard::enter(&name) {
+        let _guard = match AliasGuard::enter(name) {
             Some(g) => g,
             None => return,
         };
-        // Only a plain word list can be spliced in mid-command; a body with a
-        // pipeline or a redirection is not a valid argument position.
-        let mut program = match parse_cached(&body) {
-            Some(p) => p,
-            None => return,
+        // Only splice the leading simple command's words. Never edit
+        // the shared body or attach its redirects to the outer command.
+        let Ok(program) = crate::parser::parse_shared(body) else {
+            return;
         };
-        if program.len() != 1 {
+        let [only] = program.as_slice() else {
+            return;
+        };
+        let Some(Command::Simple(head)) = only.list.first.commands.first() else {
+            return;
+        };
+        if !head.redirects.is_empty() || !head.assignments.is_empty() || head.words.is_empty() {
             return;
         }
-        let replacement = match simple_at(&mut program, false) {
-            Some(s)
-                if s.redirects.is_empty() && s.assignments.is_empty() && !s.words.is_empty() =>
-            {
-                s.words.clone()
-            }
-            _ => return,
-        };
-        let len = replacement.len();
-        words.splice(idx..idx + 1, replacement);
+        let len = head.words.len();
+        words.splice(idx..idx + 1, head.words.iter().cloned());
         if !body.ends_with(' ') && !body.ends_with('\t') {
             return;
         }
@@ -2367,7 +2355,7 @@ fn try_alias(
         }
     };
     let mut last = 0;
-    for c in &program {
+    for c in program.iter() {
         last = execute_complete_command_outcome(c, state, value_stage).status;
         if control_flow_requested(state) {
             break;
@@ -2380,15 +2368,19 @@ fn try_alias(
 fn expand_command_alias(
     cmd: &SimpleCommand,
     state: &ShellState,
-) -> Option<(Vec<CompleteCommand>, AliasGuard)> {
+) -> Option<(crate::parser::cache::SharedProgram, AliasGuard)> {
     let name = alias_head(cmd)?;
     let body = state.aliases.get(name)?;
     let guard = AliasGuard::enter(name)?;
-    let mut program = parse_cached(body)?;
+    let mut program = crate::parser::parse_shared(body).ok()?;
     if program.is_empty() {
         return None;
     }
 
+    if cmd.words.len() == 1 && cmd.redirects.is_empty() && cmd.assignments.is_empty() {
+        return Some((program, guard));
+    }
+    let commands = Arc::make_mut(&mut program);
     // The caller's trailing arguments join the last command of the body; its
     // redirections come after the body's own, so `alias e='echo >a'; e >b`
     // writes to b, exactly as the textual `echo >a >b` would.
@@ -2396,7 +2388,7 @@ fn expand_command_alias(
     if !rest.is_empty() && (body.ends_with(' ') || body.ends_with('\t')) {
         expand_trailing_alias(&mut rest, 0, state);
     }
-    match simple_at(&mut program, true) {
+    match simple_at(commands, true) {
         Some(tail) => {
             tail.words.extend(rest);
             tail.redirects.extend(cmd.redirects.iter().cloned());
@@ -2407,7 +2399,7 @@ fn expand_command_alias(
         // alias rather than silently dropping them.
         None => return None,
     }
-    if let Some(head) = simple_at(&mut program, false) {
+    if let Some(head) = simple_at(commands, false) {
         for (i, assign) in cmd.assignments.iter().enumerate() {
             head.assignments.insert(i, assign.clone());
         }

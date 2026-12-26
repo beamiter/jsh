@@ -432,7 +432,7 @@ fn print_signal_list() {
 /// restored afterwards, so the interrupted program carries on as if nothing
 /// happened — unless the action exits the shell.
 pub fn run_trap_action(action: &str, state: &mut ShellState) {
-    let Ok(commands) = crate::parser::parse(action) else {
+    let Ok(commands) = crate::parser::parse_shared(action) else {
         return;
     };
     let saved_status = state.last_exit_code;

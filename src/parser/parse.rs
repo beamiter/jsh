@@ -1595,20 +1595,25 @@ pub fn parse(input: &str) -> Result<Vec<CompleteCommand>, ParseError> {
     if input.len() > super::cache::MAX_CACHED_INPUT_BYTES {
         return Parser::new(input).parse_program();
     }
-    // Try to get from cache
-    if let Some(cached) = super::cache::cache_get(input) {
-        return Ok(cached);
+    parse_shared(input).map(std::sync::Arc::unwrap_or_clone)
+}
+
+/// Parse for execution. No cache borrow survives a parse or a nested command.
+pub(crate) fn parse_shared(input: &str) -> Result<super::cache::SharedProgram, ParseError> {
+    use super::cache::{cache_get_shared, cache_insert_shared, MAX_CACHED_INPUT_BYTES};
+    use std::sync::Arc;
+
+    let cacheable = input.len() <= MAX_CACHED_INPUT_BYTES;
+    if cacheable {
+        if let Some(cached) = cache_get_shared(input) {
+            return Ok(cached);
+        }
     }
-
-    // Parse if not cached
-    let result = Parser::new(input).parse_program();
-
-    // Store in cache on success
-    if let Ok(ref ast) = result {
-        super::cache::cache_insert(input.to_string(), ast.clone());
+    let program = Arc::new(Parser::new(input).parse_program()?);
+    if cacheable {
+        cache_insert_shared(input.to_owned(), Arc::clone(&program));
     }
-
-    result
+    Ok(program)
 }
 
 // --- Helper functions ---

@@ -2062,7 +2062,7 @@ fn builtin_source(args: &[String], state: &mut ShellState) -> i32 {
         16 * 1024 * 1024,
     ) {
         Ok(content) => {
-            match parser::parse(&content) {
+            match parser::parse_shared(&content) {
                 Ok(commands) => {
                     // Parse succeeded, execute all commands in current shell context
                     let last = crate::executor::execute_nested_program(&commands, state);
@@ -2106,11 +2106,17 @@ fn builtin_eval(args: &[String], state: &mut ShellState) -> i32 {
         return 0;
     }
 
-    // Join all arguments with space, just like bash does
-    let input = args.join(" ");
+    // A single argument already contains the entire program.
+    let joined;
+    let input = if let [arg] = args {
+        arg.as_str()
+    } else {
+        joined = args.join(" ");
+        &joined
+    };
 
     // Parse and execute the input. Its first line is the line `eval` is on.
-    match parser::parse(&input) {
+    match parser::parse_shared(input) {
         Ok(commands) => {
             let line = state.call_stack.lineno();
             let nested_offset = state.call_stack.nested_line_offset();

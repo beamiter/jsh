@@ -2128,7 +2128,7 @@ fn capture_command_sub(cmd: &str, state: &mut ShellState) -> String {
     use nix::sys::wait::WaitStatus;
     use nix::unistd::{fork, pipe, ForkResult};
 
-    let Ok(program) = crate::parser::parse(cmd) else {
+    let Ok(program) = crate::parser::parse_shared(cmd) else {
         state.last_command_sub_status = Some(2);
         return String::new();
     };
@@ -2248,7 +2248,7 @@ fn spawn_process_sub(
             }
             crate::signal::reset_child_signals();
             prepare_command_substitution_child(state);
-            match crate::parser::parse(cmd) {
+            match crate::parser::parse_shared(cmd) {
                 Ok(cmds) => {
                     let status = crate::executor::execute_program(&cmds, state);
                     crate::executor::exit_subshell(state, status)

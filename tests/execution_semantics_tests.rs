@@ -1266,3 +1266,36 @@ fn idle_interactive_term_returns_signal_status() {
     drop(input);
     assert_eq!(status.code(), Some(143));
 }
+
+#[test]
+fn repeated_eval_and_alias_calls_keep_expansions_and_redirects_private() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("redirect");
+    let script = r#"
+alias say='echo "$word"'
+word=first
+say extra > "$1"
+word=second
+say
+say last
+program='for ((i=0;i<300;i++)); do eval ": $i"; done; echo "$word:$i"'
+eval "$program"
+word=third
+eval "$program"
+eval echo '"$word x"'
+"#;
+    let output = jsh(&["-c", script, "name", path.to_str().unwrap()], "");
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "second\nsecond last\nsecond:300\nthird:300\nthird x\n"
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "first extra\n");
+}
+
+#[test]
+fn trailing_alias_expansion_uses_the_leading_words_of_a_pipeline() {
+    let output = run_c("alias wrap='echo '\nalias arg='abc | cat'\nwrap arg\nwrap arg");
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "abc\nabc\n");
+}
