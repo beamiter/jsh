@@ -127,6 +127,9 @@ fn startup_on_a_terminal_with(home: &Path, probe: &str, mut command: Command) ->
 
     // Match the evaluated result, never the terminal's echo of the probe.
     const PROBE_MARKER: &str = "PROBE=[";
+    // The prompt is painted before the terminal switches to raw mode.
+    // The bracketed paste marker follows that switch on each prompt.
+    const INPUT_READY: &str = "\x1b[?2004h";
 
     let mut leader = 0;
     let mut follower = 0;
@@ -155,6 +158,7 @@ fn startup_on_a_terminal_with(home: &Path, probe: &str, mut command: Command) ->
     let mut child = command
         .env("HOME", home)
         .env("TERM", "dumb")
+        .env("JSH_TERMINAL_ENTER", "cr")
         .env("NO_COLOR", "1")
         // A terminal running the suite may export its own session. Restoring
         // it on the next launch with this HOME would replay a previous rc
@@ -198,13 +202,9 @@ fn startup_on_a_terminal_with(home: &Path, probe: &str, mut command: Command) ->
         }
     };
 
-    // Wait for the first prompt rather than typing ahead. A line editor takes
-    // a burst of bytes for a paste and keeps the carriage returns as text, and
-    // more to the point a shell that has not finished its startup import has
-    // not loaded the hook the line under test depends on. If the import wedges
-    // on the terminal no prompt ever arrives, which is the failure this exists
-    // to catch — so it is bounded, not waited on forever.
-    wait_for(&mut seen, "❯", 60);
+    // A wedged startup import never reaches input readiness. Keep this
+    // bounded so the test can report the captured output on failure.
+    wait_for(&mut seen, INPUT_READY, 60);
     write!(writer, "{probe}\r").expect("write to pty");
     wait_for(&mut seen, PROBE_MARKER, 60);
     if let Some(marker) = seen
@@ -214,7 +214,7 @@ fn startup_on_a_terminal_with(home: &Path, probe: &str, mut command: Command) ->
         // Command output can arrive before the editor enables raw mode for
         // the next prompt. Typing exit before then can be flushed on entry.
         let mut after_probe = seen.split_off(marker + PROBE_MARKER.len());
-        wait_for(&mut after_probe, "❯", 10);
+        wait_for(&mut after_probe, INPUT_READY, 10);
         seen.extend_from_slice(&after_probe);
     }
     write!(writer, "exit\r").expect("write to pty");
