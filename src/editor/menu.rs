@@ -140,31 +140,7 @@ impl CompletionMenu {
             if prefix == 4 {
                 out.queue(Print(format!(" {badge} ")))?;
             }
-            let matches = completer::match_positions(&name, &self.original_word);
-            if matches.is_empty() {
-                out.queue(Print(name))?;
-            } else {
-                let mut offsets = matches.into_iter().peekable();
-                let mut underlined = false;
-                for (offset, g) in name.grapheme_indices(true) {
-                    let mut matched = false;
-                    while offsets.next_if(|i| *i < offset + g.len()).is_some() {
-                        matched = true;
-                    }
-                    if matched != underlined {
-                        out.queue(SetAttribute(if matched {
-                            Attribute::Underlined
-                        } else {
-                            Attribute::NoUnderline
-                        }))?;
-                        underlined = matched;
-                    }
-                    out.queue(Print(g))?;
-                }
-                if underlined {
-                    out.queue(SetAttribute(Attribute::NoUnderline))?;
-                }
-            }
+            render_name(out, &name, &self.original_word)?;
             if selected || comp.is_dir {
                 out.queue(ResetColor)?;
                 out.queue(SetAttribute(Attribute::Reset))?;
@@ -183,5 +159,84 @@ impl CompletionMenu {
             }
         }
         Ok(rows)
+    }
+}
+
+fn render_name(out: &mut impl Write, name: &str, word: &str) -> io::Result<()> {
+    // Common prefixes form a single underline run. Non-ASCII names must
+    // still use grapheme boundaries, even when the prefix itself is ASCII.
+    if word.is_empty() {
+        out.queue(Print(name))?;
+        return Ok(());
+    }
+    if name.is_ascii()
+        && name
+            .get(..word.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(word))
+    {
+        let (prefix, rest) = name.split_at(word.len());
+        out.queue(SetAttribute(Attribute::Underlined))?;
+        out.queue(Print(prefix))?;
+        out.queue(SetAttribute(Attribute::NoUnderline))?;
+        out.queue(Print(rest))?;
+        return Ok(());
+    }
+
+    let matches = completer::match_positions(name, word);
+    if matches.is_empty() {
+        out.queue(Print(name))?;
+    } else {
+        let mut offsets = matches.into_iter().peekable();
+        let mut underlined = false;
+        for (offset, g) in name.grapheme_indices(true) {
+            let mut matched = false;
+            while offsets.next_if(|i| *i < offset + g.len()).is_some() {
+                matched = true;
+            }
+            if matched != underlined {
+                out.queue(SetAttribute(if matched {
+                    Attribute::Underlined
+                } else {
+                    Attribute::NoUnderline
+                }))?;
+                underlined = matched;
+            }
+            out.queue(Print(g))?;
+        }
+        if underlined {
+            out.queue(SetAttribute(Attribute::NoUnderline))?;
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_highlight_preserves_case_and_whole_graphemes() {
+        for (name, pattern, highlighted, tail) in [
+            ("GitHub", "gi", "Gi", "tHub"),
+            ("GitHub", "github", "GitHub", ""),
+            ("e\u{301}cho", "E", "e\u{301}", "cho"),
+        ] {
+            let mut rendered = Vec::new();
+            render_name(&mut rendered, name, pattern).unwrap();
+            let mut expected = Vec::new();
+            expected.queue(SetAttribute(Attribute::Underlined)).unwrap();
+            expected.queue(Print(highlighted)).unwrap();
+            expected
+                .queue(SetAttribute(Attribute::NoUnderline))
+                .unwrap();
+            expected.queue(Print(tail)).unwrap();
+            assert_eq!(rendered, expected);
+        }
+        for pattern in ["", "giz"] {
+            let mut rendered = Vec::new();
+            render_name(&mut rendered, "GitHub", pattern).unwrap();
+            assert_eq!(rendered, b"GitHub");
+        }
     }
 }

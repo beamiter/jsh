@@ -167,7 +167,7 @@ pub(crate) type HistoryMatch = (String, Vec<usize>, u64, Option<String>);
 #[derive(Default)]
 pub(crate) struct HistorySearch {
     query: Vec<char>,
-    candidates: Vec<usize>,
+    candidates: Vec<(usize, FuzzyProgress)>,
 }
 
 impl HistorySearch {
@@ -197,10 +197,15 @@ impl HistorySearch {
         // lowercase forms because an appended letter can change a final ς.
         if self.query.is_empty() || !lower.starts_with(&self.query) {
             self.candidates.clear();
-            self.candidates.extend((0..history.len()).rev());
+            self.candidates.extend(
+                (0..history.len())
+                    .rev()
+                    .map(|i| (i, FuzzyProgress::default())),
+            );
         }
+        let prefix = self.query.len();
         self.query = lower;
-        history.fuzzy_results(&self.query, Some(&mut self.candidates))
+        history.fuzzy_results(&self.query, prefix, Some(&mut self.candidates))
     }
 }
 
@@ -714,27 +719,32 @@ impl History {
             return Vec::new();
         }
         let query_lower: Vec<char> = query.to_lowercase().chars().collect();
-        self.fuzzy_results(&query_lower, None)
+        self.fuzzy_results(&query_lower, 0, None)
     }
 
     fn fuzzy_results(
         &self,
         query: &[char],
-        candidates: Option<&mut Vec<usize>>,
+        prefix: usize,
+        candidates: Option<&mut Vec<(usize, FuzzyProgress)>>,
     ) -> Vec<HistoryMatch> {
         let mut results: Vec<(i32, &HistoryEntry)> = Vec::with_capacity(MAX_FUZZY_RESULTS);
-        let mut consider = |index: usize| {
+        let mut consider = |index: usize, progress: &mut FuzzyProgress| {
             let entry = &self.entries[index].entry;
-            let Some(score) = fuzzy_match_score(query, &entry.command, |_| {}) else {
+            let Some(next) = progress.extend(query, prefix, &entry.command, |_| {}) else {
                 return false;
             };
+            *progress = next;
+            let score = next.score;
+            if results.len() == MAX_FUZZY_RESULTS && results[MAX_FUZZY_RESULTS - 1].0 >= score {
+                return true;
+            }
             // Keep newer entries first within each score. An older duplicate
             // of an evicted match cannot get past the same or higher cutoff.
             let position = results.partition_point(|(kept_score, _)| *kept_score >= score);
-            if position == MAX_FUZZY_RESULTS
-                || results
-                    .iter()
-                    .any(|(_, kept)| kept.command == entry.command)
+            if results
+                .iter()
+                .any(|(_, kept)| kept.command == entry.command)
             {
                 return true;
             }
@@ -745,10 +755,10 @@ impl History {
             true
         };
         if let Some(rows) = candidates {
-            rows.retain(|&index| consider(index));
+            rows.retain_mut(|(index, progress)| consider(*index, progress));
         } else {
             for index in (0..self.len()).rev() {
-                consider(index);
+                consider(index, &mut FuzzyProgress::default());
             }
         }
 
@@ -1231,7 +1241,7 @@ fn set_private_open_file_permissions(file: &File) -> io::Result<()> {
 
 fn fuzzy_match_indices(query: &[char], command: &str) -> Vec<usize> {
     let mut indices = Vec::new();
-    let _ = fuzzy_match_score(query, command, |index| indices.push(index));
+    let _ = FuzzyProgress::default().extend(query, 0, command, |index| indices.push(index));
     if command.is_ascii() {
         return indices;
     }
@@ -1257,63 +1267,94 @@ fn fuzzy_match_indices(query: &[char], command: &str) -> Vec<usize> {
     indices
 }
 
-fn fuzzy_match_score(query: &[char], command: &str, on_match: impl FnMut(usize)) -> Option<i32> {
-    if command.is_ascii() {
-        return score_fuzzy_chars(
-            query,
-            command
-                .bytes()
-                .map(|byte| char::from(byte.to_ascii_lowercase())),
-            command.len(),
-            on_match,
-        );
-    }
-
-    // Whole-string lowercasing preserves context-sensitive forms such as ς.
-    let lowercase = command.to_lowercase();
-    score_fuzzy_chars(
-        query,
-        lowercase.chars(),
-        lowercase.chars().count(),
-        on_match,
-    )
+/// A greedy subsequence keeps its earlier matches when the query grows.
+/// Only the visible winners need the full list of highlight positions.
+#[derive(Clone, Copy, Default)]
+struct FuzzyProgress {
+    score: i32,
+    // One past the last matched ASCII byte. Zero requests a fresh scan.
+    next: usize,
 }
 
-fn score_fuzzy_chars(
-    query: &[char],
-    candidate: impl Iterator<Item = char>,
-    candidate_len: usize,
-    mut on_match: impl FnMut(usize),
-) -> Option<i32> {
-    if query.is_empty() || candidate_len < query.len() {
-        return None;
-    }
-    let mut score = 100i32.saturating_sub(candidate_len as i32);
-    let mut query_index = 0;
-    let mut previous_match = None;
-    let mut previous_character = ' ';
-
-    for (index, character) in candidate.enumerate() {
-        if character == query[query_index] {
-            if previous_match.is_some_and(|previous| index == previous + 1) {
-                score += 5;
+impl FuzzyProgress {
+    fn extend(
+        self,
+        query: &[char],
+        prefix: usize,
+        command: &str,
+        on_match: impl FnMut(usize),
+    ) -> Option<Self> {
+        if self.next != 0 || command.is_ascii() {
+            if command.len() < query.len() {
+                return None;
             }
-            if !previous_character.is_alphanumeric() {
-                score += 3;
-            }
-            if index == query_index {
-                score += 2;
-            }
-            on_match(index);
-            previous_match = Some(index);
-            query_index += 1;
-            if query_index == query.len() {
-                return Some(score);
-            }
+            let (progress, matched, previous) = if self.next == 0 {
+                (Self::new(command.len()), 0, ' ')
+            } else {
+                (self, prefix, char::from(command.as_bytes()[self.next - 1]))
+            };
+            return progress.scan(
+                query,
+                matched,
+                command[self.next..]
+                    .bytes()
+                    .map(|b| char::from(b.to_ascii_lowercase())),
+                previous,
+                on_match,
+            );
         }
-        previous_character = character;
+        // Whole-string lowercasing preserves context-sensitive forms such as
+        // ς. Its scalar offsets are not byte boundaries in the source.
+        let lowercase = command.to_lowercase();
+        let len = lowercase.chars().count();
+        if len < query.len() {
+            return None;
+        }
+        let mut progress = Self::new(len).scan(query, 0, lowercase.chars(), ' ', on_match)?;
+        progress.next = 0;
+        Some(progress)
     }
-    None
+
+    fn new(len: usize) -> Self {
+        Self {
+            score: 100i32.saturating_sub(len as i32),
+            next: 0,
+        }
+    }
+
+    fn scan(
+        mut self,
+        query: &[char],
+        mut matched: usize,
+        candidate: impl Iterator<Item = char>,
+        mut previous: char,
+        mut on_match: impl FnMut(usize),
+    ) -> Option<Self> {
+        if matched == query.len() {
+            return Some(self);
+        }
+        for (index, character) in (self.next..).zip(candidate) {
+            if character == query[matched] {
+                if matched > 0 && index == self.next {
+                    self.score += 5;
+                }
+                if !previous.is_alphanumeric() {
+                    self.score += 3;
+                }
+                if index == matched {
+                    self.score += 2;
+                }
+                on_match(index);
+                self.next = index + 1;
+                matched += 1;
+                if matched == query.len() {
+                    return Some(self);
+                }
+            }
+            previous = character;
+        }
+        None
+    }
 }
 
 #[cfg(test)]
@@ -1567,6 +1608,31 @@ mod tests {
         assert_eq!(panel.refresh(&history, ""), recent);
         // Empty searches outside the panel still match nothing.
         assert!(history.search_fuzzy_rich("").is_empty());
+    }
+
+    #[test]
+    fn history_search_resumes_after_the_last_greedy_match() {
+        let command = "Git cherry-pick";
+        let query = ['g', 'i', 'c', 'p', 'i'];
+        let mut progress = FuzzyProgress::default();
+        for (start, end, expected) in [
+            (0, 1, &[0usize][..]),
+            (1, 3, &[1, 4][..]),
+            (3, 3, &[][..]),
+            (3, 5, &[11, 12][..]),
+        ] {
+            let mut added = Vec::new();
+            progress = progress
+                .extend(&query[..end], start, command, |i| added.push(i))
+                .unwrap();
+            assert_eq!(added, expected);
+            let fresh = FuzzyProgress::default()
+                .extend(&query[..end], 0, command, |_| {})
+                .unwrap();
+            assert_eq!((progress.score, progress.next), (fresh.score, fresh.next));
+        }
+        // Three word starts, two adjacent matches and two exact prefix matches.
+        assert_eq!(progress.score, 100 - 15 + 3 * 3 + 2 * 5 + 2 * 2);
     }
 
     #[test]

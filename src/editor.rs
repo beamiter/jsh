@@ -2258,6 +2258,11 @@ impl Editor {
     }
 
     fn repaint(&mut self, state: &mut ShellState) -> io::Result<()> {
+        // Batch menu rows so line-buffered stdout doesn't send one partial
+        // frame per newline. repaint_with_options explicitly flushes the frame.
+        if self.completion_menu.is_some() || self.search_mode.is_some() {
+            return self.repaint_with_options(state, false, false, io::BufWriter::new(stdout()));
+        }
         self.repaint_with_options(state, false, false, stdout())
     }
 
@@ -2389,6 +2394,7 @@ impl Editor {
             // short terminal by printing a final blank line.
             let max_show = SearchMode::page_size(self.terminal_width, self.terminal_height);
             let offset = centered_scroll_offset(search.selected, count, max_show);
+            let home = std::cell::LazyCell::new(dirs::home_dir);
             for (i, (cmd, indices, ts, cwd)) in search
                 .rich_results
                 .iter()
@@ -2415,20 +2421,14 @@ impl Editor {
                 } else {
                     String::new()
                 };
-                let cwd = cwd
-                    .as_ref()
-                    .map(|c| {
-                        let home = dirs::home_dir().unwrap_or_default();
-                        let home_str = home.to_string_lossy();
-                        if c.starts_with(home_str.as_ref()) {
-                            format!("~{}", &c[home_str.len()..])
-                        } else {
-                            c.clone()
-                        }
-                    })
-                    .unwrap_or_default();
-                let (cwd_str, cwd_width) =
-                    history_panel_text(&cwd, if tw >= 36 { (tw / 3).min(40) } else { 0 });
+                let (cwd_str, cwd_width) = match cwd {
+                    Some(path) if tw >= 36 => history_panel_cwd(
+                        path,
+                        home.as_deref().and_then(|p| p.to_str()).unwrap_or_default(),
+                        (tw / 3).min(40),
+                    ),
+                    _ => (String::new(), 0),
+                };
 
                 // Command with match highlighting
                 let cmd_max = if time_str.is_empty() && cwd_str.is_empty() {
@@ -3687,6 +3687,20 @@ fn history_panel_fragments(
         }
     }
     (fragments, width)
+}
+
+fn history_panel_cwd(cwd: &str, home: &str, max_width: usize) -> (String, usize) {
+    let home = home.trim_end_matches('/');
+    if !home.is_empty() {
+        match cwd.strip_prefix(home) {
+            Some("") => return history_panel_text("~", max_width),
+            Some(rest) if rest.starts_with('/') => {
+                return history_panel_text(&format!("~{rest}"), max_width);
+            }
+            _ => {}
+        }
+    }
+    history_panel_text(cwd, max_width)
 }
 
 fn history_panel_text(value: &str, max_width: usize) -> (String, usize) {
@@ -6683,6 +6697,15 @@ mod tests {
                 ("cd".into(), false)
             ]
         );
+    }
+
+    #[test]
+    fn history_panel_abbreviates_only_home_and_its_descendants() {
+        assert_eq!(history_panel_cwd("/home/a", "/home/a", 80).0, "~");
+        assert_eq!(history_panel_cwd("/home/a/b", "/home/a/", 80).0, "~/b");
+        for home in ["/home/a", "", "/"] {
+            assert_eq!(history_panel_cwd("/home/ab", home, 80).0, "/home/ab");
+        }
     }
 
     #[test]

@@ -259,6 +259,29 @@ fn history_search_recall_pages_recent_results_and_waits_for_a_second_enter() {
 }
 
 #[test]
+fn history_search_reconsiders_candidates_after_paste_erase_and_case_change() {
+    let mut shell = TerminalShell::start_with_env(&[("JSH_TERMINAL_ENTER", "cr")]);
+    for text in ["git ΟΣΑ", "git ΟΣ", "git status"] {
+        shell.send(&format!("echo {text}\r"));
+        shell.expect(PROMPT_READY);
+    }
+    shell.send("\x12g\x1b[200~it ΟΣ\x1b[201~");
+    shell.expect("[1/1]");
+    shell.send("x");
+    shell.expect("[0/0]");
+    shell.send("\x7f");
+    shell.expect("[1/1]");
+    // Appending Α changes the query's lowercase final ς into σ. The
+    // matching command was absent from the previous candidate set.
+    shell.send("Α\r > chosen\r");
+    shell.expect(PROMPT_READY);
+    assert_eq!(
+        std::fs::read_to_string(shell.home.path().join("chosen")).unwrap(),
+        "git ΟΣΑ\n"
+    );
+}
+
+#[test]
 fn readline_history_navigation_and_transpose_keep_unicode_edits_local() {
     let mut shell = TerminalShell::start_with_env(&[("JSH_TERMINAL_ENTER", "cr")]);
     shell.send("echo previous\\ value\r");
