@@ -202,7 +202,8 @@ struct RecordPage {
 /// UTF-8. A retained delimiter is part of the value, while a trimmed one
 /// serves only as a boundary. Cache both edges for constant-time access,
 /// including $_ after a full-array printf. Use sparse page boundaries
-/// for occasional interior lookups, then index all rows for heavy use.
+/// for occasional interior lookups, then count delimiters by byte window
+/// for scattered reads. Only heavy use requires a full offset table.
 #[derive(Debug, Default)]
 struct DelimitedRecords {
     byte: u8,
@@ -215,6 +216,7 @@ struct DelimitedRecords {
     unterminated: bool,
     pages: Vec<RecordPage>,
     probes: AtomicUsize,
+    ranks: OnceLock<Vec<u32>>,
     offsets: OnceLock<Vec<u32>>,
 }
 
@@ -236,17 +238,78 @@ impl DelimitedRecords {
             });
         }
         self.count += count;
+        self.ranks.take();
         self.offsets.take();
     }
 
     fn index(&self, text: &str, capacity: usize) -> Vec<u32> {
         let mut ends = Vec::with_capacity(capacity);
-        ends.extend(memchr::memchr_iter(self.byte, text.as_bytes()).map(|pos| (pos + 1) as u32));
+        // Enumerate delimiter positions in dense text a word at a time.
+        // A lane is zero after XOR exactly when its byte matches. Adding
+        // 127 to the low 7 bits sets bit 7 on any nonzero low bits, with
+        // no carry into the next lane. Keep the original high bits too.
+        if self.count * 32 >= text.len() {
+            let (words, tail) = text.as_bytes().as_chunks::<8>();
+            let mask = u64::from_le_bytes([self.byte; 8]);
+            const LOW: u64 = 0x7f7f7f7f7f7f7f7f;
+            for (i, &word) in words.iter().enumerate() {
+                let diff = u64::from_le_bytes(word) ^ mask;
+                let mut hits = !(((diff & LOW) + LOW) | diff | LOW);
+                while hits != 0 {
+                    ends.push((i * 8) as u32 + hits.trailing_zeros() / 8 + 1);
+                    hits &= hits - 1;
+                }
+            }
+            let base = words.len() * 8;
+            ends.extend(memchr::memchr_iter(self.byte, tail).map(|pos| (base + pos + 1) as u32));
+        } else {
+            ends.extend(
+                memchr::memchr_iter(self.byte, text.as_bytes()).map(|pos| (pos + 1) as u32),
+            );
+        }
         if self.unterminated {
             ends.push(text.len() as u32);
         }
         debug_assert_eq!(ends.len(), self.count);
         ends
+    }
+
+    /// Cumulative delimiter counts let an interior lookup search two
+    /// small windows at most, even when the row spans many windows.
+    fn ranked<'a>(&self, text: &'a str, index: usize) -> Option<&'a str> {
+        const WIDTH: usize = 512;
+        debug_assert!(index > 0 && index + 1 < self.count);
+        let bytes = text.as_bytes();
+        let ranks = self.ranks.get_or_init(|| {
+            let mut count = 0;
+            bytes
+                .chunks(WIDTH)
+                .map(|part| {
+                    count += memchr::memchr_iter(self.byte, part).count() as u32;
+                    count
+                })
+                .collect()
+        });
+        // Edge lookups, including an unterminated last row, are handled
+        // before this method. Both delimiters therefore exist.
+        let window = ranks.partition_point(|&n| n as usize <= index);
+        let base = window * WIDTH;
+        let before = if window == 0 {
+            0
+        } else {
+            ranks[window - 1] as usize
+        };
+        let local = index - before;
+        let mut ends =
+            memchr::memchr_iter(self.byte, &bytes[base..(base + WIDTH).min(bytes.len())]);
+        let start = if local == 0 {
+            // Skip windows with no delimiter, without rescanning the row.
+            let prev = ranks[..window].partition_point(|&n| (n as usize) < index) * WIDTH;
+            prev + memchr::memrchr(self.byte, &bytes[prev..prev + WIDTH])? + 1
+        } else {
+            base + ends.nth(local - 1)? + 1
+        };
+        Some(&text[start..base + ends.next()? + usize::from(!self.trim)])
     }
 
     fn probe<'a>(&self, text: &'a str, index: usize) -> Option<&'a str> {
@@ -265,6 +328,12 @@ impl DelimitedRecords {
             return Some(&block[..usize::from(!self.trim)]);
         }
         let local = index - page.first as usize;
+        // Start at the nearer edge, including for negative subscripts.
+        if local >= count / 2 {
+            let mut ends = memchr::memrchr_iter(self.byte, block.as_bytes());
+            let end = ends.nth(count - 1 - local)? + usize::from(!self.trim);
+            return Some(&block[ends.next()? + 1..end]);
+        }
         let mut ends = memchr::memchr_iter(self.byte, block.as_bytes());
         let start = if local == 0 {
             0
@@ -516,8 +585,15 @@ impl PackedRecords {
             }
             // Bound rescans even for repeated reads of the same page.
             // Clones share this budget. Only OnceLock publishes any data.
-            if rows.probes.fetch_add(1, Ordering::Relaxed) < rows.pages.len().div_ceil(8) {
+            let probes = rows.probes.fetch_add(1, Ordering::Relaxed);
+            if probes < rows.pages.len().div_ceil(8) {
                 return rows.probe(&self.text, index);
+            }
+            // At most two 512-byte windows per lookup, for a cumulative
+            // search budget of one quarter of the payload. For long rows,
+            // go straight to offsets instead of building both tables.
+            if probes < self.text.len() / 4096 && self.text.len() <= rows.count * 64 {
+                return rows.ranked(&self.text, index);
             }
         }
         Some(self.value_at(self.offsets(), index))
@@ -3779,12 +3855,72 @@ mod tests {
         assert_eq!(records.get(32_768), Some("é"));
         assert_eq!(records.get(boundary + 2), Some("next"));
         assert!(rows.offsets.get().is_none());
-        // Frequent random reads must stop scanning within pages.
+        // Repeated probes narrow the search to short byte windows.
         assert_eq!(records.get(boundary - 2), Some("é"));
+        assert!(rows.ranks.get().is_some());
+        assert!(rows.offsets.get().is_none());
+        // Heavy use eventually materializes every offset.
+        for _ in 0..records.text.len() / 4096 {
+            assert_eq!(records.get(boundary + 1), Some(""));
+        }
         assert!(rows.offsets.get().is_some());
         assert_eq!(records.get(boundary), Some(oversized.as_str()));
         assert_eq!(records.get(boundary + 1), Some(""));
         assert_eq!(records.get(boundary + 2), Some("next"));
+    }
+
+    #[test]
+    fn ranked_lookups_span_empty_windows_split_utf8_and_a_partial_tail() {
+        for (delimiter, trim) in [(b'\n', true), (b':', false), (0, false)] {
+            let mut records = PackedRecords::new(delimiter, trim);
+            let sep = char::from(delimiter);
+            // Put a separator exactly on a window boundary and a UTF-8
+            // character across one. The long row has empty windows inside.
+            let input = format!(
+                "{}{sep}{}雪{sep}{}{sep}",
+                "x".repeat(512),
+                "y".repeat(510),
+                "雪".repeat(24_000)
+            ) + &format!("短{sep}{sep}").repeat(10_000);
+            records.push_block(&input, delimiter, 20_003);
+            records.push("tail");
+            let RecordEnds::Delimited(rows) = &records.ends else {
+                unreachable!()
+            };
+            for (i, item) in input.split_inclusive(sep).enumerate().skip(1) {
+                let expected = if rows.trim {
+                    item.strip_suffix(sep).unwrap()
+                } else {
+                    item
+                };
+                assert_eq!(rows.ranked(&records.text, i), Some(expected));
+            }
+            assert!(rows.offsets.get().is_none());
+            if rows.trim {
+                records.push("more");
+                let RecordEnds::Delimited(rows) = &records.ends else {
+                    unreachable!()
+                };
+                assert!(rows.ranks.get().is_none());
+                assert_eq!(rows.ranked(&records.text, 20_003), Some("tail"));
+            }
+        }
+    }
+
+    #[test]
+    fn dense_offsets_match_delimiter_positions_in_every_byte_lane() {
+        for byte in [0, b'\n', b':', 127] {
+            let sep = char::from(byte);
+            for pad in 0..8 {
+                let input = "x".repeat(pad) + &format!("雪{sep}{sep}é{sep}a{sep}{sep}").repeat(19);
+                let expected = memchr::memchr_iter(byte, input.as_bytes())
+                    .map(|offset| (offset + 1) as u32)
+                    .collect::<Vec<_>>();
+                let mut records = PackedRecords::new(byte, false);
+                records.push_block(&input, byte, expected.len());
+                assert_eq!(records.offsets(), expected);
+            }
+        }
     }
 
     #[test]
