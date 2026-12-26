@@ -5,7 +5,7 @@ use super::order::RecordOrder;
 use super::{PipelineData, ShellState, Value, ValueStream, MAX_OPEN_FILE_BYTES};
 use crate::executor::PrivateFd;
 use crate::pipeline_data::record_stream_failure;
-use crate::value::{JsonRecordEnd, JsonValueInput, NumericValue};
+use crate::value::{JsonRecordEnd, JsonValueInput, NumberProjection, NumericValue};
 use indexmap::IndexMap;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
@@ -673,29 +673,86 @@ impl LineParser {
     ) -> usize {
         let visitor = numbers.visitor();
         let mut rows = 0;
-        let mut rest =
+        let rest =
             if let (StreamProjection::Field(_), Some((sum, n))) = (numbers, fold.integer_total()) {
                 // The field scanner only accepts rows with a matching integer.
                 // Keep the subtotal local and poll for interruption at every row.
                 let mut subtotal = 0i128;
-                let tail = visitor.integer_rows(bytes, JsonRecordEnd::Line, |number| {
+                let tail = Self::integer_lines(visitor, bytes, |number| {
                     subtotal += i128::from(number.expect("integer field"));
                     rows += 1;
-                    crate::signal::pending_status().is_none()
                 });
                 *sum += subtotal;
                 *n += rows as u64;
                 tail
             } else {
                 let mut push = fold.number_sink();
-                visitor.integer_rows(bytes, JsonRecordEnd::Line, |number| {
+                Self::integer_lines(visitor, bytes, |number| {
                     push(number.map(NumericValue::Int));
                     rows += 1;
-                    crate::signal::pending_status().is_none()
                 })
             };
+        *line_number += rows;
+        let used = bytes.len() - rest.len();
+        if rest.is_empty() {
+            return used;
+        }
+        used + if rest.len() < NumberProjection::MIN_INTEGER_RUN_BYTES {
+            Self::number_lines(rest, line_number, fold, |input| visitor.plain_object(input))
+        } else {
+            Self::layout_lines(rest, line_number, fold, visitor)
+        }
+    }
+
+    /// A digit boundary can invalidate several stable layouts at once.
+    /// Allow one restart after a short run. Thereafter require 4 KiB of
+    /// progress per restart so that irregular input falls back promptly.
+    #[inline]
+    fn integer_lines<'a>(
+        visitor: NumberProjection<'_>,
+        mut bytes: &'a [u8],
+        mut push: impl FnMut(Option<i64>),
+    ) -> &'a [u8] {
+        let mut retry = true;
+        loop {
+            let tail = visitor.integer_rows(bytes, JsonRecordEnd::Line, |number| {
+                push(number);
+                crate::signal::pending_status().is_none()
+            });
+            let used = bytes.len() - tail.len();
+            if used == 0
+                || tail.len() < NumberProjection::MIN_INTEGER_RUN_BYTES
+                || crate::signal::pending_status().is_some()
+                || (used < 4096 && !std::mem::take(&mut retry))
+            {
+                return tail;
+            }
+            bytes = tail;
+        }
+    }
+
+    // The layout cache occupies several KiB. Materialize it only for
+    // sizable inputs which did not follow the integer layouts.
+    #[inline(never)]
+    fn layout_lines(
+        bytes: &[u8],
+        line_number: &mut usize,
+        fold: &mut super::JsonReduction,
+        visitor: NumberProjection<'_>,
+    ) -> usize {
+        Self::number_lines(bytes, line_number, fold, visitor.buffered_objects())
+    }
+
+    #[inline]
+    fn number_lines<'a>(
+        bytes: &'a [u8],
+        line_number: &mut usize,
+        fold: &mut super::JsonReduction,
+        mut scan: impl FnMut(&'a [u8]) -> Option<(Option<NumericValue>, usize)>,
+    ) -> usize {
+        let mut rest = bytes;
+        let mut rows = 0;
         let mut push = fold.number_sink();
-        let mut scan = visitor.buffered_objects();
         while !rest.is_empty() && crate::signal::pending_status().is_none() {
             let Some((number, used)) = scan(rest) else {
                 break;
@@ -1348,6 +1405,59 @@ mod reader_tests {
             Some((Some(Value::Int(2)), 8))
         );
         assert_eq!(parser.line_number, 2);
+    }
+
+    #[test]
+    fn integer_lines_resume_across_width_changes_and_limit_retries() {
+        use crate::value::NumberProjection;
+
+        let field = NumberProjection::Field("n");
+        let input: String = (1..2000).map(|n| format!("{{\"n\":{n}}}\n")).collect();
+        let mut seen = 0;
+        let rest = LineParser::integer_lines(field, input.as_bytes(), |n| {
+            seen += 1;
+            assert_eq!(n, Some(seen));
+        });
+        assert!(rest.len() < NumberProjection::MIN_INTEGER_RUN_BYTES);
+        assert!(rest.starts_with(format!("{{\"n\":{}}}\n", seen + 1).as_bytes()));
+
+        // Each line changes the first key, exhausting the rotating slots.
+        // Only two sets of eight may be tried before the normal scanner.
+        let input: String = (0..100)
+            .map(|n| format!("{{\"key{n}\":0,\"n\":{n}}}\n"))
+            .collect();
+        let mut seen = 0;
+        let rest = LineParser::integer_lines(field, input.as_bytes(), |n| {
+            assert_eq!(n, Some(seen));
+            seen += 1;
+        });
+        assert_eq!(seen, 16);
+        assert!(rest.starts_with(b"{\"key16\":"));
+    }
+
+    #[test]
+    fn numeric_tails_validate_duplicate_fields_and_split_terminators() {
+        use crate::value_builtins::JsonReduction;
+
+        let row = b"{\"n\":1,\"n\":2}\r\n";
+        let prefix = row.repeat(16);
+        // A valid numeric prefix of the last line cannot hide trailing junk.
+        let mut input = prefix.clone();
+        input.extend_from_slice(b"{\"n\":3}x\n");
+        for end in 0..=input.len() {
+            let mut sum = JsonReduction::new("math", &["sum".into(), "n".into()]).unwrap();
+            let mut parser = LineParser::new(LineFormat::Json {
+                strict: true,
+                projection: sum.stream_projection(None),
+            });
+            parser.fold = Some(Box::new(sum));
+            let count = prefix.len().min(end) / row.len();
+            let expected = (count != 0).then_some((None, count * row.len()));
+            assert_eq!(parser.buffered_projection(&input[..end]), expected, "{end}");
+            assert_eq!(parser.line_number, count);
+            let (total, n) = parser.fold.as_mut().unwrap().integer_total().unwrap();
+            assert_eq!((*total, *n), (2 * count as i128, count as u64));
+        }
     }
 
     #[test]

@@ -15,7 +15,7 @@ fn integer_rows<'a, const N: usize>(
     end: JsonRecordEnd,
     mut visit: impl FnMut([i64; N]) -> bool,
 ) -> &'a [u8] {
-    if rest.len() < WINDOW * 2 {
+    if rest.len() < NumberProjection::MIN_INTEGER_RUN_BYTES {
         return rest;
     }
     let mut slots = [None, None];
@@ -122,6 +122,9 @@ impl JsonFields<'_> {
 }
 
 impl NumberProjection<'_> {
+    /// Leave a second validation window for learning a different width.
+    pub(crate) const MIN_INTEGER_RUN_BYTES: usize = WINDOW * 2;
+
     pub(crate) fn integer_rows(
         self,
         bytes: &[u8],
