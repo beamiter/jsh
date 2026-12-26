@@ -2047,9 +2047,13 @@ fn source_path<'a>(
     // -p is independent of sourcepath and never falls back to PATH or
     // an implicit working directory. An empty component still names ".".
     if explicit_path.is_some() || shopt_enabled(state, "sourcepath") {
-        let Some(path) =
-            explicit_path.or_else(|| state.get_var("PATH").filter(|path| !path.is_empty()))
-        else {
+        // Bash 5.3 searches an explicitly empty PATH as ".". An unset
+        // PATH, and Bash 5.2's empty PATH, retain the bare source name.
+        let Some(path) = explicit_path.or_else(|| {
+            state
+                .get_var("PATH")
+                .filter(|path| !path.is_empty() || state.get_var("JSH_EXEC_COMPAT") != Some("5.2"))
+        }) else {
             return direct();
         };
         let mut candidate = String::new();

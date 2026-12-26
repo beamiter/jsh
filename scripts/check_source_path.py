@@ -49,9 +49,12 @@ def check(work: Path, bash: Path, jsh: Path) -> int:
     (work / "denied/one").chmod(0)
     env = {"HOME": str(work), "PATH": "/bin:/usr/bin", "LC_ALL": "C.UTF-8"}
 
+    legacy = False
+
     def run(shell: Path, argv: list[str]) -> tuple[int, bytes, bool]:
         child = subprocess.run(
-            [shell, "--norc", *argv], cwd=work, env=env, stdin=subprocess.DEVNULL,
+            [shell, "--norc", *argv], cwd=work, stdin=subprocess.DEVNULL,
+            env={**env, "JSH_EXEC_COMPAT": "5.2"} if shell == jsh and legacy else env,
             capture_output=True, timeout=5,
         )
         # Diagnostics include the shell name and line number.
@@ -62,6 +65,8 @@ def check(work: Path, bash: Path, jsh: Path) -> int:
             raise RuntimeError(f"{shell} failed to load the control fixture")
     total = differences = 0
     version = run(bash, ["-c", 'echo "$BASH_VERSION"'])[1]
+    # The shell keeps a bare BASH_SOURCE for PATH='' only in Bash 5.2.
+    legacy = version.startswith(b"5.2.")
     for program in programs(version.startswith(b"5.3.")):
         (work / "main").write_text(program + "\n")
         for argv in (["-c", program], ["./main"]):

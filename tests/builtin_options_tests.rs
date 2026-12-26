@@ -44,6 +44,27 @@ echo "$?:$1"
 }
 
 #[test]
+fn empty_source_search_preserves_the_selected_path_spelling() {
+    let out = run(r#"
+PATH=''
+source part modern
+JSH_EXEC_COMPAT=5.2
+. part legacy
+source -p '' part explicit
+unset PATH JSH_EXEC_COMPAT
+. part unset
+PATH=''
+shopt -u sourcepath
+source part disabled
+:
+"#);
+    assert_eq!(
+        out,
+        "./part|modern\npart|legacy\n./part|explicit\npart|unset\npart|disabled\n"
+    );
+}
+
+#[test]
 fn compgen_replaces_array_with_matches_and_clears_on_miss() {
     let out = run(r#"
 hits=(stale)
