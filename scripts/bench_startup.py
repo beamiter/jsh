@@ -24,11 +24,11 @@ CASES = (
     "commented_script", "strict_script", "strict_query", "stream_query", "quoted_script",
     "short_script", "arguments", "many_positionals", "getopts", "read_counted",
     "source_args", "eval_dispatch", "check_file", "check_function", "run_file",
-    "predicate", "file_predicate", "env_script", "env_predicate", "env_state",
+    "predicate", "file_predicate", "env_script", "env_file", "env_predicate", "env_state",
     "quoted_fields", "predicate_loop", "strict_header", "parameter_query", "parameter_script",
 )
 
-METHODS = {"timed": 10, "blocking": None}
+METHODS = {"timed": 10, "blocking": None, "inherited": None}
 
 
 def invocation(case: str, directory: Path) -> tuple[list[str], bytes]:
@@ -110,6 +110,10 @@ def invocation(case: str, directory: Path) -> tuple[list[str], bytes]:
     if case == "env_script":
         # Read the first and last entries without modifying or splitting them.
         return ["-c", 'echo "$ITEM_0:$ITEM_2047"'], b"value-0:value-2047\n"
+    if case == "env_file":
+        source = directory / "env.jsh"
+        source.write_bytes(b'#!/usr/bin/env jsh\necho "${ITEM_0}:${ITEM_2047}"\n')
+        return [source.name], b"value-0:value-2047\n"
     if case == "env_state":
         # Assignments still need shell state. Read the same two variables.
         return ["-c", 'x=$ITEM_0; echo "$x:$ITEM_2047"'], b"value-0:value-2047\n"
@@ -192,7 +196,10 @@ def main() -> None:
     )
     parser.add_argument("--samples", type=int, default=1000)
     parser.add_argument("--case", choices=CASES, action="append")
-    parser.add_argument("--method", choices=METHODS, help="run just one wait method (default: both)")
+    parser.add_argument(
+        "--method", choices=METHODS,
+        help="default: timed and blocking. Use inherited for a blocking wait without rebuilding envp per launch",
+    )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     binaries = {label: Path(path).resolve() for label, path in args.binary}
@@ -227,21 +234,21 @@ def main() -> None:
             argv, expected = invocation(case, Path(tmp))
             commands = {k: ([str(v), "--norc", *argv], None) for k, v in binaries.items()}
             extra_env = None
-            if case in ("env_script", "env_predicate", "env_state"):
+            if case in ("env_script", "env_file", "env_predicate", "env_state"):
                 extra_env = {f"ITEM_{i}": f"value-{i}" for i in range(2048)}
             first = None
             if args.order_seed is not None:
                 labels = dict(zip(("baseline", "candidate"), binaries, strict=True))
                 first = [labels[k] for k in paired_first(args.order_seed, case, args.samples)]
             cases[case] = {}
-            for method, timeout in METHODS.items():
-                if args.method and args.method != method:
-                    continue
+            for method in ([args.method] if args.method else ("timed", "blocking")):
+                timeout = METHODS[method]
                 signal.alarm(30 + args.samples * len(commands))
                 try:
                     result = direct_startup(
                         Path(tmp), commands, args.samples, timeout=timeout,
                         expected_stdout=expected, first_build=first, extra_env=extra_env,
+                        inherit_env=method == "inherited",
                     )
                 finally:
                     signal.alarm(0)

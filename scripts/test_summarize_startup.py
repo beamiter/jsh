@@ -1,6 +1,7 @@
 """Check the startup report's paired resampling against explicit copies."""
 
 import json
+import os
 import random
 import tempfile
 import unittest
@@ -28,6 +29,24 @@ class StartupTests(unittest.TestCase):
         for invalid in [[], ["prev"], ["unknown"] * len(plan)]:
             with self.assertRaises(ValueError):
                 bench.direct_startup(Path("."), commands, len(plan), first_build=invalid)
+
+    def test_inherited_launches_restore_environment_on_error(self):
+        directory = Path("work")
+        original = os.environ.copy()
+        extra = {"ITEM": "spaces = *", "EMPTY": ""}
+
+        def check(*args, **kwargs):
+            self.assertIsNone(kwargs["env"])
+            self.assertEqual(dict(os.environ), {**bench.environment(directory), **extra})
+            raise TimeoutError("batch timeout")
+
+        with patch.object(bench.subprocess, "run", side_effect=check):
+            with self.assertRaisesRegex(TimeoutError, "batch timeout"):
+                bench.direct_startup(
+                    directory, {"one": (["jsh"], None)}, 1, timeout=None,
+                    extra_env=extra, inherit_env=True,
+                )
+        self.assertEqual(dict(os.environ), original)
 
     def test_rank_boundaries(self):
         self.assertEqual(

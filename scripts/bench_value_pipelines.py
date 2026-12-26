@@ -585,7 +585,8 @@ def references(cases: dict[str, Case], n: int) -> dict[str, list[str]]:
             for name in (
                 "startup", "arithmetic_loop", "function_loop", "function_dispatch",
                 "assignment_loop", "prefix_loop", "prefix_read", "read_wide", "array_presence",
-                "mapfile_lines", "mapfile_verbatim", "mapfile_load", "mapfile_counted", "mapfile_skip",
+                "mapfile_lines", "mapfile_verbatim", "mapfile_verbatim_unterminated",
+                "mapfile_load", "mapfile_counted", "mapfile_skip",
                 "mapfile_index", "mapfile_distributed", "mapfile_nul_output",
             )
             if name in cases
@@ -702,6 +703,26 @@ def child_cpu_ms() -> float:
     return (usage.ru_utime + usage.ru_stime) * 1000
 
 
+@contextlib.contextmanager
+def startup_environment(env: dict[str, str], inherit: bool):
+    """Prepare the environment outside the timer for inherited launches.
+
+    The benchmark driver is single-threaded. Restore its own environment
+    even if a child fails verification or a batch exceeds the deadline.
+    """
+    if not inherit:
+        yield env
+        return
+    original = os.environ.copy()
+    try:
+        os.environ.clear()
+        os.environ.update(env)
+        yield None
+    finally:
+        os.environ.clear()
+        os.environ.update(original)
+
+
 def direct_startup(
     directory: Path,
     commands: dict[str, tuple[list[str], str | None]],
@@ -711,6 +732,7 @@ def direct_startup(
     expected_stdout: bytes = b"",
     first_build: list[str] | None = None,
     extra_env: dict[str, str] | None = None,
+    inherit_env: bool = False,
 ) -> dict[str, object]:
     """Time fresh processes without the fixed overhead of GNU time."""
     env = environment(directory)
@@ -724,33 +746,35 @@ def direct_startup(
         len(labels) != 2 or len(first_build) != samples or not set(first_build) <= set(labels)
     ):
         raise ValueError("expected two builds and one valid first build per sample")
-    for run in range(-warmups, samples):
-        if first_build is None or run < 0:
-            order = rotated_order(labels, run)
-        else:
-            order = labels if first_build[run] == labels[0] else labels[::-1]
-        for label in order:
-            command, _ = commands[label]
-            before = child_cpu_ms()
-            start = time.perf_counter_ns()
-            proc = subprocess.run(
-                command,
-                cwd=directory,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=timeout,
-            )
-            elapsed = (time.perf_counter_ns() - start) / 1e6
-            if proc.returncode or proc.stdout != expected_stdout or proc.stderr:
-                raise RuntimeError(f"unexpected startup result for {command!r}: {proc!r}")
-            if run >= 0:
-                timings[label].append(round(elapsed, 4))
-                cpu[label].append(round(child_cpu_ms() - before, 3))
+    with startup_environment(env, inherit_env) as passed_env:
+        for run in range(-warmups, samples):
+            if first_build is None or run < 0:
+                order = rotated_order(labels, run)
+            else:
+                order = labels if first_build[run] == labels[0] else labels[::-1]
+            for label in order:
+                command, _ = commands[label]
+                before = child_cpu_ms()
+                start = time.perf_counter_ns()
+                proc = subprocess.run(
+                    command,
+                    cwd=directory,
+                    env=passed_env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=timeout,
+                )
+                elapsed = (time.perf_counter_ns() - start) / 1e6
+                if proc.returncode or proc.stdout != expected_stdout or proc.stderr:
+                    raise RuntimeError(f"unexpected startup result for {command!r}: {proc!r}")
+                if run >= 0:
+                    timings[label].append(round(elapsed, 4))
+                    cpu[label].append(round(child_cpu_ms() - before, 3))
     return {
         **({"first_build": first_build} if first_build is not None else {}),
         "method": (
             ("Alternate fresh launches. " if first_build is None else "Paired fresh launches. ")
+            + ("Inherit the prepared environment. " if inherit_env else "")
             + "Wall time includes Python launch and wait. CPU time is child user + system. Nearest-rank p95."
         ),
         "subprocess_timeout_seconds": timeout,
@@ -990,7 +1014,8 @@ def main() -> None:
                     digest(b"".join(b"%d\n" % i for i in range(0, 2048, 2))),
                 )
             if args.case and {
-                "mapfile_lines", "mapfile_verbatim", "mapfile_load", "mapfile_counted", "mapfile_skip",
+                "mapfile_lines", "mapfile_verbatim", "mapfile_verbatim_unterminated",
+                "mapfile_load", "mapfile_counted", "mapfile_skip",
                 "mapfile_index", "mapfile_distributed", "mapfile_nul_output",
             }.intersection(args.case):
                 # Verify every stored element, including whitespace and backslashes.
@@ -1004,12 +1029,18 @@ def main() -> None:
                     file_digest(path),
                     path.name,
                 )
+                verbatim = r'''mapfile rows || exit 1; printf '%s' "${rows[@]}"'''
                 if "mapfile_verbatim" in args.case:
-                    # Keep each original delimiter in the array, including the last.
                     workloads["mapfile_verbatim"] = Case(
-                        r'''mapfile rows || exit 1; printf '%s' "${rows[@]}"''',
-                        workloads["mapfile_lines"].expected,
-                        path.name,
+                        verbatim, workloads["mapfile_lines"].expected, path.name,
+                    )
+                if "mapfile_verbatim_unterminated" in args.case:
+                    # Change only the last delimiter, keeping the other case intact.
+                    partial = work / "unterminated.txt"
+                    shutil.copyfile(path, partial)
+                    os.truncate(partial, partial.stat().st_size - 1)
+                    workloads["mapfile_verbatim_unterminated"] = Case(
+                        verbatim, file_digest(partial), partial.name,
                     )
                 # Isolate array construction from expanding and printing all rows.
                 workloads["mapfile_load"] = Case(

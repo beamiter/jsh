@@ -133,7 +133,7 @@ def summarize(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", default="simple")
-    parser.add_argument("--method", choices=("blocking", "timed"), default="blocking")
+    parser.add_argument("--method", choices=("blocking", "timed", "inherited"), default="blocking")
     parser.add_argument("--baseline", default="previous")
     parser.add_argument("--candidate", default="new")
     parser.add_argument("--block-size", type=int, default=40)
