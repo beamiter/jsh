@@ -37,9 +37,6 @@ LAUNCH = {
 
 # A background group shares $$ with its parent. Signal its own BASHPID
 # after the reset instead of racing with the parent's first kill of $!.
-# Bash 5.2's first trap listing inside an asynchronous compound group can
-# promote ignored INT into an inherited ignore for later children. Jsh does
-# not reproduce that side effect. Test explicit resets without that listing.
 GROUPS = {
     "int-reset": 'trap - INT; kill -INT "$BASHPID"; echo unexpected',
     "caught-reset": 'trap "echo caught" INT; trap - INT; kill -INT "$BASHPID"',
@@ -173,6 +170,56 @@ def audit(work: Path, bash: Path, jsh: Path, exec_compat: str = "auto") -> int:
         }.items():
             script = template.replace("@", prefix + child) + " & " + WAIT
             compare(f"{launch}/{name}", run(bash, script, bash), run(jsh, script, jsh))
+
+    # Listing traps in a Bash 5.2 background group can turn its temporary
+    # INT ignore into an inherited one, even for a query about another trap.
+    for name, template in {
+        "query": "{ trap -p INT QUIT; exec @; }",
+        "all": "{ trap; @; }",
+        "unrelated": "{ trap -p TERM; @; }",
+        "reset": "{ trap -p INT; trap - INT; trap -p INT; exec @; }",
+        "reset-first": "{ trap - INT; trap -p INT; exec @; }",
+        "ignored-first": "{ trap '' INT; trap -p INT; trap - INT; @; }",
+        "caught-first": "{ trap 'echo hit' INT; trap -p INT; @; }",
+        "parent-catch": "trap 'echo parent' INT; { trap -p INT; exec @; }",
+        "parent-ignore": "trap '' INT; { trap -p INT; trap - INT; exec @; }",
+        "pipeline": ": | { trap -p INT; @; }",
+        "subshell": "(trap -p INT; @)",
+        "nested": "{ (trap -p INT; @); }",
+        "and": "trap -p INT && @",
+        "simple": "trap -p INT",
+        "simple-pipeline": ": | trap -p INT",
+        "monitor": "set -m; { trap -p INT; exec @; }",
+        "catch": '''{ trap -p QUIT; trap 'echo hit' INT; kill -INT "$BASHPID"; echo ok; }''',
+    }.items():
+        script = template.replace("@", child) + " & " + WAIT + "; trap -p INT QUIT"
+        compare(f"listing/{name}", run(bash, script, bash), run(jsh, script, bash))
+
+    if not version.startswith("5.2."):
+        for name, script in {
+            "order": """trap 'echo "hi"' INT; trap '' QUIT; trap -P QUIT TERM 2 SIGINT""",
+            "multiline": "trap 'echo one\necho two' EXIT; trap -P -- 0; trap - EXIT",
+            "special": "trap 'echo special' ERR RETURN; trap -P RETURN ERR",
+            "subshell": "trap 'echo parent' INT; (trap -P INT; trap '' QUIT; trap -P INT QUIT)",
+            "substitution": """trap "echo saved" TERM; echo "$(trap -P TERM)" """,
+            "background": "{ trap -P INT QUIT; trap -p INT QUIT; } & " + WAIT,
+            "mixed": "trap 'echo ok' INT; trap -P BAD INT 2>/dev/null; echo status=$?",
+            "missing": "trap -P 2>/dev/null; echo status=$?",
+            "conflict": "trap -pP INT 2>/dev/null; echo status=$?",
+            "dash": "trap - 2>/dev/null; echo status=$?",
+        }.items():
+            compare(f"action/{name}", run(bash, script), run(jsh, script))
+
+    # A failed write must not resume on the caller's restored stdout.
+    destinations = [" >&-"]
+    if Path("/dev/full").exists():
+        destinations.append(" >/dev/full")
+    for action in ("-l", "-p TERM", "-P TERM"):
+        if action.startswith("-P") and version.startswith("5.2."):
+            continue
+        for redirect in destinations:
+            script = f"trap 'echo hi' TERM; trap {action}{redirect} 2>/dev/null; echo result=$?"
+            compare(f"write/{action}{redirect}", run(bash, script), run(jsh, script))
 
     # Signal the external program itself since /bin/sh may ignore QUIT.
     # Suppress the PID-dependent wait diagnostic, keeping the exit status.

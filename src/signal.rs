@@ -334,6 +334,21 @@ fn async_ignores() -> u64 {
     ASYNC_IGNORED.load(Ordering::Relaxed) & !ASYNC_CAUGHT.load(Ordering::Relaxed)
 }
 
+/// A listing in a Bash 5.2 background group can expose the implicit
+/// interrupt ignore. Explicit ignores remain resettable, and a prior
+/// reset may have restored SIG_DFL in the shell itself.
+pub(crate) fn promote_async_interrupt() -> bool {
+    let bit = signal_bit(libc::SIGINT);
+    if async_ignores() & bit == 0
+        || is_user_ignored(libc::SIGINT)
+        || !currently_ignored(libc::SIGINT)
+    {
+        return false;
+    }
+    ENTRY_IGNORED.fetch_or(bit, Ordering::SeqCst);
+    true
+}
+
 /// Bash 5.2 strips only the job's temporary ignores at explicit exec.
 pub(crate) fn ignored_for_exec(signal: i32, bash52: bool) -> bool {
     is_user_ignored(signal) || (!bash52 && async_ignores() & signal_bit(signal) != 0)

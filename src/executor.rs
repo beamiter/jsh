@@ -141,6 +141,10 @@ fn fork_foreground(state: &ShellState) -> io::Result<(ForkResult, Option<Termina
 
 fn start_foreground_child(state: &mut ShellState, launch: Option<TerminalLaunch>) {
     signal::reset_stage_signals(false, state);
+    join_child_group(state, launch);
+}
+
+fn join_child_group(state: &mut ShellState, launch: Option<TerminalLaunch>) {
     state.job_pgid = Some(join_job(nix::unistd::getpid(), state.job_pgid));
     if let Some(launch) = launch {
         if let Err(error) = launch.await_terminal() {
@@ -1061,6 +1065,14 @@ fn execute_complete_command_outcome(
                 traps::enter_subshell(state);
                 let unmonitored = !builtins::shell_option_enabled(state, "monitor");
                 signal::reset_job_signals(unmonitored);
+                if unmonitored {
+                    state.trap_runtime.background_group = match cmd.list.first.commands.as_slice() {
+                        [command] if cmd.list.rest.is_empty() => {
+                            traps::BackgroundGroup::for_command(command)
+                        }
+                        _ => traps::BackgroundGroup::List,
+                    };
+                }
                 let pid = nix::unistd::getpid();
                 state.job_pgid = Some(join_job(pid, state.job_pgid));
                 // With job control off, asynchronous lists read from /dev/null
@@ -1829,6 +1841,9 @@ fn execute_untimed_pipeline(
                 traps::enter_subshell(state);
                 state.outer_pipeline_stage = outer_pipeline_stage;
                 signal::reset_stage_signals(asynchronous, state);
+                if asynchronous {
+                    state.trap_runtime.background_group = traps::BackgroundGroup::for_command(cmd);
+                }
                 state.interactive = false;
                 // The parent already ran this stage's DEBUG trap.
                 state.trap_runtime.skip_next_debug = matches!(cmd, Command::Simple(_));
@@ -3503,8 +3518,14 @@ fn try_execute_compound(
         }
         CompoundCommand::Subshell { body, redirects } => Ok(match fork_foreground(state) {
             Ok((ForkResult::Child, launch)) => {
+                let background =
+                    state.trap_runtime.background_group == traps::BackgroundGroup::Subshell;
                 traps::enter_subshell(state);
-                start_foreground_child(state, launch);
+                signal::reset_stage_signals(background, state);
+                if background {
+                    state.trap_runtime.background_group = traps::BackgroundGroup::List;
+                }
+                join_child_group(state, launch);
                 state.interactive = false;
                 state.loop_depth = 0;
                 if let Err(code) =
@@ -4015,7 +4036,11 @@ fn start_coprocess(name: &str, command: &Command, state: &mut ShellState) -> i32
     match unsafe { signal::fork_for_reset() } {
         Ok(ForkResult::Child) => {
             traps::enter_subshell(state);
-            signal::reset_job_signals(!builtins::shell_option_enabled(state, "monitor"));
+            let unmonitored = !builtins::shell_option_enabled(state, "monitor");
+            signal::reset_job_signals(unmonitored);
+            if unmonitored {
+                state.trap_runtime.background_group = traps::BackgroundGroup::for_command(command);
+            }
             let pid = nix::unistd::getpid();
             setpgid(pid, pid).ok();
             state.interactive = false;

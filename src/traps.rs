@@ -187,9 +187,31 @@ pub(crate) struct NestedProgram {
     pub(crate) unwind: usize,
 }
 
+/// Bash 5.2 distinguishes an asynchronous list from a simple command.
+/// A directly backgrounded ( ... ) runs its list one fork later in jsh.
+#[derive(Default, PartialEq, Eq)]
+pub(crate) enum BackgroundGroup {
+    #[default]
+    None,
+    List,
+    Subshell,
+}
+
+impl BackgroundGroup {
+    pub(crate) fn for_command(command: &crate::parser::ast::Command) -> Self {
+        use crate::parser::ast::{Command, CompoundCommand};
+        match command {
+            Command::Compound(CompoundCommand::Subshell { .. }) => Self::Subshell,
+            Command::Compound(_) => Self::List,
+            _ => Self::None,
+        }
+    }
+}
+
 /// Trap bookkeeping that is not part of the persisted trap table.
 #[derive(Default)]
 pub struct TrapRuntime {
+    pub(crate) background_group: BackgroundGroup,
     /// Only the current pipeline's inversion guards its foreground SIGINT.
     pub(crate) pipeline_negated: bool,
     /// Dispositions that `trap` replaced, so `trap - SIG` restores exactly
@@ -284,13 +306,14 @@ fn set_trap(state: &mut ShellState, target: TrapTarget, action: Option<&str>) {
     }
 }
 
-const TRAP_USAGE: &str = "trap: usage: trap [-lp] [[arg] signal_spec ...]";
+const TRAP_USAGE: &str = "trap: usage: trap [-Plp] [[action] signal_spec ...]";
 
 /// The `trap` builtin.
 pub fn builtin_trap(args: &[String], state: &mut ShellState) -> i32 {
     let mut args = args;
     let mut list = false;
     let mut print = false;
+    let mut actions_only = false;
     while let Some(first) = args.first() {
         match first.as_str() {
             "--" => {
@@ -302,6 +325,7 @@ pub fn builtin_trap(args: &[String], state: &mut ShellState) -> i32 {
                     match flag {
                         'l' => list = true,
                         'p' => print = true,
+                        'P' => actions_only = true,
                         _ => {
                             eprintln!("jsh: trap: -{flag}: invalid option");
                             eprintln!("{TRAP_USAGE}");
@@ -314,17 +338,36 @@ pub fn builtin_trap(args: &[String], state: &mut ShellState) -> i32 {
             _ => break,
         }
     }
+    if actions_only && print {
+        eprintln!("jsh: trap: cannot specify both -p and -P");
+        return 2;
+    }
+    if actions_only && args.is_empty() {
+        eprintln!("jsh: trap: -P requires at least one signal name");
+        return 2;
+    }
     if list {
-        print_signal_list();
-        return 0;
+        return print_signal_list();
     }
     if let Some(ignored) = signal::take_entry_ignores() {
         for number in ignored {
             state.traps.insert(signal_key(number), String::new());
         }
     }
-    if print || args.is_empty() {
-        return print_traps(state, args);
+    if print || actions_only || args.is_empty() {
+        // Bash 5.2 inspects INT on *any* listing in an asynchronous
+        // group. A temporary ignore then becomes a shell-entry ignore.
+        if state.trap_runtime.background_group == BackgroundGroup::List
+            && state.get_var("JSH_EXEC_COMPAT") == Some("5.2")
+            && signal::promote_async_interrupt()
+        {
+            state.traps.insert(signal_key(libc::SIGINT), String::new());
+        }
+        return print_traps(state, args, actions_only);
+    }
+    if matches!(args, [only] if only == "-") {
+        eprintln!("{TRAP_USAGE}");
+        return 2;
     }
 
     // `trap SIG...` with a single operand, or with a leading unsigned number
@@ -357,7 +400,7 @@ fn quote_action(action: &str) -> String {
     format!("'{}'", action.replace('\'', "'\\''"))
 }
 
-fn print_traps(state: &ShellState, specs: &[String]) -> i32 {
+fn print_traps(state: &ShellState, specs: &[String], actions_only: bool) -> i32 {
     let mut shown: Vec<(TrapTarget, &String)> = Vec::new();
     let tables = [
         Some(&state.traps),
@@ -372,22 +415,32 @@ fn print_traps(state: &ShellState, specs: &[String]) -> i32 {
     }
     shown.sort_by_key(|(target, _)| *target);
 
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
+    // Keep failed writes local to this redirection. The shared Rust
+    // stdout buffer could retry them after the shell restores fd 1.
+    let _ = std::io::stdout().flush();
+    let mut out = std::io::BufWriter::new(crate::builtins::StdoutFd);
     let mut status = 0;
+    let mut write_result = Ok(());
     let mut print = |target: TrapTarget, action: &str| {
-        let _ = writeln!(
-            out,
-            "trap -- {} {}",
-            quote_action(action),
-            target.display_name()
-        );
+        if write_result.is_ok() {
+            // Bash 5.3 -P writes the exact action, including any embedded
+            // newlines. An ignored signal has an empty action.
+            write_result = if actions_only {
+                writeln!(out, "{action}")
+            } else {
+                writeln!(
+                    out,
+                    "trap -- {} {}",
+                    quote_action(action),
+                    target.display_name()
+                )
+            };
+        }
     };
     if specs.is_empty() {
         for (target, action) in &shown {
             print(*target, action);
         }
-        return 0;
     }
     for spec in specs {
         match parse_target(spec) {
@@ -402,11 +455,22 @@ fn print_traps(state: &ShellState, specs: &[String]) -> i32 {
             }
         }
     }
+    let result = write_result.and_then(|()| out.flush());
+    // A failed write must not be retried when the buffer drops.
+    let _ = out.into_parts();
+    trap_output_status(result, status)
+}
+
+fn trap_output_status(result: std::io::Result<()>, status: i32) -> i32 {
+    if let Err(error) = result {
+        eprintln!("jsh: trap: write error: {error}");
+        return 1;
+    }
     status
 }
 
 /// `trap -l`: every signal, five to a line, in bash's layout.
-fn print_signal_list() {
+fn print_signal_list() -> i32 {
     let mut out = String::new();
     let mut column = 0;
     for number in 1..=signal::MAX_TRAP_SIGNAL {
@@ -425,7 +489,8 @@ fn print_signal_list() {
     if column != 0 {
         out.push('\n');
     }
-    let _ = std::io::stdout().lock().write_all(out.as_bytes());
+    let _ = std::io::stdout().flush();
+    trap_output_status(crate::builtins::StdoutFd.write_all(out.as_bytes()), 0)
 }
 
 /// Run a trap action in the current shell. `$?` and the current line are
@@ -602,6 +667,7 @@ pub fn leave_function(state: &mut ShellState, saved: SavedFunctionTraps) {
 /// trap is dropped, and ERR/DEBUG/RETURN survive only under errtrace or
 /// functrace.
 pub fn enter_subshell(state: &mut ShellState) {
+    state.trap_runtime.background_group = BackgroundGroup::None;
     state.in_subshell = true;
     state.outer_pipeline_stage = false;
     let errtrace = shell_flag(state, "errtrace");

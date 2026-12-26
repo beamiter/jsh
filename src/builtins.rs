@@ -1265,7 +1265,7 @@ fn builtin_echo(args: &[String], raw: &crate::expand::ByteArgs) -> i32 {
 
 /// Unbuffered writer on descriptor 1 that reports every error, EBADF
 /// included.
-struct StdoutFd;
+pub(crate) struct StdoutFd;
 
 impl std::io::Write for StdoutFd {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {

@@ -166,6 +166,92 @@ fn job_ignores_reach_the_program_without_leaking_into_the_parent() {
 }
 
 #[test]
+fn bash53_trap_actions_are_printed_verbatim_in_argument_order() {
+    for (script, expected) in [
+        (
+            r#"trap 'echo "hi"' INT; trap '' QUIT; trap -P QUIT TERM 2 SIGINT"#,
+            "\necho \"hi\"\necho \"hi\"\n",
+        ),
+        (
+            "trap 'echo one\necho two' EXIT; trap -P -- 0; trap - EXIT",
+            "echo one\necho two\n",
+        ),
+        (
+            r#"trap 'echo parent' INT; (trap -P INT; trap '' QUIT; trap -P INT QUIT); trap -P INT"#,
+            "echo parent\n\necho parent\n",
+        ),
+        (
+            r#"trap 'echo hi' INT; trap -P BAD INT 2>/dev/null; echo $?; trap -p INT"#,
+            "echo hi\n1\ntrap -- 'echo hi' SIGINT\n",
+        ),
+        (
+            r#"trap -P 2>/dev/null; echo $?; trap -pP INT 2>/dev/null; echo $?; trap - 2>/dev/null; echo $?"#,
+            "2\n2\n2\n",
+        ),
+    ] {
+        // JSH_EXEC_COMPAT selects exec behavior, not the trap syntax.
+        check_modes(script, &[], expected, expected);
+    }
+    check_modes("trap -P QUIT", &[libc::SIGQUIT], "\n", "\n");
+}
+
+#[test]
+fn trap_output_errors_never_replay_actions_on_restored_stdout() {
+    let mut destinations = vec![">&-"];
+    if std::path::Path::new("/dev/full").exists() {
+        destinations.push(">/dev/full");
+    }
+    for redirect in destinations {
+        for action in ["-l", "-p TERM", "-P TERM", ""] {
+            let script = format!(
+                "trap 'echo hi' TERM; trap {action} {redirect} 2>/dev/null; echo result=$?"
+            );
+            check_modes(&script, &[], "result=1\n", "result=1\n");
+        }
+    }
+}
+
+#[test]
+fn only_legacy_background_groups_promote_the_temporary_interrupt_ignore() {
+    let child = "/bin/bash --norc -c 'trap -p INT QUIT; echo child'";
+    let modern = "trap -- '' SIGINT\ntrap -- '' SIGQUIT\nchild\n";
+    let legacy = "trap -- '' SIGINT\nchild\n";
+    for template in [
+        "{ trap -p QUIT; exec @; }",
+        "(trap -p TERM; exec @)",
+        "trap -p TERM && @",
+        ": | { trap -p QUIT; @; }",
+        "{ trap -p QUIT; trap - INT; trap 'echo hit' INT; exec @; }",
+    ] {
+        let script = format!(
+            "{} & wait $!; trap -p INT QUIT",
+            template.replace('@', child)
+        );
+        let current = if template.contains("trap - INT") {
+            "trap -- '' SIGQUIT\nchild\n"
+        } else {
+            modern
+        };
+        check_modes(&script, &[], current, legacy);
+    }
+    check_modes(
+        "{ trap -p INT QUIT; trap 'echo caught' INT; kill -INT \"$BASHPID\"; echo ok; } & wait $!; trap -p INT",
+        &[],
+        "caught\nok\n",
+        "trap -- '' SIGINT\nok\n",
+    );
+    for script in [
+        "trap -p INT & wait $!",
+        ": | trap -p INT & wait $!",
+        "{ (trap -p INT); } & wait $!",
+        "{ trap - INT; trap -p INT; } & wait $!",
+        "set -m; { trap -p INT; } & wait $!",
+    ] {
+        check_modes(script, &[], "", "");
+    }
+}
+
+#[test]
 fn execfail_only_allows_the_parent_shell_to_continue() {
     for script in [
         "shopt -s execfail; { exec /jsh-no-exec-861f725a 2>/dev/null; echo unexpected; } & wait $!; echo wait=$?",
