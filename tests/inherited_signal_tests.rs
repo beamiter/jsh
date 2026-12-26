@@ -9,7 +9,9 @@ const SIGNALS: [i32; 4] = [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGT
 fn run(binary: &str, code: &str, ignored: &[i32]) -> Output {
     let ignored = ignored.to_vec();
     let mut cmd = Command::new(binary);
-    cmd.args(["--norc", "-c", code]).env_remove("BASH_ENV");
+    cmd.args(["--norc", "-c", code])
+        .env_remove("BASH_ENV")
+        .env_remove("JSH_EXEC_COMPAT");
     // SAFETY: child only changes its own signal dispositions, with
     // async-signal-safe signal(2) before exec. No allocation on success.
     unsafe {
@@ -82,49 +84,83 @@ fn asynchronous_programs_ignore_int_and_quit_without_job_control() {
     ] {
         check(script, &[]);
     }
+}
 
-    // The background job here is the AND list. In Bash 5.2, its foreground
-    // child starts with default INT and QUIT. Newer Bash versions can pass
-    // both ignores to the last command. Pin the 5.2 result, including a
-    // marker proving that the command ran and a real interrupt status.
-    for (script, expected) in [
-        (
-            "true && /bin/bash --norc -c 'trap -p INT QUIT; echo child' & wait $!; echo wait=$?",
-            "child\nwait=0\n",
-        ),
-        (
-            "true && /bin/sh -c 'kill -INT $$; echo survived' & wait $!; echo wait=$?",
-            "wait=130\n",
-        ),
+// Keep the expected results independent of the installed Bash. The
+// reference used to record the child dispositions is always /bin/bash.
+fn check_modes(script: &str, ignored: &[i32], bash53: &str, bash52: &str) {
+    for (mode, expected) in [
+        ("", bash53),
+        ("JSH_EXEC_COMPAT=5.3; ", bash53),
+        ("JSH_EXEC_COMPAT=5.2; ", bash52),
     ] {
-        let actual = run(env!("CARGO_BIN_EXE_jsh"), script, &[]);
+        let script = format!("{mode}{script}");
+        let actual = run(env!("CARGO_BIN_EXE_jsh"), &script, ignored);
         assert!(actual.status.success(), "{script}: {actual:?}");
-        assert_eq!(actual.stdout, expected.as_bytes(), "{script}");
+        assert_eq!(actual.stdout, expected.as_bytes(), "{script}: {ignored:?}");
         assert!(actual.stderr.is_empty(), "{script}: {actual:?}");
     }
 }
 
 #[test]
-fn background_exec_only_preserves_explicit_and_inherited_ignores() {
-    // Bash 5.2 drops both temporary ignores at exec, even for a simple
-    // background command. Bash 5.3 keeps them, so pin the target behavior.
-    let exec = "exec /bin/bash --norc -c 'trap -p INT QUIT; echo child'";
-    for (template, ignored, traps) in [
-        ("EXEC", &[][..], ""),
-        ("true && EXEC", &[], ""),
-        ("trap 'echo parent' QUIT; false || EXEC", &[], ""),
-        ("{ EXEC; }", &[], ""),
-        (": | EXEC", &[], ""),
-        ("trap '' QUIT; EXEC", &[], "trap -- '' SIGQUIT\n"),
-        ("true && EXEC", &[libc::SIGINT], "trap -- '' SIGINT\n"),
-        ("true && EXEC", &[libc::SIGQUIT], "trap -- '' SIGQUIT\n"),
+fn background_exec_and_foreground_descendants_observe_the_selected_version() {
+    let child = "/bin/bash --norc -c 'trap -p INT QUIT; echo child'";
+    let both = "trap -- '' SIGINT\ntrap -- '' SIGQUIT\nchild\nwait=0\n";
+    let neither = "child\nwait=0\n";
+    let int = "trap -- '' SIGINT\nchild\nwait=0\n";
+    let quit = "trap -- '' SIGQUIT\nchild\nwait=0\n";
+    for (template, ignored, current, legacy) in [
+        ("exec @", &[][..], both, neither),
+        ("true && exec @", &[], both, neither),
+        (
+            "trap 'echo parent' QUIT; false || exec @",
+            &[],
+            both,
+            neither,
+        ),
+        ("{ exec @; }", &[], both, neither),
+        (": | exec @", &[], both, neither),
+        ("trap '' QUIT; exec @", &[], both, quit),
+        ("true && exec @", &[libc::SIGINT], both, int),
+        ("true && exec @", &[libc::SIGQUIT], both, quit),
+        ("true && @", &[], both, neither),
+        ("true && : | @", &[], both, neither),
+        ("(:; @)", &[], both, neither),
+        ("{ trap - INT; exec @; }", &[], quit, neither),
+        ("{ trap - QUIT; : | @; }", &[], int, neither),
+        ("{ trap - INT QUIT; exec @; }", &[], neither, neither),
+        ("{ trap 'echo hit' INT; @; }", &[], quit, neither),
+        ("{ trap '' INT; exec @; }", &[], both, int),
+        (
+            "{ trap 'echo hit' QUIT; trap - QUIT; exec @; }",
+            &[],
+            both,
+            neither,
+        ),
+        ("set -m; exec @", &[], neither, neither),
+        ("JSH_EXEC_COMPAT=5.2 exec @", &[], neither, neither),
+        ("JSH_EXEC_COMPAT=5.3 exec @", &[], both, both),
     ] {
-        let script = format!("{} & wait $!; echo wait=$?", template.replace("EXEC", exec));
-        let actual = run(env!("CARGO_BIN_EXE_jsh"), &script, ignored);
-        let expected = format!("{traps}child\nwait=0\n");
-        assert!(actual.status.success(), "{script}: {actual:?}");
-        assert_eq!(actual.stdout, expected.as_bytes(), "{script}: {ignored:?}");
-        assert!(actual.stderr.is_empty(), "{script}: {actual:?}");
+        let script = format!("{} & wait $!; echo wait=$?", template.replace('@', child));
+        check_modes(&script, ignored, current, legacy);
+    }
+}
+
+#[test]
+fn job_ignores_reach_the_program_without_leaking_into_the_parent() {
+    for (signal, status) in [("INT", 130), ("QUIT", 131)] {
+        for prefix in ["", "exec "] {
+            let script = format!(
+                "true && {prefix}/bin/sh -c 'ulimit -c 0; kill -{signal} $$; echo survived' & \
+                 wait $! 2>/dev/null; echo wait=$?; trap -p INT QUIT"
+            );
+            check_modes(
+                &script,
+                &[],
+                "survived\nwait=0\n",
+                &format!("wait={status}\n"),
+            );
+        }
     }
 }
 

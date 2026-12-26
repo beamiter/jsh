@@ -2246,7 +2246,7 @@ fn spawn_process_sub(
                     install_substitution_pipe(r, 0);
                 }
             }
-            crate::signal::reset_child_signals();
+            crate::signal::reset_stage_signals(false, state);
             prepare_command_substitution_child(state);
             match crate::parser::parse_shared(cmd) {
                 Ok(cmds) => {

@@ -418,8 +418,10 @@ fn fallback_detail(name: &str) -> Option<&'static str> {
             "redirections in the shell. -c clears the environment, -a sets argv[0], ",
             "-l prefixes argv[0] with '-'.\n\n",
             "A missing command returns 127. A readable script with a missing shebang ",
-            "interpreter returns 126 as in Bash 5.3. Set JSH_EXEC_COMPAT=5.2 to ",
-            "return 127 for that case."
+            "interpreter returns 126 as in Bash 5.3. Without job control, exec ",
+            "preserves a background job's temporary INT and QUIT ignores. ",
+            "Set JSH_EXEC_COMPAT=5.2 to return 127 for that missing interpreter ",
+            "and drop those temporary ignores."
         ),
         "export" => "Use -f to export a function to a Bash child. Use -n to remove the export attribute without deleting the value or definition.",
         "readonly" => "Use -f to prevent a function from being redefined or unset.",

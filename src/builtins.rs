@@ -4126,9 +4126,9 @@ fn builtin_exec(args: &[String], state: &mut ShellState, raw: &crate::expand::By
     };
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
-    // Ignored dispositions survive exec. Bash 5.2 also drops the temporary
-    // INT and QUIT ignores of a background job here. Restore the exact
-    // prior dispositions if exec fails and we continue.
+    // Bash 5.3 keeps temporary job ignores across exec. If exec fails and
+    // we continue, restore the exact dispositions in either mode.
+    let bash52 = state.get_var("JSH_EXEC_COMPAT") == Some("5.2");
     use nix::sys::signal::{self, SaFlags, SigAction, SigHandler, SigSet, Signal};
     let default = SigAction::new(SigHandler::SigDfl, SaFlags::empty(), SigSet::empty());
     let saved: Vec<_> = [
@@ -4147,7 +4147,7 @@ fn builtin_exec(args: &[String], state: &mut ShellState, raw: &crate::expand::By
     // `trap '' SIG` carries over to the new program, as in bash.
     .filter_map(|sig| {
         let ignore;
-        let disposition = if crate::signal::is_user_ignored(sig as i32) {
+        let disposition = if crate::signal::ignored_for_exec(sig as i32, bash52) {
             ignore = SigAction::new(SigHandler::SigIgn, SaFlags::empty(), SigSet::empty());
             &ignore
         } else {
@@ -4189,7 +4189,7 @@ fn builtin_exec(args: &[String], state: &mut ShellState, raw: &crate::expand::By
         }
     } else if error.kind() == std::io::ErrorKind::NotFound {
         // BASH_COMPAT does not control this change in Bash itself.
-        let interpreter = if state.get_var("JSH_EXEC_COMPAT") == Some("5.2") {
+        let interpreter = if bash52 {
             None
         } else {
             exec_missing_interpreter(Path::new(target.as_ref()))

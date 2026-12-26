@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare background signal handling with Bash 5.2 on Unix.
+"""Compare background signal handling with Bash 5.2 or 5.3 on Unix.
 
 Compare process status, stdout and stderr byte for byte. Exit 1 on any
 difference or 2 if the audit cannot run. Only the standard library is used.
@@ -61,15 +61,25 @@ def reset_signals():
     signal.pthread_sigmask(signal.SIG_SETMASK, [])
 
 
-def audit(work: Path, bash: Path, jsh: Path) -> int:
+def audit(work: Path, bash: Path, jsh: Path, exec_compat: str = "auto") -> int:
+    shell_env = {"HOME": str(work), "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"}
+    jsh_env = shell_env.copy()
+
     def run(driver, script, *args):
         result = subprocess.run(
             [driver, "--norc", "-c", script, "probe", *args],
-            cwd=work, env={"HOME": str(work), "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"},
+            cwd=work, env=jsh_env if driver == jsh else shell_env,
             stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True,
             preexec_fn=reset_signals, timeout=5,
         )
         return result.returncode, result.stdout, result.stderr
+
+    version = run(bash, 'echo "$BASH_VERSION"')[1].decode().strip()
+    if exec_compat == "auto":
+        exec_compat = "5.2" if version.startswith("5.2.") else "default"
+    if exec_compat != "default":
+        jsh_env["JSH_EXEC_COMPAT"] = exec_compat
+    print(f"reference=Bash {version} jsh_exec_compat={exec_compat}")
 
     for shell in (bash, jsh):
         if run(shell, "echo ready; exit 23") != (23, b"ready\n", b""):
@@ -132,28 +142,41 @@ def audit(work: Path, bash: Path, jsh: Path) -> int:
     }.items():
         compare(name, run(bash, script, bash), run(jsh, script, jsh))
 
-    # Bash 5.3 preserves temporary asynchronous INT/QUIT ignores across
-    # exec. Compare directly on 5.2 and pin its results on other hosts.
-    bash52 = run(bash, 'echo "${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}"')[1] == b"5.2\n"
-    replacement = '''exec "$1" --norc -c 'trap -p INT QUIT; echo child' & '''
-    for name, prefix, expected in (
-        ("direct", "", b""),
-        ("and", "true && ", b""),
-        ("pipeline", ": | ", b""),
-        ("caught", "trap 'echo caught' QUIT; ", b""),
-        ("ignored", "trap '' QUIT; ", b"trap -- '' SIGQUIT\n"),
-    ):
-        script = prefix + replacement + WAIT
-        result = run(bash, script, bash) if bash52 else (0, expected + b"child\nwait=0\n", b"")
-        compare(f"exec/{name}", result, run(jsh, script, jsh))
+    # Bash 5.3 passes the job's temporary ignores to explicit exec and
+    # foreground descendants. Run the selected Bash for every reference.
+    child = '''"$1" --norc -c 'trap -p INT QUIT; echo child' '''
+    for launch, prefix in (("exec", "exec "), ("program", "")):
+        for name, template in {
+            "direct": "@",
+            "and": "true && @",
+            "or": "false || @",
+            "pipeline": ": | @",
+            "and-pipeline": "true && : | @",
+            "group": "{ :; @; }",
+            "subshell": "(:; @)",
+            "process-sub": "{ cat <(@); }",
+            "command-sub": '''{ echo "$(@)"; }''',
+            "monitor": "set -m; @",
+            "caught": "trap 'echo caught' QUIT; @",
+            "ignored": "trap '' QUIT; @",
+            "group-catch": "{ trap 'echo caught' INT; @; }",
+            "group-ignore": "{ trap '' QUIT; @; }",
+            "group-reset-int": "{ trap - INT; @; }",
+            "group-reset-quit": "{ trap - QUIT; @; }",
+            "group-reset-both": "{ trap - INT QUIT; @; }",
+            "group-restore": "{ trap 'echo caught' INT QUIT; trap - INT QUIT; @; }",
+            "group-reset-pipeline": "{ trap - INT; : | @; }",
+        }.items():
+            script = template.replace("@", prefix + child) + " & " + WAIT
+            compare(f"{launch}/{name}", run(bash, script, bash), run(jsh, script, jsh))
 
     # Suppress the PID-dependent wait diagnostic, keeping the exit status.
-    script = (
-        "true && exec /bin/sh -c 'kill -QUIT $$; echo unexpected' & "
-        'wait "$!" 2>/dev/null; echo wait=$?'
-    )
-    result = run(bash, script) if bash52 else (0, b"wait=131\n", b"")
-    compare("exec/quit", result, run(jsh, script))
+    for sig in ("INT", "QUIT"):
+        script = (
+            f"true && exec /bin/sh -c 'kill -{sig} $$; echo survived' & "
+            'wait "$!" 2>/dev/null; echo wait=$?; trap -p INT QUIT'
+        )
+        compare(f"exec/{sig}", run(bash, script), run(jsh, script))
 
     print(f"total={total} matched={total - failures} differences={failures}")
     return int(bool(failures))
@@ -163,10 +186,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--jsh", required=True, type=Path)
     parser.add_argument("--bash", type=Path, default=Path("/bin/bash"))
+    parser.add_argument(
+        "--exec-compat", choices=("auto", "default", "5.2", "5.3"), default="auto",
+        help="auto sets JSH_EXEC_COMPAT=5.2 only for a Bash 5.2 reference; default leaves it unset",
+    )
     args = parser.parse_args()
     try:
         with tempfile.TemporaryDirectory(prefix="jsh-signals-") as root:
-            return audit(Path(root), args.bash.resolve(strict=True), args.jsh.resolve(strict=True))
+            return audit(Path(root), args.bash.resolve(strict=True), args.jsh.resolve(strict=True),
+                         args.exec_compat)
     except (OSError, subprocess.SubprocessError) as error:
         parser.error(str(error))
 

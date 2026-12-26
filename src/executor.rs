@@ -140,7 +140,7 @@ fn fork_foreground(state: &ShellState) -> io::Result<(ForkResult, Option<Termina
 }
 
 fn start_foreground_child(state: &mut ShellState, launch: Option<TerminalLaunch>) {
-    signal::reset_child_signals();
+    signal::reset_stage_signals(false, state);
     state.job_pgid = Some(join_job(nix::unistd::getpid(), state.job_pgid));
     if let Some(launch) = launch {
         if let Err(error) = launch.await_terminal() {
@@ -1050,8 +1050,8 @@ fn execute_and_or(
         state,
         !list.rest.is_empty(),
         value_stage,
-        // Only a directly backgrounded pipeline passes its job's ignores
-        // to the stage children. Commands inside && and || run in foreground.
+        // Only a directly backgrounded pipeline starts asynchronous stages.
+        // Foreground stages inside && and || can still inherit job ignores.
         asynchronous && list.rest.is_empty(),
     );
     let mut inherited_exemption = state.last_failure_exempt;
@@ -1730,7 +1730,7 @@ fn execute_untimed_pipeline(
                     && matches!(cmd, Command::Simple(simple) if !is_conditional(simple));
                 traps::enter_subshell(state);
                 state.outer_pipeline_stage = outer_pipeline_stage;
-                signal::reset_job_signals(asynchronous);
+                signal::reset_stage_signals(asynchronous, state);
                 state.interactive = false;
                 // The parent already ran this stage's DEBUG trap.
                 state.trap_runtime.skip_next_debug = matches!(cmd, Command::Simple(_));

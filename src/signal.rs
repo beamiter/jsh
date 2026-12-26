@@ -90,8 +90,11 @@ static ANY_TRAP_PENDING: AtomicBool = AtomicBool::new(false);
 /// (bash's rule, and how `nohup`-style protection reaches exec'd programs),
 /// so `reset_child_signals` must not hand them back their default action.
 static USER_IGNORED: AtomicU64 = AtomicU64::new(0);
-// Local to the forked child. Foreground descendants clear this at reset.
-static ASYNC_JOB: AtomicBool = AtomicBool::new(false);
+// Local to the forked job. Bash 5.3 passes these temporary ignores to
+// descendants without making them unchangeable shell-entry ignores.
+// Catching a signal suspends its ignore until that trap is reset.
+static ASYNC_IGNORED: AtomicU64 = AtomicU64::new(0);
+static ASYNC_CAUGHT: AtomicU64 = AtomicU64::new(0);
 
 /// Noninteractive Bash cannot install traps for these signals when the
 /// invoker already ignored them. In particular, a background job commonly
@@ -250,7 +253,15 @@ pub(crate) fn reset_inherited_interrupt() {
 /// corresponding trap entry. Bash's explicit reset restores default INT
 /// but keeps QUIT ignored in the shell, even after a temporary handler.
 pub(crate) fn reset_explicit_trap(number: i32, previous: Option<&Disposition>) {
-    if ASYNC_JOB.load(Ordering::Relaxed) && matches!(number, libc::SIGINT | libc::SIGQUIT) {
+    let bit = signal_bit(number);
+    if ASYNC_IGNORED.load(Ordering::Relaxed) & bit != 0 {
+        // A bare reset drops the job's ignore for future programs. With
+        // an installed trap it undoes that trap, restoring the job ignore.
+        // The shell's own dispositions below are distinct in either case.
+        if previous.is_none() {
+            ASYNC_IGNORED.fetch_and(!bit, Ordering::Relaxed);
+        }
+        ASYNC_CAUGHT.fetch_and(!bit, Ordering::Relaxed);
         let handler = if number == libc::SIGINT {
             libc::SIG_DFL
         } else {
@@ -274,6 +285,9 @@ pub fn catch_for_trap(signal: i32) -> std::io::Result<Disposition> {
     let handler = trap_handler as *const () as libc::sighandler_t;
     let previous = set_disposition(signal, handler, flags)?;
     USER_IGNORED.fetch_and(!signal_bit(signal), Ordering::SeqCst);
+    if ASYNC_IGNORED.load(Ordering::Relaxed) & signal_bit(signal) != 0 {
+        ASYNC_CAUGHT.fetch_or(signal_bit(signal), Ordering::Relaxed);
+    }
     Ok(previous)
 }
 
@@ -314,6 +328,15 @@ fn clear_trap(signal: i32) {
 /// True for both an inherited ignore and a script's explicit ignore.
 pub fn is_user_ignored(signal: i32) -> bool {
     ignored_on_entry(signal) || USER_IGNORED.load(Ordering::SeqCst) & signal_bit(signal) != 0
+}
+
+fn async_ignores() -> u64 {
+    ASYNC_IGNORED.load(Ordering::Relaxed) & !ASYNC_CAUGHT.load(Ordering::Relaxed)
+}
+
+/// Bash 5.2 strips only the job's temporary ignores at explicit exec.
+pub(crate) fn ignored_for_exec(signal: i32, bash52: bool) -> bool {
+    is_user_ignored(signal) || (!bash52 && async_ignores() & signal_bit(signal) != 0)
 }
 
 /// True when some trapped signal is waiting for its action to run.
@@ -681,17 +704,36 @@ pub fn reset_child_signals() {
     reset_job_signals(false);
 }
 
+/// A foreground command inside an asynchronous list belongs to that job.
+/// Only look up the compatibility mode when the job has ignores to pass on.
+pub(crate) fn reset_stage_signals(asynchronous: bool, state: &crate::environment::ShellState) {
+    let inherited = async_ignores();
+    if !asynchronous && inherited != 0 && state.get_var("JSH_EXEC_COMPAT") != Some("5.2") {
+        reset_with_async_ignores(inherited);
+    } else {
+        reset_job_signals(asynchronous);
+    }
+}
+
 /// Without job control, asynchronous commands ignore INT and QUIT before
 /// restoring the signal mask. These are job-local dispositions, not traps
 /// inherited on shell entry or explicit ignores set by the script.
 pub(crate) fn reset_job_signals(asynchronous: bool) {
-    ASYNC_JOB.store(asynchronous, Ordering::Relaxed);
+    let ignored = if asynchronous {
+        signal_bit(libc::SIGINT) | signal_bit(libc::SIGQUIT)
+    } else {
+        0
+    };
+    reset_with_async_ignores(ignored);
+}
+
+fn reset_with_async_ignores(job_ignores: u64) {
+    ASYNC_IGNORED.store(job_ignores, Ordering::Relaxed);
+    ASYNC_CAUGHT.store(0, Ordering::Relaxed);
     let mut ignored = USER_IGNORED.load(Ordering::SeqCst) | ENTRY_IGNORED.load(Ordering::SeqCst);
     // A subshell can still wait for children before its final exec.
     ignored &= !signal_bit(libc::SIGCHLD);
-    if asynchronous {
-        ignored |= signal_bit(libc::SIGINT) | signal_bit(libc::SIGQUIT);
-    }
+    ignored |= job_ignores;
     unsafe {
         let sa_default = SigAction::new(SigHandler::SigDfl, SaFlags::empty(), SigSet::empty());
         let sa_ignore = SigAction::new(SigHandler::SigIgn, SaFlags::empty(), SigSet::empty());
