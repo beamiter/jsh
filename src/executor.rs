@@ -191,31 +191,107 @@ fn exec_error_info(_cmd_name: &str) -> (&'static str, i32) {
 }
 
 /// Read a few quoted scalars without building the shell's variable tables.
-/// A snapshot keeps the same ordering as inherited_variables, even if execve
-/// supplied duplicate names. Only the last valid UTF-8 value is imported.
+/// Keep the ordering of inherited_variables even when execve supplied
+/// duplicate names. Only the last valid UTF-8 value is imported.
 #[derive(Default)]
 pub(crate) struct StartupEnv {
     entries: Option<Vec<(OsString, OsString)>>,
+    initial: Option<crate::cli::InitialEnv>,
     probes: u8,
 }
 
+// SHLVL warnings and standalone printf consult getenv, which returns
+// the first entry. Leave ambiguous settings to the full shell.
+fn special_setting(key: &[u8]) -> u8 {
+    match key {
+        b"SHLVL" => 1,
+        b"LC_ALL" => 2,
+        b"LC_CTYPE" => 4,
+        b"LANG" => 8,
+        b"JSH_PRINTF_COMPAT" => 16,
+        _ => 0,
+    }
+}
+
+/// The CLI reads at most eight names. Avoid allocating a key and a value
+/// for every unrelated entry, even on a lookup that ultimately falls back.
+fn append_initial_value(
+    _initial: crate::cli::InitialEnv,
+    name: &str,
+    check_settings: bool,
+    output: &mut String,
+) -> Option<()> {
+    use std::ffi::{c_char, CStr};
+    #[cfg(not(target_vendor = "apple"))]
+    unsafe extern "C" {
+        static mut environ: *const *const c_char;
+    }
+    // SAFETY: InitialEnv is issued only for single-threaded binary startup.
+    // The OS provides a null-terminated table of NUL-terminated strings.
+    // No environment updates, user code or callbacks occur in this walk.
+    // No pointers or borrowed strings escape the lookup.
+    unsafe {
+        #[cfg(target_vendor = "apple")]
+        let mut ptr = *nix::libc::_NSGetEnviron().as_ref()? as *const *const c_char;
+        #[cfg(not(target_vendor = "apple"))]
+        let mut ptr = environ;
+        if ptr.is_null() {
+            return None;
+        }
+        let rows = std::iter::from_fn(|| {
+            let entry = *ptr;
+            if entry.is_null() {
+                return None;
+            }
+            ptr = ptr.add(1);
+            Some(CStr::from_ptr(entry).to_bytes())
+        });
+        output.push_str(select_value(rows, name.as_bytes(), check_settings)?);
+        Some(())
+    }
+}
+
+fn select_value<'a>(
+    rows: impl Iterator<Item = &'a [u8]>,
+    name: &[u8],
+    check_settings: bool,
+) -> Option<&'a str> {
+    let mut result = None;
+    let mut seen = 0;
+    for row in rows {
+        if check_settings && matches!(row.first(), Some(b'S' | b'L' | b'J')) {
+            if let Some(end) = memchr::memchr(b'=', row) {
+                let bit = special_setting(&row[..end]);
+                if seen & bit != 0 {
+                    return None;
+                }
+                seen |= bit;
+            }
+        }
+        if let Some(value) = row.strip_prefix(name).and_then(|v| v.strip_prefix(b"=")) {
+            if let Ok(s) = std::str::from_utf8(value) {
+                result = Some(s);
+            }
+        }
+    }
+    result
+}
+
 impl StartupEnv {
+    pub(crate) fn new(initial: Option<crate::cli::InitialEnv>) -> Self {
+        Self {
+            initial,
+            ..Self::default()
+        }
+    }
+
     fn snapshot(
         iter: impl Iterator<Item = (OsString, OsString)>,
     ) -> Option<Vec<(OsString, OsString)>> {
-        // SHLVL warnings and standalone printf consult getenv, which returns
-        // the first entry. Let the shell resolve ambiguous settings itself.
         let mut seen = 0u8;
         let mut entries = Vec::with_capacity(iter.size_hint().0);
         for (key, value) in iter {
-            let bit = match key.as_encoded_bytes() {
-                b"SHLVL" => 1,
-                b"LC_ALL" => 2,
-                b"LC_CTYPE" => 4,
-                b"LANG" => 8,
-                b"JSH_PRINTF_COMPAT" => 16,
-                _ => 0,
-            };
+            let bit = special_setting(key.as_encoded_bytes());
             if seen & bit != 0 {
                 return None;
             }
@@ -243,15 +319,26 @@ impl StartupEnv {
             if i >= 8 {
                 return None;
             }
-            let end = part
-                .find([':', '/', ' ', '\t', '-', '=', ','])
-                .unwrap_or(part.len());
-            let (name, suffix) = part.split_at(end);
+            let (name, suffix) = if let Some(braced) = part.strip_prefix('{') {
+                // Only a plain name inside braces. Leave operators, lengths,
+                // subscripts and alternate positional syntax to the parser.
+                let (name, suffix) = braced.split_once('}')?;
+                if !crate::environment::is_valid_identifier(name) || suffix.starts_with(['.', '['])
+                {
+                    return None;
+                }
+                (name, suffix)
+            } else {
+                let end = part
+                    .find([':', '/', ' ', '\t', '-', '=', ','])
+                    .unwrap_or(part.len());
+                part.split_at(end)
+            };
             match name.as_bytes() {
                 b"#" => arg.push_str(&positional.len().to_string()),
                 b"0" => arg.push_str(arg0),
                 [digit @ b'1'..=b'9'] => arg.push_str(positional.get(usize::from(*digit - b'1'))?),
-                _ => arg.push_str(self.get(name)?),
+                _ => self.append(name, &mut arg)?,
             }
             arg.push_str(suffix);
         }
@@ -272,7 +359,7 @@ impl StartupEnv {
                             index => positional.get(index - 1)?,
                         });
                     }
-                    _ => arg.push_str(self.get(name)?),
+                    _ => self.append(name, &mut arg)?,
                 }
             } else {
                 append_literal_text(std::slice::from_ref(part), &mut arg)?;
@@ -281,7 +368,7 @@ impl StartupEnv {
         Some(arg)
     }
 
-    fn get(&mut self, name: &str) -> Option<&str> {
+    fn append(&mut self, name: &str, output: &mut String) -> Option<()> {
         // Bound linear lookups. Larger commands can use the normal hash map.
         // Shell initialization and the script's main frame can replace these
         // names before expansion, regardless of their inherited values.
@@ -306,14 +393,20 @@ impl StartupEnv {
             return None;
         }
         self.probes += 1;
+        if let Some(initial) = self.initial {
+            return append_initial_value(initial, name, self.probes == 1, output);
+        }
         if self.entries.is_none() {
             self.entries = Some(Self::snapshot(std::env::vars_os())?);
         }
-        self.entries
+        let value = self
+            .entries
             .as_ref()?
             .iter()
             .rev()
-            .find_map(|(key, value)| if key == name { value.to_str() } else { None })
+            .find_map(|(key, value)| if key == name { value.to_str() } else { None })?;
+        output.push_str(value);
+        Some(())
     }
 }
 
@@ -366,6 +459,7 @@ pub(crate) fn try_standalone(
     arg0: &str,
     positional: &mut Vec<String>,
     start: std::time::SystemTime,
+    mut env: StartupEnv,
 ) -> Option<i32> {
     if commands.is_empty() {
         return Some(signal::take_pending_status().unwrap_or(0));
@@ -377,7 +471,7 @@ pub(crate) fn try_standalone(
     };
     let pipeline = foreground_pipeline(command)?;
     let [Command::Simple(simple)] = pipeline else {
-        return value_plan::standalone(pipeline, arg0, positional);
+        return value_plan::standalone(pipeline, arg0, positional, env);
     };
     if !simple.redirects.is_empty() || !simple.assignments.is_empty() {
         return None;
@@ -393,7 +487,6 @@ pub(crate) fn try_standalone(
         return None;
     }
     let mut args = Vec::with_capacity(words.len());
-    let mut env = StartupEnv::default();
     for (i, word) in words.iter().enumerate() {
         let arg = if let [WordPart::DoubleQuoted(parts)] = word.as_slice() {
             // Only a whole "$@" can be expanded as independent arguments.
@@ -5047,6 +5140,32 @@ mod output_tests {
     }
 
     #[test]
+    fn initial_lookup_obeys_import_order_and_exact_names() {
+        let rows: &[&[u8]] = &[
+            b"MISSING",
+            b"=bad",
+            b"X=first",
+            b"X=yes=ok",
+            b"XX=no",
+            b"X=\xff",
+            b"EMPTY=",
+        ];
+        for check in [false, true] {
+            let get = |name: &[u8]| select_value(rows.iter().copied(), name, check);
+            assert_eq!(get(b"X"), Some("yes=ok"));
+            assert_eq!(get(b"XX"), Some("no"));
+            assert_eq!(get(b"EMPTY"), Some(""));
+            assert_eq!(get(b"MISSING"), None);
+            assert_eq!(get(b"OTHER"), None);
+        }
+        for key in ["LC_ALL", "LC_CTYPE", "LANG", "SHLVL", "JSH_PRINTF_COMPAT"] {
+            let setting = format!("{key}=one");
+            let rows = [setting.as_bytes(), b"X=yes", setting.as_bytes()];
+            assert_eq!(select_value(rows.into_iter(), b"X", true), None);
+        }
+    }
+
+    #[test]
     fn startup_environment_preserves_import_order_and_bounds_lookups() {
         use std::os::unix::ffi::OsStringExt;
         for key in ["LC_ALL", "LC_CTYPE", "LANG", "SHLVL", "JSH_PRINTF_COMPAT"] {
@@ -5062,13 +5181,16 @@ mod output_tests {
                 ("TEXT".into(), std::ffi::OsString::from_vec(vec![0xff])),
                 ("EMPTY".into(), "".into()),
             ]),
-            probes: 0,
+            ..StartupEnv::default()
         };
-        assert_eq!(env.get("EMPTY"), Some(""));
+        let mut out = String::new();
+        env.append("EMPTY", &mut out).unwrap();
+        assert!(out.is_empty());
         for _ in 0..7 {
-            assert_eq!(env.get("TEXT"), Some("last"));
+            env.append("TEXT", &mut out).unwrap();
         }
-        assert!(env.get("TEXT").is_none());
+        assert!(env.append("TEXT", &mut out).is_none());
+        assert_eq!(out, "last".repeat(7));
         let mut guarded = StartupEnv::default();
         for name in [
             "",
@@ -5094,7 +5216,7 @@ mod output_tests {
             "?",
             "-",
         ] {
-            assert_eq!(guarded.get(name), None);
+            assert_eq!(guarded.append(name, &mut out), None);
         }
         assert!(guarded.entries.is_none());
     }

@@ -84,6 +84,7 @@ pub struct StartupOptions {
     // Original invocation for stdin, or explicit --argv0 for a script.
     // Keep it separate from the path the reader actually opens.
     input_arg0: Option<String>,
+    pub(crate) initial_env: Option<InitialEnv>,
 }
 
 impl StartupOptions {
@@ -219,6 +220,25 @@ impl Invocation {
 
 /// Parse the process command line, dispatch it, and return the process status.
 pub fn entrypoint() -> i32 {
+    dispatch(None)
+}
+
+/// Only the binary can grant access to the process environment before
+/// shell initialization. Public parse/run and library callers never do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InitialEnv(());
+
+/// Start the jsh executable.
+///
+/// # Safety
+/// Call only at process startup with no other threads or signal handlers
+/// that can modify the environment during the initial command probes.
+#[doc(hidden)]
+pub unsafe fn process_entrypoint() -> i32 {
+    dispatch(Some(InitialEnv(())))
+}
+
+fn dispatch(initial_env: Option<InitialEnv>) -> i32 {
     let workspace = match workspace_execution() {
         Ok(workspace) => workspace,
         Err(status) => return status,
@@ -266,6 +286,7 @@ pub fn entrypoint() -> i32 {
                 && !invocation.noexec
                 && (!matches!(invocation.input, Input::Auto) || !std::io::stdin().is_terminal())
             {
+                invocation.shell_options.initial_env = initial_env;
                 crate::signal::capture_cli_ignores();
             }
             run_with_workspace(invocation, workspace.as_ref())

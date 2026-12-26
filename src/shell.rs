@@ -261,6 +261,7 @@ fn literal_builtin<'a>(
     text: &'a str,
     arg0: &str,
     positional: &[String],
+    mut env: executor::StartupEnv,
 ) -> Option<SimpleBuiltin<'a>> {
     // Reject other programs after looking at most one builtin name ahead.
     let end = text
@@ -278,7 +279,6 @@ fn literal_builtin<'a>(
     }
 
     let mut args = Vec::new();
-    let mut env = executor::StartupEnv::default();
     loop {
         rest = rest.trim_start_matches([' ', '\t']);
         // Only a comment at a word boundary on the final line is safe.
@@ -358,12 +358,13 @@ fn standalone_source(
     arg0: &str,
     args: &mut Vec<String>,
     start: std::time::SystemTime,
+    env: executor::StartupEnv,
 ) -> Option<i32> {
     let text = command_body(text)?;
     if text.starts_with("from-") {
         return executor::standalone_line(text);
     }
-    let builtin = literal_builtin(text, arg0, args)?;
+    let builtin = literal_builtin(text, arg0, args, env)?;
     if builtin.append_positionals {
         executor::standalone_with_positionals(builtin.name, builtin.args, args, start)
     } else {
@@ -384,13 +385,16 @@ fn run_source(
     // Both SECONDS and printf's -2 must refer to the start of that wait.
     let start = std::time::SystemTime::now();
     prepare_noninteractive();
-    let parsed = if cli.is_some_and(StartupOptions::allows_standalone)
-        && !std::env::var("SHLVL").is_ok_and(|s| s.trim().parse::<i64>().is_ok_and(|n| n >= 999))
-    {
+    let parsed = if let Some(options) = cli.filter(|options| {
+        options.allows_standalone()
+            && !std::env::var("SHLVL")
+                .is_ok_and(|s| s.trim().parse::<i64>().is_ok_and(|n| n >= 999))
+    }) {
+        let env = || executor::StartupEnv::new(options.initial_env);
         let mut buf = [0; SHORT_PROGRAM];
         let parsed = match source.read(&mut buf) {
             Ok(text) => {
-                if let Some(status) = standalone_source(&text, &arg0, &mut args, start) {
+                if let Some(status) = standalone_source(&text, &arg0, &mut args, start, env()) {
                     return status;
                 }
                 let mut parser = parser::parse::Parser::new(&text);
@@ -402,7 +406,7 @@ fn run_source(
                 let program = parser.parse_program();
                 if let Ok(commands) = &program {
                     if let Some(status) =
-                        executor::try_standalone(commands, &arg0, &mut args, start)
+                        executor::try_standalone(commands, &arg0, &mut args, start, env())
                     {
                         return status;
                     }
@@ -1118,7 +1122,12 @@ mod tests {
         arg0: &str,
         positional: &[String],
     ) -> Option<SimpleBuiltin<'a>> {
-        literal_builtin(command_body(text)?, arg0, positional)
+        literal_builtin(
+            command_body(text)?,
+            arg0,
+            positional,
+            executor::StartupEnv::default(),
+        )
     }
 
     #[test]

@@ -11,5 +11,7 @@
 static SAVE_PIPE: extern "C" fn() = jsh::signal::save_inherited_pipe;
 
 fn main() {
-    std::process::exit(jsh::cli::entrypoint());
+    // SAFETY: this is the fresh, single-threaded CLI. No background work
+    // or environment mutation runs during its standalone startup probes.
+    std::process::exit(unsafe { jsh::cli::process_entrypoint() });
 }

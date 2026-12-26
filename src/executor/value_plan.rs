@@ -393,6 +393,7 @@ pub(super) fn standalone<'a>(
     commands: &'a [Command],
     arg0: &str,
     positional: &[String],
+    mut env: super::StartupEnv,
 ) -> Option<i32> {
     let [reader, middle @ .., last] = commands else {
         return None;
@@ -400,7 +401,6 @@ pub(super) fn standalone<'a>(
     if middle.len() > 1 {
         return None;
     }
-    let mut env = super::StartupEnv::default();
     let mut stage = |cmd: &'a Command| StartupStage::parsed(cmd, &mut env, arg0, positional);
     let reader = stage(reader)?;
     let filter = match middle {

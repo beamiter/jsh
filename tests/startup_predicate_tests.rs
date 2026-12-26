@@ -165,3 +165,33 @@ fn quoted_scalars_cannot_bypass_shell_initialization() {
     assert!(out.status.success());
     assert_eq!(out.stdout, b"4:1:1: \t\n:1\n");
 }
+
+#[test]
+fn large_environment_uses_exact_names_for_raw_and_parsed_commands() {
+    let vars: Vec<_> = (0..4096)
+        .map(|i| (format!("V_{i}"), format!("item={i}")))
+        .collect();
+    for text in [
+        r#"echo "$V_1:$V_12/$V_4095""#,
+        r#"echo "${V_1}:${V_12}/${V_4095}""#,
+        r#"set -euo pipefail; echo "$V_1:$V_12/$V_4095""#,
+        r#"printf '%s\n' "${V_1}:${V_12}/${V_4095}""#,
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_jsh"))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .envs(vars.iter().map(|(k, v)| (k, v)))
+            .env("V_1", "  a b\n$HOME * 雪")
+            .env("V_12", "")
+            .args(["--norc", "-u", "-c", text])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{text}: {out:?}");
+        assert!(out.stderr.is_empty(), "{text}: {out:?}");
+        assert_eq!(
+            out.stdout,
+            "  a b\n$HOME * 雪:/item=4095\n".as_bytes(),
+            "{text}"
+        );
+    }
+}
