@@ -48,8 +48,27 @@ fn check(cases: &[(&str, &str, i32)]) {
 }
 
 #[test]
+fn getopts_resets_inherited_values_but_keeps_them_exported() {
+    let output = Command::new(env!("CARGO_BIN_EXE_jsh"))
+        .args([
+            "--norc",
+            "-c",
+            r#"echo "$OPTIND:$OPTERR"; /usr/bin/printenv OPTIND OPTERR"#,
+        ])
+        .env_clear()
+        .env("OPTIND", "7")
+        .env("OPTERR", "0")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(output.stdout, b"1:1\n1\n1\n");
+}
+
+#[test]
 fn getopts_match_bash() {
     check(&[
+        // OPTIND starts as an integer, even before the first option scan.
+        ("echo \"$OPTIND:$OPTERR\"; OPTIND+=1; set -- -a -b; getopts ab opt; echo \"$opt:$OPTIND\"", "1:1\nb:3\n", 0),
         // getopts
         ("set -- -a -b val c; while getopts ab: o; do echo $o $OPTARG; done; shift $((OPTIND-1)); echo $1", "a\nb val\nc\n", 0),
         // getopts_clustered
@@ -87,6 +106,10 @@ fn getopts_match_bash() {
         ("set -- -ab; getopts ab o; OPTIND[1]=1; getopts ab o; echo $o:$OPTIND", "a:1\n", 0),
         // getopts_usage_errors
         ("getopts; echo st=$?; getopts a; echo st=$?; getopts a 1x 2>/dev/null; echo st=$?", "st=2\nst=2\nst=1\n", 0),
+        // The builtin and its operand list each accept their own --.
+        ("set -- -ab val -- -c; while getopts -- ab: o; do echo \"$o:${OPTARG-}\"; done; echo \"$OPTIND\"", "a:\nb:val\n4\n", 0),
+        ("getopts -- -a o -a; echo \"$?:$o:$OPTIND\"", "0:a:2\n", 0),
+        ("OPTIND=2; OPTARG=old; o=old; getopts -ab o -a 2>/dev/null; echo \"$?:$o:$OPTARG:$OPTIND\"; getopts -- o 2>/dev/null; echo $?; getopts --help >/dev/null; echo $?", "2:old:old:2\n2\n2\n", 0),
         // getopts_no_options
         ("set -- file; getopts a o; echo \"st=$? o=$o OPTIND=$OPTIND\"; set -- -; OPTIND=1; getopts a o; echo \"st=$? o=$o OPTIND=$OPTIND\"", "st=1 o=? OPTIND=1\nst=1 o=? OPTIND=1\n", 0),
         // getopts_optarg_unset_after_flag

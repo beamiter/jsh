@@ -40,36 +40,58 @@ enum Outcome {
 }
 
 pub(super) fn builtin_getopts(args: &[String], state: &mut ShellState) -> i32 {
+    const USAGE: &str = "getopts: usage: getopts optstring name [arg ...]";
+    // A leading -- belongs to the builtin. A later -- belongs to the
+    // argument list being scanned. Usage errors must not advance OPTIND.
+    let args = match args {
+        [first, rest @ ..] if first == "--" => rest,
+        [first, ..] if first == "--help" => {
+            super::builtin_help(&["getopts".to_owned()], state);
+            return 2;
+        }
+        [first, ..] if first.starts_with('-') && first.len() > 1 => {
+            eprintln!(
+                "jsh: getopts: -{}: invalid option",
+                first.chars().nth(1).unwrap_or('?')
+            );
+            eprintln!("{USAGE}");
+            return 2;
+        }
+        _ => args,
+    };
     let [optstring, name, operands @ ..] = args else {
-        eprintln!("jsh: getopts: usage: getopts optstring name [arg ...]");
+        eprintln!("{USAGE}");
         return 2;
     };
     let silent = optstring.starts_with(':');
     let optstring = optstring.strip_prefix(':').unwrap_or(optstring);
-    let argv: Vec<String> = if operands.is_empty() {
-        state.positional_params.clone()
+    let current = state.get_var("OPTIND");
+    let scan = &state.builtin_state.getopts;
+    // Only an explicit reset or a changed index invalidates the cursor
+    // inside a cluster. Inspect the borrowed OPTIND before taking &mut.
+    let restart = (current != scan.stored_optind.as_deref() || scan.optind == 0)
+        .then(|| current.map_or(0, leading_integer));
+    // Scanning one option per call must not copy the entire argument
+    // vector on every iteration. Only the selected OPTARG outlives argv.
+    let argv = if operands.is_empty() {
+        state.positional_params.as_slice()
     } else {
-        operands.to_vec()
+        operands
     };
-    // Bash's OPTERR: diagnostics are on unless it holds a number that is 0.
-    let opterr = state
-        .get_var("OPTERR")
-        .filter(|value| !value.is_empty())
-        .is_none_or(|value| leading_integer(value) != 0);
-
-    let current = state.get_var("OPTIND").map(str::to_string);
     let scan = &mut state.builtin_state.getopts;
-    // `optind` is 0 only before the first call.
-    if current != scan.stored_optind || scan.optind == 0 {
-        // POSIX: assigning OPTIND=1 restarts the scan, and so does unsetting
-        // it or storing something that is not a positive number.
-        let requested = current.as_deref().map_or(0, leading_integer);
+    if let Some(requested) = restart {
         scan.optind = usize::try_from(requested).unwrap_or(1).max(1);
         scan.char_index = 0;
     }
-    let outcome = next_option(scan, &argv, optstring);
+    let outcome = next_option(scan, argv, optstring);
     let optind = scan.optind.to_string();
-    let script = state.arg0.clone();
+    // OPTERR is relevant only for an unsilenced option error.
+    let diagnose = !silent
+        && matches!(outcome, Outcome::Invalid(_) | Outcome::MissingArgument(_))
+        && state
+            .get_var("OPTERR")
+            .filter(|value| !value.is_empty())
+            .is_none_or(|value| leading_integer(value) != 0);
     state.set_var("OPTIND", &optind);
     // The variable layer observes every successful write, including this one.
     // Mark only our own publication as internal after it has completed, so
@@ -79,8 +101,8 @@ pub(super) fn builtin_getopts(args: &[String], state: &mut ShellState) -> i32 {
         Outcome::End => ("?".to_string(), None, 1),
         Outcome::Option(c, optarg) => (c.to_string(), optarg, 0),
         Outcome::Invalid(c) => {
-            if !silent && opterr {
-                eprintln!("{script}: illegal option -- {c}");
+            if diagnose {
+                eprintln!("{}: illegal option -- {c}", state.arg0);
             }
             ("?".to_string(), silent.then(|| c.to_string()), 0)
         }
@@ -88,8 +110,8 @@ pub(super) fn builtin_getopts(args: &[String], state: &mut ShellState) -> i32 {
             if silent {
                 (":".to_string(), Some(c.to_string()), 0)
             } else {
-                if opterr {
-                    eprintln!("{script}: option requires an argument -- {c}");
+                if diagnose {
+                    eprintln!("{}: option requires an argument -- {c}", state.arg0);
                 }
                 ("?".to_string(), None, 0)
             }

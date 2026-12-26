@@ -2490,11 +2490,13 @@ fn read_input(
 ) -> (ReadLine, i32) {
     // A regular file can be read in blocks. Drop the reader here, before
     // any assignments can invoke shell code that reads the same descriptor.
-    if !may_share_offset && deadline.is_none() && options.count.is_none() {
+    // Short counted reads cost less than probing and rewinding the file.
+    // Larger counts use the same character decoder over buffered bytes.
+    if !may_share_offset && deadline.is_none() && options.count.is_none_or(|n| n >= 16) {
         // SAFETY: builtin_read validated the descriptor for this call.
         let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(options.fd) };
         if let Some(mut reader) = crate::stream::RecordReader::for_read(fd) {
-            if options.raw && options.delimiter.is_ascii() {
+            if options.count.is_none() && options.raw && options.delimiter.is_ascii() {
                 let (input, status) =
                     read_raw_record(&mut reader, options.delimiter as u8, MAX_READ_BYTES);
                 return (input, crate::signal::pending_status().unwrap_or(status));

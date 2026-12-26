@@ -35,6 +35,41 @@ fn finish_promptly(mut child: Child) -> Output {
 }
 
 #[test]
+fn counted_file_reads_preserve_character_and_descriptor_boundaries() {
+    use std::io::Seek;
+
+    let check = |options: &str, input: &[u8], expected: &str| {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(input).unwrap();
+        file.rewind().unwrap();
+        let script =
+            format!(r#"IFS= read {options} value; printf '%s:<%s>' "$?" "$value"; /usr/bin/cat"#);
+        let output = Command::new(env!("CARGO_BIN_EXE_jsh"))
+            .args(["--norc", "-c", &script])
+            .stdin(file)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{options}: {:?}", output.stderr);
+        assert_eq!(output.stdout, expected.as_bytes(), "{options}");
+    };
+
+    // Split both multibyte characters across the reader's block boundaries.
+    let text = format!("{}雪\n{}🐈", "x".repeat(255), "y".repeat(4092));
+    check(
+        "-rN 4350",
+        format!("{text}tail\n").as_bytes(),
+        &format!("0:<{text}>tail\n"),
+    );
+    check(
+        "-rn 16",
+        b"123456789012345\xe9\x9b\xaat",
+        "0:<123456789012345雪>t",
+    );
+    check("-n 32 -d :", b"a\\:b:tail", "0:<a:b>tail");
+    check("-rN 32", b"abc\xe9\x9b", "1:<abc�>");
+}
+
+#[test]
 fn fractional_timeout_finishes_without_stdin_eof_in_every_read_mode() {
     for options in ["-t 0.05", "-t 0.05 -n 10", "-t 0.05 -N 10"] {
         let mut child = spawn_read(options);

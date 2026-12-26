@@ -3147,7 +3147,7 @@ impl ShellState {
     }
 
     /// Install the variables bash defines at startup: `UID`, `EUID` and
-    /// `PPID` (readonly integers), `PWD` and `OLDPWD`, and `HOSTNAME`,
+    /// `PPID` (readonly integers), `OPTIND`, `OPTERR`, `PWD`, `OLDPWD`, and `HOSTNAME`,
     /// `HOSTTYPE`, `OSTYPE`, `MACHTYPE` unless the environment already
     /// supplied them.
     pub(crate) fn init_shell_variables(&mut self) {
@@ -3185,6 +3185,16 @@ impl ShellState {
             },
         );
         self.sync_env("PPID");
+        // Each invocation starts a new getopts scan. Preserve the export
+        // attribute of inherited variables, but reset both values.
+        for (name, attrs) in [("OPTIND", VarAttrs::INTEGER), ("OPTERR", VarAttrs::NONE)] {
+            let var = self.globals.entry(name.to_owned()).or_default();
+            var.value = VarValue::Scalar("1".to_owned());
+            var.attrs.insert(attrs);
+            if var.attrs.contains(VarAttrs::EXPORT) {
+                self.sync_env(name);
+            }
+        }
         let arch = std::env::consts::ARCH;
         let ostype = if cfg!(target_os = "linux") {
             if cfg!(target_env = "musl") {
