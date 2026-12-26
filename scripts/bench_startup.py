@@ -22,7 +22,8 @@ from bench_value_pipelines import direct_startup, environment, file_digest, pair
 CASES = (
     "simple", "terminated_builtin", "literal_printf", "positional_printf", "literal_script",
     "commented_script", "strict_script", "strict_query", "stream_query", "quoted_script",
-    "short_script", "arguments", "many_positionals", "check_file", "check_function", "run_file",
+    "short_script", "arguments", "many_positionals", "getopts", "read_counted",
+    "source_args", "eval_dispatch", "check_file", "check_function", "run_file",
 )
 
 METHODS = {"timed": 10, "blocking": None}
@@ -86,6 +87,43 @@ def invocation(case: str, directory: Path) -> tuple[list[str], bytes]:
         return ["-c", 'n=21; ((n *= 2)); test "$n" -eq 42'], b""
     if case == "arguments":
         return ["-c", 'test "$#" -eq 8192', "bench", *(["x" * 24] * 8192)], b""
+    if case == "source_args":
+        # The sourced file sees the caller's arguments and updates its state.
+        (directory / "params.jsh").write_text('((total += $#))\nlast=$1\n')
+        script = (
+            'total=0; for ((i=0;i<500;i++)); do . ./params.jsh; done; '
+            'echo "$total:$last:$#"'
+        )
+        return ["-c", script, "bench", *(["item"] * 1024)], b"512000:item:1024\n"
+    if case == "eval_dispatch":
+        # Parse the same case statement on each call, expanding the current
+        # loop variable and branching on its value at execution time.
+        script = """total=0
+program='case $((i % 3)) in
+    0) ((total += i));;
+    1) ((total -= i));;
+    2) ((total += 2 * i));;
+    *) exit 1;;
+esac'
+for ((i=0;i<9000;i++)); do eval "$program"; done
+echo "$total"
+"""
+        expected = sum(i * (1, -1, 2)[i % 3] for i in range(9000))
+        return ["-c", script], f"{expected}\n".encode()
+    if case == "getopts":
+        # Each call consumes one more option from a long positional list.
+        script = 'n=0; while getopts a opt; do ((n+=1)); done; echo "$n:$OPTIND"'
+        return ["-c", script, "bench", *(["-a"] * 1024)], b"1024:1025\n"
+    if case == "read_counted":
+        # Count Unicode characters across buffer boundaries and verify the
+        # next read starts at exactly the first unconsumed byte.
+        text = ("abc雪\n" * 8192).encode()
+        (directory / "counted.txt").write_bytes(text + b"tail\n")
+        script = (
+            '{ read -rN 40960 chunk && read -r next; } < counted.txt || exit 1; '
+            'printf "%s<%s>" "$chunk" "$next"'
+        )
+        return ["-c", script], text + b"<tail>"
     if case == "check_function":
         # A checker retaining the body until '}' would still keep the
         # whole script. Exercise nested lists, pipelines and conditionals.
