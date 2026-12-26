@@ -47,6 +47,47 @@ fn buffered_prefix(input: &[u8], delimiter: u8, limit: usize) -> (usize, usize) 
         .fold((0, 0), |(_, count), end| (end + 1, count + 1))
 }
 
+/// Validate complete records and count their delimiters in one pass
+/// for common ASCII input. Keep byte-sized counters in independent lanes
+/// so each group can be vectorized without overflowing a counter.
+fn validated_block(block: &[u8], delimiter: u8) -> Option<(&str, usize)> {
+    if block.len() >= 1024 {
+        let (chunks, tail) = block.as_chunks::<64>();
+        let mut count = 0;
+        let reject_nul = u8::from(delimiter != 0);
+        let mut flags = [0u8; 64];
+        for group in chunks.chunks(u8::MAX as usize) {
+            let mut counts = [0u8; 64];
+            for chunk in group {
+                for i in 0..64 {
+                    // Keep each high bit. When NUL is not a delimiter,
+                    // subtracting one also flags zero by wrapping to 255.
+                    flags[i] |= chunk[i] | chunk[i].wrapping_sub(reject_nul);
+                    counts[i] += u8::from(chunk[i] == delimiter);
+                }
+            }
+            if !flags.is_ascii() {
+                return utf8_block(block, delimiter);
+            }
+            count += counts.iter().map(|&n| usize::from(n)).sum::<usize>();
+        }
+        let (_, tail_count) = utf8_block(tail, delimiter)?;
+        // SAFETY: flags includes the OR of every byte in the full chunks,
+        // so a clear high bit proves ASCII. utf8_block validated the tail.
+        let text = unsafe { std::str::from_utf8_unchecked(block) };
+        return Some((text, count + tail_count));
+    }
+    utf8_block(block, delimiter)
+}
+
+fn utf8_block(block: &[u8], delimiter: u8) -> Option<(&str, usize)> {
+    if delimiter != 0 && memchr::memchr(0, block).is_some() {
+        return None;
+    }
+    let text = std::str::from_utf8(block).ok()?;
+    Some((text, memchr::memchr_iter(delimiter, block).count()))
+}
+
 /// Consume only complete records already in the reader. Validate text and
 /// check for embedded NULs once per block. The partial tail may end inside
 /// a UTF-8 character, so leave it to the ordinary record reader.
@@ -70,17 +111,15 @@ fn load_buffered(
         return true;
     }
     let block = &input[..len];
-    // Conservative upper bounds let the ordinary path handle either limit
-    // exactly, preserving the prefix assigned before an error.
-    if block.len() > MAX_MAPFILE_RECORDS - *stored
-        || block.len() > MAX_MAPFILE_BYTES - *stored_bytes
-        || (delimiter != 0 && memchr::memchr(0, block).is_some())
-    {
-        return false;
-    }
-    let Ok(text) = std::str::from_utf8(block) else {
+    let Some((text, count)) = validated_block(block, delimiter) else {
         return false;
     };
+    // If the block crosses a limit, let the ordinary path store the
+    // allowed prefix and report the error at the correct record.
+    let bytes = block.len() - usize::from(trim || delimiter == 0) * count;
+    if count > MAX_MAPFILE_RECORDS - *stored || bytes > MAX_MAPFILE_BYTES - *stored_bytes {
+        return false;
+    }
     // A bulk load starts by reading one ordinary record. Ask for a size
     // hint only once, after seeing a substantial, usable block of text.
     if *stored == 1 && max_records.is_none() && block.len() >= 32 * 1024 {
@@ -88,10 +127,9 @@ fn load_buffered(
             array.reserve_input(remaining);
         }
     }
-    let remove = usize::from(trim || delimiter == 0);
-    array.push_block(text, delimiter);
-    *stored_bytes += block.len() - remove * (array.len() - *stored);
-    *stored = array.len();
+    array.push_block(text, delimiter, count);
+    *stored_bytes += bytes;
+    *stored += count;
     reader.consume(len);
     true
 }
@@ -357,6 +395,92 @@ mod tests {
             out.push(record);
         }
         out
+    }
+
+    #[test]
+    fn bulk_validation_matches_the_utf8_path_across_lane_and_group_boundaries() {
+        let all_delimiters = vec![b'\n'; 65_536];
+        for len in [
+            1023,
+            1024,
+            1025,
+            64 * 255 - 1,
+            64 * 255,
+            64 * 255 + 1,
+            65_536,
+        ] {
+            let block = &all_delimiters[..len];
+            assert_eq!(validated_block(block, b'\n').unwrap().1, len);
+            assert_eq!(validated_block(block, 0x7f).unwrap().1, 0);
+        }
+
+        let mut text = vec![b':'; 1025];
+        for index in 0..64 {
+            for value in [0, 1, 127, 128, 255] {
+                text[index] = value;
+                for delimiter in [0, b':'] {
+                    assert_eq!(
+                        validated_block(&text, delimiter),
+                        utf8_block(&text, delimiter)
+                    );
+                }
+            }
+            text[index] = b':';
+        }
+        text.resize(64 * 255 + 101, b':');
+        for start in [63, 64 * 255 - 1, text.len() - 38] {
+            text[start..start + 3].copy_from_slice("雪".as_bytes());
+            assert_eq!(validated_block(&text, b':'), utf8_block(&text, b':'));
+        }
+        text[17] = 0;
+        assert!(validated_block(&text, b':').is_none());
+        assert_eq!(validated_block(&text, 0).unwrap().1, 1);
+    }
+
+    #[test]
+    fn buffered_record_budget_uses_exact_delimiter_and_payload_counts() {
+        use std::io::Seek;
+        use std::os::fd::AsRawFd;
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"skip\na\n\nbb\n").unwrap();
+        let mut array = PackedRecords::new(b'\n', true);
+        for (records_left, bytes_left, fits) in [(2, 3, false), (3, 2, false), (3, 3, true)] {
+            file.rewind().unwrap();
+            let mut reader = RecordReader::new(file.as_raw_fd(), true, MAX_MAPFILE_BYTES);
+            assert_eq!(
+                read_record(&mut reader, b'\n').unwrap(),
+                Some(b"skip\n".as_slice())
+            );
+            let mut stored = MAX_MAPFILE_RECORDS - records_left;
+            let mut bytes = MAX_MAPFILE_BYTES - bytes_left;
+            assert_eq!(
+                load_buffered(
+                    &mut reader,
+                    &mut array,
+                    b'\n',
+                    true,
+                    None,
+                    &mut stored,
+                    &mut bytes
+                ),
+                fits
+            );
+            if fits {
+                assert_eq!((stored, bytes), (MAX_MAPFILE_RECORDS, MAX_MAPFILE_BYTES));
+                assert!(reader.buffer().is_empty());
+                assert_eq!(array.len(), 3);
+            } else {
+                assert_eq!(reader.buffer(), b"a\n\nbb\n");
+                assert_eq!(
+                    (stored, bytes),
+                    (
+                        MAX_MAPFILE_RECORDS - records_left,
+                        MAX_MAPFILE_BYTES - bytes_left
+                    )
+                );
+                assert_eq!(array.len(), 0);
+            }
+        }
     }
 
     #[test]
