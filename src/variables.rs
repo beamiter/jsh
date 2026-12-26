@@ -233,10 +233,8 @@ impl DelimitedRecords {
         self.offsets.take();
     }
 
-    fn index(&self, text: &str) -> Vec<u32> {
-        // A retained but unterminated record needs one additional end
-        // offset. Do not double a full table just to add this last entry.
-        let mut ends = Vec::with_capacity(self.count + usize::from(!self.trim));
+    fn index(&self, text: &str, capacity: usize) -> Vec<u32> {
+        let mut ends = Vec::with_capacity(capacity);
         ends.extend(memchr::memchr_iter(self.byte, text.as_bytes()).map(|pos| (pos + 1) as u32));
         debug_assert_eq!(ends.len(), self.count);
         ends
@@ -376,10 +374,15 @@ impl PackedRecords {
                 // and switch to explicit offsets before appending that value.
                 if !rows.trim && (len == 0 || self.text.as_bytes().last() != Some(&rows.byte)) {
                     let start = self.text.len() - len;
-                    let mut ends = rows
-                        .offsets
-                        .take()
-                        .unwrap_or_else(|| rows.index(&self.text[..start]));
+                    // More records may follow a NUL. Round once so later
+                    // growth by doubling stops at the mapfile record cap.
+                    let capacity = (rows.count + 1).next_power_of_two();
+                    let mut ends = if let Some(mut ends) = rows.offsets.take() {
+                        ends.reserve_exact(capacity - ends.len());
+                        ends
+                    } else {
+                        rows.index(&self.text[..start], capacity)
+                    };
                     ends.push(self.text.len() as u32);
                     self.ends = RecordEnds::Explicit(ends);
                     return;
@@ -430,7 +433,9 @@ impl PackedRecords {
     fn offsets(&self) -> &[u32] {
         match &self.ends {
             RecordEnds::Explicit(ends) => ends,
-            RecordEnds::Delimited(rows) => rows.offsets.get_or_init(|| rows.index(&self.text)),
+            RecordEnds::Delimited(rows) => rows
+                .offsets
+                .get_or_init(|| rows.index(&self.text, rows.count)),
         }
     }
 
@@ -3779,6 +3784,27 @@ mod tests {
         assert_eq!(copy.get(4), Some("�:"));
         assert_eq!(array.get(4), Some("changed"));
         assert_eq!(array.get(3), Some("雪:"));
+    }
+
+    #[test]
+    fn truncated_records_keep_offset_growth_bounded() {
+        // The NUL-truncated value is followed by another record. Growing
+        // directly from 5,121 would double to 10,242 rather than 8,192.
+        for indexed in [false, true] {
+            let mut records = PackedRecords::new(b'\n', false);
+            records.push_block(&"\n".repeat(5_120), b'\n');
+            if indexed {
+                assert_eq!(records.offsets().len(), 5_120);
+            }
+            records.push("x");
+            records.push("\n");
+            let RecordEnds::Explicit(ends) = &records.ends else {
+                panic!("a truncated record requires offsets");
+            };
+            assert_eq!(ends.capacity(), 8_192);
+            assert_eq!(records.get(5_120), Some("x"));
+            assert_eq!(records.get(5_121), Some("\n"));
+        }
     }
 
     #[test]
