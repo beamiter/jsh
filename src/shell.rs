@@ -268,7 +268,10 @@ fn simple_builtin<'a>(
         .position(|b| matches!(b, b' ' | b'\t'))
         .unwrap_or(text.len());
     let (name, mut rest) = text.split_at(end);
-    if !matches!(name, "true" | "false" | ":" | "echo" | "printf") {
+    if !matches!(
+        name,
+        "true" | "false" | ":" | "echo" | "printf" | "test" | "["
+    ) {
         return None;
     }
 
@@ -331,7 +334,8 @@ fn simple_builtin<'a>(
         } else {
             let end = rest.find([' ', '\t']).unwrap_or(rest.len());
             (word, rest) = rest.split_at(end);
-            if !parser::parse::is_plain_word(word) {
+            // A standalone closing bracket has no glob opener.
+            if !(parser::parse::is_plain_word(word) || (name == "[" && word == "]")) {
                 return None;
             }
         }

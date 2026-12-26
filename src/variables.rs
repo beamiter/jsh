@@ -17,50 +17,64 @@
 //! with `execvp`, which hands the child the process environment.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::unix::ffi::OsStrExt;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use crate::environment::{remove_env_checked, set_env_checked, AbortKind, ShellState};
 use crate::expand::constant_index;
 use crate::parser::ast::Word;
 
-/// Names the process environment may hold: everything inherited at startup
-/// plus everything the shell has exported since. The shell only adds to its
-/// environment through [`ShellState::sync_env`], so a name outside this set
-/// is certainly absent and needs no `getenv` to prove it. Removals leave the
-/// set a superset, which only costs a lookup.
-static ENV_NAMES: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+/// Negative cache for process environment lookups. Store two bits of a
+/// name's hash in one word. A collision only costs an extra getenv, which
+/// remains authoritative. Never clearing bits makes removals and shared
+/// shell snapshots safe, with fixed space even after many exports.
+struct EnvNames([AtomicU64; 512]);
 
-fn env_names() -> MutexGuard<'static, Option<HashSet<String>>> {
-    ENV_NAMES
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+impl EnvNames {
+    const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; 512])
+    }
+
+    fn location(&self, name: &str) -> (&AtomicU64, u64) {
+        let mut hash = DefaultHasher::new();
+        name.hash(&mut hash);
+        let bits = hash.finish();
+        let mask = (1 << (bits & 63)) | (1 << ((bits >> 6) & 63));
+        (&self.0[(bits >> 12) as usize % self.0.len()], mask)
+    }
+
+    fn record(&self, name: &str) {
+        let (word, mask) = self.location(name);
+        word.fetch_or(mask, Ordering::Relaxed);
+    }
+
+    fn may_contain(&self, name: &str) -> bool {
+        let (word, mask) = self.location(name);
+        word.load(Ordering::Relaxed) & mask == mask
+    }
 }
 
-/// Import the environment and seed the name cache from the same snapshot.
-/// Getting a second `vars_os` iterator would copy every value again, even
-/// though only the keys are needed for negative lookups.
+static ENV_NAMES: EnvNames = EnvNames::new();
+
+/// Every shell imports its process environment before assigning variables.
+/// Reuse that snapshot for the negative cache instead of retaining a second
+/// copy of every name or locking a table on each arithmetic assignment.
 pub(crate) fn inherited_variables(
     inherited: impl Iterator<Item = (OsString, OsString)>,
 ) -> HashMap<String, Variable> {
     // Allow space for IFS, the other shell defaults, and SHLVL.
-    let capacity = inherited.size_hint().0 + 11;
-    let mut globals = HashMap::with_capacity(capacity);
-    // An embedding process may add entries between shell invocations.
-    let mut cache = env_names();
-    let fresh = cache.is_none();
-    let names = cache.get_or_insert_with(|| HashSet::with_capacity(capacity));
+    let mut globals = HashMap::with_capacity(inherited.size_hint().0 + 13);
     for (key, value) in inherited {
         let Ok(name) = key.into_string() else {
             continue;
         };
         // A non-UTF-8 value stays in the process environment for exec. Its
         // name still matters if the script assigns a shell variable later.
-        if fresh || !names.contains(&name) {
-            names.insert(name.clone());
-        }
+        ENV_NAMES.record(&name);
         if let Ok(value) = value.into_string() {
             globals.insert(name, Variable::exported(value));
         }
@@ -68,26 +82,8 @@ pub(crate) fn inherited_variables(
     globals
 }
 
-fn with_env_names<T>(f: impl FnOnce(&mut HashSet<String>) -> T) -> T {
-    let mut cache = env_names();
-    let names = cache.get_or_insert_with(|| {
-        std::env::vars_os()
-            .filter_map(|(name, _)| name.into_string().ok())
-            .collect()
-    });
-    f(names)
-}
-
 fn may_be_in_env(name: &str) -> bool {
-    with_env_names(|names| names.contains(name))
-}
-
-fn note_env_name(name: &str) {
-    with_env_names(|names| {
-        if !names.contains(name) {
-            names.insert(name.to_string());
-        }
-    });
+    ENV_NAMES.may_contain(name)
 }
 
 /// Bash's limit on following a chain of namerefs (`NAMEREF_MAX`). A longer
@@ -1496,8 +1492,8 @@ impl ShellState {
     fn sync_exported_scalar(name: &str, value: impl AsRef<OsStr>) {
         let value = value.as_ref();
         if std::env::var_os(name).as_deref() != Some(value) {
+            ENV_NAMES.record(name);
             set_env_checked(name, value);
-            note_env_name(name);
         }
     }
 
@@ -3395,6 +3391,29 @@ pub fn declare_line(name: &str, var: &Variable) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_environment_insertions_never_forget_a_name() {
+        let names = EnvNames::new();
+        assert!(!names.may_contain("first"));
+        names.record("first");
+        std::thread::scope(|scope| {
+            for group in 0..4 {
+                let names = &names;
+                scope.spawn(move || {
+                    for i in 0..2048 {
+                        names.record(&format!("var_{group}_{i}"));
+                    }
+                });
+            }
+        });
+        assert!(names.may_contain("first"));
+        for group in 0..4 {
+            for i in 0..2048 {
+                assert!(names.may_contain(&format!("var_{group}_{i}")));
+            }
+        }
+    }
 
     #[test]
     fn new_invocations_extend_the_name_cache_even_for_non_utf8_values() {

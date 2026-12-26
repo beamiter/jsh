@@ -1174,6 +1174,7 @@ pub(crate) fn standalone_builtin(
     match name {
         "true" | ":" => Some(0),
         "false" => Some(1),
+        "test" | "[" => run_test(name, args, None),
         "echo" => Some(builtin_echo(args, &crate::expand::EMPTY_BYTE_ARGS)),
         "printf" => {
             let (format, values) = args.split_first()?;
@@ -2808,6 +2809,13 @@ fn read_fd_interruptibly(
 }
 
 fn builtin_test(name: &str, args: &[String], state: &mut ShellState) -> i32 {
+    run_test(name, args, Some(state)).expect("a stateful test always returns a status")
+}
+
+/// Standalone invocations can decide small, fully expanded tests without
+/// importing the environment. Compound expressions and shell predicates
+/// defer to the stateful path before touching any operand with side effects.
+fn run_test(name: &str, args: &[String], mut state: Option<&mut ShellState>) -> Option<i32> {
     // Only `[` has a closing delimiter. A literal `]` remains ordinary data
     // for `test`, and for `[` everywhere except its final argument.
     let args = if name == "[" {
@@ -2815,18 +2823,31 @@ fn builtin_test(name: &str, args: &[String], state: &mut ShellState) -> i32 {
             Some((last, rest)) if last == "]" => rest,
             _ => {
                 eprintln!("jsh: [: missing ']'");
-                return 2;
+                return Some(2);
             }
         }
     } else {
         args
     };
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let result = evaluate_test(&args, state);
-    if let Some(status) = crate::executor::report_expansion_error(state) {
-        return status;
+    // POSIX gives the first four arities special rules. Keep the borrowed
+    // arguments for those forms on the stack, including in loops.
+    let mut short = [""; 4];
+    let long;
+    let words = if args.len() <= short.len() {
+        for (slot, arg) in short.iter_mut().zip(args) {
+            *slot = arg.as_str();
+        }
+        &short[..args.len()]
+    } else {
+        state.as_ref()?;
+        long = args.iter().map(String::as_str).collect::<Vec<_>>();
+        long.as_slice()
+    };
+    let result = evaluate_test(words, state.as_deref_mut())?;
+    if let Some(status) = state.and_then(crate::executor::report_expansion_error) {
+        return Some(status);
     }
-    match result {
+    Some(match result {
         TestResult::True => 0,
         TestResult::False => 1,
         TestResult::Error(message) => {
@@ -2836,7 +2857,7 @@ fn builtin_test(name: &str, args: &[String], state: &mut ShellState) -> i32 {
             );
             2
         }
-    }
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -2866,28 +2887,30 @@ impl TestResult {
     }
 }
 
-fn evaluate_test(args: &[&str], state: &mut ShellState) -> TestResult {
+fn evaluate_test(args: &[&str], state: Option<&mut ShellState>) -> Option<TestResult> {
     // Small-argument rules disambiguate strings that happen to be operators:
     // `test !` tests a nonempty string, and `test ! = !` compares strings.
-    match args {
-        [] => return TestResult::False,
-        [value] => return TestResult::from_bool(!value.is_empty()),
-        ["!", rest] => return evaluate_test(&[rest], state).negate(),
-        [_, op, _] if is_test_binary_op(op) => return parse_test_binary(args, 0).0,
-        [left, "-a", right] => return TestResult::from_bool(!left.is_empty() && !right.is_empty()),
-        [left, "-o", right] => return TestResult::from_bool(!left.is_empty() || !right.is_empty()),
-        ["(", value, ")"] => return evaluate_test(&[value], state),
-        ["!", "!", _] => return TestResult::Error(None),
-        ["!", rest @ ..] if args.len() <= 4 => return evaluate_test(rest, state).negate(),
-        ["(", inner @ .., ")"] if args.len() == 4 => return evaluate_test(inner, state),
-        _ => {}
-    }
-    let (result, consumed) = parse_or_expr(args, 0, state);
-    if consumed == args.len() || matches!(result, TestResult::Error(_)) {
-        result
-    } else {
-        TestResult::Error(None)
-    }
+    Some(match args {
+        [] => TestResult::False,
+        [value] => TestResult::from_bool(!value.is_empty()),
+        ["!", rest] => TestResult::from_bool(rest.is_empty()),
+        [op, operand] if state.is_none() => TestResult::from_bool(plain_unary_test(op, operand)?),
+        [_, op, _] if is_test_binary_op(op) => parse_test_binary(args, 0).0,
+        [left, "-a", right] => TestResult::from_bool(!left.is_empty() && !right.is_empty()),
+        [left, "-o", right] => TestResult::from_bool(!left.is_empty() || !right.is_empty()),
+        ["(", value, ")"] => TestResult::from_bool(!value.is_empty()),
+        ["!", "!", _] => TestResult::Error(None),
+        ["!", rest @ ..] if args.len() <= 4 => evaluate_test(rest, state)?.negate(),
+        ["(", inner @ .., ")"] if args.len() == 4 => evaluate_test(inner, state)?,
+        _ => {
+            let (result, consumed) = parse_or_expr(args, 0, state?);
+            if consumed == args.len() || matches!(result, TestResult::Error(_)) {
+                result
+            } else {
+                TestResult::Error(None)
+            }
+        }
+    })
 }
 
 fn is_test_binary_op(op: &str) -> bool {
@@ -3037,6 +3060,15 @@ fn compare_integers(op: &str, a: i64, b: i64) -> bool {
 /// The unary primaries `test`, `[` and `[[ ]]` share. `None` means `op` is
 /// not a unary operator, so the caller can treat it as an ordinary string.
 fn unary_test(op: &str, operand: &str, expand_key: bool, state: &mut ShellState) -> Option<bool> {
+    Some(match op {
+        "-o" => set_option_is_known(operand) && shell_option_enabled(state, operand),
+        "-v" => variable_is_set(operand, expand_key, state),
+        "-R" => is_nameref(operand, state),
+        _ => return plain_unary_test(op, operand),
+    })
+}
+
+fn plain_unary_test(op: &str, operand: &str) -> Option<bool> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     // Everything except -h/-L follows symbolic links, like stat(2).
     let metadata = || std::fs::metadata(operand).ok();
@@ -3074,9 +3106,6 @@ fn unary_test(op: &str, operand: &str, expand_key: bool, state: &mut ShellState)
                 // and -1 would panic before isatty could report EBADF.
                 unsafe { nix::libc::isatty(fd) == 1 }
             }),
-        "-o" => set_option_is_known(operand) && shell_option_enabled(state, operand),
-        "-v" => variable_is_set(operand, expand_key, state),
-        "-R" => is_nameref(operand, state),
         _ => return None,
     })
 }
