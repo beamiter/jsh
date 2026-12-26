@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### 2026-12-26 — conditions, source lookup and nested array counts
+
+- Run simple `test` and `[` commands without initializing shell variables.
+  Keep short tests on the stack. Bound the environment name cache to 4 KiB.
+- Look up sourced files in the shell's current `PATH` and honor
+  `sourcepath` and POSIX search rules. Check counts before reading input
+  and preserve `read` targets on closed descriptors.
+- Validate and count shallow nested or mixed JSON array members directly
+  in the input buffer. Fall back to the regular parser for split values,
+  complex strings and deeper nesting.
+- Reuse shared completion prefixes and keep undo history intact when
+  Tab opens a preview or finds no matches after a large paste.
+  Abbreviate only paths under the home directory in the prompt.
+- Extend the Bash gate to 60 cases and add 1,120 source lookup comparisons.
+  Publish [paired startup, streaming and terminal measurements](docs/PERFORMANCE_GUARDS_2026-12-26.md).
+
 ### 2026-12-26 — script execution, JSON arrays and history search
 
 - Reuse parsed programs in `eval`, `source`, traps, closures and aliases.

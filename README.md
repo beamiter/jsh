@@ -627,7 +627,10 @@ jsh -euo pipefail -c 'printf "%s\n" "$1" | tr a-z A-Z' task ready
 ```
 
 A fresh CLI process can skip environment import for empty input or a single
-`echo`, ordinary `printf`, `:`, `true` or `false`. Jsh checks the entire
+`echo`, ordinary `printf`, `:`, `true`, `false` or a simple `test` or `[` expression.
+For example, `jsh -c '[ "$1" -ge 21 ]' guard 42` returns success without
+loading shell variables. Checks of variable or option state such as
+`test -v name` or `test -o nounset` use the full shell. Jsh checks the entire
 command string, script or standard input first. It can also skip building
 a syntax tree for a single builtin with words separated by spaces or tabs.
 This covers a shebang, header comments, literal words, individually quoted
@@ -847,6 +850,10 @@ name receives the rest of the line with its inner separators. Without `-r`, a
 backslash quotes the next character and a backslash-newline joins lines. With no
 names, `REPLY` gets the line untrimmed. At end of input `read` returns `1` but
 still assigns what it read. `-p` prompts only when the input is a terminal.
+The last count takes effect when `-n` or `-N` occurs more than once. Once
+`-N` selects exact reads, a later `-n` changes the count and keeps that mode.
+An invalid count fails before consuming input. Reading from a closed
+descriptor fails without changing the destination variables.
 On a terminal, `read -n 1` accepts a single key without waiting for Enter.
 A character count or custom delimiter temporarily disables line buffering.
 The original terminal mode is restored on completion, timeout or interrupt.
@@ -974,6 +981,13 @@ word reports a pipeline's real, user and system time on the shell's stderr using
 `TIMEFORMAT`, keeping the pipeline's status.
 
 ### Arguments in sourced files
+
+For a bare name, `source` and `.` search the shell's current `PATH`, including
+unexported changes. A readable regular file qualifies without execute
+permission. By default a failed search also tries the current directory.
+`shopt -u sourcepath` disables the search. POSIX mode disables the extra
+current-directory fallback after a search. Use `source ./setup` to load the
+local file even when `PATH` contains another file named `setup`.
 
 `source file` and `. file` execute in the current shell and share its
 positional parameters. A `shift` or `set --` in the file changes what
@@ -1795,7 +1809,10 @@ cargo bench --bench bench_streaming
 ```
 
 The streaming benchmark compares individual operations on identical generated
-inputs. The [script execution, JSON and history report](docs/PERFORMANCE_EXECUTION_2026-12-26.md)
+inputs. The [predicate, nested array and completion report](docs/PERFORMANCE_GUARDS_2026-12-26.md)
+covers single-command checks, large environments, streamed counts and
+Tab filtering, with raw samples and a same-binary control.
+The [script execution, JSON and history report](docs/PERFORMANCE_EXECUTION_2026-12-26.md)
 covers repeated `eval` and `source`, option scanning, counted reads,
 streamed array reductions and interactive editing.
 The [script checks, bounded reads and completion report](docs/PERFORMANCE_CHECKS_2026-12-25.md)
@@ -1929,8 +1946,11 @@ The `read` comparison checks 52,200 combinations of input, field
 separators and destinations per input mode. The `mapfile` comparison
 includes 10,716 cases covering delimiters, numeric options, destination
 arrays and callbacks. Another 1,288 cases check startup flags, positional
-arguments and xtrace for command, script and stdin input. A separate
-55-case Linux gate checks stdout, stderr, status and selected files with
+arguments and xtrace for command, script and stdin input. The source
+comparison checks 1,120 combinations of search paths, shell options,
+filenames, builtins and input modes. It compares output, exit status
+and the presence of diagnostics with Bash 5.2. A separate
+60-case Linux gate checks stdout, stderr, status and selected files with
 no exceptions. The optional `python3 scripts/check_printf.py --jsh target/debug/jsh`
 audit compares stdout bytes, exit status and the presence of diagnostics.
 It includes binary widths, byte counts and incomplete UTF-8, and exits with
@@ -1943,6 +1963,7 @@ python3 scripts/check_read_fields.py --jsh target/debug/jsh
 python3 scripts/check_read_fields.py --jsh target/debug/jsh --pipe
 python3 scripts/check_mapfile.py --jsh target/debug/jsh
 python3 scripts/check_startup_options.py --jsh target/debug/jsh
+python3 scripts/check_source_path.py --jsh target/debug/jsh
 python3 scripts/bash_compat_gate.py --jsh target/debug/jsh
 ```
 
