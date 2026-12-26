@@ -52,6 +52,29 @@ def cases(modern):
                    'echo status=$?; declare -p hits'), b""
     for redirect in (">&-", ">/dev/full 2>&1") if Path("/dev/full").exists() else (">&-",):
         yield f"compgen -W 'one two' {redirect}; echo status=$?", b""
+    # A reference to an array is still a scalar. A declared, unassigned
+    # array is hidden, unlike an explicitly assigned empty array.
+    variables = (
+        "probe_scalar=yes; probe_arr=(one); declare -A probe_map=([x]=1); "
+        "declare -n probe_ref=probe_arr; declare -a probe_unset; "
+        "declare -A probe_empty=(); probe_empty2=(); "
+    )
+    options = ["bashdefault", "default", "dirnames", "filenames",
+               "noquote", "nosort", "nospace", "plusdirs"]
+    if modern:
+        options.append("fullquote")
+    for output in (("", "-V hits") if modern else ("",)):
+        for action in ("arrayvar", "variable"):
+            yield (variables + f"compgen {output} -A {action} probe_; "
+                   'echo "$?:${hits[*]}"'), b""
+        for option in options:
+            yield (f"compgen {output} -W 'red blue' -o {option} r; "
+                   'echo "$?:${hits[*]}"'), b""
+        # Parse failures must not clear or replace the destination, even
+        # when an earlier option would have generated successful matches.
+        for invalid in ("-o invalid", "-oinvalid", "-o ''", "-o", "-A filename", "-A"):
+            yield (f"hits=(old state); compgen {output} -W 'a b' {invalid} 2>/dev/null; "
+                   'echo status=$?; declare -p hits'), b""
     if modern:
         for before in (
             ":", "hits=scalar", "hits=(old older)", "readonly hits=old",

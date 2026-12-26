@@ -20,7 +20,6 @@ const ACTIONS: &[&str] = &[
     "enabled",
     "export",
     "file",
-    "filename",
     "function",
     "group",
     "helptopic",
@@ -35,6 +34,19 @@ const ACTIONS: &[&str] = &[
     "stopped",
     "user",
     "variable",
+];
+
+// Bash 5.3 accepts fullquote in addition to the older completion options.
+const COMPLETION_OPTIONS: &[&str] = &[
+    "bashdefault",
+    "default",
+    "dirnames",
+    "filenames",
+    "fullquote",
+    "noquote",
+    "nosort",
+    "nospace",
+    "plusdirs",
 ];
 
 #[derive(Default)]
@@ -103,6 +115,10 @@ fn parse(mut args: &[String]) -> Result<Option<Options<'_>>, String> {
                 'P' => opts.prefix = value,
                 'S' => opts.suffix = value,
                 'X' => opts.filter = Some(value),
+                // Reject unknown options before -V can clear an existing array.
+                'o' if !COMPLETION_OPTIONS.contains(&value) => {
+                    return Err(format!("{value}: invalid option name"));
+                }
                 // Do not run a shell function or command to generate matches.
                 'F' | 'C' | 'o' => {}
                 _ => unreachable!(),
@@ -126,7 +142,23 @@ fn matches(opts: &Options<'_>, state: &mut ShellState) -> Vec<String> {
             );
             continue;
         }
-        if matches!(action, "file" | "filename" | "directory") {
+        if matches!(action, "arrayvar" | "variable") {
+            // Only assigned variables participate. Inspect each binding
+            // itself, since a nameref pointing at an array is not an array.
+            results.extend(
+                state
+                    .visible_variables()
+                    .into_iter()
+                    .filter(|(name, _, var)| {
+                        name.starts_with(opts.word)
+                            && var.is_set()
+                            && (action == "variable" || var.is_array())
+                    })
+                    .map(|(name, _, _)| name.to_owned()),
+            );
+            continue;
+        }
+        if matches!(action, "file" | "directory") {
             let dir = opts.word.rfind('/').map_or("", |i| &opts.word[..=i]);
             results.extend(
                 crate::completer::scan_completion_paths(opts.word, state)
