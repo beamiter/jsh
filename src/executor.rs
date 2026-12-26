@@ -219,9 +219,9 @@ fn special_setting(key: &[u8]) -> u8 {
 
 /// The CLI reads at most eight names. Avoid allocating a key and a value
 /// for every unrelated entry, even on a lookup that ultimately falls back.
-fn append_initial_value(
+fn insert_initial_values(
     _initial: crate::cli::InitialEnv,
-    name: &str,
+    requests: &[(&str, usize)],
     check_settings: bool,
     output: &mut String,
 ) -> Option<()> {
@@ -250,17 +250,23 @@ fn append_initial_value(
             ptr = ptr.add(1);
             Some(CStr::from_ptr(entry).to_bytes())
         });
-        output.push_str(select_value(rows, name.as_bytes(), check_settings)?);
-        Some(())
+        insert_values(rows, requests, check_settings, output)
     }
 }
 
-fn select_value<'a>(
+const MAX_STARTUP_NAMES: usize = 8;
+
+// The raw environment is stable only during the initial CLI probe. Resolve
+// every name in this word in one walk. Byte offsets refer to the protected
+// literal and positional text already in output, before any insertions.
+fn insert_values<'a>(
     rows: impl Iterator<Item = &'a [u8]>,
-    name: &[u8],
+    requests: &[(&str, usize)],
     check_settings: bool,
-) -> Option<&'a str> {
-    let mut result = None;
+    output: &mut String,
+) -> Option<()> {
+    let mut values = [None; MAX_STARTUP_NAMES];
+    let values = values.get_mut(..requests.len())?;
     let mut seen = 0;
     for row in rows {
         if check_settings && matches!(row.first(), Some(b'S' | b'L' | b'J')) {
@@ -272,13 +278,24 @@ fn select_value<'a>(
                 seen |= bit;
             }
         }
-        if let Some(value) = row.strip_prefix(name).and_then(|v| v.strip_prefix(b"=")) {
-            if let Ok(s) = std::str::from_utf8(value) {
-                result = Some(s);
+        for (&(key, _), slot) in requests.iter().zip(values.iter_mut()) {
+            // Rule out different key lengths before comparing name bytes.
+            if row.get(key.len()) == Some(&b'=') && row.starts_with(key.as_bytes()) {
+                if let Ok(s) = std::str::from_utf8(&row[key.len() + 1..]) {
+                    *slot = Some(s);
+                }
             }
         }
     }
-    result
+    let extra = values
+        .iter()
+        .try_fold(0usize, |total, s| total.checked_add((*s)?.len()))?;
+    output.reserve(extra);
+    // Reverse order keeps offsets stable even for adjacent variables.
+    for (&(_, offset), value) in requests.iter().zip(values.iter()).rev() {
+        output.insert_str(offset, (*value)?);
+    }
+    Some(())
 }
 
 impl StartupEnv {
@@ -319,8 +336,11 @@ impl StartupEnv {
         }
         let mut parts = text.split('$');
         let mut arg = parts.next()?.to_owned();
+        let mut requests = [("", 0); MAX_STARTUP_NAMES];
+        let mut count = 0;
+        let check_settings = self.probes == 0;
         for (i, part) in parts.enumerate() {
-            if i >= 8 {
+            if i >= MAX_STARTUP_NAMES {
                 return None;
             }
             let (name, suffix) = if let Some(braced) = part.strip_prefix('{') {
@@ -342,9 +362,17 @@ impl StartupEnv {
                 b"#" => arg.push_str(&positional.len().to_string()),
                 b"0" => arg.push_str(arg0),
                 [digit @ b'1'..=b'9'] => arg.push_str(positional.get(usize::from(*digit - b'1'))?),
+                _ if self.initial.is_some() => {
+                    self.request(name)?;
+                    requests[count] = (name, arg.len());
+                    count += 1;
+                }
                 _ => self.append(name, &mut arg)?,
             }
             arg.push_str(suffix);
+        }
+        if let Some(initial) = self.initial.filter(|_| count != 0) {
+            insert_initial_values(initial, &requests[..count], check_settings, &mut arg)?;
         }
         Some(arg)
     }
@@ -372,11 +400,11 @@ impl StartupEnv {
         Some(arg)
     }
 
-    fn append(&mut self, name: &str, output: &mut String) -> Option<()> {
+    fn request(&mut self, name: &str) -> Option<()> {
         // Bound linear lookups. Larger commands can use the normal hash map.
         // Shell initialization and the script's main frame can replace these
         // names before expansion, regardless of their inherited values.
-        if self.probes >= 8
+        if usize::from(self.probes) >= MAX_STARTUP_NAMES
             || !crate::environment::is_valid_identifier(name)
             || crate::variables::DYNAMIC_NAMES.contains(&name)
             || name.starts_with("BASH_")
@@ -397,8 +425,18 @@ impl StartupEnv {
             return None;
         }
         self.probes += 1;
+        Some(())
+    }
+
+    fn append(&mut self, name: &str, output: &mut String) -> Option<()> {
+        self.request(name)?;
         if let Some(initial) = self.initial {
-            return append_initial_value(initial, name, self.probes == 1, output);
+            return insert_initial_values(
+                initial,
+                &[(name, output.len())],
+                self.probes == 1,
+                output,
+            );
         }
         if self.entries.is_none() {
             self.entries = Some(Self::snapshot(std::env::vars_os())?);
@@ -5186,17 +5224,32 @@ mod output_tests {
             b"EMPTY=",
         ];
         for check in [false, true] {
-            let get = |name: &[u8]| select_value(rows.iter().copied(), name, check);
-            assert_eq!(get(b"X"), Some("yes=ok"));
-            assert_eq!(get(b"XX"), Some("no"));
-            assert_eq!(get(b"EMPTY"), Some(""));
-            assert_eq!(get(b"MISSING"), None);
-            assert_eq!(get(b"OTHER"), None);
+            let mut arg = String::from("雪:/");
+            let names = [("X", 3), ("XX", 3), ("X", 4), ("EMPTY", 5)];
+            insert_values(rows.iter().copied(), &names, check, &mut arg).unwrap();
+            assert_eq!(arg, "雪yes=okno:yes=ok/");
+            for missing in ["MISSING", "OTHER"] {
+                assert_eq!(
+                    insert_values(
+                        rows.iter().copied(),
+                        &[(missing, 0), ("X", 0)],
+                        check,
+                        &mut arg
+                    ),
+                    None
+                );
+                assert_eq!(arg, "雪yes=okno:yes=ok/");
+            }
         }
         for key in ["LC_ALL", "LC_CTYPE", "LANG", "SHLVL", "JSH_PRINTF_COMPAT"] {
             let setting = format!("{key}=one");
             let rows = [setting.as_bytes(), b"X=yes", setting.as_bytes()];
-            assert_eq!(select_value(rows.into_iter(), b"X", true), None);
+            let mut arg = String::new();
+            assert_eq!(
+                insert_values(rows.into_iter(), &[("X", 0)], true, &mut arg),
+                None
+            );
+            assert!(arg.is_empty());
         }
     }
 
