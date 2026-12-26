@@ -7,6 +7,7 @@ difference or 2 if the audit cannot run. Only the standard library is used.
 
 import argparse
 import resource
+import shutil
 import signal
 import subprocess
 import sys
@@ -63,6 +64,9 @@ def reset_signals():
 
 def audit(work: Path, bash: Path, jsh: Path, exec_compat: str = "auto") -> int:
     shell_env = {"HOME": str(work), "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"}
+    kill = shutil.which("kill", path=shell_env["PATH"])
+    if kill is None:
+        raise OSError("signal probes need an external kill in /usr/bin or /bin")
     jsh_env = shell_env.copy()
 
     def run(driver, script, *args):
@@ -170,10 +174,11 @@ def audit(work: Path, bash: Path, jsh: Path, exec_compat: str = "auto") -> int:
             script = template.replace("@", prefix + child) + " & " + WAIT
             compare(f"{launch}/{name}", run(bash, script, bash), run(jsh, script, jsh))
 
+    # Signal the external program itself since /bin/sh may ignore QUIT.
     # Suppress the PID-dependent wait diagnostic, keeping the exit status.
     for sig in ("INT", "QUIT"):
         script = (
-            f"true && exec /bin/sh -c 'kill -{sig} $$; echo survived' & "
+            f"true && exec /bin/sh -c 'exec {kill} -{sig} $$' & "
             'wait "$!" 2>/dev/null; echo wait=$?; trap -p INT QUIT'
         )
         compare(f"exec/{sig}", run(bash, script), run(jsh, script))

@@ -148,18 +148,19 @@ fn background_exec_and_foreground_descendants_observe_the_selected_version() {
 
 #[test]
 fn job_ignores_reach_the_program_without_leaking_into_the_parent() {
+    // Some /bin/sh implementations ignore QUIT themselves. Have an
+    // external kill signal its own PID after exec restores dispositions.
+    let kill = ["/bin/kill", "/usr/bin/kill"]
+        .into_iter()
+        .find(|path| nix::unistd::access(*path, nix::unistd::AccessFlags::X_OK).is_ok())
+        .expect("an external kill executable");
     for (signal, status) in [("INT", 130), ("QUIT", 131)] {
         for prefix in ["", "exec "] {
             let script = format!(
-                "true && {prefix}/bin/sh -c 'ulimit -c 0; kill -{signal} $$; echo survived' & \
+                "true && {prefix}/bin/sh -c 'ulimit -c 0; exec {kill} -{signal} $$' & \
                  wait $! 2>/dev/null; echo wait=$?; trap -p INT QUIT"
             );
-            check_modes(
-                &script,
-                &[],
-                "survived\nwait=0\n",
-                &format!("wait={status}\n"),
-            );
+            check_modes(&script, &[], "wait=0\n", &format!("wait={status}\n"));
         }
     }
 }
