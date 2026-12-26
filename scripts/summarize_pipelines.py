@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Pool paired bench_value_pipelines.py reports and estimate P95 and P99 wall-time changes.
+"""Pool paired bench_value_pipelines.py reports and estimate timing and peak RSS changes.
 
 By default all reports must cover the same cases. Use --case to select shared
 workloads. Preserve file order and pair both builds within each launch round.
 Resample contiguous nonoverlapping blocks independently within each report.
 The block size must divide every report's sample count. Deltas are candidate
-minus baseline in ms. P50 is the median. P95, P99 and the two endpoints of
+minus baseline in ms for time and KiB for peak RSS. In timed and blocking
+reports each draw compares the two median peak RSS values using the same
+blocks as wall time. P50 is the median. P95, P99 and the two endpoints of
 the 95% bootstrap interval use nearest ranks. CPU percentiles and intervals
 use child CPU time with the same resampled rounds as wall time. The change
 in wall-time P99 minus P95 uses both ranks in each draw. Keep timed,
@@ -90,7 +92,7 @@ def summarize(args):
             raise ValueError(f"{path}: invalid pipeline report ({exc})") from exc
 
     for name, case in cases.items():
-        walls, cpus = {}, {}
+        walls, cpus, rss = {}, {}, {}
         results = {}
         for label in LABELS:
             runs = [report[name][label] for report in reports]
@@ -105,9 +107,8 @@ def summarize(args):
                     key: sum(sum(run[key]) for run in runs) for key in COUNTERS
                 }
             else:
-                results[label]["median_peak_rss_kib"] = statistics.median(
-                    x for run in runs for x in run["peak_rss_kib"]
-                )
+                rss[label] = [x for run in runs for x in run["peak_rss_kib"]]
+                results[label]["median_peak_rss_kib"] = statistics.median(rss[label])
         case["results"] = results
         for percentile in (95, 99):
             key = f"p{percentile}"
@@ -123,6 +124,12 @@ def summarize(args):
         case["p99_minus_p95_wall_interval_95_ms"] = interval(
             args, groups, walls["baseline"], walls["candidate"], percentile=99, subtract_percentile=95
         )
+        if first_method != "direct":
+            old, new = (results[label]["median_peak_rss_kib"] for label in LABELS)
+            case["median_peak_rss_delta_kib"] = round(new - old, 6)
+            case["median_peak_rss_interval_95_kib"] = interval(
+                args, groups, rss["baseline"], rss["candidate"], percentile=50
+            )
     return {
         "wait_method": first_method,
         "rows": first_rows, "binary_sha256": first_builds, "samples_per_binary": total,

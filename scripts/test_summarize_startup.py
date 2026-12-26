@@ -3,6 +3,7 @@
 import json
 import os
 import random
+import statistics
 import tempfile
 import unittest
 from pathlib import Path
@@ -71,6 +72,26 @@ class StartupTests(unittest.TestCase):
             startup.interval(args, groups, old, new), [changes[4], changes[194]]
         )
         self.assertEqual(startup.interval(args, groups, old, old), [0, 0])
+
+    def test_paired_median_intervals_match_explicit_block_resampling(self):
+        args = SimpleNamespace(seed=23, draws=200, block_size=3)
+        for count in (21, 24):
+            with self.subTest(count=count):
+                groups = [range(3), range(3, count // 3)]
+                old = [i * 7 % 31 for i in range(count)]
+                new = [i * 11 % 17 for i in range(count)]
+                rng = random.Random(args.seed)
+                changes = []
+                for _ in range(args.draws):
+                    blocks = [b for group in groups for b in rng.choices(group, k=len(group))]
+                    order = [i for b in blocks for i in range(3 * b, 3 * b + 3)]
+                    before, after = (statistics.median(v[i] for i in order) for v in (old, new))
+                    changes.append(after - before)
+                changes.sort()
+                self.assertEqual(
+                    startup.interval(args, groups, old, new, percentile=50),
+                    [changes[4], changes[194]],
+                )
 
     def test_startup_wall_and_cpu_tails_are_independent(self):
         with tempfile.TemporaryDirectory() as directory:

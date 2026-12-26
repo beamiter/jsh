@@ -5,6 +5,7 @@ import io
 import json
 import random
 import signal
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -142,7 +143,10 @@ class PipelineWaitTests(unittest.TestCase):
             report = json.loads(result.read_text())
             self.assertEqual(report["wait_method"], "direct")
             settings = SimpleNamespace(case=None, files=[result], block_size=4, draws=5, seed=7)
-            summary = summarize(settings)["cases"]["text_count"]["results"]
+            case = summarize(settings)["cases"]["text_count"]
+            self.assertNotIn("median_peak_rss_delta_kib", case)
+            self.assertNotIn("median_peak_rss_interval_95_kib", case)
+            summary = case["results"]
             for label in ("baseline", "candidate"):
                 series = report["cases"]["text_count"][label]
                 self.assertNotIn("peak_rss_kib", series)
@@ -208,16 +212,21 @@ class PipelineTests(unittest.TestCase):
         new = sorted(i * 17 % 103 for i in range(1, 121))
         self.assertEqual(case["p95_wall_delta_ms"], new[113] - 114)
         self.assertEqual(case["p99_wall_delta_ms"], new[118] - 119)
+        self.assertEqual(case["median_peak_rss_delta_kib"], statistics.median(new) - 60.5)
 
         # Explicitly copy the same resampled rounds for both builds and tails.
         rng = random.Random(self.args.seed)
         changes = {"p95": [], "p99": []}
+        rss = []
         for _ in range(self.args.draws):
             blocks = rng.choices(range(5), k=5) + rng.choices(range(5, 30), k=25)
             baseline = sorted(4 * block + i for block in blocks for i in range(1, 5))
             candidate = sorted(i * 17 % 103 for i in baseline)
             changes["p95"].append(candidate[113] - baseline[113])
             changes["p99"].append(candidate[118] - baseline[118])
+            rss.append(statistics.median(candidate) - statistics.median(baseline))
+        rss.sort()
+        self.assertEqual(case["median_peak_rss_interval_95_kib"], [rss[4], rss[194]])
         gaps = sorted(b - a for a, b in zip(changes["p95"], changes["p99"], strict=True))
         self.assertEqual(case["p99_minus_p95_wall_delta_ms"], new[118] - new[113] - 5)
         self.assertEqual(case["p99_minus_p95_wall_interval_95_ms"], [gaps[4], gaps[194]])
@@ -255,6 +264,20 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result["p99_wall_delta_ms"], -1)
         self.assertEqual(result["p99_minus_p95_wall_delta_ms"], 0)
         self.assertEqual(result["p99_minus_p95_wall_interval_95_ms"], [0, 0])
+
+    def test_odd_sample_count_with_constant_peak_rss_change(self):
+        data = report(1, 27)
+        data["wait_method"] = "blocking"
+        case = data["cases"]["sum"]
+        case["candidate"]["peak_rss_kib"] = [v - 12 for v in case["baseline"]["peak_rss_kib"]]
+        self.a.write_text(json.dumps(data))
+        self.args.files = [self.a]
+        self.args.block_size = 3
+        result = summarize(self.args)["cases"]["sum"]
+        self.assertEqual(result["results"]["baseline"]["median_peak_rss_kib"], 114)
+        self.assertEqual(result["results"]["candidate"]["median_peak_rss_kib"], 102)
+        self.assertEqual(result["median_peak_rss_delta_kib"], -12)
+        self.assertEqual(result["median_peak_rss_interval_95_kib"], [-12, -12])
 
     def test_wait_methods_do_not_mix(self):
         data = report(21, 40)

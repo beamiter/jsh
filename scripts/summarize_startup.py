@@ -62,6 +62,7 @@ def percentiles(samples):
 def interval(args, groups, baseline, candidate, percentile=99, *, subtract_percentile=None):
     """Interval for the change in one rank or in the gap between two ranks.
 
+    P50 uses the median, averaging both middle values for even sample counts.
     A gap uses both ranks of the same resampled observations in each draw.
     Subtracting the endpoints of separate intervals would lose that pairing.
     """
@@ -73,10 +74,16 @@ def interval(args, groups, baseline, candidate, percentile=99, *, subtract_perce
     def quantile(ranked, weights, rank):
         # Skip n - ceil(n * percentile / 100) observations from the top.
         skip = len(ranked) * (100 - rank) // 100
-        for value, block in ranked:
+        average_middle = rank == 50 and len(ranked) % 2 == 0
+        observations = iter(ranked)
+        for value, block in observations:
             skip -= weights[block]
             if skip < 0:
                 return value
+            if skip == 0 and average_middle:
+                # The middle falls between copies. Skip any undrawn blocks.
+                lower = next(v for v, b in observations if weights[b])
+                return (value + lower) / 2
 
     old, new = index(baseline), index(candidate)
     rng = random.Random(args.seed)
