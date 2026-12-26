@@ -585,7 +585,7 @@ def references(cases: dict[str, Case], n: int) -> dict[str, list[str]]:
             for name in (
                 "startup", "arithmetic_loop", "function_loop", "function_dispatch",
                 "assignment_loop", "prefix_loop", "prefix_read", "read_wide", "array_presence",
-                "mapfile_lines", "mapfile_load", "mapfile_counted", "mapfile_skip",
+                "mapfile_lines", "mapfile_verbatim", "mapfile_load", "mapfile_counted", "mapfile_skip",
                 "mapfile_index", "mapfile_distributed", "mapfile_nul_output",
             )
             if name in cases
@@ -990,7 +990,7 @@ def main() -> None:
                     digest(b"".join(b"%d\n" % i for i in range(0, 2048, 2))),
                 )
             if args.case and {
-                "mapfile_lines", "mapfile_load", "mapfile_counted", "mapfile_skip",
+                "mapfile_lines", "mapfile_verbatim", "mapfile_load", "mapfile_counted", "mapfile_skip",
                 "mapfile_index", "mapfile_distributed", "mapfile_nul_output",
             }.intersection(args.case):
                 # Verify every stored element, including whitespace and backslashes.
@@ -1004,6 +1004,13 @@ def main() -> None:
                     file_digest(path),
                     path.name,
                 )
+                if "mapfile_verbatim" in args.case:
+                    # Keep each original delimiter in the array, including the last.
+                    workloads["mapfile_verbatim"] = Case(
+                        r'''mapfile rows || exit 1; printf '%s' "${rows[@]}"''',
+                        workloads["mapfile_lines"].expected,
+                        path.name,
+                    )
                 # Isolate array construction from expanding and printing all rows.
                 workloads["mapfile_load"] = Case(
                     r'''mapfile -t rows || exit 1; printf '%s\n' "${#rows[@]}" "${rows[0]}" "${rows[-1]}"''',

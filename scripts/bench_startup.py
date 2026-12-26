@@ -25,7 +25,7 @@ CASES = (
     "short_script", "arguments", "many_positionals", "getopts", "read_counted",
     "source_args", "eval_dispatch", "check_file", "check_function", "run_file",
     "predicate", "file_predicate", "env_script", "env_predicate", "env_state",
-    "quoted_fields", "predicate_loop",
+    "quoted_fields", "predicate_loop", "strict_header", "parameter_query", "parameter_script",
 )
 
 METHODS = {"timed": 10, "blocking": None}
@@ -67,6 +67,21 @@ def invocation(case: str, directory: Path) -> tuple[list[str], bytes]:
     if case in ("strict_script", "strict_query"):
         argv, expected = invocation("literal_script" if case == "strict_script" else "stream_query", directory)
         return ["-euo", "pipefail", *argv], expected
+    if case == "strict_header":
+        source = directory / "report.jsh"
+        source.write_bytes(
+            b'#!/usr/bin/env jsh\nset -euo pipefail\nprintf "<%s>\\n" "$@"\n'
+        )
+        return [source.name, "first item", ""], b"<first item>\n<>\n"
+    if case in ("parameter_query", "parameter_script"):
+        _, expected = invocation("stream_query", directory)
+        query = 'from-ndjson --strict -- "$1" | where status -ge "$2" | math sum "$3"'
+        args = ["batch.jsonl", "500", "ms"]
+        if case == "parameter_script":
+            source = directory / "query.jsh"
+            source.write_text("#!/usr/bin/env jsh\nset -euo pipefail\n" + query + "\n")
+            return [source.name, *args], expected
+        return ["-c", query, "query", *args], expected
     if case == "stream_query":
         # Keep input tiny so process startup and query setup dominate.
         (directory / "batch.jsonl").write_bytes(
