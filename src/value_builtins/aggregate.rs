@@ -532,12 +532,12 @@ impl JsonReduction {
 
     /// A fresh CLI evaluating only a numeric pipeline has no later command
     /// to observe the shell error record. Keep the same output and status.
-    pub(crate) fn finish_standalone(self) -> Result<PipelineData, i32> {
+    pub(crate) fn finish_standalone(self) -> Result<Value, i32> {
         let Reduction::Numeric(mut numeric) = self.0 else {
             unreachable!("only math, count and length can finish without shell state")
         };
         debug_assert!(numeric.summary.is_none());
-        math_result(&mut numeric.acc, None)
+        math_scalar(&mut numeric.acc, None)
     }
 
     pub(crate) fn finish(self, state: &mut ShellState) -> Result<PipelineData, i32> {
@@ -557,7 +557,7 @@ fn numeric_sample(row: &Value, field: Option<&str>) -> Option<NumericValue> {
     }
 }
 
-fn no_numbers() -> Result<PipelineData, i32> {
+fn no_numbers() -> Result<Value, i32> {
     crate::io_guard::diagnostic(format_args!("math: no numeric values"));
     Err(1)
 }
@@ -610,17 +610,23 @@ fn math_result(
     accumulator: &mut Accumulator,
     state: Option<&mut ShellState>,
 ) -> Result<PipelineData, i32> {
+    math_scalar(accumulator, state).map(|value| PipelineData::Values(vec![value]))
+}
+
+fn math_scalar(
+    accumulator: &mut Accumulator,
+    state: Option<&mut ShellState>,
+) -> Result<Value, i32> {
     if accumulator.n == 0 && !matches!(accumulator.fold, Fold::Count) {
         return no_numbers();
     }
-    let result = accumulator.finish().map_err(|message| {
+    accumulator.finish().map_err(|message| {
         crate::io_guard::diagnostic(format_args!("{message}"));
         if let Some(state) = state {
             state.set_error(message.to_owned(), 1);
         }
         1
-    })?;
-    Ok(PipelineData::Values(vec![result]))
+    })
 }
 
 /// Keep row order distinct from numeric ordering. For first, Some(Null)
@@ -1198,10 +1204,8 @@ mod projection_tests {
                 push(Some(NumericValue::Float(0.5)));
                 push(Some(NumericValue::Int(-i64::MAX)));
             }
-            let PipelineData::Values(values) = reduction.finish_standalone().unwrap() else {
-                panic!("expected a scalar result")
-            };
-            assert_eq!(values, [Value::Float(expected)], "{op}");
+            let value = reduction.finish_standalone().unwrap();
+            assert_eq!(value, Value::Float(expected), "{op}");
         }
     }
 

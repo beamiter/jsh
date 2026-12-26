@@ -286,8 +286,17 @@ const PARAMS_DEF: &[Param] = &[p("name", Type::String), p_rest("definition", Typ
 // Signature registry
 // ---------------------------------------------------------------------------
 
-const SIGS: &[Signature] = &[
-    // structural transforms
+// These non-shadowing builtins are the entire vocabulary of a one-shot
+// numeric query. Keep their signatures together so the CLI can validate
+// a short pipeline without visiting the general dispatch tables.
+const QUERY_SIGS: &[Signature] = &[
+    Signature {
+        name: "from-ndjson",
+        input: Type::Stream,
+        output: Type::Stream,
+        params: PARAMS_PATH_STR,
+        desc: "Stream JSON lines from a file or stdin. --strict reports a malformed line instead of skipping it.",
+    },
     Signature {
         name: "from-json",
         input: Type::Stream,
@@ -296,12 +305,44 @@ const SIGS: &[Signature] = &[
         desc: "Parse JSON or NDJSON from a file or stdin. --stream reads a top-level array one element at a time.",
     },
     Signature {
-        name: "from-ndjson",
+        name: "from-csv",
         input: Type::Stream,
-        output: Type::Stream,
+        output: Type::Table,
         params: PARAMS_PATH_STR,
-        desc: "Stream JSON lines from a file or stdin. --strict reports a malformed line instead of skipping it.",
+        desc: "Parse CSV from a file or stdin. Stream quoted, multiline records into filters, slices and aggregates.",
     },
+    Signature {
+        name: "where",
+        input: Type::List,
+        output: Type::List,
+        params: PARAMS_WHERE,
+        desc: "Filter rows by closure or `<field> <op> <value>`.",
+    },
+    Signature {
+        name: "math",
+        input: Type::List,
+        output: Type::Number,
+        params: PARAMS_MATH,
+        desc: "Reduce with sum, avg, min, max, median, p0..p100, product, variance or stddev. Percentiles use nearest rank. Map with abs, ceil, floor, round, sqrt, log, log2 or log10.",
+    },
+    Signature {
+        name: "count",
+        input: Type::List,
+        output: Type::Int,
+        params: &[],
+        desc: "Count items in a list (alias for `length`).",
+    },
+    Signature {
+        name: "length",
+        input: Type::Any,
+        output: Type::Int,
+        params: &[],
+        desc: "Item count for list/table; char count for string.",
+    },
+];
+
+const SIGS: &[Signature] = &[
+    // structural transforms
     Signature {
         name: "to-json",
         input: Type::Any,
@@ -345,13 +386,6 @@ const SIGS: &[Signature] = &[
         desc: "Serialize a record to TOML bytes.",
     },
     Signature {
-        name: "from-csv",
-        input: Type::Stream,
-        output: Type::Table,
-        params: PARAMS_PATH_STR,
-        desc: "Parse CSV from a file or stdin. Stream quoted, multiline records into filters, slices and aggregates.",
-    },
-    Signature {
         name: "to-csv",
         input: Type::Table,
         output: Type::Stream,
@@ -366,13 +400,6 @@ const SIGS: &[Signature] = &[
         desc: "Render values as an aligned table.",
     },
     // filtering / iteration
-    Signature {
-        name: "where",
-        input: Type::List,
-        output: Type::List,
-        params: PARAMS_WHERE,
-        desc: "Filter rows by closure or `<field> <op> <value>`.",
-    },
     Signature {
         name: "each",
         input: Type::List,
@@ -545,13 +572,6 @@ const SIGS: &[Signature] = &[
         desc: "Summarize in one pass. Repeat --by FIELD to group, then count or count-nonnull/count-distinct/first/last/sum/avg/min/max/median/p0..p100/product/variance/stddev FIELD. Field counts skip missing and null values. Distinct counts preserve types. Nearest-rank percentiles and median share numeric samples per field and group. First and last preserve input order and use null for missing fields. Defaults to count. With --runs, summarize consecutive equal keys separately. Try summarize --by service count avg ms p95 ms.",
     },
     Signature {
-        name: "math",
-        input: Type::List,
-        output: Type::Number,
-        params: PARAMS_MATH,
-        desc: "Reduce with sum, avg, min, max, median, p0..p100, product, variance or stddev. Percentiles use nearest rank. Map with abs, ceil, floor, round, sqrt, log, log2 or log10.",
-    },
-    Signature {
         name: "range",
         input: Type::Null,
         output: Type::List,
@@ -594,13 +614,6 @@ const SIGS: &[Signature] = &[
         output: Type::String,
         params: &[],
         desc: "Report the runtime type of the pipeline input.",
-    },
-    Signature {
-        name: "length",
-        input: Type::Any,
-        output: Type::Int,
-        params: &[],
-        desc: "Item count for list/table; char count for string.",
     },
     Signature {
         name: "columns",
@@ -798,13 +811,6 @@ const SIGS: &[Signature] = &[
         output: Type::List,
         params: &[p_opt("field", Type::String)],
         desc: "Deduplicate rows or field values. -c also tallies counts.",
-    },
-    Signature {
-        name: "count",
-        input: Type::List,
-        output: Type::Int,
-        params: &[],
-        desc: "Count items in a list (alias for `length`).",
     },
     Signature {
         name: "chunks",
@@ -1073,20 +1079,12 @@ pub fn check_value_type(v: &Value, kind: Type, param_name: &str) -> Result<(), S
     }
 }
 
-/// A single CLI query checks two or three stages and then exits. Avoid
-/// constructing the lookup table for other commands in that process.
-/// Search from the end to match the map's insertion semantics.
 pub(crate) fn standalone_signature(name: &str) -> Option<&'static Signature> {
-    SIGS.iter().rev().find(|sig| sig.name == name)
+    QUERY_SIGS.iter().find(|sig| sig.name == name)
 }
 
-pub static SIGNATURES: Lazy<HashMap<&'static str, &'static Signature>> = Lazy::new(|| {
-    let mut m: HashMap<&'static str, &'static Signature> = HashMap::with_capacity(SIGS.len());
-    for s in SIGS {
-        m.insert(s.name, s);
-    }
-    m
-});
+pub static SIGNATURES: Lazy<HashMap<&'static str, &'static Signature>> =
+    Lazy::new(|| QUERY_SIGS.iter().chain(SIGS).map(|s| (s.name, s)).collect());
 
 // ---------------------------------------------------------------------------
 // Phase 16d — signature hints
@@ -1205,10 +1203,16 @@ mod tests {
 
     #[test]
     fn standalone_signatures_match_the_registry() {
-        for (&name, &expected) in SIGNATURES.iter() {
+        for signature in QUERY_SIGS {
+            let name = signature.name;
+            assert!(crate::value_builtins::is_value_aware_in_pipeline(name));
+            assert!(crate::shadowing::get(name).is_none());
+            assert!(!SIGS.iter().any(|s| s.name == name));
             let actual = standalone_signature(name).unwrap();
-            assert_eq!(actual.name, expected.name);
-            assert_eq!(actual.render_help(), expected.render_help());
+            assert_eq!(actual.render_help(), SIGNATURES[name].render_help());
+        }
+        for signature in SIGS {
+            assert!(standalone_signature(signature.name).is_none());
         }
         assert!(standalone_signature("not a pipeline stage").is_none());
     }

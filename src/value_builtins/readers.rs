@@ -1491,7 +1491,7 @@ mod reader_tests {
             assert!(parser.buffered_projection(tail.as_bytes()).is_none());
             assert_eq!(parser.line_number, 28);
             let result = parser.fold.unwrap().finish_standalone().unwrap();
-            assert_eq!(result.into_values().unwrap(), [Value::Float(1006.25)]);
+            assert_eq!(result, Value::Float(1006.25));
         }
     }
 
@@ -1644,7 +1644,7 @@ mod reader_tests {
             );
             assert_eq!(parser.line_number, 6);
             let result = parser.fold.unwrap().finish_standalone().unwrap();
-            assert_eq!(result.into_values().unwrap(), [Value::Int(expected)]);
+            assert_eq!(result, Value::Int(expected));
         }
     }
 

@@ -929,6 +929,37 @@ impl std::fmt::Debug for PipelineData {
     }
 }
 
+fn check_output() -> io::Result<()> {
+    // A result computed from a truncated stream (a count, a saved file, a
+    // rendered table) must not be presented as the pipeline's answer.
+    if let Some(error) = take_stream_error() {
+        return Err(io::Error::other(error));
+    }
+    if crate::signal::pending_status().is_some() {
+        return Err(io::Error::from(io::ErrorKind::Interrupted));
+    }
+    Ok(())
+}
+
+/// A one-shot reduction has exactly one numeric result. Keep the usual
+/// signal, stream and descriptor checks, but write a complete line without
+/// a one-element vector, a line buffer or the table renderer.
+pub(crate) fn write_number(value: Value) -> io::Result<()> {
+    check_output()?;
+    let mut output = stdout_destination()?;
+    if let Value::Int(n) = value {
+        // A signed i64 needs at most 20 bytes plus the newline.
+        let mut line = [0u8; 21];
+        let mut rest = &mut line[..];
+        writeln!(rest, "{n}")?;
+        let len = 21 - rest.len();
+        output.write_all(&line[..len])
+    } else {
+        debug_assert!(matches!(value, Value::Float(_)));
+        output.write_all(format!("{}\n", value.display_text()).as_bytes())
+    }
+}
+
 impl PipelineData {
     /// Keep the existing byte representation used across shell process boundaries.
     pub(crate) fn write_fork_output(&self, mut output: impl Write) -> io::Result<()> {
@@ -1135,14 +1166,7 @@ impl PipelineData {
     /// Streams print each value on its own line as they arrive so a long
     /// pipeline doesn't have to buffer everything before any output.
     pub fn write_to_stdout(self) -> io::Result<()> {
-        // A result computed from a truncated stream (a count, a saved file, a
-        // rendered table) must not be presented as the pipeline's answer.
-        if let Some(error) = take_stream_error() {
-            return Err(io::Error::other(error));
-        }
-        if crate::signal::pending_status().is_some() {
-            return Err(io::Error::from(io::ErrorKind::Interrupted));
-        }
+        check_output()?;
         if let Self::DeferredValues(values) = self {
             return Self::Values(values.collect()).write_to_stdout();
         }

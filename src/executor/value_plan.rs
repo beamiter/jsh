@@ -316,9 +316,9 @@ struct StartupStage {
 impl StartupStage {
     fn checked(signature: &crate::signature::Signature, args: Vec<String>) -> Option<Self> {
         let name = signature.name;
-        if shadowing::get(name).is_some() || !vb::is_value_aware_in_pipeline(name) {
-            return None;
-        }
+        // Only signatures in QUERY_SIGS can reach this point. No dynamic
+        // shell aliases or functions exist yet in the fresh CLI.
+        debug_assert!(shadowing::get(name).is_none() && vb::is_value_aware_in_pipeline(name));
         signature.validate_args(&args).ok()?;
         Some(Self { name, args })
     }
@@ -482,7 +482,7 @@ fn run_standalone(
     .and_then(|read| read())
     .and_then(JsonReduction::finish_standalone);
     let status = match result {
-        Ok(data) => match data.write_to_stdout() {
+        Ok(value) => match pipeline_data::write_number(value) {
             Ok(()) => 0,
             Err(error) => {
                 if error.kind() != std::io::ErrorKind::Interrupted {
