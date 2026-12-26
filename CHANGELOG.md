@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### 2026-12-26 — parameterized queries, full array output and floating-point precision
+
+- Scan recurring integer layouts in order and reuse validation across rows.
+- Run eligible commands after a leading `set -euo pipefail` and accept
+  quoted positional and environment values in standalone stream queries.
+- Use retained ASCII delimiters to locate `mapfile` entries. Bound allocation
+  for regular files and offset growth after NUL-truncated records.
+- Add `printf` hexadecimal floats and use native `long double` for floating
+  conversions. All source builds now require a target C compiler.
+- Add [benchmarks and compatibility results](docs/PERFORMANCE_FORMATS_2026-12-26.md)
+  for parameterized startup, full output and floating-point formatting.
+
 ### 2026-12-26 — stream startup, array lookup and printf formatting
 
 - Validate repeated numeric NDJSON rows with precomputed byte ranges.

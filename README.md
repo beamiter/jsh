@@ -34,7 +34,7 @@ local workflows, and optional AI-assisted command generation.
 Install or update the released binary:
 
 ```sh
-curl -fsSL https://github.com/beamiter/jsh/releases/latest/download/install-jsh.sh | sh
+curl -fsSL https://github.com/beamiter/jsh/releases/latest/download/install-jsh.sh | sh -s -- --channel release
 ```
 
 The installer downloads the build for the current platform, verifies a detached
@@ -55,12 +55,22 @@ next to an existing `jsh` when it finds one on `PATH`, and falls back to
 ./scripts/install-jsh.sh --help           # bin directory, pinned version, dry run
 ```
 
+The installer defaults to the `source` channel. A release install can also
+fall back to source when there is no prebuilt target or the latest release
+cannot be resolved. On Linux x86-64 and AArch64, the installer's default
+source build targets musl and requires `rustup` and a musl C compiler
+(`musl-tools` on Debian or Ubuntu).
+
 The previous binary is kept under `~/.local/state/jsh/rollback/` so a bad
 release can be undone without a network connection.
 
 > The installer identifies binaries by their `jsh --version` banner, never by
 > name alone, and tells you when `PATH` resolves `jsh` to some other binary
 > instead of this shell.
+
+Source builds require stable Rust, a C compiler and headers for the target,
+including with `--no-default-features`. A small C helper passes the target's
+native `long double` values to `printf`. Prebuilt binaries need no compiler.
 
 Build the current checkout:
 
@@ -664,10 +674,18 @@ an optional field comparison with `where`, and a final `math` reduction,
 `count` or `length`. Jsh checks all stages and their signatures before
 opening the input. A single line up to 4,096 bytes long with plain
 words and at most four arguments per stage can skip the syntax tree.
-Literal queries outside this subset can still use the same stream
-plan after parsing. Variable expansion, redirection and additional
-commands use normal execution.
-A malformed line under `--strict` still fails the entire query.
+After parsing, the planner also accepts double-quoted scalar arguments
+such as a positional parameter or a value inherited from the environment.
+For example, this prints `40` with the sample input.
+
+```sh
+jsh -c 'set -euo pipefail; from-ndjson --strict -- "$1" | where status -ge "$2" | math sum "$3"' query examples/pipelines/requests.jsonl 500 ms
+```
+
+A single leading `set` that just enables `-e`, `-u` or `-o pipefail` can
+precede an eligible builtin or query. Unset parameters, substitutions,
+redirections and other commands use normal execution. A malformed line
+under `--strict` still fails the entire query.
 
 Both shortcuts work with `-e`, `-u` and `-o pipefail`, including combinations
 such as `jsh -euo pipefail ./report.jsh`. Other startup options, including
@@ -785,7 +803,7 @@ typed binding.
 
 `printf` supports field flags, width and precision, dynamic `*` fields, and
 `%s`, `%b`, `%c`, `%S`, `%C`, `%n`, `%q`, `%Q`, `%d`, `%i`, `%u`, `%o`, `%x`, `%X`,
-`%f`, `%F`, `%e`, `%E`, `%g`, `%G` and `%(FORMAT)T`. Formats repeat over
+`%f`, `%F`, `%e`, `%E`, `%g`, `%G`, `%a`, `%A` and `%(FORMAT)T`. Formats repeat over
 remaining arguments. `%b` decodes escapes and stops output at `\c`.
 With zero field width and no precision, it writes decoded bytes
 directly into the output buffer. `%q` quotes its argument
@@ -844,7 +862,10 @@ and several plain `%s` conversions. A prefix assignment, redirection,
 xtrace or stateful format uses ordinary expansion.
 
 Width and precision are capped at 1,048,576 per field. Floating-point
-formatting uses `f64`. Precision on `%s` counts bytes. As in Bash,
+input and output use the platform's `long double`. Precision, range and
+the leading digit of a hexadecimal float can vary by target. For example,
+`printf '%a\n' 1` prints `0x8p-3` on x86-64 Linux with glibc.
+Precision on `%s` counts bytes. As in Bash,
 `%c` writes just the first byte, even for a multibyte character. A scalar
 assigned by `printf -v` retains incomplete UTF-8 for direct use in
 `printf '%s' "$x"`, `echo`, plain copies like `y=$x`, exported values and
@@ -895,9 +916,15 @@ When filling an empty array sequentially, `mapfile` can validate complete
 records in the current buffer together. On a regular file,
 `mapfile -t -s 1 -n 10 rows` skips the first record, loads up to ten and
 leaves the next record for another reader on the same descriptor.
-Dense loads without callbacks can keep a trimmed ASCII delimiter,
-at most one extra byte per record outside the text limit. In this
-representation, the length and first and last values are available
+Dense loads without callbacks can use ASCII delimiters as record boundaries,
+including when the delimiter is part of the value. A trimmed delimiter
+uses at most one extra byte per record outside the text limit. Untrimmed
+records that lose their delimiter, for example after a NUL, require explicit
+offsets. For a dense regular file without a count limit, the reader can
+use its remaining size to reserve up to 8 MiB of text after validating a
+block. This hint does not change the input limits.
+
+With delimiter boundaries, the length and first and last values are available
 directly. For occasional interior lookups Jsh searches within a block
 of complete records using checkpoints saved while reading. Repeated
 indexed reads and general iteration can build a shared offset table.
@@ -912,7 +939,9 @@ For example, to pass lines through the array, run
 jsh -c 'mapfile -t rows || exit 1; printf "%s\n" "${rows[@]}"' < input.txt
 ```
 
-This command adds a newline to an unterminated final line. With no rows
+This command adds a newline to an unterminated final line. To keep the
+original line endings of a text file, use `mapfile rows` followed by
+`printf '%s' "${rows[@]}"`. With no rows
 the `printf` format still runs once. Indexed reads exclude trimmed
 delimiters. Editing an element converts the records to individually
 owned strings. Use `-n COUNT` with a positive
@@ -1855,6 +1884,10 @@ streamed array reductions and interactive editing.
 The [script checks, bounded reads and completion report](docs/PERFORMANCE_CHECKS_2026-12-25.md)
 compares syntax checks, NDJSON counts and filters, partial file reads
 and live terminal completion with raw results from two rounds.
+The [streaming, floating-point and startup report](docs/PERFORMANCE_FORMATS_2026-12-26.md)
+compares parameterized queries, rotating fields and both forms of full
+array output against `7918156`, with a separate repeat of the earlier
+tmpfs measurement.
 The [stream startup and array lookup report](docs/PERFORMANCE_PROBES_2026-12-26.md)
 compares dynamic and rotating NDJSON, sparse and distributed array
 lookups, full output, startup time and peak memory with `9080814`.
@@ -1940,13 +1973,17 @@ to check the output of 4,096 arguments, including empty and multiline values.
 Use `--case commented_script` for a script with header and trailing comments,
 or `--case stream_query` for a filtered sum over a three-record file.
 Use `--case strict_script` or `--case strict_query` for the literal script
-or the three-record query with `-euo pipefail`.
+or the three-record query with `-euo pipefail`. Use `--case strict_header`
+for `set -euo pipefail` inside the script and `--case parameter_query`
+or `--case parameter_script` for quoted arguments in a query.
 Use `--case quoted_fields` for joined positional values, `--case env_script`
 for two quoted values from a large environment and `--case env_state`
 to require an assignment with the same input. In the pipeline harness
 `mapfile_index` reads four interior elements including a repeat,
 `mapfile_distributed` reads 1,000 positions spread across the array
 and `mapfile_nul_output` changes the output separator.
+Compare `mapfile_lines` with `mapfile_verbatim` to measure removing and
+restoring newlines versus keeping them in the array.
 Use `scripts/summarize_startup.py` and `scripts/summarize_pipelines.py` to pool
 paired reports from the same builds. The first estimates the change in P99
 launch latency. The second estimates changes in both P95 and P99 pipeline
@@ -2021,7 +2058,8 @@ python3 scripts/bash_compat_gate.py --jsh target/debug/jsh
 
 For a deeper Linux check, use the 500-case `printf` comparison including
 byte-valued scalars. Add `--version-cases` for 367 extra probes and
-`--format-cases` for 339 timestamp, grouping and escape probes. The
+`--format-cases` for 339 timestamp, grouping and escape probes, and
+`--float-cases` for 412 floating-point comparisons. The
 following commands assume that `/bin/bash` is 5.2. For 5.3 specify
 `--bash /path/to/bash-5.3` and omit `--printf-compat 5.2`.
 The signal comparison targets Bash 5.2, including on Bash 5.3 hosts.
@@ -2032,7 +2070,7 @@ release. The script startup comparison requires that reference and
 also checks redirection effects.
 
 ```sh
-python3 scripts/check_printf.py --jsh target/release/jsh --byte-cases --version-cases --format-cases --printf-compat 5.2
+python3 scripts/check_printf.py --jsh target/release/jsh --byte-cases --version-cases --format-cases --float-cases --printf-compat 5.2
 python3 scripts/check_background_signals.py --jsh target/release/jsh
 python3 scripts/check_numeric_rows.py --jsh target/release/jsh --baseline /path/to/old/jsh
 python3 scripts/check_literal_startup.py --jsh target/release/jsh --baseline /path/to/old/jsh
