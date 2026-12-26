@@ -27,6 +27,8 @@ pub struct CallFrame {
     /// `BASH_LINENO` entry: the caller's line (0 for `main`).
     call_line: usize,
     is_function: bool,
+    /// Functions and sources with explicit arguments save the caller's list.
+    saves_parameters: bool,
     /// `local -` in this function: the `set` options to put back on return.
     saved_options: Option<SetOptions>,
 }
@@ -38,6 +40,7 @@ impl CallFrame {
             source,
             call_line,
             is_function: true,
+            saves_parameters: true,
             saved_options: None,
         }
     }
@@ -48,6 +51,7 @@ impl CallFrame {
             source: path.to_string(),
             call_line,
             is_function: false,
+            saves_parameters: false,
             saved_options: None,
         }
     }
@@ -58,6 +62,7 @@ impl CallFrame {
             source: path.to_string(),
             call_line: 0,
             is_function: false,
+            saves_parameters: false,
             saved_options: None,
         }
     }
@@ -116,6 +121,9 @@ impl SetOptions {
 pub struct CallStack {
     /// Outermost first.
     frames: Vec<CallFrame>,
+    /// Bash tracks whether `set` replaced the active argument list since
+    /// entry to the most recent function or source.
+    source_args_replaced: bool,
     lineno: usize,
     /// `lineno` in decimal, kept current so `$LINENO` can be borrowed like
     /// any other variable value. Empty until the first command runs.
@@ -146,21 +154,39 @@ pub(crate) struct ExitFrame {
 
 impl ExitFrame {
     pub(crate) fn capture(state: &ShellState) -> Self {
-        // Every function and source pushes both a call frame and the
-        // previous arguments. A script's main frame has no argument save.
-        let unwind = state
-            .trap_runtime
-            .nested_program
-            .as_ref()
-            .map_or(0, |program| program.unwind)
-            .min(state.positional_stack.len());
+        // Unwind the call frames and the argument saves independently.
+        // An argumentless source pushes only a call frame.
         let frames = &state.call_stack.frames;
+        let (unwind, saves) = match &state.trap_runtime.nested_program {
+            Some(program) => {
+                let unwind = program.unwind.min(frames.len());
+                // A function called *by* the nested list may have failed.
+                // Count saves at entry to that list, before later calls.
+                let calls = state
+                    .return_depth
+                    .saturating_sub(program.base_depth + unwind);
+                let end = frames.len().saturating_sub(calls);
+                let saves = frames[end.saturating_sub(unwind)..end]
+                    .iter()
+                    .filter(|frame| frame.saves_parameters)
+                    .count();
+                // A top-level `set --` discards the innermost save. Any
+                // outer save still restores its own caller's arguments.
+                let saves = if saves == 1 && state.call_stack.source_args_replaced {
+                    0
+                } else {
+                    saves
+                };
+                (unwind, saves)
+            }
+            None => (0, 0),
+        };
         let args = state
             .positional_stack
-            .get(state.positional_stack.len() - unwind)
+            .get(state.positional_stack.len().saturating_sub(saves))
             .unwrap_or(&state.positional_params);
         Self {
-            frames: frames[..frames.len().saturating_sub(unwind)].to_owned(),
+            frames: frames[..frames.len() - unwind].to_owned(),
             positional: args.clone(),
             return_depth: state.return_depth.saturating_sub(unwind),
             // A failed function can leave a source or main frame visible
@@ -250,6 +276,16 @@ impl CallStack {
         self.lineno.saturating_sub(1)
     }
 
+    /// Only `set` with operands (including an empty `--`) overrides the
+    /// argument save of the innermost explicit source. A shift is temporary.
+    pub(crate) fn parameters_replaced(&mut self) {
+        self.source_args_replaced = self.function_depth() == 0;
+    }
+
+    pub(crate) fn reset_parameter_changes(&mut self) {
+        self.source_args_replaced = false;
+    }
+
     pub fn function_depth(&self) -> usize {
         self.frames.iter().filter(|frame| frame.is_function).count()
     }
@@ -297,6 +333,7 @@ impl ShellState {
         let name = name.into();
         let (source, offset) = self.call_stack.origin_of(&name, self.interactive);
         let call_line = self.call_stack.lineno;
+        self.call_stack.reset_parameter_changes();
         self.push_call_frame(CallFrame::function(name, source, call_line));
         std::mem::replace(&mut self.call_stack.line_offset, offset)
     }
@@ -309,6 +346,29 @@ impl ShellState {
         if let Some(frame) = frame {
             if let Some(options) = frame.saved_options {
                 options.restore(self);
+            }
+            self.call_stack.set_lineno(frame.call_line);
+        }
+        self.sync_call_stack_vars(false);
+    }
+
+    pub(crate) fn enter_source_frame(&mut self, path: &str, args: &[String]) {
+        let mut frame = CallFrame::sourced_file(path, self.call_stack.lineno());
+        if !args.is_empty() {
+            self.push_positional_params(args.to_vec());
+            frame.saves_parameters = true;
+        }
+        self.push_call_frame(frame);
+    }
+
+    pub(crate) fn leave_source_frame(&mut self) {
+        if let Some(frame) = self.call_stack.frames.pop() {
+            if frame.saves_parameters {
+                if std::mem::take(&mut self.call_stack.source_args_replaced) {
+                    self.positional_stack.pop();
+                } else {
+                    self.pop_positional_params();
+                }
             }
             self.call_stack.set_lineno(frame.call_line);
         }

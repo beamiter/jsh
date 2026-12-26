@@ -385,7 +385,7 @@ pub(crate) fn run_builtin_in_pipeline(
         "alias" => builtin_alias(args, state),
         "unalias" => builtin_unalias(args, state),
         "type" => builtin_type(args, state),
-        "source" | "." => builtin_source(args, state),
+        "source" | "." => builtin_source(name, args, state),
         "eval" => builtin_eval(args, state),
         "read" => builtin_read(args, state),
         ":" => 0,
@@ -1909,7 +1909,7 @@ fn strip_job_control_notices(stderr: &str) -> String {
 
 /// Use bash to source a script file when jsh's parser can't handle it, then
 /// reload its exported environment back into jsh.
-fn source_via_bash(path: &str, source_args: &[String], state: &mut ShellState) -> i32 {
+fn source_via_bash(path: &str, state: &mut ShellState) -> i32 {
     const MAX_SOURCE_HELPER_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
     const MAX_SOURCE_HELPER_STDERR_BYTES: usize = 1024 * 1024;
     // Create a bash script that sources the file and outputs environment variables
@@ -1965,7 +1965,7 @@ builtin exit "$1"
         .arg(bash_script)
         .arg("jsh-source")
         .arg(path)
-        .args(source_args)
+        .args(&state.positional_params)
         .env("HISTFILE", "/dev/null");
     match crate::io_guard::bounded_command_output_detached(
         &mut command,
@@ -2005,55 +2005,43 @@ builtin exit "$1"
     }
 }
 
-fn builtin_source(args: &[String], state: &mut ShellState) -> i32 {
-    if args.is_empty() {
-        eprintln!("jsh: source: filename argument required");
-        return 1;
-    }
-
-    let filename = &args[0];
-    let additional_args = &args[1..];
-
-    // Try to find the file
-    let resolved_path = if Path::new(filename).is_file() {
-        // File exists at given path
-        filename.to_string()
-    } else if !filename.contains('/') {
-        // No slashes in path, try multiple sources
-        // 1. Try current directory
-        if Path::new(filename).is_file() {
-            filename.to_string()
-        } else if let Some(found) = find_in_path(filename) {
-            // 2. Try $PATH
-            found
-        } else {
-            eprintln!("jsh: source: {}: No such file or directory", filename);
-            return 1;
+fn builtin_source(name: &str, args: &[String], state: &mut ShellState) -> i32 {
+    let args = match args {
+        [first, rest @ ..] if first == "--" => rest,
+        [first, ..] if first == "--help" => {
+            builtin_help(&["source".to_owned()], state);
+            return 2;
         }
+        [first, ..] if first.starts_with('-') && first.len() > 1 => {
+            eprintln!("jsh: {name}: {first}: invalid option");
+            return 2;
+        }
+        _ => args,
+    };
+    let [filename, additional_args @ ..] = args else {
+        eprintln!("jsh: {name}: filename argument required");
+        return 2;
+    };
+
+    // Bash starts tracking argument changes before resolving the file,
+    // even when the lookup fails.
+    state.call_stack.reset_parameter_changes();
+    // Check the given path once before searching PATH for a bare name.
+    let resolved_path = if Path::new(filename).is_file() {
+        Some(filename.to_owned())
+    } else if !filename.contains('/') {
+        find_in_path(filename)
     } else {
-        // Absolute or relative path doesn't exist
+        None
+    };
+    let Some(resolved_path) = resolved_path else {
         eprintln!("jsh: source: {}: No such file or directory", filename);
         return 1;
     };
 
-    // Bash preserves `$0` while sourcing. Explicit source arguments temporarily
-    // replace `$1..`; without arguments, the caller's parameters stay visible.
-    let source_params = if additional_args.is_empty() {
-        state.positional_params.clone()
-    } else {
-        additional_args.to_vec()
-    };
-    state.push_positional_params(source_params.clone());
-
-    // Bash exposes the file being sourced as `${BASH_SOURCE[0]}`, with outer
-    // frames following it. Setup scripts use it to locate their own directory,
-    // so push a frame for the duration of the source. Its lines are counted
-    // from the top of the file.
-    let call_line = state.call_stack.lineno();
-    state.push_call_frame(crate::callstack::CallFrame::sourced_file(
-        &resolved_path,
-        call_line,
-    ));
+    // BASH_SOURCE and line numbering always change. Arguments are shared
+    // with the caller unless the source command supplied its own.
+    state.enter_source_frame(&resolved_path, additional_args);
     let saved_offset = std::mem::replace(&mut state.call_stack.line_offset, 0);
 
     state.return_depth += 1;
@@ -2081,7 +2069,7 @@ fn builtin_source(args: &[String], state: &mut ShellState) -> i32 {
                 Err(e) => {
                     eprintln!("jsh: source: {}: parse error: {}", resolved_path, e);
                     // Try bash as fallback only for complex scripts
-                    source_via_bash(&resolved_path, &source_params, state)
+                    source_via_bash(&resolved_path, state)
                 }
             }
         }
@@ -2092,11 +2080,8 @@ fn builtin_source(args: &[String], state: &mut ShellState) -> i32 {
     };
     state.return_depth -= 1;
 
-    // Restore state
-    state.pop_positional_params();
-    state.pop_call_frame();
+    state.leave_source_frame();
     state.call_stack.line_offset = saved_offset;
-    state.call_stack.set_lineno(call_line);
 
     result
 }
@@ -3483,6 +3468,7 @@ fn builtin_set(args: &[String], state: &mut ShellState) -> i32 {
     }
     if let Some(start) = operand_start {
         state.positional_params = args[start..].to_vec();
+        state.call_stack.parameters_replaced();
     }
     0
 }

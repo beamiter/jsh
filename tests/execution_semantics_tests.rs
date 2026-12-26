@@ -1299,3 +1299,167 @@ fn trailing_alias_expansion_uses_the_leading_words_of_a_pipeline() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(stdout(&output), "abc\nabc\n");
 }
+
+#[test]
+fn sourced_files_share_or_save_arguments_at_the_correct_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("args.jsh");
+    std::fs::write(
+        &path,
+        r#"shift
+printf 'inside:%s:%s\n' "$0" "$*"
+return 7
+"#,
+    )
+    .unwrap();
+    let script = r#"
+file=$1
+set -- one 'two words'
+. "$file"
+echo "caller:$?:$#:$*"
+f() {
+    source "$file" temp replace
+    echo "restored:$?:$*"
+    source "$file"
+    echo "function:$?:$*"
+}
+f x y
+echo "after:$*"
+"#;
+    let output = jsh(&["-c", script, "name", path.to_str().unwrap()], "");
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "inside:name:two words\ncaller:7:1:two words\ninside:name:replace\nrestored:7:x y\ninside:name:y\nfunction:7:y\nafter:two words\n");
+}
+
+#[test]
+fn set_in_a_sourced_file_replaces_only_the_nearest_argument_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let inner = dir.path().join("inner.jsh");
+    let outer = dir.path().join("outer.jsh");
+    std::fs::write(&inner, "set -- 'new value' ''\n").unwrap();
+    std::fs::write(&outer, ". \"$inner\" \"$@\"\necho \"nested:$#:$1\"\n").unwrap();
+    let script = r#"
+inner=$1 outer=$2
+set -- original
+. "$outer" tmp
+echo "after:$#:$1"
+f() { . "$inner" tmp; echo "local:$#:$1"; }
+f original
+. "$inner" tmp
+echo "global:$#:$1"
+"#;
+    let output = jsh(
+        &[
+            "-c",
+            script,
+            "name",
+            inner.to_str().unwrap(),
+            outer.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "nested:2:new value\nafter:1:original\nlocal:1:original\nglobal:2:new value\n"
+    );
+}
+
+#[test]
+fn errexit_unwinds_an_argumentless_source_without_undoing_its_shift() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fail.jsh");
+    std::fs::write(&path, "shift\nfalse\n").unwrap();
+    let script = r#"file=$1
+set -- one two
+trap 'echo "exit:$?:$*:${#BASH_SOURCE[@]}"' EXIT
+set -e
+. "$file"
+echo unreachable"#;
+    let output = jsh(&["-c", script, "name", path.to_str().unwrap()], "");
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "exit:1:two:0\n");
+}
+
+#[test]
+fn explicit_source_tracks_replacement_since_the_last_function_or_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("args.jsh");
+    let inner = dir.path().join("inner.jsh");
+    std::fs::write(&inner, ":\n").unwrap();
+    let script = r#"file=$1 inner=$2
+f() { :; }
+set -- caller
+. "$file" arg
+echo "$*""#;
+    for (after, expected) in [
+        ("shift", "y"),
+        ("f", "caller"),
+        (". \"$inner\"", "caller"),
+        (". \"$inner\" explicit", "caller"),
+        (". \"$inner.missing\" 2>/dev/null", "caller"),
+        ("f; set --", ""),
+        ("eval 'set -- again'", "again"),
+    ] {
+        std::fs::write(&path, format!("set -- x y; {after}\n")).unwrap();
+        let output = jsh(
+            &[
+                "-c",
+                script,
+                "main",
+                path.to_str().unwrap(),
+                inner.to_str().unwrap(),
+            ],
+            "",
+        );
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(stdout(&output), format!("{expected}\n"), "{after}");
+    }
+}
+
+#[test]
+fn source_errexit_counts_argument_saves_at_nested_program_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fail.jsh");
+    for (body, args, expected) in [
+        ("set -- new; false", "arg", "new"),
+        ("fail one two", "", "two"),
+        ("fail one two", "arg", "arg"),
+    ] {
+        std::fs::write(&path, body).unwrap();
+        let script = format!(
+            r#"file=$1
+set -- caller
+fail() {{ shift; false; }}
+trap 'echo "$?:$*"' EXIT
+set -e
+. "$file" {args}"#
+        );
+        let output = jsh(&["-c", &script, "main", path.to_str().unwrap()], "");
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        assert_eq!(stdout(&output), format!("1:{expected}\n"), "{body} {args}");
+    }
+}
+
+#[test]
+fn source_accepts_a_dash_prefixed_filename_after_end_of_options() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("-file"), r#"echo "$1""#).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_jsh"))
+        .current_dir(dir.path())
+        .args([
+            "-c",
+            r#"
+source -- -file one
+. -- -file two
+source -file invalid
+echo "$?"
+. --
+echo "$?"
+"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "one\ntwo\n2\n2\n");
+}

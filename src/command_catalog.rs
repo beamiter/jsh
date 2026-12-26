@@ -326,7 +326,7 @@ fn fallback_usage(name: &str) -> Option<&'static str> {
         "alias" => "alias [name[=value]...]",
         "unalias" => "unalias [-a] name...",
         "type" => "type [-afptP] name...",
-        "source" => "source file [args...]",
+        "source" => "source [--] file [args...]",
         "eval" => "eval [args...]",
         "read" => "read [-ers] [-a array] [-d delim] [-i text] [-n nchars] [-N nchars] [-p prompt] [-t timeout] [-u fd] [name ...]",
         "test" => "test expr",
