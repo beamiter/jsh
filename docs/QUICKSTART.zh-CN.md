@@ -231,6 +231,27 @@ wait "$!"
 
 在 Linux 上，如果脚本可读且可执行，但 `#!` 指定的解释器不存在，`exec` 默认按 Bash 5.3 返回 126。诊断中的 `^M` 表示解释器名末尾带有回车符，通常可以把脚本的换行改为 LF。需要 Bash 5.2 的返回值时，可运行 `JSH_EXEC_COMPAT=5.2 jsh -c 'exec ./job'`，这种情况会返回 127。命令本身不存在或符号链接失效时，两种模式都返回 127。运行 `help exec` 可以查看说明。
 
+## 用 source 和 getopts 处理脚本参数
+
+`source file` 和 `. file` 在当前 Shell 中运行。不另传参数时，文件里的 `shift` 和 `set --` 会改变调用方的参数，`$0` 保持不变。运行 `source -- -setup dev` 时，文件名是 `-setup`，文件中的 `$1` 是 `dev`。这时文件内的 `shift` 只影响临时参数。顶层文件执行 `set --` 可以替换调用方的参数，之后调用函数或再次加载文件会重置这个标记。在函数中给 `source` 明确传参，返回时会恢复函数的参数。
+
+下面的脚本用 `getopts` 读取选项。第一个 `--` 结束内建命令的选项解析，参数列表中的 `--` 让后面的 `-report` 保留为文件名。输出是 `dev -report`。
+
+```sh
+set -- -e dev -- -report
+OPTIND=1
+while getopts -- e: opt
+do
+    case "$opt" in
+        e) env_name=$OPTARG ;;
+    esac
+done
+shift "$((OPTIND - 1))"
+printf '%s %s\n' "$env_name" "$1"
+```
+
+新 Shell 会把 `OPTIND` 和 `OPTERR` 初始化为 1。需要再次扫描参数时，先设置 `OPTIND=1`。[脚本、流式 JSON 数组与历史搜索实测](PERFORMANCE_EXECUTION_2026-12-26.md)给出了可复现的对照数据。
+
 ## 为命令参数加引号、统计输出字节
 
 用 `printf '%q'` 可以把包含空格的参数转成可重用的 Shell 文本。要先截取输入再加引号，可以用 Bash 5.2 的 `%Q`，精度按字节计算。下面第一行保留 `a b`，第二行只保留 `a` 和紧随其后的空格。

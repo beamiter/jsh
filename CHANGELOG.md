@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### 2026-12-26 — script execution, JSON arrays and history search
+
+- Reuse parsed programs in `eval`, `source`, traps, closures and aliases.
+  Keep invocation-specific arguments and redirects private. Check syntax
+  while editing without filling the execution cache with partial lines.
+- Let argumentless `source` and `.` share their caller's parameters.
+  Accept `--` before filenames and honor parameter changes on return.
+- Initialize `OPTIND` and `OPTERR`, handle `getopts --` and scan options
+  without copying the argument list on every call. Buffer long `read -n`
+  and `read -N` requests on eligible regular files.
+- Fold runs of integer records directly from streamed JSON arrays.
+  Recognize two alternating object layouts and keep checking ignored
+  fields, array separators and the closing bracket.
+  Count projected strings without parsing their numeric contents.
+- Reuse ASCII matches as a Ctrl-R query grows and batch menu redraws.
+  In Ctrl-R results, abbreviate only the home directory and its
+  descendants with `~`.
+- Add [paired measurements and controls](docs/PERFORMANCE_EXECUTION_2026-12-26.md)
+  for scripts, array reductions and terminal input.
+
 ### 2026-12-25 — syntax checks, session history and bounded reads
 
 - Release parsed commands during `jsh -n` and multiline completeness

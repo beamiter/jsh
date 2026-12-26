@@ -241,12 +241,18 @@ With an immediately following `count`, `length` or numeric `math` reduction,
 requested number as each record arrives. Grouped summaries, histograms and
 field predicates can use different columns in the same pass. CSV readers find
 the columns once in the header. Unselected fields are still validated.
-For complete NDJSON reductions, Jsh can reuse the validated bytes around
-a changing numeric field within an input buffer. When several values
-change, numeric reductions over NDJSON and JSON arrays can instead check
-the sequence of up to eight keys and separators. This includes spaces
-and tabs around the punctuation. For interleaved records the scanner can
-learn up to eight positions in a repeating sequence of layouts. It
+For complete reductions over NDJSON and streamed JSON arrays, Jsh can
+reuse the validated bytes around changing integer fields within one input
+buffer. It checks each line ending or array separator before advancing.
+For streamed arrays, the scanner can recognize two alternating object
+layouts in the same buffer. The final member and closing bracket use
+the regular array reader.
+
+When several values change, numeric reductions over NDJSON and
+in-memory JSON arrays can also check the sequence of up to eight keys
+and separators, including spaces and tabs around punctuation. For
+interleaved records the scanner can learn up to eight positions in a
+repeating sequence of layouts. It
 checks one prediction per row and validates every changing value. A
 miss goes through normal field parsing. If the sequence fills and at
 least two distinct layouts have recurred, the scanner uses the first key
@@ -966,6 +972,32 @@ line one.
 function, and `command_not_found_handle` is honoured. The `time [-p]` reserved
 word reports a pipeline's real, user and system time on the shell's stderr using
 `TIMEFORMAT`, keeping the pipeline's status.
+
+### Arguments in sourced files
+
+`source file` and `. file` execute in the current shell and share its
+positional parameters. A `shift` or `set --` in the file changes what
+the caller sees. Supply arguments to give the file its own list for
+the duration of the call. For example, `source -- -setup dev` loads
+a file named `-setup` with `$1` set to `dev`. The value of `$0` stays
+the same in both cases.
+
+A shift of an explicit argument list is temporary. As in Bash 5.2,
+an explicit `set --` in a top-level sourced file can replace the
+caller's list even when the caller supplied arguments. Calling a
+function or sourcing another file resets that replacement flag.
+Inside a function, a source with its own arguments restores the
+function's parameters on return.
+
+One known difference concerns `-c` with a sourced file that calls a
+function which sources another file. If `set -e` stops the inner file,
+Bash 5.2.37 can report a `pop_var_context` error and leave the outer
+source visible to `EXIT`. Jsh restores the top-level arguments and
+call stack in this case.
+
+`getopts` starts with `OPTIND=1` and `OPTERR=1`. Use `getopts --`
+before the option string to end builtin option processing. A later
+`--` in the arguments being scanned ends the caller's options.
 
 ## Startup and persistent state
 
@@ -1763,7 +1795,10 @@ cargo bench --bench bench_streaming
 ```
 
 The streaming benchmark compares individual operations on identical generated
-inputs. The [script checks, bounded reads and completion report](docs/PERFORMANCE_CHECKS_2026-12-25.md)
+inputs. The [script execution, JSON and history report](docs/PERFORMANCE_EXECUTION_2026-12-26.md)
+covers repeated `eval` and `source`, option scanning, counted reads,
+streamed array reductions and interactive editing.
+The [script checks, bounded reads and completion report](docs/PERFORMANCE_CHECKS_2026-12-25.md)
 compares syntax checks, NDJSON counts and filters, partial file reads
 and live terminal completion with raw results from two rounds.
 The [dynamic NDJSON and mapfile report](docs/PERFORMANCE_TAILS_2026-12-25.md)
@@ -1895,7 +1930,7 @@ separators and destinations per input mode. The `mapfile` comparison
 includes 10,716 cases covering delimiters, numeric options, destination
 arrays and callbacks. Another 1,288 cases check startup flags, positional
 arguments and xtrace for command, script and stdin input. A separate
-47-case Linux gate checks stdout, stderr, status and selected files with
+55-case Linux gate checks stdout, stderr, status and selected files with
 no exceptions. The optional `python3 scripts/check_printf.py --jsh target/debug/jsh`
 audit compares stdout bytes, exit status and the presence of diagnostics.
 It includes binary widths, byte counts and incomplete UTF-8, and exits with
