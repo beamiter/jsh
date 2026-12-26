@@ -86,6 +86,41 @@ impl CommandInfo {
         crate::shadowing::get(self.name).map(|shadow| shadow.help_note())
     }
 
+    /// Render the same examples, aliases and shadowing notes for both
+    /// direct help and help piped into a value command.
+    pub(crate) fn render_help(self) -> String {
+        let alias = self.name != self.canonical_name;
+        let mut help = if let Some(signature) = self.signature() {
+            let mut text = signature.render_help();
+            if alias {
+                text.push_str(&format!(
+                    "Alias: {} -> {}\n",
+                    self.name, self.canonical_name
+                ));
+            }
+            text
+        } else {
+            let mut text = self.name.to_owned();
+            if alias {
+                text.push_str(&format!(" (alias of {})", self.canonical_name));
+            }
+            text.push_str(&format!("\n  {}\n", self.summary()));
+            if let Some(usage) = self.usage() {
+                text.push_str(&format!("\nUsage: {usage}\n"));
+            }
+            text
+        };
+        for paragraph in [self.detail(), self.shadow_note().as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            help.push('\n');
+            help.push_str(paragraph);
+            help.push('\n');
+        }
+        help
+    }
+
     /// One stable machine-readable help schema shared by both execution paths.
     pub fn help_record(self) -> crate::value::Value {
         use crate::value::Value;

@@ -132,6 +132,9 @@ fn help_includes_examples_in_text_and_in_record_details() {
         let (text, error, status) = run(&format!("help {name}"));
         assert_eq!(status, 0, "{error}");
         assert!(text.contains(example), "{text}");
+        let (piped, error, status) = run(&format!("help {name} | lines"));
+        assert_eq!(status, 0, "{error}");
+        assert_eq!(piped, text, "{name}");
         let (raw, error, status) = run(&format!("help -r {name}"));
         assert_eq!(status, 0, "{error}");
         let record: serde_json::Value = serde_json::from_str(&raw).unwrap();

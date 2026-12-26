@@ -4155,54 +4155,10 @@ fn vb_help(
         return Ok(PipelineData::Bytes(rsig.render_help().into_bytes()));
     }
     if let Some(command) = crate::command_catalog::get(name) {
-        // A builtin that shadows a system program documents when it yields,
-        // set off by exactly one blank line like the classic `help` prints it.
-        let with_shadow_note = |mut help: String| {
-            if let Some(note) = command.shadow_note() {
-                if !help.ends_with("\n\n") {
-                    help.push('\n');
-                }
-                help.push_str(&note);
-                help.push('\n');
-            }
-            help
-        };
         if as_record {
             Ok(PipelineData::Values(vec![command.help_record()]))
-        } else if let Some(signature) = command.signature() {
-            let mut help = signature.render_help();
-            if command.name != command.canonical_name {
-                help.push_str(&format!(
-                    "Alias: {} -> {}\n",
-                    command.name, command.canonical_name
-                ));
-            }
-            Ok(PipelineData::Bytes(with_shadow_note(help).into_bytes()))
         } else {
-            let alias = if command.name == command.canonical_name {
-                String::new()
-            } else {
-                format!(" (alias of {})", command.canonical_name)
-            };
-            let usage = command
-                .usage()
-                .map(|usage| format!("\nUsage: {usage}\n"))
-                .unwrap_or_else(|| "\n".to_string());
-            let detail = command
-                .detail()
-                .map(|detail| format!("\n{detail}\n"))
-                .unwrap_or_default();
-            Ok(PipelineData::Bytes(
-                with_shadow_note(format!(
-                    "{}{}\n  {}\n{}{}",
-                    command.name,
-                    alias,
-                    command.summary(),
-                    usage,
-                    detail
-                ))
-                .into_bytes(),
-            ))
+            Ok(PipelineData::Bytes(command.render_help().into_bytes()))
         }
     } else {
         state.set_error(format!("no signature for `{}`", name), 1);

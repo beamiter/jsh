@@ -5846,28 +5846,7 @@ fn builtin_help(args: &[String], state: &ShellState) -> i32 {
             return write!(out, "{}", sig.render_help());
         }
         if let Some(command) = command {
-            if let Some(signature) = command.signature() {
-                write!(out, "{}", signature.render_help())?;
-                if command.name != command.canonical_name {
-                    writeln!(out, "Alias: {} -> {}", command.name, command.canonical_name)?;
-                }
-            } else {
-                write!(out, "{}", command.name)?;
-                if command.name != command.canonical_name {
-                    write!(out, " (alias of {})", command.canonical_name)?;
-                }
-                writeln!(out, "\n  {}", command.summary())?;
-                if let Some(usage) = command.usage() {
-                    writeln!(out, "\nUsage: {usage}")?;
-                }
-            }
-            if let Some(detail) = command.detail() {
-                writeln!(out, "\n{detail}")?;
-            }
-            if let Some(note) = command.shadow_note() {
-                writeln!(out, "\n{note}")?;
-            }
-            return Ok(());
+            return out.write_all(command.render_help().as_bytes());
         }
 
         writeln!(
