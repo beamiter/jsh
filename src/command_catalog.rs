@@ -429,6 +429,10 @@ fn fallback_detail(name: &str) -> Option<&'static str> {
             "Write to stdout or assign with -v NAME. %q quotes a shell word, ",
             "%Q applies precision before quoting, and %n stores the byte count ",
             "for this pass. In UTF-8 locales, %lc and %ls count characters.\n\n",
+            "Use %a or %A for hexadecimal floating-point output, and %(FORMAT)T ",
+            "for a timestamp. Floating-point formats use the platform's long double.\n\n",
+            "  printf '%a\\n' 1.5\n",
+            "  TZ=UTC printf '%(%Y-%m-%d)T\\n' 0\n\n",
             "Set JSH_PRINTF_COMPAT=5.2 to keep the older behavior for wide ",
             "characters, quoting, empty numeric arguments and overflow."
         ),

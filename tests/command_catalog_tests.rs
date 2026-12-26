@@ -128,6 +128,7 @@ fn help_includes_examples_in_text_and_in_record_details() {
         ("mapfile", "mapfile -t rows"),
         ("readarray", "mapfile -t rows"),
         ("printf", "JSH_PRINTF_COMPAT=5.2"),
+        ("printf", "printf '%a\\n' 1.5"),
     ] {
         let (text, error, status) = run(&format!("help {name}"));
         assert_eq!(status, 0, "{error}");
