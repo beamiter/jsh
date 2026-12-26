@@ -30,11 +30,10 @@ fn integer_rows<'a, const N: usize>(
             break;
         };
         let before = rest.len();
-        while let Some((values, used)) = row.scan(rest) {
-            rest = &rest[used..];
-            if !visit(values) {
-                return rest;
-            }
+        let (tail, keep_going) = row.consume_run(rest, &mut visit);
+        rest = tail;
+        if !keep_going {
+            return rest;
         }
         if rest.len() == before {
             break;
@@ -62,16 +61,18 @@ fn rotating_lines<'a, const N: usize>(
     let mut slots = [const { None }; 8];
     [slots[0], slots[1]] = first;
     let mut count = 2;
-    let mut next = 0;
     loop {
-        while let Some((values, used)) = slots[next].as_ref().and_then(|row| row.scan(rest)) {
-            rest = &rest[used..];
-            if !visit(values) {
-                return rest;
-            }
-            next += 1;
-            if next == count {
-                next = 0;
+        // Walk the same slice until a prediction fails. No index or
+        // wraparound computation is needed on each successful line.
+        'cycle: loop {
+            for slot in &slots[..count] {
+                let Some((values, used)) = slot.as_ref().and_then(|row| row.scan(rest)) else {
+                    break 'cycle;
+                };
+                rest = &rest[used..];
+                if !visit(values) {
+                    return rest;
+                }
             }
         }
         let Some(slot) = slots.get_mut(count) else {
@@ -80,8 +81,16 @@ fn rotating_lines<'a, const N: usize>(
         let Some(row) = IntegerRow::learn_terminated(rest, names, JsonRecordEnd::Line) else {
             break;
         };
+        // Consume this position exactly once before trying the enlarged
+        // cycle from the first slot. A callback can stop on the new row.
+        let Some((values, used)) = row.scan(rest) else {
+            break;
+        };
+        rest = &rest[used..];
+        if !visit(values) {
+            return rest;
+        }
         *slot = Some(row);
-        next = count;
         count += 1;
     }
     rest
@@ -244,7 +253,7 @@ impl<'a> LayoutSequence<'a> {
         true
     }
 
-    #[inline(never)]
+    #[inline(always)]
     fn indexed(&mut self, name: &str, bytes: &[u8]) -> Option<(Option<NumericValue>, usize)> {
         for &i in &self.order[..self.count as usize] {
             let layout = self.slots[i as usize].as_mut().unwrap();
@@ -429,6 +438,23 @@ struct Digits {
 }
 
 impl<const N: usize> IntegerRow<N> {
+    // Isolate the immutable template from slot replacement so the compiler
+    // can hoist digit bounds and validation masks out of a repeated run.
+    #[inline(never)]
+    fn consume_run<'a>(
+        &self,
+        mut rest: &'a [u8],
+        visit: &mut impl FnMut([i64; N]) -> bool,
+    ) -> (&'a [u8], bool) {
+        while let Some((values, used)) = self.scan(rest) {
+            rest = &rest[used..];
+            if !visit(values) {
+                return (rest, false);
+            }
+        }
+        (rest, true)
+    }
+
     fn learn_row(input: &[u8], names: [&str; N], boundary: JsonRecordEnd) -> Option<Self> {
         let row = Self::learn_terminated(input, names, boundary)?;
         // A single validated line can be the end of a run at a buffer
@@ -567,7 +593,7 @@ impl<const N: usize> IntegerRow<N> {
             return None;
         }
         Some((
-            self.fields.map(|field| field.decode(input)),
+            self.fields.each_ref().map(|field| field.decode(input)),
             usize::from(self.used),
         ))
     }
@@ -575,7 +601,7 @@ impl<const N: usize> IntegerRow<N> {
 
 impl Digits {
     #[inline]
-    fn decode(self, input: &[u8; WINDOW]) -> i64 {
+    fn decode(&self, input: &[u8; WINDOW]) -> i64 {
         let len = self.end - self.start;
         if len <= 8 {
             // A single optional lookup lets the run loop hoist the bounds check.
@@ -600,7 +626,7 @@ impl Digits {
     }
 
     #[inline(never)]
-    fn decode_groups(self, input: &[u8; WINDOW]) -> i64 {
+    fn decode_groups(&self, input: &[u8; WINDOW]) -> i64 {
         // The learned range has at most 18 digits, all checked above.
         // Decode groups of four to shorten the chain of multiplications.
         // Subtract the ASCII offset for all four positions together.
@@ -773,6 +799,32 @@ mod tests {
             });
             assert_eq!(count, expected.len());
             assert_eq!(tail, bad.as_bytes());
+        }
+    }
+
+    #[test]
+    fn rotating_lines_grow_after_a_partial_cycle_and_preserve_the_failed_row() {
+        // A and B start a two-line cycle. C appears instead of B, then D
+        // instead of C. A failure after the layout budget still belongs
+        // to the ordinary reader, even if the earlier rows were valid.
+        let keys = concat!("ab", "ac", "abd", "abcde", "abcdef", "abcdefg", "abcdefgh", "abcdefgh");
+        let mut data = String::new();
+        let mut ends = Vec::new();
+        for (i, key) in keys.chars().enumerate() {
+            data.push_str(&format!("{{\"{key}\":1,\"n\":{}}}\n", 10 + i));
+            ends.push(data.len());
+        }
+        let extra = "{\"i\":1,\"n\":99}\n".repeat(12);
+        data.push_str(&extra);
+        for limit in 1..=keys.len() + 1 {
+            let mut seen = 0;
+            let tail = integer_rows(data.as_bytes(), ["n"], JsonRecordEnd::Line, |[n]| {
+                assert_eq!(n, 10 + seen as i64);
+                seen += 1;
+                seen < limit
+            });
+            assert_eq!(seen, limit.min(keys.len()));
+            assert_eq!(tail, &data.as_bytes()[ends[seen - 1]..]);
         }
     }
 
