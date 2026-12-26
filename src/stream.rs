@@ -27,6 +27,8 @@ pub(crate) struct RecordReader {
 }
 
 const STREAM_WINDOW: usize = 64 * 1024;
+const SPLIT_SLACK: usize = 4096;
+const READ_ALIGNMENT: usize = 64;
 
 enum ReadAhead {
     None,
@@ -122,18 +124,34 @@ impl RecordReader {
         if chunk == 0 {
             return Ok(false);
         }
-        let old_len = self.buffer.len();
         // Keep room for a short split record. Otherwise even one leftover
         // byte doubles the allocation on the next full read. This changes
         // only the initial reservation, never the request passed to read.
         let reserve = if chunk == STREAM_WINDOW && self.buffer.capacity() == 0 {
-            (chunk + 4096).min(max_bytes)
+            (chunk + SPLIT_SLACK).min(max_bytes)
         } else {
             chunk
         };
         // A pipe can return only a few bytes of a full-size request.
         // Do not zero the entire window or expose its unwritten tail.
         self.buffer.reserve(reserve);
+        // On some CPUs a file copy into a nearly page-aligned destination
+        // stalls repeatedly. Align the actual read, including after a split
+        // record. Use only existing slack and never shift a growing long row.
+        let kept = self.buffer.len();
+        if self.seekable && chunk == STREAM_WINDOW && kept <= SPLIT_SLACK {
+            let pad = self
+                .buffer
+                .as_ptr()
+                .wrapping_add(kept)
+                .align_offset(READ_ALIGNMENT);
+            if pad != 0 && pad <= self.buffer.capacity() - kept - chunk {
+                self.buffer.resize(kept + pad, 0);
+                self.buffer.copy_within(..kept, pad);
+                self.start = pad;
+            }
+        }
+        let old_len = self.buffer.len();
         loop {
             if let Some(status) = crate::signal::pending_status() {
                 return Err(RecordReadError::Signal(status));
@@ -215,8 +233,6 @@ impl RecordReader {
             if buffered > limit {
                 return Err(RecordReadError::Limit);
             }
-            scanned = self.buffer.len();
-            let consumed = self.start;
             // One extra byte distinguishes exact-length input from overflow.
             if !self.fill((limit - buffered).saturating_add(1))? {
                 if self.start == self.buffer.len() {
@@ -226,8 +242,8 @@ impl RecordReader {
                 self.start = self.buffer.len();
                 return Ok(Some(record));
             }
-            // `fill` moved the unread bytes to the start of the buffer.
-            scanned -= consumed;
+            // The retained bytes can move to a different alignment.
+            scanned = self.start + buffered;
         }
     }
 }
@@ -618,6 +634,38 @@ mod tests {
             reader.next_record_slice(b'\n').unwrap().unwrap().len(),
             STREAM_WINDOW
         );
+    }
+
+    #[test]
+    fn aligned_refills_hide_padding_and_preserve_split_records_and_rewinds() {
+        use super::{READ_ALIGNMENT, STREAM_WINDOW};
+        for split in [0, 1, 7, 31, 32, 63, 64, 127] {
+            let mut file = tempfile::tempfile().unwrap();
+            let prefix = vec![b'x'; STREAM_WINDOW - split - 1];
+            file.write_all(&prefix).unwrap();
+            file.write_all(b"\n").unwrap();
+            let middle = vec![b'y'; split + 4];
+            file.write_all(&middle).unwrap();
+            file.write_all(b"\ntail").unwrap();
+            file.rewind().unwrap();
+
+            let mut reader = RecordReader::new(file.as_raw_fd(), true, usize::MAX);
+            assert!(reader.fill(usize::MAX).unwrap());
+            assert_eq!(reader.buffer().as_ptr().align_offset(READ_ALIGNMENT), 0);
+            assert_eq!(&reader.buffer()[..prefix.len()], prefix);
+            reader.consume(prefix.len() + 1);
+            assert_eq!(reader.buffer(), &middle[..split]);
+            let capacity = reader.buffer.capacity();
+            let record = reader.next_record_slice(b'\n').unwrap().unwrap();
+            assert_eq!(record[split..].as_ptr().align_offset(READ_ALIGNMENT), 0);
+            assert_eq!(&record[..record.len() - 1], middle);
+            assert_eq!(reader.buffer.capacity(), capacity);
+            assert_eq!(reader.buffer(), b"tail");
+            drop(reader);
+            let mut tail = Vec::new();
+            file.read_to_end(&mut tail).unwrap();
+            assert_eq!(tail, b"tail");
+        }
     }
 
     #[test]
