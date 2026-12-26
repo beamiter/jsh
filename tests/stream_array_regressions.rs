@@ -128,3 +128,12 @@ fn integer_runs_keep_duplicate_keys_filtered_positions_and_final_member_validati
         check(input.as_bytes(), "take 1 | math sum n", "12\n0 0 0 0\n", "");
     }
 }
+
+#[test]
+fn projected_text_counts_include_nonnumeric_cells_at_buffer_boundaries() {
+    let text = "0".repeat(WINDOW);
+    let data = format!(r#"[{{"n":"{text}42"}},{{"n":"abc"}},{{"n":null}},{{"n":7}}]"#);
+    for consumer in ["get -i n | count", "get -i n | length"] {
+        check(data.as_bytes(), consumer, "4\n0 0 0 0\n", "");
+    }
+}

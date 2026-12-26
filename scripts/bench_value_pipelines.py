@@ -919,6 +919,18 @@ def main() -> None:
                 for name in args.case
             ):
                 workloads.update(filtered_metrics(work, args.rows))
+            if args.case and "json_stream_text_count" in args.case:
+                # A field count must not parse each string as a number.
+                rows = min(args.rows, 80000)
+                row = b'{"n":"' + b'0' * 384 + b'42","p":500}'
+                with (work / "text.json").open("wb") as output:
+                    output.write(b"[" + row)
+                    for _ in range(1, rows):
+                        output.write(b"," + row)
+                    output.write(b"]\n")
+                workloads["json_stream_text_count"] = Case(
+                    "from-json --stream text.json | get -i n | count", number(rows)
+                )
             if args.case and "assignment_loop" in args.case:
                 workloads["assignment_loop"] = Case(
                     'set -u; for ((i=1; i<=50000; i++)); do output="item:$i"; done; echo "$output"',

@@ -446,6 +446,19 @@ impl JsonReduction {
         valid.then_some(self)
     }
 
+    /// A projected cell may still be text (for example after `get -i`).
+    /// Count the cell itself without attempting numeric conversion.
+    pub(super) fn push_projected(&mut self, row: &Value) {
+        let Reduction::Numeric(NumericReduction { acc, .. }) = &mut self.0 else {
+            unreachable!("numeric stream projection")
+        };
+        if matches!(acc.fold, Fold::Count) {
+            acc.n += 1;
+        } else if let Some(number) = row.as_number() {
+            acc.add(number);
+        }
+    }
+
     /// Resolve the numeric accumulator once per buffer. Count includes
     /// nulls and missing fields, whereas other operations ignore them.
     #[inline]

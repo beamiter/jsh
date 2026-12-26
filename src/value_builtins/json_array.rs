@@ -47,7 +47,7 @@ pub(super) fn reduce(
     };
     loop {
         match array.read_or_retain(Some(&mut fold), |_| None) {
-            Ok(Some(row)) => fold.reducer.number_sink()(row.as_number()),
+            Ok(Some(row)) => fold.reducer.push_projected(&row),
             Ok(None) => break,
             Err(error) => {
                 array.report(error);
@@ -65,12 +65,15 @@ struct ArrayFold {
 }
 
 impl ArrayFold {
+    // On mixed inputs limit unsuccessful layout probes to one per
+    // 4 KiB. A refill or a matched run lets us retry immediately.
+    #[inline]
+    fn should_probe(&self, window: &[u8]) -> bool {
+        window.starts_with(b"{")
+            && (window.len() > self.previous_window || self.previous_window - window.len() >= 4096)
+    }
+
     fn consume(&mut self, projection: &RowProjection, window: &[u8], element: &mut usize) -> usize {
-        // On mixed inputs limit unsuccessful layout probes to one per
-        // 4 KiB. A refill or a matched run lets us retry immediately.
-        if self.previous_window >= window.len() && self.previous_window - window.len() < 4096 {
-            return 0;
-        }
         let mut push = self.reducer.number_sink();
         let rest = match projection {
             RowProjection::Reduce(plan) => {
@@ -274,7 +277,7 @@ impl<R: BufRead> ArrayReader<R> {
             // On compact objects the scanner finds the member end as
             // it validates the fields. A split delimiter still needs framing.
             if let Some(projection) = &mut self.projection {
-                if let Some(fold) = fold.as_deref_mut() {
+                if let Some(fold) = fold.as_deref_mut().filter(|f| f.should_probe(window)) {
                     let used = fold.consume(projection, window, &mut self.element);
                     if used != 0 {
                         self.reader.consume(spaces + used);
