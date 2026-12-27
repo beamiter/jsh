@@ -898,29 +898,23 @@ impl LineParser {
             return (consumed != 0).then_some((None, consumed));
         }
         if matches!(plan, RowProjection::Columns(_)) || self.fold.is_some() {
-            let mut push = self.fold.as_mut().map(|fold| fold.number_sink());
-            let mut rest = bytes;
-            // Limit failed layout probes on general JSON to once per 4 KiB.
-            // A refill or a successful run lets the next window try again.
-            if let Some(push) = &mut push {
-                if bytes.len() > self.failed_window || self.failed_window - bytes.len() >= 4096 {
-                    let end = JsonRecordEnd::Line;
-                    rest = match &*plan {
-                        RowProjection::Filter(test) => {
-                            test.fold_integer_rows(bytes, end, &mut self.line_number, push)
-                        }
-                        RowProjection::Columns(columns) => {
-                            columns.fold_integer_rows(bytes, end, &mut self.line_number, push)
-                        }
-                        RowProjection::Reduce(_) => unreachable!("handled by buffered_numbers"),
-                    };
-                    self.failed_window = if rest.len() == bytes.len() {
-                        bytes.len()
-                    } else {
-                        0
-                    };
-                }
+            // parse_line already tries the compact decoder. After a failed
+            // batch, avoid probing the same general JSON twice per line
+            // until a refill or 4 KiB of progress.
+            if self.failed_window >= bytes.len() && self.failed_window - bytes.len() < 4096 {
+                return None;
             }
+            let mut push = self.fold.as_mut().map(|fold| fold.number_sink());
+            let end = JsonRecordEnd::Line;
+            let mut rest = match (&*plan, &mut push) {
+                (RowProjection::Filter(test), Some(push)) => {
+                    test.fold_integer_rows(bytes, end, &mut self.line_number, push)
+                }
+                (RowProjection::Columns(columns), Some(push)) => {
+                    columns.fold_integer_rows(bytes, end, &mut self.line_number, push)
+                }
+                _ => bytes,
+            };
             while !rest.is_empty() && crate::signal::pending_status().is_none() {
                 let Some((value, used)) = plan.compact_prefix(rest) else {
                     break;
@@ -942,6 +936,11 @@ impl LineParser {
             // Leave a split line or unsupported record for normal framing
             // and strict diagnostics, even when its predicate would fail.
             let consumed = bytes.len() - rest.len();
+            self.failed_window = if consumed == 0 && push.is_some() {
+                bytes.len()
+            } else {
+                0
+            };
             return (consumed != 0).then_some((None, consumed));
         }
         let (value, used) = plan.compact_prefix(bytes)?;

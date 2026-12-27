@@ -1,5 +1,13 @@
 # File queries, parameter expansion and directory completion · 2026-12-27
 
+> **Follow-up.** This report measures the intermediate build through
+> `1292c39`. The direct NDJSON slowdown below prompted a change in
+> `2070bec` to batch matching integer records and keep the single-field
+> decoder for other values. To compare a later build, rerun
+> `ndjson_filtered_sum` and the `ndjson_filter_file`, `ndjson_filter_nested`,
+> `ndjson_filter_escape`, `ndjson_filter_exponent` and `ndjson_filter_string`
+> cases with the same row count and seed.
+
 On 200,000 records, `open events.json | where n -gt 66666 | get n | math sum`
 took **15.5–16.6 ms** across two runs, down from **169–187 ms** on `1045f7f`.
 Median peak resident memory fell from 124 MiB to about 12 MiB. The result
