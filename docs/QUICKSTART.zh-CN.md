@@ -122,6 +122,12 @@ from-ndjson --strict examples/pipelines/requests.jsonl | math sum ms
 from-ndjson --strict examples/pipelines/requests.jsonl | count
 ```
 
+筛选和取值用同一字段时，流式 JSON 数组和 NDJSON 可以批量校验并累计结构相同的整数记录。下面的命令把耗时至少 20 毫秒的三条请求相加，结果为 95。即使某一行没有通过筛选，严格模式仍会报告该行的格式错误。
+
+```sh
+from-ndjson --strict examples/pipelines/requests.jsonl | where ms -ge 20 | get ms | math sum
+```
+
 完整文档模式下，只取末尾几项时，`last N` 可以先计数，再从已读入的字节中解析需要的记录。请求较多记录或文档很短时，Jsh 会扫描一次，随读随保留最后 N 项。
 
 如果只需行数，在 `take`、`first`、`last`、`skip` 或 `drop` 后直接接无参数的 `count` 或 `length`，Jsh 可省去暂存结果行的内存。例如，下面的命令读完整个文件、检查每一行并输出 6。即使上限设为一百万，也无需为一百万条记录预留空间。
@@ -279,6 +285,8 @@ wait "$!"
 
 ## 函数变量和路径处理
 
+在函数内用 `local` 或 `local -p` 列出当前函数的声明，包括尚未赋值的名字。`local -p retries` 只查当前函数，找不到时返回 1。用 `local -` 保存 `set` 选项，函数返回时自动恢复。`local -p -` 只查询是否已经保存。默认按 Bash 5.3 显示 `local -`，设置 `JSH_EXEC_COMPAT=5.2` 后显示 `declare -- -`。
+
 用 `local -I` 复制外层变量的值和属性，函数返回后外层值保持原样。下面的两次输出分别是 `3` 和 `2`。
 
 ```sh
@@ -321,6 +329,8 @@ fi
 ```
 
 没有匹配项时，`compgen` 清空数组并返回 1。选项无效时返回 2，保留原数组。`-W` 支持引号和反斜线转义，不运行词表中的 Shell 代码。`compgen` 不调用 `-F` 函数或 `-C` 外部生成器。
+
+用 `-o dirnames` 在无匹配时补目录，用 `-o plusdirs` 直接追加目录。若仍然没有结果，`-o default` 可以补文件名。例如，在仓库根目录运行 `compgen -o dirnames -W 'build test' ex` 会找到 `examples`。追加的路径保留原名，不受 `-P` 和 `-S` 影响。
 
 从管道或文件读取原始行时可以用 `read -Er name`。jsh 接受 Bash 5.3 的 `-E` 选项，`read` 在终端中仍不提供 Readline 交互补全。
 

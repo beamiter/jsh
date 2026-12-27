@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### 2026-12-27 — same-field reductions and Bash builtin queries
+
+- Batch integer records when `where` and `get` use the same field before
+  a numeric reduction on NDJSON or a streamed JSON array. Preserve lazy
+  prefix reads, duplicate-key handling and physical line numbers.
+- Restrict `local -p` to the current function and include unassigned
+  declarations. Keep `local -p -` from saving or changing shell options.
+- Honor `compgen -o dirnames`, `-o plusdirs` and `-o default`. Match
+  filesystem basenames literally and omit interactive hints in scripts.
+
 ### 2026-12-27 — file queries, local variables and path completion
 
 - Plan queries through `open` for JSON, JSONL and NDJSON files. Keep the

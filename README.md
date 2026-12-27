@@ -255,6 +255,15 @@ and `from-csv` can extract just the requested number as each record arrives.
 Grouped summaries, histograms and field predicates can use different columns
 in the same pass. CSV readers find the columns once in the header.
 Unselected fields are still validated.
+
+When the filter and `get` name the same field, a numeric reduction can
+process repeated integer layouts in batches on NDJSON and streamed JSON
+arrays. For example, the following query sums requests that took at least
+20 ms and returns `95`. A prefix such as `take 1` still reads lazily.
+
+```sh
+from-ndjson --strict examples/pipelines/requests.jsonl | where ms -ge 20 | get ms | math sum
+```
 For complete reductions over NDJSON and streamed JSON arrays, Jsh can
 reuse the validated bytes around changing integer fields within one input
 buffer. It checks each line ending or array separator before advancing.
@@ -1092,6 +1101,13 @@ word reports a pipeline's real, user and system time on the shell's stderr using
 
 ### Function-local variables
 
+Use `local` or `local -p` to list declarations in the current function,
+including names without a value. A named query such as `local -p retries`
+fails if only the caller has a local named `retries`. Use `local -` to
+restore changes to `set` options on return. The query `local -p -` only
+checks for a saved option set. For that query, Jsh defaults to the Bash 5.3
+spelling `local -`. Set `JSH_EXEC_COMPAT=5.2` to get `declare -- -`.
+
 Use `local -I name` to copy a visible variable into a new local. To make
 inheritance the default for new locals, use `shopt -s localvar_inherit`.
 This also applies to `declare` inside a function. It copies array elements
@@ -1894,6 +1910,13 @@ An invalid option returns 2
 and leaves the array intact. `compgen -W` preserves repeated words and
 understands quoting and backslash escapes. Jsh does not evaluate shell
 code from that list or run `compgen -F` or `compgen -C` generators.
+
+Use `compgen -o dirnames` to try directories when the initial candidate
+list is empty, `-o plusdirs` to append them even when there are matches, and
+`-o default` to try filenames if the combined list is empty. The additional
+paths come after the `-X`, `-P` and `-S` steps. Scripted filename completion
+keeps the original spelling, including spaces and quotes. An empty basename
+can match hidden entries. The filesystem iterator omits `.` and `..`.
 
 Programmable completion keeps quoted/escaped arguments together in
 `COMP_WORDS`, supports function `return`, and restores prior completion arrays,

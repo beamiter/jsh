@@ -125,8 +125,10 @@ fn user_defined_record_help_has_one_schema_on_both_routes() {
 fn help_includes_examples_in_text_and_in_record_details() {
     for (name, example) in [
         ("from-ndjson", "where status -ge 500 | math sum ms"),
+        ("from-ndjson", "where ms -ge 20 | get ms | math sum"),
         ("open", "open requests.jsonl | where status -ge 500"),
         ("local", "shopt -s localvar_inherit"),
+        ("local", "local -p -"),
         ("declare", "-I to inherit"),
         ("unset", "shopt -s localvar_unset"),
         ("cd", "OLDPWD"),
@@ -138,6 +140,7 @@ fn help_includes_examples_in_text_and_in_record_details() {
         ("trap", "trap -P INT"),
         ("source", "source -p lib:shared setup"),
         ("compgen", "compgen -V hits"),
+        ("compgen", "-o plusdirs"),
         ("read", "read -Er name"),
         ("printf", "JSH_PRINTF_COMPAT=5.2"),
         ("printf", "printf '%a\\n' 1.5"),
