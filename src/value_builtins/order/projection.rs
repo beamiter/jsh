@@ -82,12 +82,11 @@ impl SortPlan {
 
     pub(crate) fn read_stream(
         self,
-        name: &str,
-        options: &readers::ReaderArgs<'_>,
+        input: readers::StreamInput<'_>,
         read_ahead: bool,
     ) -> Result<(PipelineData, SortSource), i32> {
         let source = self.source();
-        let data = readers::sorted_stream(name, options, read_ahead, RecordOrder::new(self))?;
+        let data = readers::sorted_stream(input, read_ahead, RecordOrder::new(self))?;
         Ok((data, source))
     }
 }

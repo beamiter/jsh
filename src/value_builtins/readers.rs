@@ -41,6 +41,70 @@ pub(crate) fn reader_args<'a>(name: &str, args: &'a [String]) -> Result<ReaderAr
     })
 }
 
+/// Classify only resolved builtins. An open operand is always a filename,
+/// even with a leading dash. It must not be reparsed as a from-* option.
+pub(crate) enum QueryInput<'a> {
+    Document(Option<&'a str>),
+    Stream(StreamInput<'a>),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum StreamInput<'a> {
+    Array(Option<&'a str>),
+    Csv(Option<&'a str>),
+    Ndjson {
+        command: &'static str,
+        path: Option<&'a str>,
+        strict: bool,
+    },
+}
+
+impl<'a> QueryInput<'a> {
+    pub(crate) fn resolve(name: &str, args: &'a [String]) -> Option<Self> {
+        if name == "open" {
+            let (path, false) = super::open_operand(args)? else {
+                return None;
+            };
+            return match super::detect_format(path) {
+                "json" => Some(Self::Document(Some(path))),
+                "ndjson" => Some(Self::Stream(StreamInput::Ndjson {
+                    command: "open",
+                    path: Some(path),
+                    strict: true,
+                })),
+                // In particular, open on CSV requires a complete document.
+                _ => None,
+            };
+        }
+        if !matches!(name, "from-json" | "from-csv" | "from-ndjson") {
+            return None;
+        }
+        let ReaderArgs {
+            path,
+            stream,
+            strict,
+        } = reader_args(name, args).ok()?;
+        Some(match name {
+            "from-json" if !stream => Self::Document(path),
+            "from-json" => Self::Stream(StreamInput::Array(path)),
+            "from-csv" => Self::Stream(StreamInput::Csv(path)),
+            _ => Self::Stream(StreamInput::Ndjson {
+                command: "from-ndjson",
+                path,
+                strict,
+            }),
+        })
+    }
+}
+
+impl StreamInput<'_> {
+    pub(crate) fn is_file(&self) -> bool {
+        match self {
+            Self::Array(path) | Self::Csv(path) | Self::Ndjson { path, .. } => path.is_some(),
+        }
+    }
+}
+
 fn usage(message: String) -> i32 {
     crate::io_guard::diagnostic(format_args!("{message}"));
     2
@@ -262,31 +326,37 @@ impl ReadTarget for ReduceRows {
 /// Keep the same readers, read-ahead policy, caps, interrupt points and
 /// source diagnostics as the ordinary row pipeline.
 pub(crate) fn projected_stream<T: ReadTarget>(
-    name: &str,
-    options: &ReaderArgs<'_>,
+    source: StreamInput<'_>,
     projection: RowProjection,
     read_ahead: bool,
     target: T,
 ) -> Result<T::Output, i32> {
-    if name == "from-ndjson" {
-        let parser = LineParser::new(LineFormat::Json {
-            strict: options.strict,
-            projection: Some(projection),
-        });
-        return Ok(match options.path {
-            Some(path) => target.accept_lines(parser, file_source("from-ndjson", path)?),
-            None => target.accept_lines(parser, stdin_source(read_ahead)),
-        });
-    }
-    Ok(match (name, options.path) {
-        ("from-csv", Some(path)) => {
-            target.accept(csv_members(file_reader(name, path)?, Some(projection)))
+    Ok(match source {
+        StreamInput::Ndjson {
+            command,
+            path,
+            strict,
+        } => {
+            let parser = LineParser::new(LineFormat::Json {
+                strict,
+                projection: Some(projection),
+            });
+            match path {
+                Some(path) => target.accept_lines(parser, file_source(command, path)?),
+                None => target.accept_lines(parser, stdin_source(read_ahead)),
+            }
         }
-        ("from-csv", None) => {
+        StreamInput::Csv(Some(path)) => target.accept(csv_members(
+            file_reader("from-csv", path)?,
+            Some(projection),
+        )),
+        StreamInput::Csv(None) => {
             target.accept(csv_members(stdin_reader(read_ahead), Some(projection)))
         }
-        (_, Some(path)) => target.accept_array(file_reader(name, path)?, projection),
-        (_, None) => target.accept_array(stdin_reader(read_ahead), projection),
+        StreamInput::Array(Some(path)) => {
+            target.accept_array(file_reader("from-json", path)?, projection)
+        }
+        StreamInput::Array(None) => target.accept_array(stdin_reader(read_ahead), projection),
     })
 }
 
@@ -314,7 +384,7 @@ fn file_reader(name: &str, path: &str) -> Result<BufReader<io::Take<PrivateFd>>,
             Ok(PrivateFd::from_file(file)?.take(end))
         })
         .map(|file| match name {
-            "from-json" | "from-ndjson" => {
+            "from-json" | "from-ndjson" | "open" => {
                 BufReader::with_capacity(super::json_array::BUFFER_BYTES, file)
             }
             _ => BufReader::new(file),
@@ -325,12 +395,20 @@ fn file_reader(name: &str, path: &str) -> Result<BufReader<io::Take<PrivateFd>>,
         })
 }
 
-pub(crate) fn document_bytes(
+pub(super) fn document_bytes(
     name: &str,
     input: PipelineData,
     args: &[String],
 ) -> Result<Vec<u8>, i32> {
-    if let Some(path) = reader_args(name, args).map_err(usage)?.path {
+    document_input(name, input, reader_args(name, args).map_err(usage)?.path)
+}
+
+pub(crate) fn document_input(
+    name: &str,
+    input: PipelineData,
+    path: Option<&str>,
+) -> Result<Vec<u8>, i32> {
+    if let Some(path) = path {
         return read_document(name, path);
     }
     match input.materialize_deferred_values()? {
@@ -432,27 +510,36 @@ pub(super) fn vb_lines(
 }
 
 pub(super) fn sorted_stream(
-    name: &str,
-    options: &ReaderArgs<'_>,
+    source: StreamInput<'_>,
     read_ahead: bool,
     order: RecordOrder,
 ) -> Result<PipelineData, i32> {
-    if name == "from-ndjson" {
-        let format = LineFormat::Ordered {
-            strict: options.strict,
-            order: Box::new(order),
-        };
-        return match options.path {
-            Some(path) => file_lines("from-ndjson", path, format),
-            None => Ok(lines_from_stdin(format, read_ahead)),
-        };
+    match source {
+        StreamInput::Ndjson {
+            command,
+            path,
+            strict,
+        } => {
+            let format = LineFormat::Ordered {
+                strict,
+                order: Box::new(order),
+            };
+            match path {
+                Some(path) => file_lines(command, path, format),
+                None => Ok(lines_from_stdin(format, read_ahead)),
+            }
+        }
+        StreamInput::Csv(Some(path)) => Ok(sorted_csv(file_reader("from-csv", path)?, order)),
+        StreamInput::Csv(None) => Ok(sorted_csv(stdin_reader(read_ahead), order)),
+        StreamInput::Array(Some(path)) => Ok(super::json_array::ordered_rows(
+            file_reader("from-json", path)?,
+            order,
+        )),
+        StreamInput::Array(None) => Ok(super::json_array::ordered_rows(
+            stdin_reader(read_ahead),
+            order,
+        )),
     }
-    Ok(match (name, options.path) {
-        ("from-csv", Some(path)) => sorted_csv(file_reader(name, path)?, order),
-        ("from-csv", None) => sorted_csv(stdin_reader(read_ahead), order),
-        (_, Some(path)) => super::json_array::ordered_rows(file_reader(name, path)?, order),
-        (_, None) => super::json_array::ordered_rows(stdin_reader(read_ahead), order),
-    })
 }
 
 fn line_stream(
