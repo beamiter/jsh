@@ -272,3 +272,18 @@ fn compgen_treats_the_basename_as_data_and_includes_hidden_entries() {
     let items = menu(&format!("cat {}/pool/", base.display()), &mut state);
     assert!(items.iter().all(|item| !item.display.starts_with('.')));
 }
+
+#[test]
+fn compgen_word_list_distinguishes_leading_and_embedded_quotes() {
+    let temp = tempfile::tempdir().unwrap();
+    let script = r#"
+compgen -W "'foo\z' fooz" '"foo\z'
+compgen -W "'foo\z' fooz" '"foo\z"'
+compgen -W "'foo\z' fooz" "'foo\z'"
+compgen -W "'foo\z' fooz" 'foo"\z"'
+"#;
+    assert_eq!(
+        run_in(temp.path(), script, 0),
+        ["fooz", "fooz", "fooz", r"foo\z"]
+    );
+}

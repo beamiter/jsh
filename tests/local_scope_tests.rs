@@ -247,6 +247,21 @@ parent
 }
 
 #[test]
+fn plus_p_is_an_operand_for_export_and_readonly() {
+    check(
+        r#"
+x=before
+export +p x=after 2>/dev/null
+echo $?
+readonly +p y=value 2>/dev/null
+echo $?
+declare -p x y
+"#,
+        "1\n1\ndeclare -x x=\"after\"\ndeclare -r y=\"value\"\n",
+    );
+}
+
+#[test]
 fn local_option_queries_do_not_create_snapshots_or_capture_callers() {
     check(
         r#"

@@ -3840,6 +3840,9 @@ pub(crate) fn literal_completion_words<'a>(
 ) -> impl Iterator<Item = String> + 'a {
     // Word lists compare against the dequoted word. Filesystem fallback
     // must still receive the original spelling.
+    // Bash starts in the leading quote's context, so the first quote
+    // closes it immediately. Embedded quotes still change how escapes work.
+    let prefix = prefix.strip_prefix(['\'', '"']).unwrap_or(prefix);
     let prefix = unescape_shell_word(prefix);
     quote_aware_words(text)
         .into_iter()

@@ -125,7 +125,11 @@ fn parse_options(kind: DeclKind, args: &[String]) -> Result<(DeclOptions, usize)
         // the option snapshot without taking one.
         let (turn_on, letters) = match arg.as_bytes().first() {
             Some(b'-') if arg.len() > 1 => (true, &arg[1..]),
-            Some(b'+') if arg.len() > 1 => (false, &arg[1..]),
+            // Only declare/typeset and local accept plus options. Export
+            // and readonly diagnose +p as a name and continue with the rest.
+            Some(b'+') if arg.len() > 1 && matches!(kind, DeclKind::Declare | DeclKind::Local) => {
+                (false, &arg[1..])
+            }
             _ => break,
         };
         let mut case_on = 0;
