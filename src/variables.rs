@@ -116,6 +116,9 @@ impl VarAttrs {
     pub const ASSOC: Self = Self(1 << 8);
     /// `-t`: trace (only meaningful for functions; kept so `declare -p` echoes it).
     pub const TRACE: Self = Self(1 << 9);
+    /// A function adopted this local from a prefix assignment (`x=4 f`).
+    /// Internal only. Its first unset can retain the export attribute.
+    const FROM_PREFIX: Self = Self(1 << 10);
 
     /// The case-conversion attributes, at most one of which is ever set.
     pub const CASE: Self = Self(Self::LOWER.0 | Self::UPPER.0 | Self::CAPITALIZE.0);
@@ -1459,9 +1462,21 @@ impl ShellState {
     /// `declare -n r; r=x` stores `x` as the reference. A chain longer than
     /// bash's limit is reported as circular.
     pub fn resolve_nameref(&self, name: &str) -> Result<VarRef, String> {
+        Self::follow_nameref(name, |key| self.find_variable(key))
+    }
+
+    /// `declare -g` ignores local shadows throughout a reference chain.
+    pub(crate) fn resolve_global_nameref(&self, name: &str) -> Result<VarRef, String> {
+        Self::follow_nameref(name, |key| self.globals.get(key))
+    }
+
+    fn follow_nameref<'a>(
+        name: &str,
+        lookup: impl Fn(&str) -> Option<&'a Variable>,
+    ) -> Result<VarRef, String> {
         let mut current = name.to_string();
         for _ in 0..=MAX_NAMEREF_DEPTH {
-            let target = match self.find_variable(&current) {
+            let target = match lookup(&current) {
                 Some(var) if var.attrs.contains(VarAttrs::NAMEREF) => match &var.value {
                     VarValue::Scalar(target) | VarValue::ByteScalar { text: target, .. }
                         if !target.is_empty() =>
@@ -2183,9 +2198,8 @@ impl ShellState {
 
     /// Unset `name` as the `unset` builtin does, following namerefs:
     /// a local of the running function stays declared (and keeps shadowing
-    /// outer variables) but loses its value and attributes; anything else is
-    /// removed from its scope, revealing whatever it shadowed. Readonly
-    /// variables are refused.
+    /// outer variables) but loses its value and attributes. With
+    /// `localvar_unset` this applies to callers' locals as well.
     pub fn unset_variable(&mut self, name: &str) -> Result<(), String> {
         let target = self.resolve_nameref(name)?;
         if let Some(subscript) = target.subscript {
@@ -2206,10 +2220,20 @@ impl ShellState {
         {
             return Err(format!("{name}: cannot unset: readonly variable"));
         }
-        let own_scope = matches!(slot, Slot::Local(i) if Some(i) == self.function_scope());
-        if own_scope {
+        // A temporary environment (`x=value f`) is not a local declaration.
+        let keep_shadow = matches!(slot, Slot::Local(i)
+            if !self.local_vars_stack[i].temporary
+                && (Some(i) == self.function_scope()
+                    || self.shell_opts.shopt_opts.get("localvar_unset") == Some(&true)));
+        if keep_shadow {
             if let Some(var) = self.var_at_mut(slot, name) {
+                let exported_prefix = var
+                    .attrs
+                    .contains(VarAttrs::FROM_PREFIX.union(VarAttrs::EXPORT));
                 *var = Variable::default();
+                if exported_prefix {
+                    var.attrs.insert(VarAttrs::EXPORT);
+                }
             }
         } else {
             self.table_mut(slot).remove(name);
@@ -3108,46 +3132,54 @@ impl ShellState {
         let Some(slot) = self.slot_of(name) else {
             return Ok(());
         };
-        let Some(var) = self.var_at(slot, name) else {
+        let Some(var) = self.var_at_mut(slot, name) else {
             return Ok(());
         };
         if var.attrs.contains(VarAttrs::READONLY) {
             return Err(format!("{name}: cannot unset: readonly variable"));
         }
-        match &var.value {
-            VarValue::Assoc(_) => {
-                if let Some(VarValue::Assoc(m)) = self.var_at_mut(slot, name).map(|v| &mut v.value)
-                {
-                    m.remove(subscript);
-                }
+        if var.is_assoc() {
+            // For associative arrays @ and * are literal keys.
+            if let VarValue::Assoc(map) = &mut var.value {
+                map.remove(subscript);
             }
-            VarValue::Indexed(_) | VarValue::Scalar(_) | VarValue::ByteScalar { .. } => {
-                if subscript == "@" || subscript == "*" {
-                    return self.unset_exact(name);
-                }
-                // A malformed arithmetic subscript aborts the current
-                // input line with the same status as an indexed assignment.
-                let raw = self
-                    .eval_assignment_index(subscript)
-                    .map_err(|(message, kind)| {
-                        self.abort_program(kind);
-                        message
-                    })?;
-                let var = self.var_at_mut(slot, name).expect("located above");
-                match &mut var.value {
-                    VarValue::Indexed(a) => match a.resolve(raw) {
-                        Some(i) => {
-                            a.remove(i);
-                        }
-                        None => return Err(format!("{name}[{subscript}]: bad array subscript")),
-                    },
-                    VarValue::Scalar(_) | VarValue::ByteScalar { .. } if raw == 0 || raw == -1 => {
-                        return self.unset_exact(name);
-                    }
-                    _ => {}
-                }
+            return Ok(());
+        }
+        if matches!(subscript, "@" | "*") {
+            // Clearing an indexed array keeps its attributes and its slot,
+            // including when the array belongs to a calling function.
+            if !var.is_indexed() {
+                return Err(format!("{name}: not an array variable"));
             }
-            VarValue::Unset => {}
+            if let VarValue::Indexed(array) = &mut var.value {
+                *array = IndexedArray::new();
+            }
+            return Ok(());
+        }
+        // A malformed arithmetic subscript aborts the current input line
+        // with the same status as an indexed assignment.
+        let raw = self
+            .eval_assignment_index(subscript)
+            .map_err(|(message, kind)| {
+                self.abort_program(kind);
+                message
+            })?;
+        let Some(var) = self.var_at_mut(slot, name) else {
+            return Ok(());
+        };
+        if let VarValue::Indexed(array) = &mut var.value {
+            let index = array
+                .resolve(raw)
+                .ok_or_else(|| format!("{name}[{subscript}]: bad array subscript"))?;
+            array.remove(index);
+        } else if var.is_indexed() {
+            if raw < 0 {
+                return Err(format!("{name}[{subscript}]: bad array subscript"));
+            }
+        } else if raw == 0 {
+            return self.unset_exact(name);
+        } else {
+            return Err(format!("{name}: not an array variable"));
         }
         Ok(())
     }
@@ -3396,13 +3428,21 @@ impl ShellState {
         self.after_assign(name);
     }
 
+    pub(crate) fn localvar_inherit(&self) -> bool {
+        self.shell_opts.shopt_opts.get("localvar_inherit") == Some(&true)
+    }
+
     /// Create (or find) `name` in the running function's scope, as `local`
-    /// and `declare` inside a function do. A new local starts unset, except
-    /// that it inherits the export attribute of the variable it shadows and
-    /// the value of a temporary-environment variable (`x=4 f` then `local x`
-    /// in `f`), both as in bash. Making a local copy of a readonly global is
-    /// refused.
+    /// and `declare` inside a function do.
     pub fn declare_local(&mut self, name: &str) -> Result<Slot, String> {
+        self.declare_local_with_inheritance(name, false)
+    }
+
+    pub(crate) fn declare_local_with_inheritance(
+        &mut self,
+        name: &str,
+        explicit: bool,
+    ) -> Result<Slot, String> {
         let Some(scope) = self.function_scope() else {
             return Err("can only be used in a function".to_string());
         };
@@ -3410,32 +3450,45 @@ impl ShellState {
             return Ok(Slot::Local(scope));
         }
         let mut var = Variable::default();
-        match self.slot_of(name) {
-            Some(Slot::Global) => {
-                let outer = &self.globals[name];
-                if outer.attrs.contains(VarAttrs::READONLY) {
-                    return Err(format!("{name}: readonly variable"));
+        if let Some(slot) = self.slot_of(name) {
+            let outer = self.var_at(slot, name).expect("located above");
+            if slot == Slot::Global && outer.attrs.contains(VarAttrs::READONLY) {
+                return Err(format!("{name}: readonly variable"));
+            }
+            let prefix = match slot {
+                Slot::Local(i) if self.local_vars_stack[i].temporary => Some(i),
+                _ => None,
+            };
+            if let Some(i) = prefix.filter(|&i| i + 1 == scope) {
+                // The function's prefix and its local are one binding in
+                // Bash. If a callee unsets it, the prefix must not reappear.
+                var = self.local_vars_stack[i]
+                    .vars
+                    .remove(name)
+                    .expect("located above");
+                var.attrs.insert(VarAttrs::FROM_PREFIX);
+            } else if explicit || self.localvar_inherit() {
+                // Copy the binding itself. A nameref contributes its target's
+                // spelling, never the ability to write through the reference.
+                var = outer.clone();
+                var.attrs.remove(VarAttrs::NAMEREF);
+                if prefix.is_some() {
+                    var.attrs.insert(VarAttrs::FROM_PREFIX);
                 }
+            } else {
                 if outer.attrs.contains(VarAttrs::EXPORT) {
                     var.attrs.insert(VarAttrs::EXPORT);
                 }
-            }
-            Some(Slot::Local(i)) => {
-                let outer = &self.local_vars_stack[i];
-                let outer_var = &outer.vars[name];
-                if outer_var.attrs.contains(VarAttrs::EXPORT) {
-                    var.attrs.insert(VarAttrs::EXPORT);
-                }
-                if outer.temporary
+                // Another function's prefix supplies the initial text only.
+                if (prefix.is_some() || outer.attrs.contains(VarAttrs::FROM_PREFIX))
                     && matches!(
-                        outer_var.value,
+                        outer.value,
                         VarValue::Scalar(_) | VarValue::ByteScalar { .. }
                     )
                 {
-                    var.value = outer_var.value.clone();
+                    var.value = outer.value.clone();
                 }
             }
-            None => {}
         }
         self.local_vars_stack[scope]
             .vars

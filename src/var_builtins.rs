@@ -141,7 +141,9 @@ fn parse_options(kind: DeclKind, args: &[String]) -> Result<(DeclOptions, usize)
             match (kind, letter) {
                 (_, 'p') => opts.print = turn_on,
                 (_, 'g') => opts.global = turn_on,
-                (_, 'I') => opts.inherit = turn_on,
+                // Like -g, -I controls scope rather than a stored attribute.
+                // Bash requests inheritance for both -I and +I.
+                (_, 'I') => opts.inherit = true,
                 (_, 'F') => {
                     opts.functions = true;
                     opts.function_names = true;
@@ -520,23 +522,8 @@ fn declaration_slot(
     if opts.global {
         return Ok(state.declare_global(name));
     }
-    if let Some(scope) = declaration_function_scope(kind, state) {
-        let existed = state.var_at(Slot::Local(scope), name).is_some();
-        let inherited = if opts.inherit && !existed {
-            state.find_variable(name).cloned()
-        } else {
-            None
-        };
-        let slot = state.declare_local(name)?;
-        if let Some(outer) = inherited {
-            if let Some(var) = state.var_at_mut(slot, name) {
-                var.value = outer.value;
-                let mut attrs = outer.attrs;
-                attrs.remove(VarAttrs::NAMEREF.union(VarAttrs::READONLY));
-                var.attrs = attrs;
-            }
-        }
-        return Ok(slot);
+    if declaration_function_scope(kind, state).is_some() {
+        return state.declare_local_with_inheritance(name, opts.inherit);
     }
     Ok(match state.slot_of(name) {
         Some(slot) => slot,
@@ -561,7 +548,7 @@ fn declaration_prior_variable<'a>(
         state.var_at(Slot::Global, name)
     } else if let Some(scope) = declaration_function_scope(kind, state) {
         state.var_at(Slot::Local(scope), name).or_else(|| {
-            if opts.inherit {
+            if opts.inherit || state.localvar_inherit() {
                 state.find_variable(name)
             } else {
                 None
@@ -586,15 +573,12 @@ fn declare_one(
     let mut name = Cow::Borrowed(operand.name);
     let mut element_target = None;
 
-    // A declaration of an existing nameref acts on the variable it names,
-    // unless the nameref attribute itself is being changed.
+    // A new local shadows an outer nameref. Only a reference in the
+    // declaration's own scope can redirect a local or global declaration.
     let changes_nameref = opts.on.union(opts.off).contains(VarAttrs::NAMEREF);
     if !changes_nameref {
-        let current = if is_compound && !opts.global {
-            match declaration_function_scope(kind, state) {
-                Some(scope) => state.var_at(Slot::Local(scope), &name),
-                None => state.find_variable(&name),
-            }
+        let current = if opts.global {
+            state.var_at(Slot::Global, &name)
         } else {
             state.find_variable(&name)
         };
@@ -603,7 +587,6 @@ fn declare_one(
         if current.is_none()
             && !is_compound
             && !opts.global
-            && !opts.inherit
             && opts.on == VarAttrs::NONE
             && opts.off == VarAttrs::NONE
             && operand.subscript.is_none()
@@ -616,9 +599,17 @@ fn declare_one(
                 return Ok(());
             }
         }
-        let in_reach = current.is_some_and(|v| v.attrs.contains(VarAttrs::NAMEREF));
+        let in_reach = current.is_some_and(|v| v.attrs.contains(VarAttrs::NAMEREF))
+            && (opts.global
+                || declaration_function_scope(kind, state)
+                    .is_none_or(|i| state.var_at(Slot::Local(i), &name).is_some()));
         if in_reach {
-            match state.resolve_nameref(&name) {
+            let resolved = if opts.global {
+                state.resolve_global_nameref(&name)
+            } else {
+                state.resolve_nameref(&name)
+            };
+            match resolved {
                 Ok(target) if target.subscript.is_none() => name = Cow::Owned(target.name),
                 Ok(target) if is_compound => element_target = Some(target),
                 Ok(_) => {}
@@ -722,7 +713,9 @@ fn declare_one(
                 format!("{name}: reference variable cannot be an array"),
             );
         }
-        if let Some(target) = operand.value {
+        // A bare -n may convert a previously assigned or inherited scalar.
+        // Validate its current spelling before changing any attributes.
+        if let Some(target) = operand.value.or_else(|| current.scalar_value()) {
             let valid = is_valid_identifier(target) || split_subscripted(target).is_some();
             if !valid {
                 return fail(
@@ -730,7 +723,7 @@ fn declare_one(
                     format!("`{target}': invalid variable name for name reference"),
                 );
             }
-            if target == name {
+            if operand.value.is_some() && target == name {
                 return fail(
                     kind,
                     format!("{name}: nameref variable self references not allowed"),
@@ -741,6 +734,19 @@ fn declare_one(
 
     // Attributes first, so that `declare -i n=1+1` evaluates its value.
     {
+        // A local declaration that converts a scalar into an array starts
+        // empty unless localvar_inherit is set. This is distinct from an
+        // ordinary x+=(...) assignment, which keeps the old element zero.
+        let fresh_array = matches!(slot, Slot::Local(_))
+            && matches!(kind, DeclKind::Local | DeclKind::Declare)
+            && matches!(
+                current.value,
+                VarValue::Scalar(_) | VarValue::ByteScalar { .. }
+            )
+            && (expanded_elements.is_some()
+                || operand.subscript.is_some()
+                || opts.on.intersects(VarAttrs::ARRAY.union(VarAttrs::ASSOC)))
+            && !state.localvar_inherit();
         let var = state
             .var_at_mut(slot, &name)
             .expect("declaration_slot created it");
@@ -748,17 +754,29 @@ fn declare_one(
         let off = opts.off;
         // READONLY is applied after the value is in place.
         on.remove(VarAttrs::READONLY);
+        if on.contains(VarAttrs::NAMEREF) {
+            // An existing scalar's conversions do not apply to a new
+            // reference name. Preserve independent flags such as export.
+            var.attrs.remove(VarAttrs::INTEGER.union(VarAttrs::CASE));
+        }
         if on.intersects(VarAttrs::CASE) {
             var.attrs.remove(VarAttrs::CASE);
         }
         var.attrs.insert(on);
         var.attrs.remove(off);
-        // `declare -a x` on a scalar makes it element 0; `-A` makes it key "0".
+        // In all other scalar conversions -a makes element 0 and -A key "0".
         match (
             &mut var.value,
             on.contains(VarAttrs::ARRAY),
             on.contains(VarAttrs::ASSOC),
         ) {
+            (_, _, assoc) if fresh_array => {
+                var.value = if assoc {
+                    VarValue::Assoc(crate::variables::AssocArray::new())
+                } else {
+                    VarValue::Indexed(crate::variables::IndexedArray::new())
+                };
+            }
             (VarValue::Scalar(value) | VarValue::ByteScalar { text: value, .. }, true, _) => {
                 var.value = VarValue::Indexed(crate::variables::IndexedArray::from_values(vec![
                     std::mem::take(value),
@@ -854,7 +872,14 @@ fn assign_operand(
     }
 
     let separate_attributes = matches!(kind, DeclKind::Export | DeclKind::Readonly);
-    let assigned = if let Some(subscript) = operand.subscript {
+    // Bash treats a scalar assignment to an indexed global as x[0]=... .
+    // -g selects the declaration's attributes, but the element write uses
+    // normal dynamic lookup, just like an explicit x[index] assignment.
+    let subscript = operand.subscript.or_else(|| {
+        (opts.global && var.is_indexed() && matches!(state.slot_of(name), Some(Slot::Local(_))))
+            .then_some("0")
+    });
+    let assigned = if let Some(subscript) = subscript {
         let key = crate::expand::expand_subscript_text(subscript, state);
         if separate_attributes || opts.on.contains(VarAttrs::READONLY) {
             return state
@@ -938,7 +963,9 @@ pub fn unset(args: &[String], state: &mut ShellState) -> i32 {
             }
             continue;
         }
-        let (base, subscript) = match split_subscripted(name) {
+        // With -n, the operand names a reference itself. A subscript is
+        // not part of a valid reference name and must not be evaluated.
+        let (base, subscript) = match split_subscripted(name).filter(|_| !nameref) {
             Some((base, sub)) => (base, Some(sub)),
             None => (name.as_str(), None),
         };
@@ -962,17 +989,24 @@ pub fn unset(args: &[String], state: &mut ShellState) -> i32 {
                 state.unset_element(&target, &key)
             }
             None => {
-                let exists = state.find_variable(base).is_some();
-                if !exists && !variables && state.functions.contains_key(base) {
+                let binding = state.find_variable(base);
+                if nameref {
+                    // Readonly checks still apply to an ordinary variable,
+                    // but -n never removes it or a function of this name.
+                    if !binding.is_some_and(|v| {
+                        v.attrs
+                            .intersects(VarAttrs::NAMEREF.union(VarAttrs::READONLY))
+                    }) {
+                        continue;
+                    }
+                    state.unset_exact(base)
+                } else if binding.is_none() && !variables && state.functions.contains_key(base) {
                     // With neither -v nor -f, a name that is no variable
                     // unsets the function of that name.
                     if !state.unset_function(base) {
                         status = 1;
                     }
                     continue;
-                }
-                if nameref {
-                    state.unset_exact(base)
                 } else {
                     state.unset_variable(base)
                 }
