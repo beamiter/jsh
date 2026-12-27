@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 mod compgen;
+pub(crate) use compgen::builtin_action_names;
 mod conditional;
 pub(crate) use conditional::run_words as run_conditional;
 mod getopts;

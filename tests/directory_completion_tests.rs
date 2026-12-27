@@ -335,6 +335,56 @@ fn compgen_combines_actions_in_bash_order_and_reuses_raw_directory_names() {
 }
 
 #[test]
+fn compgen_glob_orders_only_its_own_matches_and_preserves_the_written_prefix() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    for name in ["read-b", "read-a", "read-z", ".hidden"] {
+        fs::write(base.join(name), "").unwrap();
+    }
+    let script = "compgen -b -G './read*' -W readonly -- readonly";
+    let modern = format!("JSH_EXEC_COMPAT=5.3; {script}");
+    assert_eq!(
+        run_in(base, &modern, 0),
+        ["readonly", "./read-a", "./read-b", "./read-z", "readonly"]
+    );
+    let mut matches = run_in(base, "compgen -f ./read", 0);
+    matches.reverse();
+    matches.insert(0, "readonly".into());
+    matches.push("readonly".into());
+    assert_eq!(
+        run_in(base, &format!("JSH_EXEC_COMPAT=5.2; {script}"), 0),
+        matches
+    );
+    assert_eq!(run_in(base, "compgen -G '.*'", 0), [".hidden"]);
+}
+
+#[test]
+fn compgen_builtin_actions_keep_native_names_and_append_directories_last() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    for (prefix, native) in [("s", "sum"), ("t", "to-json"), ("b", "bookmark")] {
+        let dir = format!("{prefix}-dir");
+        fs::create_dir(base.join(&dir)).unwrap();
+        let mut expected: Vec<_> = jsh::command_catalog::builtin_names()
+            .iter()
+            .copied()
+            .filter(|name| name.starts_with(prefix))
+            .collect();
+        assert!(expected.contains(&native));
+        expected.push(&dir);
+        let setup = format!("enable -n {native}; compgen -d -A");
+        let all = format!("{setup} builtin -- {prefix}");
+        assert_eq!(run_in(base, &all, 0), expected);
+
+        let disabled = format!("{setup} disabled -- {prefix}");
+        assert_eq!(run_in(base, &disabled, 0), [native, &dir]);
+        expected.retain(|name| *name != native);
+        let enabled = format!("{setup} enabled -- {prefix}");
+        assert_eq!(run_in(base, &enabled, 0), expected);
+    }
+}
+
+#[test]
 fn compgen_orders_mixed_actions_independently_of_option_order() {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path();

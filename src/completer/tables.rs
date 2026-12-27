@@ -662,4 +662,5 @@ pub(super) const SHELL_KEYWORDS: &[(&str, &str)] = &[
     ("function", "define a function"),
     ("select", "menu loop"),
     ("time", "time a command"),
+    ("[[", "extended conditional expression"),
 ];

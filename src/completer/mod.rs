@@ -3862,10 +3862,9 @@ pub fn action_candidates(action: &str, prefix: &str, state: &mut ShellState) -> 
         "file" | "filename" => complete_path(prefix, state),
         "directory" => complete_directories(prefix, state),
         "command" => return complete_command(prefix, state, false),
-        "builtin" => crate::command_catalog::builtin_names()
-            .iter()
+        "builtin" | "disabled" | "enabled" => crate::builtins::builtin_action_names(action, state)
             .map(|name| {
-                Completion::new((*name).to_string(), CompletionKind::Builtin)
+                Completion::new(name.to_string(), CompletionKind::Builtin)
                     .with_desc(crate::command_catalog::summary(name).unwrap_or("builtin"))
             })
             .collect(),
@@ -4313,6 +4312,14 @@ fn complete_directories(prefix: &str, state: &ShellState) -> Vec<Completion> {
     completions
 }
 
+/// Unlike std::fs::read_dir this also exposes . and .. in directory order.
+pub(crate) fn open_compgen_dir(dir: &str) -> nix::Result<nix::dir::Dir> {
+    use nix::fcntl::OFlag;
+    use nix::sys::stat::Mode;
+    let flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_DIRECTORY | OFlag::O_NONBLOCK;
+    nix::dir::Dir::open(dir, flags, Mode::empty())
+}
+
 /// A compgen word has already been through the shell. Keep the basename
 /// literal, including quotes and backslashes. No menu hints, case fallback
 /// or hidden-name suppression are needed in the script interface.
@@ -4374,11 +4381,8 @@ pub(crate) fn append_compgen_paths(
     // std::fs::read_dir removes `.` and `..`. Bash keeps them for an
     // explicit dot prefix, in their actual positions among hidden entries.
     if matches!(prefix, "." | "..") {
-        use nix::dir::{Dir, Type};
-        use nix::fcntl::OFlag;
-        use nix::sys::stat::Mode;
-        let flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_DIRECTORY | OFlag::O_NONBLOCK;
-        let Ok(entries) = Dir::open(dir.as_str(), flags, Mode::empty()) else {
+        use nix::dir::Type;
+        let Ok(entries) = open_compgen_dir(&dir) else {
             return;
         };
         for entry in entries.into_iter().take(MAX_PATH_SCAN_ENTRIES) {
@@ -7859,6 +7863,25 @@ mod tests {
         // rather than something wrong.
         assert!(action_candidates("helptopic", "", &mut state).is_empty());
         assert!(action_candidates("binding", "", &mut state).is_empty());
+    }
+
+    #[test]
+    fn builtin_actions_follow_enable_and_leave_double_brackets_to_keywords() {
+        let mut state = ShellState::new(false);
+        let has = |state: &mut ShellState, action: &str, name: &str| {
+            action_candidates(action, name, state)
+                .iter()
+                .any(|item| item.text == name)
+        };
+        assert!(has(&mut state, "builtin", "["));
+        assert!(!has(&mut state, "builtin", "[["));
+        assert!(has(&mut state, "keyword", "[["));
+        assert!(has(&mut state, "enabled", "reverse"));
+        let args = ["-n".into(), "reverse".into()];
+        assert_eq!(crate::builtins::run_builtin("enable", &args, &mut state), 0);
+        assert!(has(&mut state, "builtin", "reverse"));
+        assert!(has(&mut state, "disabled", "reverse"));
+        assert!(!has(&mut state, "enabled", "reverse"));
     }
 
     #[test]

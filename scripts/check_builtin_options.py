@@ -3,7 +3,8 @@
 
 Run with --jsh <candidate> [--bash <reference>]. Each case compares the
 exit status and both byte streams. Version-specific options run only when
-the reference supports them. Shell-specific diagnostics are redirected.
+the reference supports them. Use JSH_EXEC_COMPAT=5.2 for Bash 5.2 glob
+ordering. Shell-specific diagnostics are redirected.
 """
 import argparse
 from itertools import product
@@ -87,6 +88,40 @@ def cases(modern):
         for action in ("arrayvar", "variable"):
             yield (variables + f"compgen {output} -A {action} probe_; "
                    'echo "$?:${hits[*]}"'), b""
+        # The two shells provide different builtins. For shared prefixes
+        # compare the entire result, including duplicates across actions.
+        for action, word in product(
+            ("-b", "-A builtin", "-A enabled", "-A disabled",
+             "-A enabled -b -A disabled -A enabled", "-b -k -P pre -S post"),
+            ("read", "READ", "'['", "'[['"),
+        ):
+            yield (f"enable -n read readonly '['; compgen {output} {action} -- {word}; "
+                   'echo status=$?; printf "<%s>\\n" "${hits[@]}"'), b""
+        for action in ("enabled", "disabled"):
+            command = (f"compgen {output} -A {action} read; "
+                       'echo status=$?; printf "<%s>\\n" "${hits[@]}"')
+            yield f"{command}; enable -n read; {command}; enable read; {command}", b""
+        for setup, pattern in (
+            ("", "./read*"), ("", "read*/"), ("", "dots/*"), ("", "dots/.*"),
+            ("shopt -u globskipdots; ", "./dots/.*"), ("shopt -s dotglob; ", "dots/*"),
+            ("shopt -s nocaseglob; ", "READ-*"), ("", "missing/*"),
+        ):
+            yield (setup + f"compgen {output} -G '{pattern}' -- unrelated; "
+                   'echo status=$?; printf "<%s>\\n" "${hits[@]}"'), b""
+        # Exercise action order and fallback with both directory and builtin
+        # matches. The glob and word list contribute their own duplicates.
+        for action, modifier in product(
+            ("-d -A builtin", "-d -A enabled -A disabled",
+             "-df -A function -A variable -A arrayvar -A export -A alias -b"),
+            ("", "-o plusdirs", "-o dirnames", "-o default",
+             "-X '*' -o dirnames", "-X '*' -o default",
+             "-X '*' -o plusdirs -o default", "-X '!read*' -o dirnames -P pre -S post",
+             "-o nosort -P pre -S post", "-o plusdirs -W 'read reader' -G 'read*'"),
+        ):
+            yield ("read_arr=(abc); read_fn() { :; }; alias read_alias=true; "
+                   "export read_env=1; enable -n read; "
+                   f"compgen {output} {action} {modifier} -- read; "
+                   'echo status=$?; printf "<%s>\\n" "${hits[@]}"'), b""
         for option in options:
             yield (f"compgen {output} -W 'red blue' -o {option} r; "
                    'echo "$?:${hits[*]}"'), b""
@@ -121,6 +156,8 @@ def audit(root, bash, jsh):
             (path / filename).write_text('echo "${BASH_SOURCE[0]}:$#:$1:$2"; return 7\n')
     (root / "glob dir").mkdir()
     (root / "glob file").touch()
+    (root / "read-dir").mkdir()
+    (root / "read-file").touch()
     dots = root / "dots"
     dots.mkdir()
     (dots / ".name").touch()
@@ -130,13 +167,17 @@ def audit(root, bash, jsh):
     env = {"HOME": str(root / "alt"), "PATH": "lib:/usr/bin:/bin", "LC_ALL": "C"}
 
     def run(shell, code, data=b""):
-        r = subprocess.run([shell, "--norc", "-c", code, "probe"], cwd=root, env=env,
+        r = subprocess.run([shell, "--norc", "-c", code, "probe"], cwd=root,
+                           env=jsh_env if shell == jsh else env,
                            capture_output=True, input=data, timeout=5)
         return r.returncode, r.stdout, r.stderr
 
+    jsh_env = env.copy()
     version = run(bash, 'echo "$BASH_VERSION"')[1].decode().strip()
     if not version.startswith(("5.2.", "5.3.")):
         raise ValueError("expected a Bash 5.2 or 5.3 reference")
+    if version.startswith("5.2."):
+        jsh_env["JSH_EXEC_COMPAT"] = "5.2"
     total = differences = 0
     for code, data in cases(version.startswith("5.3.")):
         total += 1

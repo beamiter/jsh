@@ -144,11 +144,97 @@ fn parse(mut args: &[String]) -> Result<Option<Options<'_>>, String> {
     Ok(any.then_some(opts))
 }
 
+/// The same sorted names as `enable -a`, including native value commands.
+/// Disabling a builtin moves it between the two subsets but leaves it in -b.
+pub(crate) fn builtin_action_names<'a>(
+    action: &'a str,
+    state: &'a ShellState,
+) -> impl Iterator<Item = &'static str> + 'a {
+    super::toggleable_builtins().filter(move |name| match action {
+        "builtin" => true,
+        "disabled" => state.builtin_state.disabled.contains(*name),
+        "enabled" => !state.builtin_state.disabled.contains(*name),
+        _ => false,
+    })
+}
+
+fn append_glob_matches(pattern: &str, state: &ShellState, results: &mut Vec<String>) {
+    use crate::glob_match::{contains_extglob, CompiledPattern, MatchOptions};
+    let path = pattern.trim_end_matches('/');
+    let (prefix, basename) = path.split_at(path.rfind('/').map_or(0, |i| i + 1));
+    // A single directory can be read directly in native order. Keep the
+    // general walker for literal paths, wildcard parents and recursive **.
+    if prefix.contains(['*', '?', '[', '\\'])
+        || contains_extglob(prefix)
+        || (basename == "**" && state.shell_opts.globstar)
+        || !(basename.contains(['*', '?', '[']) || contains_extglob(basename))
+    {
+        if let Ok(paths) = glob::glob(pattern) {
+            results.extend(
+                paths
+                    .flatten()
+                    .filter_map(|path| path.into_os_string().into_string().ok()),
+            );
+        }
+        return;
+    }
+    let dir = if prefix.is_empty() { "." } else { prefix };
+    let Ok(entries) = crate::completer::open_compgen_dir(dir) else {
+        return;
+    };
+    let matcher = CompiledPattern::new(
+        basename,
+        MatchOptions {
+            extglob: state.shell_opts.extglob,
+            nocase: state.shell_opts.nocaseglob,
+        },
+    );
+    let bash52 = state.get_var("JSH_EXEC_COMPAT") == Some("5.2");
+    let dotglob = !bash52 && state.shell_opts.dotglob;
+    let skip_dots = super::shopt_enabled(state, "globskipdots");
+    let dirs_only = path.len() != pattern.len();
+    let start = results.len();
+    for entry in entries.into_iter().map_while(Result::ok) {
+        let Ok(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        let special = matches!(name, "." | "..");
+        if (special && skip_dots)
+            || !matcher.matches_filename(&matcher.prepare(name), !special && dotglob)
+        {
+            continue;
+        }
+        let mut value = format!("{prefix}{name}");
+        if dirs_only {
+            if !std::path::Path::new(&value).is_dir() {
+                continue;
+            }
+            value.push('/');
+        }
+        results.push(value);
+    }
+    // Bash 5.2 prepends each match. 5.3 sorts only the glob's contribution.
+    if bash52 {
+        results[start..].reverse();
+    } else {
+        results[start..].sort_unstable();
+    }
+}
+
 fn matches(opts: &Options<'_>, state: &mut ShellState) -> Vec<String> {
     let mut results = Vec::new();
     let directory_action = opts.actions.contains(&"directory");
     let mut directories = None;
     for &action in &opts.actions {
+        if matches!(action, "builtin" | "disabled" | "enabled") {
+            // Scripted matches need neither menu descriptions nor fuzzy ranking.
+            results.extend(
+                builtin_action_names(action, state)
+                    .filter(|name| name.starts_with(opts.word))
+                    .map(str::to_owned),
+            );
+            continue;
+        }
         if action == "keyword" {
             results.extend(
                 BASH_KEYWORDS
@@ -210,13 +296,7 @@ fn matches(opts: &Options<'_>, state: &mut ShellState) -> Vec<String> {
 
     // -G supplies its own pattern, independent of the typed word.
     if let Some(pattern) = opts.glob {
-        if let Ok(paths) = glob::glob(pattern) {
-            results.extend(
-                paths
-                    .flatten()
-                    .filter_map(|path| path.into_os_string().into_string().ok()),
-            );
-        }
+        append_glob_matches(pattern, state, &mut results);
     }
     if let Some(words) = opts.words {
         results.extend(crate::completer::literal_completion_words(words, opts.word));
