@@ -156,6 +156,27 @@ pub(crate) enum RowProjection {
     Filter(Box<super::FieldComparison>),
 }
 
+impl super::FieldComparison {
+    /// For `where n ... | get n` the predicate and output are the same
+    /// cell. Consume only validated, terminated integer records. On a miss
+    /// keep the single-field decoder for nested, escaped and mixed input.
+    pub(super) fn fold_integer_rows<'a>(
+        &self,
+        bytes: &'a [u8],
+        end: JsonRecordEnd,
+        row_number: &mut usize,
+        mut push: impl FnMut(Option<NumericValue>),
+    ) -> &'a [u8] {
+        NumberProjection::Field(&self.field).integer_rows(bytes, end, |cell| {
+            *row_number += 1;
+            if let Some(n) = cell.filter(|n| self.matches_integer(*n)) {
+                push(Some(NumericValue::Int(n)));
+            }
+            crate::signal::pending_status().is_none()
+        })
+    }
+}
+
 impl RowProjection {
     pub(crate) fn needs_record(&self) -> bool {
         matches!(self, Self::Columns(plan) if plan.needs_record())
@@ -708,6 +729,7 @@ enum LineFormat {
 pub(crate) struct LineParser {
     fold: Option<Box<super::JsonReduction>>,
     line_number: usize,
+    failed_window: usize,
     format: LineFormat,
     finished: bool,
 }
@@ -717,6 +739,7 @@ impl LineParser {
         Self {
             fold: None,
             line_number: 0,
+            failed_window: 0,
             format,
             finished: false,
         }
@@ -874,19 +897,32 @@ impl LineParser {
             let consumed = Self::buffered_numbers(numbers, fold, bytes, &mut self.line_number);
             return (consumed != 0).then_some((None, consumed));
         }
-        if let RowProjection::Columns(columns) = plan {
+        if matches!(plan, RowProjection::Columns(_)) || self.fold.is_some() {
             let mut push = self.fold.as_mut().map(|fold| fold.number_sink());
-            let mut rest = match &mut push {
-                Some(push) => columns.fold_integer_rows(
-                    bytes,
-                    JsonRecordEnd::Line,
-                    &mut self.line_number,
-                    push,
-                ),
-                None => bytes,
-            };
+            let mut rest = bytes;
+            // Limit failed layout probes on general JSON to once per 4 KiB.
+            // A refill or a successful run lets the next window try again.
+            if let Some(push) = &mut push {
+                if bytes.len() > self.failed_window || self.failed_window - bytes.len() >= 4096 {
+                    let end = JsonRecordEnd::Line;
+                    rest = match &*plan {
+                        RowProjection::Filter(test) => {
+                            test.fold_integer_rows(bytes, end, &mut self.line_number, push)
+                        }
+                        RowProjection::Columns(columns) => {
+                            columns.fold_integer_rows(bytes, end, &mut self.line_number, push)
+                        }
+                        RowProjection::Reduce(_) => unreachable!("handled by buffered_numbers"),
+                    };
+                    self.failed_window = if rest.len() == bytes.len() {
+                        bytes.len()
+                    } else {
+                        0
+                    };
+                }
+            }
             while !rest.is_empty() && crate::signal::pending_status().is_none() {
-                let Some((value, used)) = columns.compact_prefix(rest) else {
+                let Some((value, used)) = plan.compact_prefix(rest) else {
                     break;
                 };
                 let Some(len) = Self::line_length(rest, used) else {
@@ -1580,6 +1616,40 @@ mod reader_tests {
             let result = parser.fold.unwrap().finish_standalone().unwrap();
             assert_eq!(result, Value::Float(1006.25));
         }
+    }
+
+    #[test]
+    fn same_field_get_batches_reductions_but_keeps_prefix_reads_lazy() {
+        use crate::value_builtins::{FieldComparison, GetColumn, JsonReduction};
+
+        let plan = || {
+            let test = FieldComparison::new("n", "-gt", "5").unwrap();
+            let column = GetColumn::new(&["n".into()], Some(test)).unwrap();
+            LineParser::new(LineFormat::Json {
+                strict: true,
+                projection: Some(column.stream()),
+            })
+        };
+        let row = "{\"n\":8}\r\n";
+        let complete = format!("{row}{{\"n\":2}}\r\n").repeat(256);
+        let bytes = format!("{complete}{{\"n\":9}}\r");
+        let mut lazy = plan();
+        assert_eq!(
+            lazy.buffered_projection(bytes.as_bytes()),
+            Some((Some(Value::Int(8)), row.len()))
+        );
+        assert_eq!(lazy.line_number, 1);
+
+        let mut eager = plan();
+        let sum = JsonReduction::new("math", &["sum".into()]).unwrap();
+        eager.fold = Some(Box::new(sum));
+        assert_eq!(
+            eager.buffered_projection(bytes.as_bytes()),
+            Some((None, complete.len()))
+        );
+        assert_eq!(eager.line_number, 512);
+        let (total, n) = eager.fold.as_mut().unwrap().integer_total().unwrap();
+        assert_eq!((*total, *n), (2048, 256));
     }
 
     #[test]

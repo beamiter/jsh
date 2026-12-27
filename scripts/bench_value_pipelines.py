@@ -1187,6 +1187,25 @@ def main() -> None:
                     number(args.rows * (args.rows - 1) // 2),
                     path.name,
                 )
+            # Keep fallback layouts separate. A fast run over compact integers
+            # must not obscure costs on rows that need the general decoder.
+            for name, template in (
+                ("ndjson_filter_file", b'{"n":%d,"v":true,"tag":"text"}'),
+                ("ndjson_filter_nested", b'{"n":%d,"meta":{"v":true,"tag":"text","nested":[1,2,null]}}'),
+                ("ndjson_filter_escape", br'{"\u006e":%d,"v":true,"tag":"text"}'),
+                ("ndjson_filter_exponent", b'{"n":%de0,"v":true,"tag":"text"}'),
+                ("ndjson_filter_string", b'{"n":"%d","v":true,"tag":"text"}'),
+            ):
+                if args.case and name in args.case:
+                    path = work / (name + ".ndjson")
+                    with path.open("wb") as stream:
+                        for i in range(args.rows):
+                            stream.write(template % i + b"\n")
+                    reference = workloads["ndjson_filtered_sum"]
+                    workloads[name] = Case(
+                        reference.command.replace("from-ndjson", f"from-ndjson {path.name}"),
+                        reference.expected,
+                    )
             # Keep compact CRLF rows and rows needing the general decoder
             # separate. They exercise different framing and validation paths.
             for name, template in (
