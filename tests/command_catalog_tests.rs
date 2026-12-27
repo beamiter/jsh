@@ -125,6 +125,12 @@ fn user_defined_record_help_has_one_schema_on_both_routes() {
 fn help_includes_examples_in_text_and_in_record_details() {
     for (name, example) in [
         ("from-ndjson", "where status -ge 500 | math sum ms"),
+        ("open", "open requests.jsonl | where status -ge 500"),
+        ("local", "shopt -s localvar_inherit"),
+        ("declare", "-I to inherit"),
+        ("unset", "shopt -s localvar_unset"),
+        ("cd", "OLDPWD"),
+        ("pushd", "dirs -v"),
         ("mapfile", "mapfile -t rows"),
         ("readarray", "mapfile -t rows"),
         ("mapfile", "printf '%s' \"${rows[@]}\""),

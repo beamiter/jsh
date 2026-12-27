@@ -414,7 +414,8 @@ fn fallback_detail(name: &str) -> Option<&'static str> {
         "source" => "Use source -p lib:shared setup to search only the specified directories for a bare filename. An empty entry searches the current directory. Explicit ./, ../ and absolute paths bypass the search.",
         "compgen" => "Use compgen -V hits -W 'red rose blue' r to store matches in an indexed array without printing them. No matches clears the array and returns 1. Word lists support quoted and escaped spaces without running shell code.",
         "read" => "Use read -Er name for Bash 5.3 scripts reading from a pipe or file. Jsh accepts -E, -e and -i but does not run Readline during read.",
-        "cd" => "Use `cd -` to return to the previous directory.",
+        "cd" => "Use cd - to return to the previous directory in OLDPWD. In Jsh, cd +N and cd -N select a directory from the left or right of the dirs listing, starting at zero.",
+        "dirs" | "pushd" | "popd" => "Use dirs -v to see the stack. +0 is the current directory and -0 is the rightmost entry. Type + or - and press Tab to preview the destinations.",
         "exit" => "Without N, exits with the most recent command status.",
         "exec" => concat!(
             "Replace the current process, preserving its PID. Without a command, keep ",
@@ -428,7 +429,27 @@ fn fallback_detail(name: &str) -> Option<&'static str> {
         ),
         "export" => "Use -f to export a function to a Bash child. Use -n to remove the export attribute without deleting the value or definition.",
         "readonly" => "Use -f to prevent a function from being redefined or unset.",
-        "declare" | "typeset" => "Use -F to list functions, -fr to protect a function, -ft to inherit DEBUG and RETURN traps, and -fx to export it to Bash children.",
+        "declare" | "typeset" => concat!(
+            "Inside a function, use -g for a global variable or -I to inherit a value and ",
+            "attributes for a new local. Inheritance excludes the nameref attribute.\n\n",
+            "Use -F to list functions, -fr to protect a function, -ft to inherit DEBUG ",
+            "and RETURN traps, and -fx to export it to Bash children."
+        ),
+        "local" => concat!(
+            "Use local -I name to copy an outer value and its attributes except nameref. ",
+            "Enable this for new locals with shopt -s localvar_inherit. ",
+            "A new local shadows an outer name reference."
+        ),
+        "unset" => concat!(
+            "Use unset -n ref to remove the name reference itself. Use unset 'a[@]' to ",
+            "clear an indexed array while keeping its declaration. With shopt -s localvar_unset, ",
+            "unsetting a caller's local keeps outer values hidden until that caller returns."
+        ),
+        "open" => concat!(
+            "For a complete .json document, even take 1 checks the rest of the file. ",
+            "Files ending in .jsonl or .ndjson use strict line parsing and can stop early.\n\n",
+            "  open requests.jsonl | where status -ge 500 | math sum ms"
+        ),
         "echo" => "Use -n to omit the newline and -e to interpret escapes.",
         "printf" => concat!(
             "Write to stdout or assign with -v NAME. %q quotes a shell word, ",
