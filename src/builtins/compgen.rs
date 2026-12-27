@@ -161,9 +161,8 @@ fn matches(opts: &Options<'_>, state: &mut ShellState) -> Vec<String> {
         if matches!(action, "file" | "directory") {
             let dir = opts.word.rfind('/').map_or("", |i| &opts.word[..=i]);
             results.extend(
-                crate::completer::scan_completion_paths(opts.word, state)
+                crate::completer::scan_completion_paths(opts.word, state, action == "directory")
                     .into_iter()
-                    .filter(|c| action != "directory" || c.is_dir)
                     .map(|c| format!("{dir}{}", c.display.trim_end_matches('/')))
                     .filter(|s| s.starts_with(opts.word)),
             );

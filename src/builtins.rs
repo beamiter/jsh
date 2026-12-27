@@ -4325,7 +4325,7 @@ fn stack_index(spec: &str) -> Option<StackIndex> {
 fn resolve_stack_index(index: StackIndex, len: usize) -> Option<usize> {
     match index {
         StackIndex::FromTop(n) => (n < len).then_some(n),
-        StackIndex::FromBottom(n) => len.checked_sub(n + 1),
+        StackIndex::FromBottom(n) => len.checked_sub(1)?.checked_sub(n),
     }
 }
 
