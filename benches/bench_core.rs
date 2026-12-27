@@ -250,6 +250,20 @@ fn bench_expand(c: &mut Criterion) {
         b.iter(|| expand_word_to_string(black_box(&word), &mut state))
     });
 
+    for (label, text) in [
+        ("long_basename", "${path##*/}"),
+        ("long_suffix", "${path%.*}"),
+        ("long_replace", "${path//src*log/X}"),
+        ("long_slice", "${path: -4}"),
+    ] {
+        group.bench_function(label, |b| {
+            let mut state = make_expand_state();
+            state.set_var("path", &format!("src/{}.log", "雪".repeat(4096)));
+            let word = parse_word_parts(text);
+            b.iter(|| expand_word_to_string(black_box(&word), &mut state))
+        });
+    }
+
     group.bench_function("expand_word_with_glob", |b| {
         let mut state = make_expand_state();
         let word = parse_word_parts("/nonexistent/*.xyz");

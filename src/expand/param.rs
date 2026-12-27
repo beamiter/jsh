@@ -3,6 +3,7 @@
 //! operator bash applies to them, element by element for `@`/`*` lists.
 
 use crate::environment::{AbortKind, ShellState};
+use crate::glob_match::{CompiledPattern, MatchOptions};
 use crate::parser::ast::{Word, WordPart};
 use crate::parser::lexer::matching_subscript_end;
 use crate::variables::{
@@ -217,7 +218,7 @@ impl Base {
             Base::Unset => Base::Unset,
             Base::Scalar(s) => Base::Scalar(f(&s)),
             Base::List(mut list) => {
-                list.items = list.items.iter().map(|s| f(s)).collect();
+                list.items = list.items.into_iter().map(|s| f(&s)).collect();
                 Base::List(list)
             }
         }
@@ -582,18 +583,16 @@ fn apply_operator(
             let longest = op.len() > 1 && op.as_bytes()[1] == first;
             let pattern = &op[if longest { 2 } else { 1 }..];
             let pattern = expand_pattern_text(pattern, state);
-            let options = match_options(state, false);
+            let pattern = ParamPattern::new(&pattern, match_options(state, false));
             let prefix = first == b'#';
-            base.map(|value| strip_pattern(value, &pattern, prefix, longest, options))
+            base.map(|value| strip_pattern(value, &pattern, prefix, longest))
                 .into_result()
         }
         b'/' => {
             let Some(replace) = Replacement::parse(&op[1..], state) else {
                 return ParamResult::Unset;
             };
-            let options = match_options(state, true);
-            base.map(|value| replace.apply(value, options))
-                .into_result()
+            base.map(|value| replace.apply(value)).into_result()
         }
         b'^' | b',' | b'~' => {
             let all = op.len() > 1 && op.as_bytes()[1] == first;
@@ -603,8 +602,8 @@ fn apply_operator(
             } else {
                 Some(expand_pattern_text(pattern, state))
             };
-            let options = match_options(state, false);
-            base.map(|value| convert_case(value, first, all, pattern.as_deref(), options))
+            let pattern = pattern.map(|p| CompiledPattern::new(&p, match_options(state, false)));
+            base.map(|value| convert_case(value, first, all, pattern.as_ref()))
                 .into_result()
         }
         b':' => substring(spec.name, &op[1..], base, state),
@@ -651,8 +650,8 @@ fn assign_default(spec: &Spec<'_>, operand: &str, state: &mut ShellState) -> Par
     }
 }
 
-fn match_options(state: &ShellState, honor_nocasematch: bool) -> crate::glob_match::MatchOptions {
-    crate::glob_match::MatchOptions {
+fn match_options(state: &ShellState, honor_nocasematch: bool) -> MatchOptions {
+    MatchOptions {
         extglob: state.shell_opts.extglob,
         nocase: honor_nocasematch && nocasematch(state),
     }
@@ -674,44 +673,112 @@ fn expand_pattern_text(raw: &str, state: &mut ShellState) -> String {
     expand_pattern_word(&crate::parser::parse_word_parts(raw), state)
 }
 
-/// The text a pattern matches when it has no pattern characters at all, with
-/// its escapes removed. Such patterns (`${v//-/_}`, `${p%.txt}`) are the
-/// common case and are answered by plain string search instead of trying a
-/// glob match at every pair of positions.
-fn literal_pattern(pattern: &str, options: crate::glob_match::MatchOptions) -> Option<String> {
-    if options.nocase {
-        return None;
-    }
-    let mut literal = String::with_capacity(pattern.len());
-    let mut chars = pattern.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => literal.push(chars.next()?),
-            '*' | '?' | '[' => return None,
-            '(' if options.extglob => return None,
-            _ => literal.push(c),
+/// Prepare once per expansion, even for an array or the entire argument list.
+enum ParamPattern {
+    Literal(String),
+    Stars(StarPattern),
+    Glob(CompiledPattern),
+}
+
+impl ParamPattern {
+    fn new(pattern: &str, options: MatchOptions) -> Self {
+        let glob = || Self::Glob(CompiledPattern::new(pattern, options));
+        if options.nocase && !pattern.bytes().all(|b| b == b'*') {
+            return glob();
+        }
+        let mut text = String::with_capacity(pattern.len());
+        let mut stars = Vec::new();
+        let mut chars = pattern.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => match chars.next() {
+                    Some(escaped) => text.push(escaped),
+                    None => return glob(),
+                },
+                '*' => {
+                    if stars.last() != Some(&text.len()) {
+                        stars.push(text.len());
+                    }
+                }
+                '?' | '[' => return glob(),
+                '(' if options.extglob => return glob(),
+                _ => text.push(c),
+            }
+        }
+        if stars.is_empty() {
+            Self::Literal(text)
+        } else {
+            Self::Stars(StarPattern { text, stars })
         }
     }
-    Some(literal)
+}
+
+/// Literal runs separated by one or more unquoted stars. Store byte
+/// offsets in the unescaped text, never character offsets in the input.
+struct StarPattern {
+    text: String,
+    stars: Vec<usize>,
+}
+
+impl StarPattern {
+    /// Each inner run can take its first occurrence in the direction of
+    /// the scan. That leaves the most room for the remaining runs. Only
+    /// the final search needs to know which length was requested.
+    fn find(&self, value: &str, anchor: Anchor, longest: bool) -> Option<std::ops::Range<usize>> {
+        let head = &self.text[..*self.stars.first()?];
+        let tail = &self.text[*self.stars.last()?..];
+        let inner = self.stars.windows(2).map(|w| &self.text[w[0]..w[1]]);
+        if anchor == Anchor::End {
+            let mut rest = value.strip_suffix(tail)?;
+            for part in inner.rev() {
+                rest = rest.rsplit_once(part)?.0;
+            }
+            let start = if longest {
+                rest.find(head)
+            } else {
+                rest.rfind(head)
+            }?;
+            return Some(start..value.len());
+        }
+        let start = if anchor == Anchor::Start {
+            0
+        } else {
+            value.find(head)?
+        };
+        let mut rest = value[start..].strip_prefix(head)?;
+        for part in inner {
+            rest = rest.split_once(part)?.1;
+        }
+        let offset = if longest {
+            rest.rfind(tail)
+        } else {
+            rest.find(tail)
+        }?;
+        Some(start..value.len() - rest.len() + offset + tail.len())
+    }
 }
 
 /// `${v#pat}`, `${v##pat}`, `${v%pat}`, `${v%%pat}`.
-fn strip_pattern(
-    value: &str,
-    pattern: &str,
-    prefix: bool,
-    longest: bool,
-    options: crate::glob_match::MatchOptions,
-) -> String {
-    if let Some(literal) = literal_pattern(pattern, options) {
-        let stripped = if prefix {
-            value.strip_prefix(literal.as_str())
-        } else {
-            value.strip_suffix(literal.as_str())
-        };
-        return stripped.unwrap_or(value).to_string();
-    }
-    let compiled = crate::glob_match::CompiledPattern::new(pattern, options);
+fn strip_pattern(value: &str, pattern: &ParamPattern, prefix: bool, longest: bool) -> String {
+    let compiled = match pattern {
+        ParamPattern::Literal(literal) => {
+            let stripped = if prefix {
+                value.strip_prefix(literal)
+            } else {
+                value.strip_suffix(literal)
+            };
+            return stripped.unwrap_or(value).to_string();
+        }
+        ParamPattern::Stars(stars) => {
+            let anchor = if prefix { Anchor::Start } else { Anchor::End };
+            return match stars.find(value, anchor, longest) {
+                Some(range) if prefix => value[range.end..].to_string(),
+                Some(range) => value[..range.start].to_string(),
+                None => value.to_string(),
+            };
+        }
+        ParamPattern::Glob(compiled) => compiled,
+    };
     let chars = compiled.prepare(value);
     let bounds = char_bounds(value);
     let n = chars.len();
@@ -751,7 +818,8 @@ fn char_bounds(value: &str) -> Vec<usize> {
 
 /// A parsed `/pattern/replacement` operand.
 struct Replacement {
-    pattern: String,
+    pattern: ParamPattern,
+    anywhere: Option<CompiledPattern>,
     /// The replacement split at each unquoted `&`, which (with bash's
     /// default `patsub_replacement`) stands for the matched text.
     pieces: Vec<String>,
@@ -789,8 +857,32 @@ impl Replacement {
             return None;
         }
         let pieces = replacement_pieces(&replacement, state);
-        state.expansion_error.is_none().then_some(Replacement {
-            pattern,
+        if state.expansion_error.is_some() {
+            return None;
+        }
+        let options = match_options(state, true);
+        // In substitutions Bash checks a leading wildcard and a final
+        // star against the whole value, even if the final star is quoted.
+        // The leading wildcard can consume any prefix. Trims do not use
+        // this rule, and an extglob group is not a leading wildcard.
+        let anchor = if pattern.starts_with('*')
+            && pattern.ends_with(r"\*")
+            && !(options.extglob && pattern.starts_with("*("))
+        {
+            Anchor::End
+        } else {
+            anchor
+        };
+        let compiled = ParamPattern::new(&pattern, options);
+        let anywhere = match &compiled {
+            ParamPattern::Glob(glob) if anchor == Anchor::None && glob.fixed_len != Some(1) => {
+                Some(CompiledPattern::new(&format!("*{pattern}*"), options))
+            }
+            _ => None,
+        };
+        Some(Replacement {
+            pattern: compiled,
+            anywhere,
             pieces,
             global,
             anchor,
@@ -818,19 +910,29 @@ impl Replacement {
         }
     }
 
-    fn apply(&self, value: &str, options: crate::glob_match::MatchOptions) -> String {
-        if self.pattern.is_empty() {
+    fn apply(&self, value: &str) -> String {
+        let compiled = match &self.pattern {
             // An empty pattern matches only where it is anchored.
-            return match self.anchor {
-                Anchor::Start => format!("{}{}", self.render(""), value),
-                Anchor::End => format!("{}{}", value, self.render("")),
-                Anchor::None => value.to_string(),
-            };
-        }
-        if let Some(literal) = literal_pattern(&self.pattern, options) {
-            return self.apply_literal(value, &literal);
-        }
-        let compiled = crate::glob_match::CompiledPattern::new(&self.pattern, options);
+            ParamPattern::Literal(literal) if literal.is_empty() && self.anchor == Anchor::None => {
+                return value.to_owned();
+            }
+            ParamPattern::Literal(literal) => return self.apply_literal(value, literal),
+            ParamPattern::Stars(stars) => {
+                // The leftmost longest match ends at the last possible
+                // tail, so even a global substitution can match only once.
+                let Some(range) = stars.find(value, self.anchor, true) else {
+                    return value.to_owned();
+                };
+                let replacement = self.render(&value[range.clone()]);
+                return format!(
+                    "{}{}{}",
+                    &value[..range.start],
+                    replacement,
+                    &value[range.end..]
+                );
+            }
+            ParamPattern::Glob(compiled) => compiled,
+        };
         // A one-character class, wildcard or case-insensitive literal
         // can scan the original UTF-8 string without offset tables.
         if self.anchor == Anchor::None && compiled.fixed_len == Some(1) {
@@ -854,6 +956,15 @@ impl Replacement {
             return out;
         }
         let chars = compiled.prepare(value);
+        // A wildcard at the front makes the longest suffix either the
+        // entire value or no match. Do not retry a failed scan at every cut.
+        if self.anchor == Anchor::End && compiled.starts_with_star() {
+            return if compiled.matches(&chars) {
+                self.render(value)
+            } else {
+                value.to_owned()
+            };
+        }
         let bounds = char_bounds(value);
         let n = chars.len();
         // Longest first. Avoid allocating a vector of every candidate
@@ -885,11 +996,7 @@ impl Replacement {
             Anchor::None => {
                 // Most values contain no match at all; settle that with one
                 // scan before trying every start and end.
-                let anywhere = crate::glob_match::CompiledPattern::new(
-                    &format!("*{}*", self.pattern),
-                    options,
-                );
-                if !anywhere.matches(&chars) {
+                if self.anywhere.as_ref().is_some_and(|p| !p.matches(&chars)) {
                     return value.to_string();
                 }
                 let first = compiled.first_literal();
@@ -1035,17 +1142,10 @@ fn replacement_pieces(parts: &[WordPart], state: &mut ShellState) -> Vec<String>
 
 /// `${v^pat}`, `${v^^pat}`, `${v,pat}`, `${v,,pat}`, `${v~pat}`, `${v~~pat}`.
 /// The pattern is matched against each character; bash defaults it to `?`.
-fn convert_case(
-    value: &str,
-    op: u8,
-    all: bool,
-    pattern: Option<&str>,
-    options: crate::glob_match::MatchOptions,
-) -> String {
-    let compiled = pattern.map(|p| crate::glob_match::CompiledPattern::new(p, options));
+fn convert_case(value: &str, op: u8, all: bool, pattern: Option<&CompiledPattern>) -> String {
     let mut out = String::with_capacity(value.len());
     for (idx, c) in value.chars().enumerate() {
-        let eligible = (all || idx == 0) && compiled.as_ref().is_none_or(|p| p.matches(&[c]));
+        let eligible = (all || idx == 0) && pattern.is_none_or(|p| p.matches(&[c]));
         if !eligible {
             out.push(c);
             continue;
@@ -1100,6 +1200,26 @@ fn eval_arith_operand(text: &str, state: &mut ShellState) -> Option<i64> {
     Some(value.trim().parse().unwrap_or(0))
 }
 
+/// Locate only the requested UTF-8 boundary, counting negative indices
+/// from the end. The boundary just past the last character is valid.
+fn character_offset(value: &str, index: i64) -> Option<usize> {
+    if index == 0 {
+        return Some(0);
+    }
+    let skip = usize::try_from(index.unsigned_abs() - 1).ok()?;
+    if skip >= value.len() {
+        return None;
+    }
+    if index < 0 {
+        value.char_indices().nth_back(skip).map(|(i, _)| i)
+    } else {
+        value
+            .char_indices()
+            .nth(skip)
+            .map(|(i, c)| i + c.len_utf8())
+    }
+}
+
 /// `${v:offset}` / `${v:offset:length}`: substring of a scalar, slice of a
 /// list. Offset and length are arithmetic expressions.
 fn substring(name: &str, spec: &str, base: Base, state: &mut ShellState) -> ParamResult {
@@ -1141,18 +1261,7 @@ fn substring(name: &str, spec: &str, base: Base, state: &mut ShellState) -> Para
     match base {
         Base::Unset => ParamResult::Unset,
         Base::Scalar(value) => {
-            let bounds: Vec<usize> = value
-                .char_indices()
-                .map(|(i, _)| i)
-                .chain(std::iter::once(value.len()))
-                .collect();
-            let len = (bounds.len() - 1) as i64;
-            let start = if offset < 0 {
-                len.saturating_add(offset)
-            } else {
-                offset
-            };
-            if start < 0 || start > len {
+            let Some(start) = character_offset(&value, offset) else {
                 if let Some(star) = scalar_list_star {
                     return ParamResult::List {
                         items: Vec::new(),
@@ -1160,26 +1269,26 @@ fn substring(name: &str, spec: &str, base: Base, state: &mut ShellState) -> Para
                     };
                 }
                 return ParamResult::Scalar(String::new());
-            }
+            };
             let Ok(length) = evaluate_length(state) else {
                 return ParamResult::Unset;
             };
+            let rest = &value[start..];
             let end = match length {
-                None => len,
+                None => rest.len(),
                 Some(n) if n < 0 => {
-                    let end = len.saturating_add(n);
-                    if end < start {
+                    let Some(end) = character_offset(rest, n) else {
                         state.expansion_error = Some(format!(
                             "{}: substring expression < 0",
                             length_text.unwrap_or("").trim()
                         ));
                         return ParamResult::Unset;
-                    }
+                    };
                     end
                 }
-                Some(n) => start.saturating_add(n).min(len),
+                Some(n) => character_offset(rest, n).unwrap_or(rest.len()),
             };
-            ParamResult::Scalar(value[bounds[start as usize]..bounds[end as usize]].to_string())
+            ParamResult::Scalar(rest[..end].to_string())
         }
         Base::List(list) => {
             let star = list.star;

@@ -86,6 +86,12 @@ impl CompiledPattern {
         first.filter(|c| !self.options.nocase || !c.is_alphabetic())
     }
 
+    /// A leading wildcard can absorb any prefix before a suffix match.
+    /// An extended `*(...)` repetition does not have this property.
+    pub(crate) fn starts_with_star(&self) -> bool {
+        self.chars.first() == Some(&'*') && !(self.extglob && self.chars.get(1) == Some(&'('))
+    }
+
     /// Does the pattern match all of `value` (from [`Self::prepare`])?
     pub fn matches(&self, value: &[char]) -> bool {
         if self.extglob {
