@@ -204,3 +204,71 @@ fn directories_after_the_file_candidate_budget_remain_visible() {
     expected.sort();
     assert_eq!(files, expected);
 }
+
+#[test]
+fn compgen_directory_options_run_once_after_filtering_and_decoration() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    fs::create_dir(base.join("doc folder")).unwrap();
+    fs::write(base.join("doc.txt"), "").unwrap();
+    for (args, expected) in [
+        ("-o dirnames -W doc", vec!["[doc]"]),
+        ("-odirnames -W missing", vec!["doc folder"]),
+        ("-o dirnames -W doc -X '*'", vec!["doc folder"]),
+        ("-o plusdirs -W doc", vec!["[doc]", "doc folder"]),
+        ("-o plusdirs -o dirnames -W missing", vec!["doc folder"]),
+        (
+            "-o plusdirs -o plusdirs -d",
+            vec!["[doc folder]", "doc folder"],
+        ),
+        ("-o default -o dirnames", vec!["doc folder"]),
+    ] {
+        let script = format!("compgen {args} -P '[' -S ']' doc");
+        assert_eq!(run_in(base, &script, 0), expected, "{args}");
+    }
+}
+
+#[test]
+fn compgen_default_falls_back_to_raw_files_and_replaces_the_destination() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    fs::create_dir(base.join("pool")).unwrap();
+    fs::write(base.join("pool/report $x"), "").unwrap();
+    let script = r#"
+hits=(old)
+compgen -V hits -o dirnames -o default -P ignored -W unmatched pool/re
+echo "$?:${#hits[@]}:${hits[0]}"
+compgen -V hits -o plusdirs -o default pool/missing
+echo "$?:${#hits[@]}"
+"#;
+    assert_eq!(run_in(base, script, 0), ["0:1:pool/report $x", "1:0"]);
+    assert!(run_in(base, "compgen -o dirnames pool/re", 1).is_empty());
+    assert_eq!(
+        run_in(base, "compgen -o default -W pool/ready pool/re", 0),
+        ["pool/ready"]
+    );
+}
+
+#[test]
+fn compgen_treats_the_basename_as_data_and_includes_hidden_entries() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    fs::create_dir(base.join("pool")).unwrap();
+    fs::create_dir(base.join("pool/.hidden")).unwrap();
+    fs::write(base.join("pool/a'b"), "").unwrap();
+    fs::write(base.join(r"pool/c\d"), "").unwrap();
+    assert_eq!(run_in(base, "compgen -d pool/", 0), ["pool/.hidden"]);
+    assert_eq!(run_in(base, r#"compgen -f "pool/a'""#, 0), ["pool/a'b"]);
+    assert_eq!(
+        run_in(base, r"compgen -o default 'pool/c\'", 0),
+        [r"pool/c\d"]
+    );
+    // Word-list matching removes quoting before it decides to fall back.
+    assert_eq!(
+        run_in(base, r"compgen -o default -W pool/candidate 'pool/c\'", 0),
+        ["pool/candidate"]
+    );
+    let mut state = ShellState::new(false);
+    let items = menu(&format!("cat {}/pool/", base.display()), &mut state);
+    assert!(items.iter().all(|item| !item.display.starts_with('.')));
+}

@@ -3834,8 +3834,17 @@ fn complete_by_type(
 
 /// Preserve quoted and escaped spaces in compgen -W without executing
 /// the word list as a command.
-pub(crate) fn literal_completion_words(text: &str) -> impl Iterator<Item = String> + '_ {
-    quote_aware_words(text).into_iter().map(unescape_shell_word)
+pub(crate) fn literal_completion_words<'a>(
+    text: &'a str,
+    prefix: &str,
+) -> impl Iterator<Item = String> + 'a {
+    // Word lists compare against the dequoted word. Filesystem fallback
+    // must still receive the original spelling.
+    let prefix = unescape_shell_word(prefix);
+    quote_aware_words(text)
+        .into_iter()
+        .map(unescape_shell_word)
+        .filter(move |s| s.starts_with(&prefix))
 }
 
 /// One completion action — `complete -A <action>`, `compgen -A <action>`,
@@ -4301,9 +4310,61 @@ fn complete_directories(prefix: &str, state: &ShellState) -> Vec<Completion> {
     completions
 }
 
-/// Bash compgen keeps directory enumeration order. Only the interactive
-/// menu sorts the candidates by their escaped insertion text.
-pub(crate) fn scan_completion_paths(
+/// A compgen word has already been through the shell. Keep the basename
+/// literal, including quotes and backslashes. No menu hints, case fallback
+/// or hidden-name suppression are needed in the script interface.
+pub(crate) fn append_compgen_paths(
+    results: &mut Vec<String>,
+    word: &str,
+    state: &ShellState,
+    directories_only: bool,
+) {
+    if word.len() > MAX_COMPLETION_TEXT_BYTES {
+        return;
+    }
+    let (typed_dir, prefix) = word.split_at(word.rfind('/').map_or(0, |i| i + 1));
+    let dir = if typed_dir.is_empty() {
+        ".".to_owned()
+    } else if leading_path_expansion(typed_dir).is_some() {
+        let Some(path) = expand_completion_prefix(&unescape_shell_word(typed_dir), state) else {
+            return;
+        };
+        path
+    } else {
+        unescape_shell_word(typed_dir)
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    // Preserve enumeration order. Only directory requests need to stat
+    // symlink targets, and ordinary files never use a directory slot.
+    let start = results.len();
+    for entry in entries.flatten().take(MAX_PATH_SCAN_ENTRIES) {
+        let name = entry.file_name();
+        if !name.as_encoded_bytes().starts_with(prefix.as_bytes()) {
+            continue;
+        }
+        if directories_only && !entry_is_dir(&entry, entry.file_type().ok()) {
+            continue;
+        }
+        if let Ok(name) = name.into_string() {
+            results.push(if typed_dir.is_empty() {
+                name
+            } else {
+                format!("{typed_dir}{name}")
+            });
+            if results.len() - start == MAX_COMPLETION_ITEMS {
+                break;
+            }
+        }
+    }
+}
+
+fn entry_is_dir(entry: &fs::DirEntry, kind: Option<fs::FileType>) -> bool {
+    kind.is_some_and(|ft| ft.is_dir() || (ft.is_symlink() && entry.path().is_dir()))
+}
+
+fn scan_completion_paths(
     prefix: &str,
     state: &ShellState,
     directories_only: bool,
@@ -4408,8 +4469,7 @@ pub(crate) fn scan_completion_paths(
                 }
             }
             let file_type = entry.file_type().ok();
-            let is_dir = file_type
-                .is_some_and(|kind| kind.is_dir() || (kind.is_symlink() && entry.path().is_dir()));
+            let is_dir = entry_is_dir(&entry, file_type);
             // For `cd doc<TAB>`, doc.txt must neither hide Documents/ nor
             // use up a candidate or metadata slot before a directory.
             if directories_only && !is_dir {
