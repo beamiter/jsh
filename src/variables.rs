@@ -119,6 +119,11 @@ impl VarAttrs {
     /// A function adopted this local from a prefix assignment (`x=4 f`).
     /// Internal only. Its first unset can retain the export attribute.
     const FROM_PREFIX: Self = Self(1 << 10);
+    /// Bash 5.2 merges a prefix reached via a local reference at each
+    /// function return. Unsetting the binding clears the pending merge.
+    const PROPAGATE: Self = Self(1 << 11);
+    /// A temporary target is visible to ordinary lookup but not local -p.
+    pub(crate) const TEMP_TARGET: Self = Self(1 << 12);
 
     /// The case-conversion attributes, at most one of which is ever set.
     pub const CASE: Self = Self(Self::LOWER.0 | Self::UPPER.0 | Self::CAPITALIZE.0);
@@ -2223,13 +2228,15 @@ impl ShellState {
         // A temporary environment (`x=value f`) is not a local declaration.
         let keep_shadow = matches!(slot, Slot::Local(i)
             if !self.local_vars_stack[i].temporary
+                && !self.var_at(slot, name).is_some_and(|v| v.attrs.contains(VarAttrs::TEMP_TARGET))
                 && (Some(i) == self.function_scope()
                     || self.shell_opts.shopt_opts.get("localvar_unset") == Some(&true)));
         if keep_shadow {
             if let Some(var) = self.var_at_mut(slot, name) {
-                let exported_prefix = var
-                    .attrs
-                    .contains(VarAttrs::FROM_PREFIX.union(VarAttrs::EXPORT));
+                let exported_prefix = var.attrs.contains(VarAttrs::EXPORT)
+                    && var
+                        .attrs
+                        .intersects(VarAttrs::FROM_PREFIX.union(VarAttrs::PROPAGATE));
                 *var = Variable::default();
                 if exported_prefix {
                     var.attrs.insert(VarAttrs::EXPORT);
@@ -3294,7 +3301,51 @@ impl ShellState {
     }
 
     pub fn pop_local_scope(&mut self) {
-        self.detach_scope();
+        let Some(scope) = self.local_vars_stack.pop() else {
+            return;
+        };
+        for (name, var) in scope.vars {
+            if !scope.temporary && var.attrs.contains(VarAttrs::PROPAGATE) {
+                self.merge_reference_prefix(name, var);
+            } else {
+                self.sync_env(&name);
+            }
+        }
+    }
+
+    /// Each function receives a separate binding in Bash 5.2. A scalar
+    /// is converted by the receiving scope (including array element zero).
+    /// An array replaces the entire value. Assignments later in the
+    /// function therefore affect the value its caller eventually sees.
+    pub(crate) fn merge_reference_prefix(&mut self, name: String, mut incoming: Variable) {
+        let slot = self.function_scope().map_or(Slot::Global, Slot::Local);
+        incoming
+            .attrs
+            .remove(VarAttrs::PROPAGATE.union(VarAttrs::TEMP_TARGET));
+        let prior = self.var_at(slot, &name).map(|v| v.attrs);
+        if prior.is_some_and(|a| a.contains(VarAttrs::NAMEREF)) {
+            self.sync_env(&name);
+            return;
+        }
+        if slot != Slot::Global {
+            incoming.attrs.insert(VarAttrs::PROPAGATE);
+            if prior.is_none() {
+                incoming.attrs.insert(VarAttrs::TEMP_TARGET);
+            }
+        }
+        if prior.is_some_and(|a| a.contains(VarAttrs::READONLY)) {
+            crate::io_guard::diagnostic(format_args!("jsh: {name}: readonly variable"));
+        } else if incoming.is_array() {
+            let var = self.table_mut(slot).entry(name.clone()).or_default();
+            var.attrs.remove(VarAttrs::ARRAY.union(VarAttrs::ASSOC));
+            var.value = incoming.value;
+        } else if let Some(value) = incoming.scalar_value() {
+            self.assign_scalar_at(slot, &name, value, false);
+        }
+        if let Some(var) = self.var_at_mut(slot, &name) {
+            var.attrs.insert(incoming.attrs);
+        }
+        self.sync_env(&name);
     }
 
     fn restore_prefix(&mut self, scope: VarScope) {
@@ -3414,6 +3465,37 @@ impl ShellState {
         Some(result)
     }
 
+    /// During a prefixed integer declaration, arithmetic reads the raw
+    /// temporary text, but writes to the caller's integer slot. Reuse the
+    /// expansion context so side effects also update other prefix values.
+    pub(crate) fn try_assign_prefix_value_at(
+        &mut self,
+        slot: Slot,
+        name: &str,
+        prefix: &mut Variable,
+        append: bool,
+    ) -> AssignmentResult<()> {
+        let value = prefix.scalar_value().unwrap_or_default();
+        if !self
+            .var_at(slot, name)
+            .is_some_and(|var| var.attrs.contains(VarAttrs::INTEGER))
+        {
+            return self.try_assign_scalar_at(slot, name, value, append);
+        }
+        let index = self.local_vars_stack.len() - 1;
+        let scope = &mut self.local_vars_stack[index];
+        debug_assert!(scope.temporary && !scope.vars.contains_key(name));
+        scope.vars.insert(name.to_owned(), prefix.clone());
+        let outer = self.expanding_prefix.replace(PendingPrefix::Visible(index));
+        let result = self.try_assign_scalar_at(slot, name, value, append);
+        self.expanding_prefix = outer;
+        if let Some(updated) = self.local_vars_stack[index].vars.remove(name) {
+            *prefix = updated;
+        }
+        self.sync_env(name);
+        result
+    }
+
     /// Bash printf writes a directly named %n or -v target through the
     /// command's temporary binding. Drop just that shadow, leaving the
     /// caller's attributes, other prefix bindings and namerefs in effect.
@@ -3489,7 +3571,8 @@ impl ShellState {
                 .insert(name.to_owned(), var);
             return Ok(Slot::Local(scope));
         }
-        if self.local_vars_stack[scope].vars.contains_key(name) {
+        if let Some(var) = self.local_vars_stack[scope].vars.get_mut(name) {
+            var.attrs.remove(VarAttrs::TEMP_TARGET);
             return Ok(Slot::Local(scope));
         }
         let mut var = Variable::default();
@@ -3514,7 +3597,11 @@ impl ShellState {
                 // Copy the binding itself. A nameref contributes its target's
                 // spelling, never the ability to write through the reference.
                 var = outer.clone();
-                var.attrs.remove(VarAttrs::NAMEREF);
+                var.attrs.remove(
+                    VarAttrs::NAMEREF
+                        .union(VarAttrs::PROPAGATE)
+                        .union(VarAttrs::TEMP_TARGET),
+                );
                 if prefix.is_some() {
                     var.attrs.insert(VarAttrs::FROM_PREFIX);
                 }

@@ -219,7 +219,7 @@ pub(crate) fn expand_compound_argument(
     // An ordinary refusal (e.g. a readonly outer variable) does not stop
     // later words. The builtin will still see this name and report failure.
     // True expansion errors remain in state for the word loop to stop on.
-    let _ = declare_one(kind, &opts, raw, true, state);
+    let _ = declare_one(kind, &opts, raw, true, state, &mut Vec::new());
     split_operand(raw).name.to_string()
 }
 
@@ -254,6 +254,8 @@ fn declaration(kind: DeclKind, args: &[String], compound: &[usize], state: &mut 
     }
 
     let mut status = 0;
+    // Bash 5.2 defers merging prefixes reached through local namerefs.
+    let mut merge = Vec::new();
     for (offset, operand) in operands.iter().enumerate() {
         if kind == DeclKind::Local && operand == "-" {
             if !state.save_options_for_function() {
@@ -262,11 +264,19 @@ fn declaration(kind: DeclKind, args: &[String], compound: &[usize], state: &mut 
             continue;
         }
         let is_compound = compound.contains(&(first + offset));
-        if declare_one(kind, &opts, operand, is_compound, state).is_err() {
+        if declare_one(kind, &opts, operand, is_compound, state, &mut merge).is_err() {
             if let Some(code) = crate::executor::report_expansion_error(state) {
                 return code;
             }
             status = 1;
+        }
+    }
+    for name in merge {
+        if let Some(mut prefix) = state.command_prefix_variable(&name).cloned() {
+            if kind == DeclKind::Readonly {
+                prefix.attrs.insert(VarAttrs::READONLY);
+            }
+            state.merge_reference_prefix(name, prefix);
         }
     }
     status
@@ -466,7 +476,10 @@ fn print_locals(scope: usize, names: &[String], opts: &DeclOptions, state: &Shel
             if state.has_saved_options(true) {
                 writeln!(output, "local -")?;
             }
-            let mut entries: Vec<_> = locals.iter().collect();
+            let mut entries: Vec<_> = locals
+                .iter()
+                .filter(|(_, v)| !v.attrs.contains(VarAttrs::TEMP_TARGET))
+                .collect();
             entries.sort_unstable_by_key(|(name, _)| *name);
             for (name, var) in entries {
                 if opts.function_names && !var.is_array() {
@@ -487,10 +500,10 @@ fn print_locals(scope: usize, names: &[String], opts: &DeclOptions, state: &Shel
                     } else {
                         writeln!(output, "local -")?;
                     }
-                } else if let Some(var) = locals
-                    .get(name)
-                    .filter(|_| state.slot_of(name) == Some(Slot::Local(scope)))
-                {
+                } else if let Some(var) = locals.get(name).filter(|v| {
+                    !v.attrs.contains(VarAttrs::TEMP_TARGET)
+                        && state.slot_of(name) == Some(Slot::Local(scope))
+                }) {
                     writeln!(output, "{}", declare_line(name, var))?;
                 } else {
                     output.flush()?;
@@ -706,7 +719,26 @@ fn assign_attribute_value(
     value: &str,
     append: bool,
 ) -> Result<(), ()> {
-    if let Err((message, kind)) = state.try_assign_scalar(name, value, append) {
+    let result = state.try_assign_scalar(name, value, append);
+    attribute_result(state, result)
+}
+
+fn assign_prefix_value(
+    state: &mut ShellState,
+    name: &str,
+    prefix: &mut Variable,
+    append: bool,
+) -> Result<(), ()> {
+    let slot = state.slot_of(name).unwrap_or(Slot::Global);
+    let result = state.try_assign_prefix_value_at(slot, name, prefix, append);
+    attribute_result(state, result)
+}
+
+fn attribute_result(
+    state: &mut ShellState,
+    result: Result<(), (String, AbortKind)>,
+) -> Result<(), ()> {
+    if let Err((message, kind)) = result {
         if kind == AbortKind::Line {
             state.report_assignment_error(&message);
         } else {
@@ -714,6 +746,102 @@ fn assign_attribute_value(
         }
         return Err(());
     }
+    Ok(())
+}
+
+/// Find the assignment slot below the command's exported scalar.
+fn prefix_caller_slot(state: &ShellState, name: &str) -> Option<Slot> {
+    state.command_prefix_variable(name)?;
+    let scopes = &state.local_vars_stack;
+    Some(
+        scopes[..scopes.len() - 1]
+            .iter()
+            .rposition(|s| s.vars.contains_key(name))
+            .map_or(Slot::Global, Slot::Local),
+    )
+}
+
+/// Initializing a local nameref leaves the raw prefix on the reference
+/// itself. Its second write goes to the named variable. For a self-reference
+/// Bash looks outside the declaring function for that variable.
+fn promote_local_referent(
+    state: &mut ShellState,
+    name: &str,
+    value: &str,
+    attrs: VarAttrs,
+    explicit: bool,
+) -> Result<(), ()> {
+    let Some(Slot::Local(scope)) = state.slot_of(name) else {
+        return Ok(());
+    };
+    if state.find_variable(name).and_then(Variable::scalar_value) != Some(name) {
+        // A prefix on the new target supplies arithmetic reads during
+        // this write. Assignment and attributes belong to its caller.
+        if let Ok(target) = state.resolve_nameref(name) {
+            if let Some(slot) =
+                prefix_caller_slot(state, &target.name).filter(|_| target.subscript.is_none())
+            {
+                let previous = state.var_at(slot, &target.name);
+                if !previous.is_some_and(|v| v.attrs.contains(VarAttrs::NAMEREF)) {
+                    if !explicit && previous.is_some_and(|v| v.attrs.contains(VarAttrs::READONLY)) {
+                        diagnostic(format_args!("jsh: {}: readonly variable", target.name));
+                    } else {
+                        let result = state.try_assign_scalar_at(slot, &target.name, value, false);
+                        attribute_result(state, result)?;
+                    }
+                    state
+                        .var_at_mut(slot, &target.name)
+                        .ok_or(())?
+                        .attrs
+                        .insert(attrs);
+                    return Ok(());
+                }
+            }
+        }
+        if !explicit
+            && state
+                .resolved_variable(name)
+                .is_some_and(|v| v.attrs.contains(VarAttrs::READONLY))
+        {
+            diagnostic(format_args!("jsh: {name}: readonly variable"));
+            state.set_attrs(name, attrs, VarAttrs::NONE);
+            return Ok(());
+        }
+        return promote_reference_target(state, name, value, attrs);
+    }
+    let slot = state.local_vars_stack[..scope]
+        .iter()
+        .rposition(|s| s.vars.contains_key(name))
+        .map_or(Slot::Global, Slot::Local);
+    if let Some(outer) = state.var_at(slot, name) {
+        if outer.attrs.contains(VarAttrs::NAMEREF) {
+            if let Some(target) = outer
+                .scalar_value()
+                .filter(|s| is_valid_identifier(s))
+                .map(str::to_owned)
+            {
+                if !explicit
+                    && state
+                        .resolved_variable(&target)
+                        .is_some_and(|v| v.attrs.contains(VarAttrs::READONLY))
+                {
+                    diagnostic(format_args!("jsh: {target}: readonly variable"));
+                } else {
+                    assign_attribute_value(state, &target, value, false)?;
+                }
+                state.set_attrs(&target, attrs, VarAttrs::NONE);
+            }
+            return Ok(());
+        }
+        if !explicit && outer.attrs.contains(VarAttrs::READONLY) {
+            diagnostic(format_args!("jsh: {name}: readonly variable"));
+            return Ok(());
+        }
+    }
+    let mut prefix = Variable::exported(value);
+    let assigned = state.try_assign_prefix_value_at(slot, name, &mut prefix, false);
+    attribute_result(state, assigned)?;
+    state.var_at_mut(slot, name).ok_or(())?.attrs.insert(attrs);
     Ok(())
 }
 
@@ -728,6 +856,32 @@ fn promote_prefix(
     prefix: &mut Variable,
 ) -> Result<(), ()> {
     let name = operand.name;
+    if matches!(state.slot_of(name), Some(Slot::Local(_)))
+        && state
+            .find_variable(name)
+            .is_some_and(|v| v.attrs.contains(VarAttrs::NAMEREF) && v.scalar_value().is_some())
+    {
+        if opts.off.contains(VarAttrs::EXPORT) {
+            return operand.value.map_or(Ok(()), |value| {
+                if let Ok(target) = state.resolve_nameref(name) {
+                    if let Some(result) = state.with_exposed_prefix(&target.name, |state, _| {
+                        assign_attribute_value(state, name, value, operand.append)
+                    }) {
+                        return result;
+                    }
+                }
+                assign_attribute_value(state, name, value, operand.append)
+            });
+        }
+        if kind == DeclKind::Readonly {
+            prefix.attrs.insert(VarAttrs::READONLY);
+        }
+        if let Some(value) = operand.value {
+            prefix.value = VarValue::Scalar(value.to_owned());
+        }
+        let value = prefix.scalar_value().unwrap_or_default();
+        return promote_local_referent(state, name, value, prefix.attrs, operand.value.is_some());
+    }
     if state
         .find_variable(name)
         .is_some_and(|v| v.attrs.contains(VarAttrs::READONLY))
@@ -753,15 +907,24 @@ fn promote_prefix(
             .is_some_and(|v| v.attrs.contains(VarAttrs::NAMEREF) && v.scalar_value().is_some())
     };
     if bound_reference(state) {
+        if prefix.attrs.contains(VarAttrs::READONLY) && operand.value.is_some() {
+            return fail(kind, format!("{name}: readonly variable"));
+        }
         return Ok(());
     }
     if let Some(value) = operand.value {
         validate_attribute_operand(kind, opts, operand, state)?;
-        assign_attribute_value(state, name, value, operand.append)?;
         prefix.value = VarValue::Scalar(value.to_owned());
+        assign_prefix_value(state, name, prefix, operand.append)?;
+        if kind == DeclKind::Readonly {
+            prefix.attrs.insert(VarAttrs::READONLY);
+        }
         // The explicit write may have initialized a bare reference. Its
         // new referent has no corresponding temporary binding to promote.
         if bound_reference(state) {
+            if !opts.off.contains(VarAttrs::EXPORT) {
+                return promote_local_referent(state, name, value, prefix.attrs, false);
+            }
             return Ok(());
         }
     }
@@ -779,7 +942,7 @@ fn promote_prefix(
         // failing the attribute-only operand.
         return Ok(());
     }
-    assign_attribute_value(state, name, value, false)?;
+    assign_prefix_value(state, name, prefix, false)?;
     let slot = state.slot_of(name).ok_or(())?;
     let var = state.var_at_mut(slot, name).ok_or(())?;
     var.attrs.insert(VarAttrs::EXPORT);
@@ -865,12 +1028,56 @@ fn set_variable_attribute(
     assigned
 }
 
+/// A local nameref writes through a prefix on its target. Its attributes
+/// affect the temporary binding only. Bash 5.2 also merges that binding
+/// after the last operand, including when it was referenced by another name.
+fn local_reference_prefix(
+    opts: &DeclOptions,
+    operand: &Operand<'_>,
+    state: &mut ShellState,
+    merge: &mut Vec<String>,
+) -> Option<Result<(), ()>> {
+    if opts.on.intersects(VarAttrs::ARRAY.union(VarAttrs::ASSOC)) {
+        return None;
+    }
+    let owner = state.slot_of(operand.name)?;
+    let var = state.var_at(owner, operand.name)?;
+    if !var.attrs.contains(VarAttrs::NAMEREF) {
+        return None;
+    }
+    let target = var.scalar_value()?.to_owned();
+    // Keep the prefix visible to arithmetic, but write to the caller.
+    let slot = prefix_caller_slot(state, &target)?;
+    if state
+        .var_at(slot, &target)
+        .is_some_and(|v| v.attrs.contains(VarAttrs::NAMEREF))
+    {
+        return None;
+    }
+    if !opts.off.contains(VarAttrs::EXPORT)
+        && state.get_var("JSH_EXEC_COMPAT") == Some("5.2")
+        && state.function_scope().is_some()
+        && !merge.contains(&target)
+    {
+        merge.push(target.clone());
+    }
+    // A global reference writes to the temporary binding itself.
+    if owner == Slot::Global {
+        return None;
+    }
+    Some(operand.value.map_or(Ok(()), |value| {
+        let assigned = state.try_assign_scalar_at(slot, &target, value, operand.append);
+        attribute_result(state, assigned)
+    }))
+}
+
 fn declare_one(
     kind: DeclKind,
     opts: &DeclOptions,
     text: &str,
     is_compound: bool,
     state: &mut ShellState,
+    merge: &mut Vec<String>,
 ) -> Result<(), ()> {
     let operand = split_operand(text);
     if !is_valid_identifier(operand.name) {
@@ -882,6 +1089,11 @@ fn declare_one(
                 kind,
                 format!("`{}[{subscript}]': not a valid identifier", operand.name),
             );
+        }
+        if state.has_command_prefix && !is_compound {
+            if let Some(result) = local_reference_prefix(opts, &operand, state, merge) {
+                return result;
+            }
         }
         // Only typed or syntactic array initializers need the full
         // declaration machinery. Quoted scalar values stay literal.
@@ -1056,8 +1268,18 @@ fn declare_binding(
         .var_at(slot, &name)
         .expect("declaration_slot created it");
 
+    // Bash 5.3 also rejects changing a readonly variable's value type,
+    // even when the request repeats the existing type without a value.
+    let type_flags = VarAttrs::INTEGER
+        .union(VarAttrs::CASE)
+        .union(VarAttrs::ARRAY)
+        .union(VarAttrs::ASSOC);
     let readonly_conflict = current.attrs.contains(VarAttrs::READONLY)
-        && (operand.value.is_some() || opts.off.contains(VarAttrs::READONLY));
+        && (operand.value.is_some()
+            || opts.off.contains(VarAttrs::READONLY)
+            || (matches!(kind, DeclKind::Declare | DeclKind::Local)
+                && opts.on.union(opts.off).intersects(type_flags)
+                && state.get_var("JSH_EXEC_COMPAT") != Some("5.2")));
     let array_conflict = if opts.on.contains(VarAttrs::ARRAY) && current.is_assoc() {
         Some("cannot convert associative to indexed array")
     } else if opts.on.contains(VarAttrs::ASSOC) && current.is_indexed() {
@@ -1275,7 +1497,7 @@ fn declare_binding(
 fn promote_declared_scalar(
     state: &mut ShellState,
     name: &str,
-    prefix: &Variable,
+    prefix: &mut Variable,
 ) -> Result<(), ()> {
     if state
         .find_variable(name)
@@ -1285,40 +1507,76 @@ fn promote_declared_scalar(
         return Ok(());
     }
     let value = prefix.scalar_value().unwrap_or_default();
-    assign_attribute_value(state, name, value, false)?;
-    let first = state.slot_of(name).ok_or(())?;
+    let valid_target = |s: &str| is_valid_identifier(s) || split_subscripted(s).is_some();
+    let reference = state
+        .find_variable(name)
+        .filter(|v| v.attrs.contains(VarAttrs::NAMEREF));
+    if reference
+        .and_then(Variable::scalar_value)
+        .is_some_and(valid_target)
+    {
+        // An existing element reference already identifies the destination.
+        // Neither mark the reference itself nor evaluate its index twice.
+        return promote_reference_target(state, name, value, prefix.attrs);
+    }
+    let is_reference = reference.is_some();
+    let first = state.slot_of(name).unwrap_or(Slot::Global);
+    if is_reference {
+        // An empty or invalid reference can receive a new target directly.
+        state.var_at_mut(first, name).ok_or(())?.value = prefix.value.clone();
+    } else {
+        assign_prefix_value(state, name, prefix, false)?;
+    }
+    let value = prefix.scalar_value().unwrap_or_default();
     let var = state.var_at_mut(first, name).ok_or(())?;
     var.attrs.insert(prefix.attrs);
-    var.attrs.remove(VarAttrs::READONLY);
-    let reference = var.attrs.contains(VarAttrs::NAMEREF);
-    if reference && !(is_valid_identifier(value) || split_subscripted(value).is_some()) {
-        diagnostic(format_args!(
-            "jsh: declare: `{value}': not a valid identifier"
-        ));
-    } else if let Ok(target) = state.resolve_nameref(name) {
-        assign_attribute_value(state, name, value, false)?;
-        if target.name != name {
-            if let Some(slot) = state.slot_of(&target.name) {
-                state
-                    .var_at_mut(slot, &target.name)
-                    .ok_or(())?
-                    .attrs
-                    .insert(prefix.attrs);
-                state.sync_env(&target.name);
-            }
+    if is_reference {
+        state.sync_env(name);
+        if !valid_target(value) {
+            diagnostic(format_args!(
+                "jsh: declare: `{value}': not a valid identifier"
+            ));
+            return Ok(());
         }
-    } else {
-        diagnostic(format_args!(
-            "jsh: warning: {name}: circular name reference"
-        ));
+        return promote_reference_target(state, name, value, prefix.attrs);
     }
+    var.attrs.remove(VarAttrs::READONLY);
+    let result = assign_attribute_value(state, name, value, false);
     state
         .var_at_mut(first, name)
         .ok_or(())?
         .attrs
         .insert(prefix.attrs);
     state.sync_env(name);
-    Ok(())
+    result
+}
+
+fn promote_reference_target(
+    state: &mut ShellState,
+    name: &str,
+    value: &str,
+    attrs: VarAttrs,
+) -> Result<(), ()> {
+    let Ok(target) = state.resolve_nameref(name) else {
+        diagnostic(format_args!(
+            "jsh: warning: {name}: circular name reference"
+        ));
+        return Ok(());
+    };
+    let write = |state: &mut ShellState| {
+        assign_attribute_value(state, name, value, false)?;
+        let slot = state.slot_of(&target.name).ok_or(())?;
+        state
+            .var_at_mut(slot, &target.name)
+            .ok_or(())?
+            .attrs
+            .insert(attrs);
+        state.sync_env(&target.name);
+        Ok(())
+    };
+    state
+        .with_exposed_prefix(&target.name, |state, _| write(state))
+        .unwrap_or_else(|| write(state))
 }
 
 /// An explicit index is evaluated before rejecting a readonly write.

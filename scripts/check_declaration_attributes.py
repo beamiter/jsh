@@ -97,6 +97,108 @@ def programs():
     for value in ("bad name", "x", "a[i++]"):
         yield (f"i=0; declare -n x; x='{value}' declare -rx x; echo status=$? i=$i; "
                "declare -p x a 'bad name'; :")
+    yield from extended_prefix_cases()
+    yield from local_reference_cases()
+
+
+def extended_prefix_cases():
+    """Check repeated operands, temporary bindings, local scope and child exports."""
+    attributes = (
+        "-u x=before", "-i x=2", "-n x=y; y=old", "-n x=y; export y=old",
+        "-n x", "-A x=([0]=old)", "-a x=(old more)",
+    )
+    global_bindings = ("x=old", "export x=old", "readonly x=old") + tuple(
+        f"declare {spec}" for spec in attributes
+    )
+    local_bindings = ("local x=old", "local -x x=old", "local -r x=old") + tuple(
+        f"local {spec}" for spec in attributes
+    )
+    prefixes = ("x=temp", "x=temp y=side")
+    operands = (
+        "x x", "x x=b", "x=a x=b", "x+=a x+=b", "x=x", "x=i++", "x=y",
+        "x y", "y x", "x y=b", "x=1 y=2", "x=1 y=2 x+=3",
+        "bad-key x", "x bad-key", "x bad-key y",
+    )
+    declaration_operands = ("x", "x=b", "x+=c") + operands
+    inspect = "echo status=$? i=$i; declare -p x y z"
+
+    for binding, prefix, command, args in product(
+        global_bindings, prefixes + ("y=side x=temp", "x=a x=b"),
+        ("export", "export -n", "readonly"), operands,
+    ):
+        yield f"i=0; {binding}; {prefix} {command} {args}; {inspect}; :"
+
+    for binding, prefix, command, args in product(
+        global_bindings, prefixes, ("declare -x", "typeset -r", "declare -xr", "declare -ux"),
+        declaration_operands,
+    ):
+        yield f"i=0; {binding}; {prefix} {command} {args}; {inspect}; :"
+
+    # Inspect both the local binding and the caller after the function returns.
+    for binding, prefix, command, args in product(
+        local_bindings, prefixes, ("local", "declare -x", "local -r", "export", "readonly"),
+        declaration_operands,
+    ):
+        yield (f"i=0; x=outer; f() {{ {binding}; {prefix} {command} {args}; "
+               f"{inspect}; }}; f; declare -p x y z; :")
+
+    # An unset variable and an exported empty string differ in the child.
+    for binding, prefix, command in product(
+        (
+            "x=old; export side=orig", "export x=old; export y=yes", "declare -n x=y; y=old",
+            "declare -n x=y; export y=old", "declare -i x=2", 'declare -n x="y[0]"; y=(a b)',
+            "x=(a b)", "declare -n x",
+        ),
+        ("x=temp side=hidden", "x=1 y=2", "x=temp y=two side=hidden"),
+        (
+            "export x", "readonly x", "declare -x x", "declare -rx x", "export -n x",
+            "export -n x=b", "export x=updated", "export y", "readonly y", "declare -x y",
+            "declare -x x+=tail", "declare -r x y", "readonly x y", "export x y",
+            "export x side", "export invalid-key x", "declare -x x x+=tail",
+            "readonly -a x=value", "readonly -A x=value",
+        ),
+    ):
+        yield (f"{binding}; {prefix} {command}; echo status=$?; declare -p x y side; "
+               """/bin/sh -c 'echo "child=${x-unset}:${y-unset}:${side-unset}"'; :""")
+
+
+def local_reference_cases():
+    """Exercise prefix merging across local and global targets at function return."""
+    for target, prefix, command, args in product(
+        (
+            "y=old", "export y=old", "local y=old", "local -x y=old", ":",
+            "declare -gi y=4", "declare -gA y=([0]=old [1]=more)", "declare -ga y=(old more)",
+            "local -i y=5", "local -a y=(old more)", "local -A y=([0]=old [1]=more)",
+            "local -u y=old",
+        ),
+        ("x=temp", "x=temp y=side", "y=side", "y=side x=temp"),
+        ("export", "export -n", "readonly"),
+        (
+            "x", "x=b", "x+=c", "x x", "x x=b", "x=a x=b", "x+=a x+=b", "x=x", "x=i++",
+            "x=y", "x y", "y x", "x y=b", "x=1 y=2", "x=1 y=2 x+=3", "bad-key x",
+            "x bad-key", "x bad-key y", "x=b y", "x=b y=more", "x=b y+=more",
+            "y x=b", "y=more x=b", "y+=more x=b", "x=17", "x+=1",
+        ),
+    ):
+        yield (f"i=0; x=outer; f() {{ local -n x=y; {target}; {prefix} {command} {args}; "
+               "echo status=$? i=$i; declare -p x y z; }; f; declare -p x y z; :")
+
+    # An initially empty local reference can acquire a target during
+    # the command, including a second name with a temporary binding.
+    for outer, prefix, command, args in product(
+        (
+            ":", "x=old", "declare -u x=old", "declare -n x=y; y=old", "readonly y=old",
+            "declare -n y=z", "declare -ra y=(v)", "declare -i y=3", "declare -i x=3",
+        ),
+        ("x=temp", "x=temp y=side"),
+        ("export", "readonly", "export -n"),
+        (
+            "x=x", "x=y", "x=y x=b", "x x=b", "x=y x", "x=y x+=tail", "x x", "x+=y",
+            "x=a x=b", "x+=a x+=b", "x=y y=final", "x=a[i++]", "x=1", "x=x x", "x=a x=y",
+        ),
+    ):
+        yield (f"i=0; {outer}; f() {{ local -n x; {prefix} {command} {args}; "
+               "echo st=$? i=$i; declare -p x y z a b temp; }; f; declare -p x y z a b temp; :")
 
 
 def check(work: Path, bash: Path, jsh: Path) -> int:
@@ -119,7 +221,7 @@ def check(work: Path, bash: Path, jsh: Path) -> int:
 
     # One subshell per case isolates readonly names and arithmetic errors.
     # Batch launches so the full comparison is inexpensive to repeat.
-    cases = list(programs())
+    cases = list(dict.fromkeys(programs()))
     differences = 0
     for start in range(0, len(cases), 100):
         batch = cases[start:start + 100]

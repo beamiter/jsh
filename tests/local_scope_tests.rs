@@ -718,3 +718,177 @@ declare -p self
         "status=0\ndeclare -arx x=([0]=\"updated\")\nstatus=0\ndeclare -nx r=\"bad name\"\nr=bad name\nstatus=0\ndeclare -nrx self=\"self\"\n",
     );
 }
+
+#[test]
+fn prefix_promotion_through_an_element_evaluates_the_index_once() {
+    check(
+        r#"
+i=0
+declare -n x='y[i++]'
+y=(a b c)
+x=temp y=shadow declare -x x+=tail
+echo "i=$i"
+declare -p x y
+declare -n ref
+ref=temp dest=shadow declare -x ref=dest
+declare -p ref dest
+"#,
+        "i=1\ndeclare -n x=\"y[i++]\"\ndeclare -ax y=([0]=\"temptail\" [1]=\"b\" [2]=\"c\")\ndeclare -nx ref=\"dest\"\ndeclare -x dest=\"dest\"\n",
+    );
+}
+
+#[test]
+fn prefixed_integer_expressions_read_temporary_text_and_update_callers() {
+    check(
+        r#"
+i=0
+declare -i x=2
+x=3 export 'x=i++<2?x:10'
+echo "$x:$i"
+x=3 i=4 export x=i++
+echo "$x:$i"
+x=3 export 'x=x=7,4'
+echo "$x:$i"
+( x=3 export x=x; echo unreachable ) 2>/dev/null
+echo status=$?
+( x=3 declare -x x=x; echo unreachable ) 2>/dev/null
+echo status=$?
+"#,
+        "10:4\n5:6\n7:6\nstatus=1\nstatus=1\n",
+    );
+}
+
+#[test]
+fn readonly_type_changes_follow_the_selected_bash_version() {
+    check(
+        r#"
+readonly x=old
+declare -ux x 2>/dev/null
+echo status=$?
+declare -p x
+JSH_EXEC_COMPAT=5.2
+declare -ux x
+echo status=$?
+declare -p x
+"#,
+        "status=1\ndeclare -r x=\"old\"\nstatus=0\ndeclare -rxu x=\"old\"\n",
+    );
+}
+
+#[test]
+fn export_through_a_prefixed_local_reference_merges_in_bash_52() {
+    check(
+        r#"
+x=outer
+f() {
+    local -n x=y
+    y=old
+    x=temp export x+=suffix
+    declare -p x y
+}
+f
+declare -p x y
+JSH_EXEC_COMPAT=5.2
+f
+declare -p x y
+"#,
+        r#"declare -n x="y"
+declare -- y="oldsuffix"
+declare -- x="outer"
+declare -- y="oldsuffix"
+declare -n x="y"
+declare -x y="temp"
+declare -- x="outer"
+declare -x y="temp"
+"#,
+    );
+}
+
+#[test]
+fn a_prefixed_bare_local_reference_can_initialize_the_outer_target() {
+    check(
+        r#"
+x=outer
+f() {
+    local -n x
+    x=temp readonly x=y
+    declare -p x y
+}
+f
+declare -p x y
+"#,
+        "declare -n x=\"y\"\ndeclare -rx y=\"y\"\ndeclare -- x=\"outer\"\ndeclare -rx y=\"y\"\n",
+    );
+}
+
+#[test]
+fn bash_52_reference_prefixes_merge_at_each_function_return() {
+    check(
+        r#"
+JSH_EXEC_COMPAT=5.2
+y=global
+child() {
+    local -n x=y
+    x=temp export x
+    declare -p y
+}
+parent() {
+    local -u y=parent
+    child
+    declare -p y
+    y=after
+}
+parent
+declare -p y
+cancel() {
+    local -n x=y
+    x=hidden export x
+    unset y
+}
+cancel
+declare -p y
+clear_local() {
+    local -n x=y
+    local y=local
+    x=hidden export x
+    unset y
+    declare -p y
+}
+clear_local
+declare -p y
+items=(old second last)
+replace() {
+    local -n ref=items
+    local -a items=(first next)
+    ref=changed export ref
+}
+replace
+declare -p items
+"#,
+        r#"declare -x y="temp"
+declare -xu y="TEMP"
+declare -xu y="AFTER"
+declare -xu y="AFTER"
+declare -x y
+declare -xu y="AFTER"
+declare -ax items=([0]="changed" [1]="next")
+"#,
+    );
+}
+
+#[test]
+fn local_self_reference_keeps_the_outer_reference_intact() {
+    check(
+        r#"
+declare -n x=y
+y=old
+f() { local -n x; x=temp export x=x; }
+f
+declare -p x y
+g() { local -n ref; ref=temp y=side export -n ref=y ref+=tail; }
+g
+declare -p y
+"#,
+        "declare -n x=\"y\"\ndeclare -x y=\"x\"\ndeclare -x y=\"xtail\"\n",
+    );
+}

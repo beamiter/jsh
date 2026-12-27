@@ -1143,6 +1143,17 @@ attribute. Supplying a name changes the variable, even with `-p`.
 For example, `export -p mode=fast` sets and exports `mode`, and
 `readonly -p mode` then prevents changes to its value.
 
+A prefix on a declaration can persist in the caller. For example,
+`x=one export x` exports `one`. In `x=one declare -x x+=two`, the
+declaration appends to the temporary string and exports `onetwo`.
+The command `x=one export x+=two` promotes the assignment's right-hand
+side and exports `two`. Prefixes on unrelated variables remain temporary.
+As in Bash 5.3, `declare` rejects changes to the type or case attributes
+of a readonly variable. Use `JSH_EXEC_COMPAT=5.2` for the older behavior.
+This setting also selects Bash 5.2's handling of a prefix assigned through
+a function's local name reference. The temporary target can propagate to
+the caller when the function returns. Unsetting it cancels that write.
+
 ### Arguments in sourced files
 
 For a bare name, `source` and `.` search the shell's current `PATH`, including
@@ -2192,7 +2203,8 @@ same version as your reference Bash using `--printf-compat 5.2` or
 It includes binary widths, byte counts and incomplete UTF-8, and exits with
 status 1 for any mismatch. The declaration comparison checks assignment
 status and variable state for arrays, name references, command prefixes
-and local scopes against Bash 5.2 or 5.3. Run the standard comparisons with
+and local scopes in 12,116 cases against Bash 5.2 or 5.3. Run the standard
+comparisons with
 
 ```sh
 cargo test --test bash_differential_tests -- --ignored
