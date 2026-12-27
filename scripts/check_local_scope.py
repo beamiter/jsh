@@ -62,6 +62,27 @@ def programs():
         yield ("declare -i x=3; trap 'declare -p x y 2>/dev/null' EXIT; "
                f"{command} 'x=1/0' y=after; echo continued")
 
+    # A typed readonly assignment has a global declaration step followed
+    # by a separate attribute update in the visible scope. A scalar writes
+    # index zero, whereas a quoted compound replaces the declared array.
+    for outer, local, command, operand in product(
+        ("unset x", "x=outer", "declare -a x", "declare -A x=([k]=v)",
+         "declare -n x=y; y=(a b)"),
+        ("local x=inner", "local -a x=(left right)", "local -n x", "local -n x=z"),
+        ("readonly -a", "readonly -A"),
+        ("x=val", "x+=tail", "'x=(foo bar)'"),
+    ):
+        yield (f"{outer}; f() {{ {local}; {command} {operand}; echo status=$?; "
+               "declare -p x y z 2>/dev/null; }; f; declare -p x y z 2>/dev/null; :")
+
+    for command, value in product(("readonly -a", "readonly -A"), ("1/0", "bad name")):
+        yield ("declare -i x=3; trap 'declare -p x y 2>/dev/null' EXIT; "
+               f"{command} 'x={value}' y=after; echo continued")
+
+    for index, operand in product(("i++", "-1", "-4", "@", "1/0"), ("x=val", "'x=(a b)'")):
+        yield (f"i=0; declare -n x='y[{index}]'; y=(one two); readonly -a {operand}; "
+               "echo status=$? index=$i; declare -p x y")
+
     for reference, action, operator in product(
         ("declare -n x", "declare -n x=y; declare -n y", "declare -n x=y; declare -n y=x"),
         ("export", "export -n", "readonly", "readonly -a", "readonly -A"),

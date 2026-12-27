@@ -3379,6 +3379,41 @@ impl ShellState {
         result
     }
 
+    pub(crate) fn command_prefix_variable(&self, name: &str) -> Option<&Variable> {
+        if !self.has_command_prefix {
+            return None;
+        }
+        self.local_vars_stack
+            .last()
+            .filter(|s| s.temporary)?
+            .vars
+            .get(name)
+    }
+
+    /// Let a declaration update the caller without disturbing unrelated
+    /// prefix bindings. Keep this name in the temporary environment for
+    /// subsequent operands of the same command (including repeated names).
+    pub(crate) fn with_exposed_prefix<R>(
+        &mut self,
+        name: &str,
+        run: impl FnOnce(&mut Self, &mut Variable) -> R,
+    ) -> Option<R> {
+        if !self.has_command_prefix {
+            return None;
+        }
+        let scope = self.local_vars_stack.last_mut().filter(|s| s.temporary)?;
+        let (key, mut prefix) = scope.vars.remove_entry(name)?;
+        self.sync_env(name);
+        let result = run(self, &mut prefix);
+        self.local_vars_stack
+            .last_mut()
+            .expect("command prefix scope")
+            .vars
+            .insert(key, prefix);
+        self.sync_env(name);
+        Some(result)
+    }
+
     /// Bash printf writes a directly named %n or -v target through the
     /// command's temporary binding. Drop just that shadow, leaving the
     /// caller's attributes, other prefix bindings and namerefs in effect.
@@ -3446,6 +3481,14 @@ impl ShellState {
         let Some(scope) = self.function_scope() else {
             return Err("can only be used in a function".to_string());
         };
+        // A prefix on the declaration itself supplies a fresh binding,
+        // even when this function already has a local with that name.
+        if let Some(var) = self.command_prefix_variable(name).cloned() {
+            self.local_vars_stack[scope]
+                .vars
+                .insert(name.to_owned(), var);
+            return Ok(Slot::Local(scope));
+        }
         if self.local_vars_stack[scope].vars.contains_key(name) {
             return Ok(Slot::Local(scope));
         }

@@ -471,3 +471,250 @@ echo readonly=$?
         "named=1\nlisting=0\nfunction=1\nexport=1\nreadonly=1\n",
     );
 }
+
+#[test]
+fn typed_readonly_replaces_unresolved_references_and_marks_refused_targets() {
+    check(
+        r#"
+declare -n x=y
+declare -n y
+readonly -a x+=value
+declare -p x y
+declare -A map=([key]=kept)
+declare -n ref=map
+readonly -a ref=bad 2>/dev/null
+echo status=$?
+declare -p ref map
+"#,
+        r#"declare -ar x=([0]="value")
+declare -n y
+status=1
+declare -n ref="map"
+declare -Ar map=([key]="kept" )
+"#,
+    );
+}
+
+#[test]
+fn typed_readonly_distinguishes_element_writes_from_compound_assignments() {
+    check(
+        r#"
+i=0
+a=(old)
+declare -n ref='a[i++]'
+readonly -a ref=ignored 2>/dev/null
+echo "$?:$i"
+declare -p ref a
+b=(old)
+declare -n other='b[i++]'
+readonly -a 'other=(new more)' 2>/dev/null
+echo "$?:$i"
+declare -p other b
+"#,
+        r#"0:1
+declare -n ref="a[i++]"
+declare -ar a=([0]="old")
+0:1
+declare -n other="b[i++]"
+declare -ar b=([0]="new" [1]="more")
+"#,
+    );
+}
+
+#[test]
+fn typed_readonly_applies_global_and_visible_attributes_separately() {
+    check(
+        r#"
+declare -n x=target
+target=(global)
+y=outer
+f() {
+    local x=inner y=local
+    readonly -a x+=plus
+    readonly -A y=replaced
+    declare -p x y
+}
+f
+declare -p x target y
+"#,
+        r#"declare -ar x=([0]="innerplus")
+declare -r y="local"
+declare -n x="target"
+declare -ar target=([0]="global")
+declare -Ar y=([0]="replaced" )
+"#,
+    );
+}
+
+#[test]
+fn typed_readonly_integer_error_keeps_the_declaration_and_aborts_remaining_operands() {
+    check(
+        r#"
+(
+    declare -i x=3
+    trap 'declare -p x y 2>/dev/null' EXIT
+    readonly -a 'x=bad name' y=after
+    echo continued
+) 2>/dev/null
+echo status=$?
+"#,
+        "declare -air x=([0]=\"3\")\nstatus=1\n",
+    );
+}
+
+#[test]
+fn export_and_readonly_promote_only_named_prefix_bindings() {
+    check(
+        r#"
+x=old
+y=keep
+x=temp y=hidden export x
+declare -p x y
+x=temp export x+=b x+=c
+declare -p x
+x=temp export -n x+=end
+declare -p x
+x=temp export -n x
+declare -p x
+y=temp readonly -p y
+declare -p y
+/bin/sh -c 'echo "$x:$y"'
+"#,
+        r#"declare -x x="temp"
+declare -- y="keep"
+declare -x x="c"
+declare -x x="cend"
+declare -x x="cend"
+declare -rx y="temp"
+cend:temp
+"#,
+    );
+}
+
+#[test]
+fn prefixed_declarations_rebind_locals_and_distinguish_global_scope() {
+    check(
+        r#"
+x=old
+f() {
+    local -i x=4
+    x=temp declare -x x+=tail
+    declare -p x
+    x=two local x
+    declare -p x
+    x=last readonly x
+    declare -p x
+}
+f
+declare -p x
+x=prefix declare -x x+=tail
+declare -p x
+x=ignored declare -gx x
+declare -p x
+"#,
+        r#"declare -x x="temptail"
+declare -x x="two"
+declare -rx x="last"
+declare -- x="old"
+declare -x x="prefixtail"
+declare -x x="prefixtail"
+"#,
+    );
+}
+
+#[test]
+fn prefix_promotion_distinguishes_references_from_their_targets() {
+    check(
+        r#"
+declare -n x
+x=target export x
+declare -p x
+declare -n r
+r=tmp readonly r=dest
+declare -p r
+declare -n a=b
+b=old
+a=one export a
+declare -p a b
+a=two declare -r a
+declare -p a b
+"#,
+        r#"declare -nx x="target"
+declare -n r="dest"
+declare -n a="b"
+declare -- b="old"
+declare -n a="b"
+declare -rx b="two"
+"#,
+    );
+}
+
+#[test]
+fn promoted_prefix_writes_apply_integer_and_array_attributes() {
+    check(
+        r#"
+declare -i i=1 x=0
+x=i++ export x
+echo "$x:$i"
+x=tmp export x+=i++
+echo "$x:$i"
+x=tmp export -n x+=i++
+echo "$x:$i"
+x=i++ declare -x x
+echo "$x:$i"
+declare -a a=(zero one)
+a=first export a
+declare -p a
+"#,
+        r#"1:2
+3:4
+7:5
+6:7
+declare -ax a=([0]="first" [1]="one")
+"#,
+    );
+}
+
+#[test]
+fn exported_prefix_respects_the_callers_local_scope() {
+    check(
+        r#"
+x=outer
+f() {
+    local x=local
+    x=inside export x
+    /bin/sh -c 'echo "$x"'
+    x=temporary export -n x=again
+    declare -p x
+}
+f
+declare -p x
+"#,
+        r#"inside
+declare -x x="again"
+declare -- x="outer"
+"#,
+    );
+}
+
+#[test]
+fn repeated_readonly_and_invalid_reference_prefixes_keep_the_correct_environment() {
+    check(
+        r#"
+x=old
+x=temp readonly -a x=updated x 2>/dev/null
+echo status=$?
+declare -p x
+declare -n r
+r="bad name" declare -x r 2>/dev/null
+echo status=$?
+declare -p r
+/usr/bin/env | grep -E '^(r|bad name)='
+declare -n self
+self=self declare -rx self 2>/dev/null
+echo status=$?
+declare -p self
+"#,
+        "status=0\ndeclare -arx x=([0]=\"updated\")\nstatus=0\ndeclare -nx r=\"bad name\"\nr=bad name\nstatus=0\ndeclare -nrx self=\"self\"\n",
+    );
+}

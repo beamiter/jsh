@@ -666,17 +666,13 @@ fn declaration_prior_variable<'a>(
     }
 }
 
-/// Export and readonly perform ordinary assignments before setting attributes.
-/// The attribute step is independent: even a refused write to a readonly
-/// value can change whether that value reaches the child environment.
-fn set_variable_attribute(
+fn validate_attribute_operand(
     kind: DeclKind,
     opts: &DeclOptions,
     operand: &Operand<'_>,
     state: &mut ShellState,
 ) -> Result<(), ()> {
     let name = operand.name;
-    let mut assigned = Ok(());
     if let Some(value) = operand.value {
         if let Some(reference) = state
             .find_variable(name)
@@ -700,16 +696,123 @@ fn set_variable_attribute(
                 return fail(kind, "`': not a valid identifier".to_string());
             }
         }
-        if let Err((message, error_kind)) = state.try_assign_scalar(name, value, operand.append) {
-            // An expansion error stops this command before attributes
-            // or later operands are applied. A readonly refusal does not.
-            if error_kind != AbortKind::Line {
-                state.raise_expansion_error(message, error_kind);
-                return Err(());
-            }
+    }
+    Ok(())
+}
+
+fn assign_attribute_value(
+    state: &mut ShellState,
+    name: &str,
+    value: &str,
+    append: bool,
+) -> Result<(), ()> {
+    if let Err((message, kind)) = state.try_assign_scalar(name, value, append) {
+        if kind == AbortKind::Line {
             state.report_assignment_error(&message);
-            assigned = Err(());
+        } else {
+            state.raise_expansion_error(message, kind);
         }
+        return Err(());
+    }
+    Ok(())
+}
+
+/// Export and readonly assign an explicit operand in the caller first.
+/// Setting an attribute then promotes the raw temporary value as a new
+/// assignment, even for +=. With -n only the explicit write survives.
+fn promote_prefix(
+    kind: DeclKind,
+    opts: &DeclOptions,
+    operand: &Operand<'_>,
+    state: &mut ShellState,
+    prefix: &mut Variable,
+) -> Result<(), ()> {
+    let name = operand.name;
+    if state
+        .find_variable(name)
+        .is_some_and(|v| v.attrs.contains(VarAttrs::READONLY))
+    {
+        // A previous operand (or typed global declaration) already set
+        // readonly. Bash warns on the repeated promotion but still exports.
+        diagnostic(format_args!("jsh: {name}: readonly variable"));
+        if operand.value.is_some() {
+            return Err(());
+        }
+        let slot = state.slot_of(name).ok_or(())?;
+        state
+            .var_at_mut(slot, name)
+            .ok_or(())?
+            .attrs
+            .insert(VarAttrs::EXPORT);
+        state.sync_env(name);
+        return Ok(());
+    }
+    let bound_reference = |state: &ShellState| {
+        state
+            .find_variable(name)
+            .is_some_and(|v| v.attrs.contains(VarAttrs::NAMEREF) && v.scalar_value().is_some())
+    };
+    if bound_reference(state) {
+        return Ok(());
+    }
+    if let Some(value) = operand.value {
+        validate_attribute_operand(kind, opts, operand, state)?;
+        assign_attribute_value(state, name, value, operand.append)?;
+        prefix.value = VarValue::Scalar(value.to_owned());
+        // The explicit write may have initialized a bare reference. Its
+        // new referent has no corresponding temporary binding to promote.
+        if bound_reference(state) {
+            return Ok(());
+        }
+    }
+    if opts.off.contains(VarAttrs::EXPORT) {
+        return Ok(());
+    }
+    let value = prefix.scalar_value().unwrap_or_default();
+    let replacement = Operand {
+        value: Some(value),
+        append: false,
+        ..*operand
+    };
+    if validate_attribute_operand(kind, opts, &replacement, state).is_err() {
+        // A bad target supplied only by the prefix is diagnosed without
+        // failing the attribute-only operand.
+        return Ok(());
+    }
+    assign_attribute_value(state, name, value, false)?;
+    let slot = state.slot_of(name).ok_or(())?;
+    let var = state.var_at_mut(slot, name).ok_or(())?;
+    var.attrs.insert(VarAttrs::EXPORT);
+    if kind == DeclKind::Readonly {
+        var.attrs.insert(VarAttrs::READONLY);
+    }
+    state.sync_env(name);
+    Ok(())
+}
+
+/// Export and readonly perform ordinary assignments before setting attributes.
+/// The attribute step is independent: even a refused write to a readonly
+/// value can change whether that value reaches the child environment.
+fn set_variable_attribute(
+    kind: DeclKind,
+    opts: &DeclOptions,
+    operand: &Operand<'_>,
+    state: &mut ShellState,
+) -> Result<(), ()> {
+    let name = operand.name;
+    if let Some(result) = state.with_exposed_prefix(name, |state, prefix| {
+        promote_prefix(kind, opts, operand, state, prefix)
+    }) {
+        return result;
+    }
+    validate_attribute_operand(kind, opts, operand, state)?;
+    let assigned = operand.value.map_or(Ok(()), |value| {
+        assign_attribute_value(state, name, value, operand.append)
+    });
+    // A readonly refusal still permits changing the export flag. An
+    // expansion failure aborts the entire command before changing flags.
+    if state.expansion_error.is_some() {
+        return Err(());
     }
     let target = match state.resolve_nameref(name) {
         Ok(target) => target,
@@ -787,9 +890,47 @@ fn declare_one(
         {
             return set_variable_attribute(kind, opts, &operand, state);
         }
+        if !is_compound {
+            // With a typed assignment, readonly first makes a global
+            // declaration (-gra or -grA), then marks the visible name.
+            // Even a refused array conversion still runs the second step.
+            let global = DeclOptions {
+                global: true,
+                on: opts.on,
+                ..DeclOptions::default()
+            };
+            let declare = |state: &mut ShellState| {
+                declare_binding(kind, &global, &operand, text, false, state)
+            };
+            let result = state
+                .with_exposed_prefix(operand.name, |state, _| declare(state))
+                .unwrap_or_else(|| declare(state));
+            if state.expansion_error.is_some() {
+                return result;
+            }
+            let bare = Operand {
+                value: None,
+                ..operand
+            };
+            return result.and(set_variable_attribute(kind, opts, &bare, state));
+        }
     }
+    declare_binding(kind, opts, &operand, text, is_compound, state)
+}
+
+fn declare_binding(
+    kind: DeclKind,
+    opts: &DeclOptions,
+    operand: &Operand<'_>,
+    text: &str,
+    is_compound: bool,
+    state: &mut ShellState,
+) -> Result<(), ()> {
     let mut name = Cow::Borrowed(operand.name);
     let mut element_target = None;
+    let typed_readonly =
+        kind == DeclKind::Readonly && opts.on.intersects(VarAttrs::ARRAY.union(VarAttrs::ASSOC));
+    let mut readonly_subscript = None;
 
     // A new local shadows an outer nameref. Only a reference in the
     // declaration's own scope can redirect a local or global declaration.
@@ -831,20 +972,27 @@ fn declare_one(
                 Ok(target) if target.subscript.is_none() => {
                     // An explicitly typed array replaces the original name
                     // when its reference chain ends at an unset nameref.
-                    let replace_reference = kind == DeclKind::Readonly
-                        && is_compound
-                        && opts.on.intersects(VarAttrs::ARRAY.union(VarAttrs::ASSOC))
-                        && state.find_variable(&target.name).is_some_and(|var| {
-                            var.attrs.contains(VarAttrs::NAMEREF) && var.scalar_value().is_none()
-                        });
+                    let replace_reference = typed_readonly
+                        && declaration_prior_variable(kind, opts, &target.name, state).is_some_and(
+                            |var| {
+                                var.attrs.contains(VarAttrs::NAMEREF)
+                                    && var.scalar_value().is_none()
+                            },
+                        );
                     if !replace_reference {
                         name = Cow::Owned(target.name);
                     }
                 }
                 Ok(target) if is_compound => element_target = Some(target),
+                Ok(target) if typed_readonly => {
+                    name = Cow::Owned(target.name);
+                    readonly_subscript = target.subscript;
+                }
                 Ok(_) => {}
                 Err(message)
-                    if is_compound && matches!(kind, DeclKind::Export | DeclKind::Readonly) =>
+                    if typed_readonly
+                        || (is_compound
+                            && matches!(kind, DeclKind::Export | DeclKind::Readonly)) =>
                 {
                     diagnostic(format_args!("jsh: warning: {message}"));
                 }
@@ -885,6 +1033,11 @@ fn declare_one(
         return Err(());
     }
 
+    let new_typed_array = typed_readonly
+        && opts.global
+        && state
+            .var_at(Slot::Global, &name)
+            .is_none_or(|var| var.attrs.contains(VarAttrs::NAMEREF));
     let slot = match declaration_slot(kind, opts, &name, state) {
         Ok(slot) => slot,
         Err(message) => {
@@ -893,6 +1046,12 @@ fn declare_one(
             return fail(kind, message);
         }
     };
+    if new_typed_array {
+        // An unresolved reference is replaced with a fresh declaration.
+        *state
+            .var_at_mut(slot, &name)
+            .expect("declaration slot exists") = Variable::default();
+    }
     let current = state
         .var_at(slot, &name)
         .expect("declaration_slot created it");
@@ -1019,7 +1178,7 @@ fn declare_one(
             on.contains(VarAttrs::ARRAY),
             on.contains(VarAttrs::ASSOC),
         ) {
-            (_, _, assoc) if fresh_array => {
+            (_, _, assoc) if fresh_array || new_typed_array => {
                 var.value = if assoc {
                     VarValue::Assoc(crate::variables::AssocArray::new())
                 } else {
@@ -1040,16 +1199,43 @@ fn declare_one(
         }
     }
 
-    let assigned = assign_operand(
-        kind,
-        opts,
-        &name,
-        slot,
-        &operand,
-        text,
-        expanded_elements,
-        state,
-    );
+    // A quoted compound assignment binds the whole array. An ordinary
+    // element assignment sees the newly installed readonly attribute.
+    let element = readonly_subscript.as_deref().filter(|_| {
+        !operand
+            .value
+            .is_some_and(|v| v.starts_with('(') && v.ends_with(')'))
+    });
+    let assigned = if let Some(index) = element {
+        state
+            .var_at_mut(slot, &name)
+            .expect("declaration slot exists")
+            .attrs
+            .insert(VarAttrs::READONLY);
+        readonly_element(&name, slot, index, operand, state)
+    } else {
+        // For an existing indexed target, Bash uses the original spelling
+        // for the element write. New arrays and temporary bindings use
+        // the resolved name, so the temporary element can be discarded.
+        let index_name =
+            if typed_readonly && !new_typed_array && state.command_prefix_variable(&name).is_none()
+            {
+                operand.name
+            } else {
+                &name
+            };
+        assign_operand(
+            kind,
+            opts,
+            &name,
+            index_name,
+            slot,
+            operand,
+            text,
+            expanded_elements,
+            state,
+        )
+    };
 
     if opts.on.contains(VarAttrs::READONLY) && state.expansion_error.is_none() {
         if let Some(var) = state.var_at_mut(slot, &name) {
@@ -1057,7 +1243,132 @@ fn declare_one(
         }
     }
     state.sync_env(&name);
+    if state.has_command_prefix
+        && assigned.is_ok()
+        && kind == DeclKind::Declare
+        && !opts.global
+        && state.function_scope().is_none()
+        && opts
+            .on
+            .intersects(VarAttrs::EXPORT.union(VarAttrs::READONLY))
+        && !opts.on.intersects(
+            VarAttrs::ARRAY
+                .union(VarAttrs::ASSOC)
+                .union(VarAttrs::NAMEREF),
+        )
+        && operand.subscript.is_none()
+        && !is_compound
+    {
+        if let Some(result) = state.with_exposed_prefix(&name, |state, prefix| {
+            promote_declared_scalar(state, &name, prefix)
+        }) {
+            return result;
+        }
+    }
     assigned
+}
+
+/// A top-level declare -x/-r first edits the temporary string (so +=
+/// includes that string), then binds it in the caller. Bash binds again
+/// as the temporary environment is merged. Both writes are observable
+/// for integer expressions with side effects and newly bound references.
+fn promote_declared_scalar(
+    state: &mut ShellState,
+    name: &str,
+    prefix: &Variable,
+) -> Result<(), ()> {
+    if state
+        .find_variable(name)
+        .is_some_and(|v| v.attrs.contains(VarAttrs::READONLY))
+    {
+        diagnostic(format_args!("jsh: {name}: readonly variable"));
+        return Ok(());
+    }
+    let value = prefix.scalar_value().unwrap_or_default();
+    assign_attribute_value(state, name, value, false)?;
+    let first = state.slot_of(name).ok_or(())?;
+    let var = state.var_at_mut(first, name).ok_or(())?;
+    var.attrs.insert(prefix.attrs);
+    var.attrs.remove(VarAttrs::READONLY);
+    let reference = var.attrs.contains(VarAttrs::NAMEREF);
+    if reference && !(is_valid_identifier(value) || split_subscripted(value).is_some()) {
+        diagnostic(format_args!(
+            "jsh: declare: `{value}': not a valid identifier"
+        ));
+    } else if let Ok(target) = state.resolve_nameref(name) {
+        assign_attribute_value(state, name, value, false)?;
+        if target.name != name {
+            if let Some(slot) = state.slot_of(&target.name) {
+                state
+                    .var_at_mut(slot, &target.name)
+                    .ok_or(())?
+                    .attrs
+                    .insert(prefix.attrs);
+                state.sync_env(&target.name);
+            }
+        }
+    } else {
+        diagnostic(format_args!(
+            "jsh: warning: {name}: circular name reference"
+        ));
+    }
+    state
+        .var_at_mut(first, name)
+        .ok_or(())?
+        .attrs
+        .insert(prefix.attrs);
+    state.sync_env(name);
+    Ok(())
+}
+
+/// An explicit index is evaluated before rejecting a readonly write.
+/// Bash reports that refusal but only an invalid index fails the
+/// declaration. A visible local can still receive a global element write.
+fn readonly_element(
+    name: &str,
+    slot: Slot,
+    subscript: &str,
+    operand: &Operand<'_>,
+    state: &mut ShellState,
+) -> Result<(), ()> {
+    let key = crate::expand::expand_subscript_text(subscript, state);
+    if state.expansion_error.is_some() {
+        return Err(());
+    }
+    let assoc = state.is_assoc(name);
+    if subscript.is_empty() || (!assoc && matches!(subscript, "@" | "*")) {
+        state.report_assignment_error(&format!("{name}[{subscript}]: bad array subscript"));
+        return Err(());
+    }
+    if state.slot_of(name) != Some(slot) {
+        return state
+            .try_assign_element(
+                name,
+                subscript,
+                &key,
+                operand.value.unwrap_or_default(),
+                operand.append,
+            )
+            .map_err(|(message, kind)| state.raise_expansion_error(message, kind));
+    }
+    let invalid = if assoc {
+        key.is_empty()
+    } else {
+        let index = state
+            .eval_assignment_index(&key)
+            .map_err(|(message, kind)| state.raise_expansion_error(message, kind))?;
+        index < 0
+            && !matches!(
+                state.var_at(slot, name).map(|var| &var.value),
+                Some(VarValue::Indexed(array)) if array.resolve(index).is_some()
+            )
+    };
+    if invalid {
+        state.report_assignment_error(&format!("{name}[{subscript}]: bad array subscript"));
+        return Err(());
+    }
+    diagnostic(format_args!("jsh: {name}: readonly variable"));
+    Ok(())
 }
 
 fn expand_compound_operand(
@@ -1076,6 +1387,7 @@ fn assign_operand(
     kind: DeclKind,
     opts: &DeclOptions,
     name: &str,
+    index_name: &str,
     slot: Slot,
     operand: &Operand<'_>,
     text: &str,
@@ -1120,19 +1432,32 @@ fn assign_operand(
         };
     }
 
-    let separate_attributes = matches!(kind, DeclKind::Export | DeclKind::Readonly);
     // Bash treats a scalar assignment to an indexed global as x[0]=... .
     // -g selects the declaration's attributes, but the element write uses
     // normal dynamic lookup, just like an explicit x[index] assignment.
     let subscript = operand.subscript.or_else(|| {
-        (opts.global && var.is_indexed() && matches!(state.slot_of(name), Some(Slot::Local(_))))
-            .then_some("0")
+        (opts.global
+            && var.is_indexed()
+            && matches!(state.slot_of(index_name), Some(Slot::Local(_))))
+        .then_some("0")
     });
     let assigned = if let Some(subscript) = subscript {
         let key = crate::expand::expand_subscript_text(subscript, state);
-        if separate_attributes || opts.on.contains(VarAttrs::READONLY) {
+        if opts.on.contains(VarAttrs::READONLY) {
+            if kind == DeclKind::Readonly
+                && state.resolve_nameref(index_name).is_ok_and(|target| {
+                    target.subscript.is_some()
+                        || state
+                            .find_variable(&target.name)
+                            .is_some_and(|var| var.attrs.contains(VarAttrs::NAMEREF))
+                })
+            {
+                // A bare or element reference is not a valid array name.
+                // The attribute step will report the invalid target.
+                return Ok(());
+            }
             return state
-                .assign_element(name, &key, value, operand.append)
+                .assign_element(index_name, &key, value, operand.append)
                 .then_some(())
                 .ok_or(());
         }
@@ -1145,12 +1470,6 @@ fn assign_operand(
         }
         state.try_assign_element(name, subscript, &key, value, operand.append)
     } else {
-        if separate_attributes {
-            return state
-                .assign_scalar_at(slot, name, value, operand.append)
-                .then_some(())
-                .ok_or(());
-        }
         state.try_assign_scalar_at(slot, name, value, operand.append)
     };
 
