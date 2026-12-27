@@ -6,6 +6,7 @@ exit status and both byte streams. Version-specific options run only when
 the reference supports them. Shell-specific diagnostics are redirected.
 """
 import argparse
+from itertools import product
 from pathlib import Path
 import subprocess
 import sys
@@ -64,6 +65,16 @@ def cases(modern):
     if modern:
         options.append("fullquote")
     for output in (("", "-V hits") if modern else ("",)):
+        # Compare plain output and array order, including appended duplicates.
+        # A filter can remove the final match before fallback is considered.
+        for option, source, word in product(
+            ("dirnames", "plusdirs", "default", "dirnames -o plusdirs",
+             "plusdirs -o default", "default -o dirnames", "plusdirs -o dirnames -o default"),
+            ("-W glob", "-W miss", "-W glob -X '*' -P x -S y", "-W glob -P x -S y", "-d", "-f"),
+            ("gl", "'glob f'", "GL", "./", "'glob\\'", "''"),
+        ):
+            yield (f"compgen {output} -o {option} {source} {word}; "
+                   'echo status=$?; printf "<%s>\\n" "${hits[@]}"'), b""
         for action in ("arrayvar", "variable"):
             yield (variables + f"compgen {output} -A {action} probe_; "
                    'echo "$?:${hits[*]}"'), b""

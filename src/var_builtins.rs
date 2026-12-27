@@ -10,6 +10,7 @@
 //! (`declare -a 'xs=(1 2)'`) is only treated as compound for an array.
 
 use std::borrow::Cow;
+use std::io::{self, Write};
 
 use crate::environment::{is_valid_identifier, AbortKind, ShellState};
 use crate::variables::{
@@ -120,17 +121,15 @@ fn parse_options(kind: DeclKind, args: &[String]) -> Result<(DeclOptions, usize)
             i += 1;
             break;
         }
-        // A lone `-` is `local -`, whose option-scoping belongs to the
-        // executor; accept it here so it never declares a variable named `-`.
-        // (It must be checked before the option split below, which stops at
-        // any one-character argument.)
-        if arg == "-" {
-            i += 1;
-            continue;
-        }
+        // A lone `-` is an operand. In particular, `local -p -` queries
+        // the option snapshot without taking one.
         let (turn_on, letters) = match arg.as_bytes().first() {
             Some(b'-') if arg.len() > 1 => (true, &arg[1..]),
-            Some(b'+') if arg.len() > 1 => (false, &arg[1..]),
+            // Only declare/typeset and local accept plus options. Export
+            // and readonly diagnose +p as a name and continue with the rest.
+            Some(b'+') if arg.len() > 1 && matches!(kind, DeclKind::Declare | DeclKind::Local) => {
+                (false, &arg[1..])
+            }
             _ => break,
         };
         let mut case_on = 0;
@@ -139,9 +138,11 @@ fn parse_options(kind: DeclKind, args: &[String]) -> Result<(DeclOptions, usize)
                 return Err(format!("{}{}", &arg[..1], letter));
             }
             match (kind, letter) {
-                (_, 'p') => opts.print = turn_on,
+                (_, 'p') => opts.print = true,
                 (_, 'g') => opts.global = turn_on,
-                (_, 'I') => opts.inherit = turn_on,
+                // Like -g, -I controls scope rather than a stored attribute.
+                // Bash requests inheritance for both -I and +I.
+                (_, 'I') => opts.inherit = true,
                 (_, 'F') => {
                     opts.functions = true;
                     opts.function_names = true;
@@ -224,9 +225,14 @@ fn declaration(kind: DeclKind, args: &[String], compound: &[usize], state: &mut 
     };
     let operands = &args[first..];
 
-    if kind == DeclKind::Local && !state.in_function() {
-        eprintln!("jsh: local: can only be used in a function");
-        return 1;
+    if kind == DeclKind::Local {
+        let Some(scope) = state.function_scope() else {
+            crate::io_guard::diagnostic(format_args!("jsh: local: can only be used in a function"));
+            return 1;
+        };
+        if operands.is_empty() || (opts.print && !opts.functions) {
+            return print_locals(scope, operands, &opts, state);
+        }
     }
 
     if opts.functions {
@@ -243,6 +249,12 @@ fn declaration(kind: DeclKind, args: &[String], compound: &[usize], state: &mut 
 
     let mut status = 0;
     for (offset, operand) in operands.iter().enumerate() {
+        if kind == DeclKind::Local && operand == "-" {
+            if !state.save_options_for_function() {
+                status = 1;
+            }
+            continue;
+        }
         let is_compound = compound.contains(&(first + offset));
         if declare_one(kind, &opts, operand, is_compound, state).is_err() {
             if let Some(code) = crate::executor::report_expansion_error(state) {
@@ -347,7 +359,8 @@ fn declare_functions(
             status = 1;
             continue;
         }
-        if kind == DeclKind::Declare && (opts.print || changes.is_empty()) {
+        if matches!(kind, DeclKind::Declare | DeclKind::Local) && (opts.print || changes.is_empty())
+        {
             if !opts.plus_function {
                 print_function(state, name, opts.function_names, opts.print);
             }
@@ -383,19 +396,78 @@ fn matches_filter(var: &Variable, on: VarAttrs) -> bool {
     attrs.contains(on)
 }
 
+/// List the current function's declarations, including unset ones. Bare
+/// `local` and `local -p` sort only this scope, independent of the size of
+/// the environment. Named queries preserve operand order and duplicates.
+fn print_locals(scope: usize, names: &[String], opts: &DeclOptions, state: &ShellState) -> i32 {
+    let locals = &state.local_vars_stack[scope].vars;
+    let _ = io::stdout().flush();
+    let mut output = io::BufWriter::new(crate::builtins::StdoutFd);
+    let mut status = 0;
+    let result = (|| -> io::Result<()> {
+        if names.is_empty() {
+            if state.has_saved_options(true) {
+                writeln!(output, "local -")?;
+            }
+            let mut entries: Vec<_> = locals.iter().collect();
+            entries.sort_unstable_by_key(|(name, _)| *name);
+            for (name, var) in entries {
+                if opts.function_names && !var.is_array() {
+                    let declaration = Variable {
+                        attrs: var.attrs,
+                        value: VarValue::Unset,
+                    };
+                    writeln!(output, "{}", declare_line(name, &declaration))?;
+                } else {
+                    writeln!(output, "{}", declare_line(name, var))?;
+                }
+            }
+        } else {
+            for name in names {
+                if name == "-" && state.has_saved_options(true) {
+                    if state.get_var("JSH_EXEC_COMPAT") == Some("5.2") {
+                        writeln!(output, "declare -- -")?;
+                    } else {
+                        writeln!(output, "local -")?;
+                    }
+                } else if let Some(var) = locals
+                    .get(name)
+                    .filter(|_| state.slot_of(name) == Some(Slot::Local(scope)))
+                {
+                    writeln!(output, "{}", declare_line(name, var))?;
+                } else {
+                    crate::io_guard::diagnostic(format_args!("jsh: local: {name}: not found"));
+                    status = 1;
+                }
+            }
+        }
+        output.flush()
+    })();
+    // Never retry a failed write after the redirection has been restored.
+    let _ = output.into_parts();
+    if let Err(error) = result {
+        crate::io_guard::diagnostic(format_args!("jsh: local: write error: {error}"));
+        // Bash diagnoses a failed listing but only a named query fails.
+        return i32::from(!names.is_empty());
+    }
+    status
+}
+
 /// `declare`, `declare -p`, `export`, `readonly` and friends with no names.
 fn list_variables(kind: DeclKind, opts: &DeclOptions, state: &ShellState) -> i32 {
-    // Bare `declare`/`typeset`/`local` print `name=value` lines like `set`.
-    let set_style =
-        !opts.print && opts.on.is_empty() && matches!(kind, DeclKind::Declare | DeclKind::Local);
-    let local_only = kind == DeclKind::Local;
-    for (name, slot, var) in state.visible_variables() {
+    // Bare `declare`/`typeset` print `name=value` lines like `set`.
+    let set_style = !opts.print && opts.on.is_empty() && kind == DeclKind::Declare;
+    if opts.print
+        && opts.on.is_empty()
+        && kind == DeclKind::Declare
+        && state.has_saved_options(false)
+    {
+        println!("local -");
+    }
+    for (name, _, var) in state.visible_variables() {
         // Environment entries whose names are not identifiers (exported
         // functions, `BASH_FUNC_f%%`) are passed through, never listed.
         if !is_valid_identifier(name) {
-            continue;
-        }
-        if local_only && !matches!(slot, Slot::Local(i) if Some(i) == state.function_scope()) {
             continue;
         }
         if !matches_filter(var, opts.on) {
@@ -446,16 +518,18 @@ fn quote_for_set(value: &str) -> String {
 fn print_variables(kind: DeclKind, names: &[String], state: &ShellState) -> i32 {
     let mut status = 0;
     for name in names {
+        if kind == DeclKind::Declare && name == "-" && state.has_saved_options(false) {
+            println!("declare -- -");
+            continue;
+        }
         let found = state.find_variable(name).filter(|var| {
             // `export -p NAME` only shows NAME if it is exported, and so on.
-            kind == DeclKind::Declare
-                || kind == DeclKind::Local
-                || matches_filter(var, opts_filter(kind))
+            kind == DeclKind::Declare || matches_filter(var, opts_filter(kind))
         });
         match found {
             Some(var) => println!("{}", declare_line(name, var)),
             None => {
-                if matches!(kind, DeclKind::Declare | DeclKind::Local) {
+                if kind == DeclKind::Declare {
                     eprintln!("jsh: {}: {}: not found", kind.name(), name);
                     status = 1;
                 }
@@ -520,23 +594,8 @@ fn declaration_slot(
     if opts.global {
         return Ok(state.declare_global(name));
     }
-    if let Some(scope) = declaration_function_scope(kind, state) {
-        let existed = state.var_at(Slot::Local(scope), name).is_some();
-        let inherited = if opts.inherit && !existed {
-            state.find_variable(name).cloned()
-        } else {
-            None
-        };
-        let slot = state.declare_local(name)?;
-        if let Some(outer) = inherited {
-            if let Some(var) = state.var_at_mut(slot, name) {
-                var.value = outer.value;
-                let mut attrs = outer.attrs;
-                attrs.remove(VarAttrs::NAMEREF.union(VarAttrs::READONLY));
-                var.attrs = attrs;
-            }
-        }
-        return Ok(slot);
+    if declaration_function_scope(kind, state).is_some() {
+        return state.declare_local_with_inheritance(name, opts.inherit);
     }
     Ok(match state.slot_of(name) {
         Some(slot) => slot,
@@ -561,7 +620,7 @@ fn declaration_prior_variable<'a>(
         state.var_at(Slot::Global, name)
     } else if let Some(scope) = declaration_function_scope(kind, state) {
         state.var_at(Slot::Local(scope), name).or_else(|| {
-            if opts.inherit {
+            if opts.inherit || state.localvar_inherit() {
                 state.find_variable(name)
             } else {
                 None
@@ -586,15 +645,12 @@ fn declare_one(
     let mut name = Cow::Borrowed(operand.name);
     let mut element_target = None;
 
-    // A declaration of an existing nameref acts on the variable it names,
-    // unless the nameref attribute itself is being changed.
+    // A new local shadows an outer nameref. Only a reference in the
+    // declaration's own scope can redirect a local or global declaration.
     let changes_nameref = opts.on.union(opts.off).contains(VarAttrs::NAMEREF);
     if !changes_nameref {
-        let current = if is_compound && !opts.global {
-            match declaration_function_scope(kind, state) {
-                Some(scope) => state.var_at(Slot::Local(scope), &name),
-                None => state.find_variable(&name),
-            }
+        let current = if opts.global {
+            state.var_at(Slot::Global, &name)
         } else {
             state.find_variable(&name)
         };
@@ -603,7 +659,6 @@ fn declare_one(
         if current.is_none()
             && !is_compound
             && !opts.global
-            && !opts.inherit
             && opts.on == VarAttrs::NONE
             && opts.off == VarAttrs::NONE
             && operand.subscript.is_none()
@@ -616,9 +671,17 @@ fn declare_one(
                 return Ok(());
             }
         }
-        let in_reach = current.is_some_and(|v| v.attrs.contains(VarAttrs::NAMEREF));
+        let in_reach = current.is_some_and(|v| v.attrs.contains(VarAttrs::NAMEREF))
+            && (opts.global
+                || declaration_function_scope(kind, state)
+                    .is_none_or(|i| state.var_at(Slot::Local(i), &name).is_some()));
         if in_reach {
-            match state.resolve_nameref(&name) {
+            let resolved = if opts.global {
+                state.resolve_global_nameref(&name)
+            } else {
+                state.resolve_nameref(&name)
+            };
+            match resolved {
                 Ok(target) if target.subscript.is_none() => name = Cow::Owned(target.name),
                 Ok(target) if is_compound => element_target = Some(target),
                 Ok(_) => {}
@@ -722,7 +785,9 @@ fn declare_one(
                 format!("{name}: reference variable cannot be an array"),
             );
         }
-        if let Some(target) = operand.value {
+        // A bare -n may convert a previously assigned or inherited scalar.
+        // Validate its current spelling before changing any attributes.
+        if let Some(target) = operand.value.or_else(|| current.scalar_value()) {
             let valid = is_valid_identifier(target) || split_subscripted(target).is_some();
             if !valid {
                 return fail(
@@ -730,7 +795,7 @@ fn declare_one(
                     format!("`{target}': invalid variable name for name reference"),
                 );
             }
-            if target == name {
+            if operand.value.is_some() && target == name {
                 return fail(
                     kind,
                     format!("{name}: nameref variable self references not allowed"),
@@ -741,6 +806,19 @@ fn declare_one(
 
     // Attributes first, so that `declare -i n=1+1` evaluates its value.
     {
+        // A local declaration that converts a scalar into an array starts
+        // empty unless localvar_inherit is set. This is distinct from an
+        // ordinary x+=(...) assignment, which keeps the old element zero.
+        let fresh_array = matches!(slot, Slot::Local(_))
+            && matches!(kind, DeclKind::Local | DeclKind::Declare)
+            && matches!(
+                current.value,
+                VarValue::Scalar(_) | VarValue::ByteScalar { .. }
+            )
+            && (expanded_elements.is_some()
+                || operand.subscript.is_some()
+                || opts.on.intersects(VarAttrs::ARRAY.union(VarAttrs::ASSOC)))
+            && !state.localvar_inherit();
         let var = state
             .var_at_mut(slot, &name)
             .expect("declaration_slot created it");
@@ -748,17 +826,29 @@ fn declare_one(
         let off = opts.off;
         // READONLY is applied after the value is in place.
         on.remove(VarAttrs::READONLY);
+        if on.contains(VarAttrs::NAMEREF) {
+            // An existing scalar's conversions do not apply to a new
+            // reference name. Preserve independent flags such as export.
+            var.attrs.remove(VarAttrs::INTEGER.union(VarAttrs::CASE));
+        }
         if on.intersects(VarAttrs::CASE) {
             var.attrs.remove(VarAttrs::CASE);
         }
         var.attrs.insert(on);
         var.attrs.remove(off);
-        // `declare -a x` on a scalar makes it element 0; `-A` makes it key "0".
+        // In all other scalar conversions -a makes element 0 and -A key "0".
         match (
             &mut var.value,
             on.contains(VarAttrs::ARRAY),
             on.contains(VarAttrs::ASSOC),
         ) {
+            (_, _, assoc) if fresh_array => {
+                var.value = if assoc {
+                    VarValue::Assoc(crate::variables::AssocArray::new())
+                } else {
+                    VarValue::Indexed(crate::variables::IndexedArray::new())
+                };
+            }
             (VarValue::Scalar(value) | VarValue::ByteScalar { text: value, .. }, true, _) => {
                 var.value = VarValue::Indexed(crate::variables::IndexedArray::from_values(vec![
                     std::mem::take(value),
@@ -854,7 +944,14 @@ fn assign_operand(
     }
 
     let separate_attributes = matches!(kind, DeclKind::Export | DeclKind::Readonly);
-    let assigned = if let Some(subscript) = operand.subscript {
+    // Bash treats a scalar assignment to an indexed global as x[0]=... .
+    // -g selects the declaration's attributes, but the element write uses
+    // normal dynamic lookup, just like an explicit x[index] assignment.
+    let subscript = operand.subscript.or_else(|| {
+        (opts.global && var.is_indexed() && matches!(state.slot_of(name), Some(Slot::Local(_))))
+            .then_some("0")
+    });
+    let assigned = if let Some(subscript) = subscript {
         let key = crate::expand::expand_subscript_text(subscript, state);
         if separate_attributes || opts.on.contains(VarAttrs::READONLY) {
             return state
@@ -938,7 +1035,9 @@ pub fn unset(args: &[String], state: &mut ShellState) -> i32 {
             }
             continue;
         }
-        let (base, subscript) = match split_subscripted(name) {
+        // With -n, the operand names a reference itself. A subscript is
+        // not part of a valid reference name and must not be evaluated.
+        let (base, subscript) = match split_subscripted(name).filter(|_| !nameref) {
             Some((base, sub)) => (base, Some(sub)),
             None => (name.as_str(), None),
         };
@@ -962,17 +1061,24 @@ pub fn unset(args: &[String], state: &mut ShellState) -> i32 {
                 state.unset_element(&target, &key)
             }
             None => {
-                let exists = state.find_variable(base).is_some();
-                if !exists && !variables && state.functions.contains_key(base) {
+                let binding = state.find_variable(base);
+                if nameref {
+                    // Readonly checks still apply to an ordinary variable,
+                    // but -n never removes it or a function of this name.
+                    if !binding.is_some_and(|v| {
+                        v.attrs
+                            .intersects(VarAttrs::NAMEREF.union(VarAttrs::READONLY))
+                    }) {
+                        continue;
+                    }
+                    state.unset_exact(base)
+                } else if binding.is_none() && !variables && state.functions.contains_key(base) {
                     // With neither -v nor -f, a name that is no variable
                     // unsets the function of that name.
                     if !state.unset_function(base) {
                         status = 1;
                     }
                     continue;
-                }
-                if nameref {
-                    state.unset_exact(base)
                 } else {
                     state.unset_variable(base)
                 }

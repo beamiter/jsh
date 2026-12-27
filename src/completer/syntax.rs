@@ -557,8 +557,7 @@ pub(super) fn leading_path_expansion(word: &str) -> Option<char> {
 /// it will be inserted. Existing user-typed directory syntax is kept apart
 /// so a deliberate `$HOME/` remains expandable while a `$` in the basename
 /// never becomes shell syntax.
-pub(super) fn escape_in_quote(word: &str, quote: char) -> String {
-    let mut result = String::with_capacity(word.len());
+pub(super) fn push_in_quote(result: &mut String, word: &str, quote: char) {
     for ch in word.chars() {
         if quote == '\'' && ch == '\'' {
             result.push_str("'\\''");
@@ -569,11 +568,15 @@ pub(super) fn escape_in_quote(word: &str, quote: char) -> String {
             result.push(ch);
         }
     }
-    result
 }
 
 pub(crate) fn escape_shell_word(word: &str) -> String {
     let mut result = String::with_capacity(word.len());
+    push_shell_word(&mut result, word);
+    result
+}
+
+pub(super) fn push_shell_word(result: &mut String, word: &str) {
     for ch in word.chars() {
         if ch.is_alphanumeric() || matches!(ch, '/' | '_' | '-' | '.' | '~') {
             result.push(ch);
@@ -582,7 +585,6 @@ pub(crate) fn escape_shell_word(word: &str) -> String {
             result.push(ch);
         }
     }
-    result
 }
 
 /// Split a history line into simple-command segments at unquoted connectors,

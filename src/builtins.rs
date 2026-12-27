@@ -395,7 +395,7 @@ pub(crate) fn run_builtin_in_pipeline(
         "false" => 1,
         "test" | "[" => builtin_test(name, args, state),
         "set" => builtin_set(args, state),
-        "local" => builtin_local(args, state),
+        "local" => crate::var_builtins::local(args, state),
         "return" => builtin_return(args, state),
         "caller" => crate::callstack::builtin_caller(args, state),
         "break" => builtin_loop_control("break", args, state),
@@ -3649,16 +3649,6 @@ fn builtin_set(args: &[String], state: &mut ShellState) -> i32 {
     0
 }
 
-fn builtin_local(args: &[String], state: &mut ShellState) -> i32 {
-    // `local -`: the function's `set` options are restored on return. The
-    // variable side of `local` treats `-` as a no-op operand.
-    if args.iter().any(|arg| arg == "-") && !state.save_options_for_function() {
-        eprintln!("jsh: local: can only be used in a function");
-        return 1;
-    }
-    crate::var_builtins::local(args, state)
-}
-
 fn builtin_history(_state: &ShellState) -> i32 {
     for (i, entry) in crate::history::History::load_default_entries(usize::MAX)
         .iter()
@@ -4325,7 +4315,7 @@ fn stack_index(spec: &str) -> Option<StackIndex> {
 fn resolve_stack_index(index: StackIndex, len: usize) -> Option<usize> {
     match index {
         StackIndex::FromTop(n) => (n < len).then_some(n),
-        StackIndex::FromBottom(n) => len.checked_sub(n + 1),
+        StackIndex::FromBottom(n) => len.checked_sub(1)?.checked_sub(n),
     }
 }
 

@@ -123,18 +123,14 @@ impl<'a> ValuePlan<'a> {
 
         let stdin = index == 0 && self.stdin_demand.is_some();
         let read_ahead = self.stdin_demand != Some(StreamDemand::Prefix);
-        let reader = match name {
-            "from-json" | "from-ndjson" | "from-csv" => vb::reader_args(name, args).ok(),
-            _ => None,
-        };
-        match reader {
-            Some(source) if name == "from-json" && !source.stream => {
-                let buffered = source.path.is_some() || matches!(data, PipelineData::Bytes(_));
+        match vb::QueryInput::resolve(name, args) {
+            Some(vb::QueryInput::Document(path)) => {
+                let buffered = path.is_some() || matches!(data, PipelineData::Bytes(_));
                 if let Some(query) = buffered
                     .then(|| Query::preview(downstream, state))
                     .flatten()
                 {
-                    let mut bytes = vb::document_bytes(name, data, args)?;
+                    let mut bytes = vb::document_input(name, data, path)?;
                     if let Some((result, next)) = query.document(&mut bytes) {
                         self.next = Some(next);
                         return Ok(result);
@@ -146,9 +142,9 @@ impl<'a> ValuePlan<'a> {
                         .map(PipelineData::Values);
                 }
             }
-            Some(source) if source.path.is_some() || stdin => {
+            Some(vb::QueryInput::Stream(source)) if source.is_file() || stdin => {
                 if let Some(query) = Query::preview(downstream, state) {
-                    if let Some((result, next)) = query.stream(name, &source, index, read_ahead)? {
+                    if let Some((result, next)) = query.stream(source, index, read_ahead)? {
                         self.next = Some(next);
                         return Ok(result);
                     }
@@ -214,14 +210,12 @@ impl Query {
     /// Streams remain lazy. A downstream prefix can leave the rest unread.
     fn stream(
         self,
-        name: &str,
-        source: &vb::ReaderArgs<'_>,
+        source: vb::StreamInput<'_>,
         stage: usize,
         read_ahead: bool,
     ) -> Result<Option<(PipelineData, Prepared)>, i32> {
         let reduce = |projection, reducer| {
             vb::projected_stream(
-                name,
                 source,
                 projection,
                 read_ahead,
@@ -231,7 +225,7 @@ impl Query {
         };
         let (projection, next) = match self {
             Self::Sort(plan) => {
-                let (stream, order) = plan.read_stream(name, source, read_ahead)?;
+                let (stream, order) = plan.read_stream(source, read_ahead)?;
                 return Ok(Some((stream, Prepared::Sort(order))));
             }
             Self::Get(column, consumer) => {
@@ -264,7 +258,7 @@ impl Query {
                 return Ok(Some((PipelineData::Empty, next)));
             }
         };
-        let rows = vb::projected_stream(name, source, projection, read_ahead, vb::StreamRows)?;
+        let rows = vb::projected_stream(source, projection, read_ahead, vb::StreamRows)?;
         Ok(Some((rows, next)))
     }
 
@@ -451,9 +445,10 @@ fn run_standalone(
     if !signal::is_cli() || !matches!(name, "from-ndjson" | "from-csv" | "from-json") {
         return None;
     }
-    let source = vb::reader_args(name, &reader.args).ok()?;
-    if (name == "from-json" && !source.stream)
-        || (source.path.is_none() && std::io::stdin().is_terminal())
+    let vb::QueryInput::Stream(source) = vb::QueryInput::resolve(name, &reader.args)? else {
+        return None;
+    };
+    if (!source.is_file() && std::io::stdin().is_terminal())
         || !matches!(last.name, "math" | "count" | "length")
     {
         return None;
@@ -473,8 +468,7 @@ fn run_standalone(
     }
     pipeline_data::clear_stream_failure();
     let result = vb::projected_stream(
-        name,
-        &source,
+        source,
         projection,
         true,
         vb::ReduceRows { stage: 0, reducer },

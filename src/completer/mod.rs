@@ -26,8 +26,8 @@ pub use syntax::resolve_alias;
 use syntax::first_command;
 use syntax::{
     active_command_segment_start, alias_expanded_segment, assignment_value_start, command_words,
-    effective_command_index, escape_in_quote, extract_word_at, is_command_position,
-    is_redirect_target, leading_path_expansion, open_quote_context, quote_aware_words,
+    effective_command_index, extract_word_at, is_command_position, is_redirect_target,
+    leading_path_expansion, open_quote_context, push_in_quote, push_shell_word, quote_aware_words,
     resolve_transparent_alias, split_command_segments, trailing_quote_context, unescape_shell_word,
     without_line_continuations, wrapper_value_kind, WrapperValueKind,
 };
@@ -384,16 +384,17 @@ pub(crate) fn complete_with_history(
         spec_completions
     } else if cmd == "cd" {
         record_source("cd destination");
-        // The two destinations that are not paths at all.
+        // A plain `cd -` reads OLDPWD, which need not be on the pushd stack.
         let mut results: Vec<Completion> = Vec::new();
         if word.is_empty() || word == "-" {
-            if let Some(previous) = state.dir_stack.last() {
+            if let Some(previous) = state.get_var("OLDPWD").filter(|dir| !dir.is_empty()) {
                 results.push(
                     Completion::new("-".to_string(), CompletionKind::Directory)
-                        .with_desc(&format!("back to {}", previous.display())),
+                        .with_desc(&format!("back to {previous}")),
                 );
             }
         }
+        results.extend(directory_stack_indices(&word, state));
         if word.starts_with("..") && !word.contains('/') {
             // `..`, `../..`, and so on: each level named by where it lands.
             let cwd = std::env::current_dir().unwrap_or_default();
@@ -414,23 +415,44 @@ pub(crate) fn complete_with_history(
         }
         // Local directories; when none match, fall back to the frecency
         // database so `cd proj<TAB>` works from anywhere.
-        results.extend(complete_path(&word, state).into_iter().filter(|c| c.is_dir));
+        results.extend(complete_directories(&word, state));
         if results.is_empty() {
             z_frecency_completions(&word)
         } else {
             results
         }
+    } else if matches!(cmd.as_str(), "pushd" | "popd" | "dirs") {
+        record_source("directory stack");
+        let mut results = directory_stack_indices(&word, state);
+        let flags: &[(&str, &str)] = if cmd == "dirs" {
+            &[
+                ("-c", "clear the stack"),
+                ("-l", "show full paths"),
+                ("-p", "show one directory per line"),
+                ("-v", "show numbered entries"),
+            ]
+        } else {
+            &[("-n", "update the stack without changing directory")]
+        };
+        for &(flag, description) in flags {
+            if flag.starts_with(word.as_ref()) && (!word.is_empty() || cmd != "pushd") {
+                results.push(
+                    Completion::new(flag.to_string(), CompletionKind::Flag).with_desc(description),
+                );
+            }
+        }
+        if cmd == "pushd" {
+            results.extend(complete_directories(&word, state));
+        }
+        results
     } else if cmd == "mkdir" || cmd == "rmdir" {
         record_source("directory");
-        complete_path(&word, state)
-            .into_iter()
-            .filter(|c| c.is_dir)
-            .collect()
+        complete_directories(&word, state)
     } else if cmd == "z" {
         record_source("frecency directory");
         // Frequently used directories first, then plain subdirectories.
         let mut results = z_frecency_completions(&word);
-        results.extend(complete_path(&word, state).into_iter().filter(|c| c.is_dir));
+        results.extend(complete_directories(&word, state));
         results
     } else {
         // Paths; when none match, fall back to arguments this command has
@@ -661,11 +683,7 @@ fn apply_completion_spec(
 
     // -d directory
     if spec.directory {
-        completions.extend(
-            complete_path(prefix, state)
-                .into_iter()
-                .filter(|c| c.is_dir),
-        );
+        completions.extend(complete_directories(prefix, state));
     }
 
     // -f file
@@ -902,12 +920,12 @@ fn requote_completions(completions: Vec<Completion>, word: &str) -> Vec<Completi
                 return completion;
             }
             let raw = unescape_shell_word(&completion.text);
-            let escaped = escape_in_quote(&raw, quote);
-            completion.text = if completion.is_dir {
-                format!("{quote}{escaped}")
-            } else {
-                format!("{quote}{escaped}{quote}")
-            };
+            completion.text.clear();
+            completion.text.push(quote);
+            push_in_quote(&mut completion.text, &raw, quote);
+            if !completion.is_dir {
+                completion.text.push(quote);
+            }
             completion
         })
         .collect()
@@ -3660,11 +3678,7 @@ fn complete_spec_args(
         );
         match &arg.template {
             ArgTemplate::FilePath => completions.extend(complete_path(prefix, state)),
-            ArgTemplate::FolderPath => completions.extend(
-                complete_path(prefix, state)
-                    .into_iter()
-                    .filter(|completion| completion.is_dir),
-            ),
+            ArgTemplate::FolderPath => completions.extend(complete_directories(prefix, state)),
             ArgTemplate::Generator(name) => {
                 completions.extend(complete_from_generator(name, prefix, state))
             }
@@ -3820,8 +3834,20 @@ fn complete_by_type(
 
 /// Preserve quoted and escaped spaces in compgen -W without executing
 /// the word list as a command.
-pub(crate) fn literal_completion_words(text: &str) -> impl Iterator<Item = String> + '_ {
-    quote_aware_words(text).into_iter().map(unescape_shell_word)
+pub(crate) fn literal_completion_words<'a>(
+    text: &'a str,
+    prefix: &str,
+) -> impl Iterator<Item = String> + 'a {
+    // Word lists compare against the dequoted word. Filesystem fallback
+    // must still receive the original spelling.
+    // Bash starts in the leading quote's context, so the first quote
+    // closes it immediately. Embedded quotes still change how escapes work.
+    let prefix = prefix.strip_prefix(['\'', '"']).unwrap_or(prefix);
+    let prefix = unescape_shell_word(prefix);
+    quote_aware_words(text)
+        .into_iter()
+        .map(unescape_shell_word)
+        .filter(move |s| s.starts_with(&prefix))
 }
 
 /// One completion action — `complete -A <action>`, `compgen -A <action>`,
@@ -3834,10 +3860,7 @@ pub(crate) fn literal_completion_words(text: &str) -> impl Iterator<Item = Strin
 pub fn action_candidates(action: &str, prefix: &str, state: &mut ShellState) -> Vec<Completion> {
     let candidates = match action {
         "file" | "filename" => complete_path(prefix, state),
-        "directory" => complete_path(prefix, state)
-            .into_iter()
-            .filter(|completion| completion.is_dir)
-            .collect(),
+        "directory" => complete_directories(prefix, state),
         "command" => return complete_command(prefix, state, false),
         "builtin" => crate::command_catalog::builtin_names()
             .iter()
@@ -4212,8 +4235,7 @@ fn build_command_candidates(state: &mut ShellState) -> Vec<Completion> {
     completions
 }
 
-fn path_metadata_desc(entry: &fs::DirEntry) -> Option<String> {
-    let ft = entry.file_type().ok()?;
+fn path_metadata_desc(entry: &fs::DirEntry, ft: fs::FileType) -> Option<String> {
     if ft.is_symlink() {
         let target = fs::read_link(entry.path()).ok()?;
         return Some(format!("→ {}", target.display()));
@@ -4252,15 +4274,104 @@ fn format_file_size(bytes: u64) -> String {
     format!("{:.1}G", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
 }
 
+/// The top (+0) is the working directory. Saved entries are stored oldest
+/// first, which is already the order of -0, -1, ... .
+fn directory_stack_indices(prefix: &str, state: &ShellState) -> Vec<Completion> {
+    let Some(sign @ ('+' | '-')) = prefix.chars().next() else {
+        return Vec::new();
+    };
+    let depth = state.dir_stack.len();
+    if depth == 0 || !prefix[1..].bytes().all(|b| b.is_ascii_digit()) {
+        return Vec::new();
+    }
+    (0..=depth)
+        .filter_map(|index| {
+            let text = format!("{sign}{index}");
+            if !text.starts_with(prefix) {
+                return None;
+            }
+            let pos = if sign == '+' { depth - index } else { index };
+            let item = Completion::new(text, CompletionKind::Other);
+            Some(match state.dir_stack.get(pos) {
+                Some(dir) => item.with_desc(&dir.to_string_lossy()),
+                None => item.with_desc("current directory"),
+            })
+        })
+        .take(MAX_COMPLETION_ITEMS)
+        .collect()
+}
+
 fn complete_path(prefix: &str, state: &ShellState) -> Vec<Completion> {
-    let mut completions = scan_completion_paths(prefix, state);
+    let mut completions = scan_completion_paths(prefix, state, false);
     completions.sort_by(|a, b| a.text.cmp(&b.text));
     completions
 }
 
-/// Bash compgen keeps directory enumeration order. Only the interactive
-/// menu sorts the candidates by their escaped insertion text.
-pub(crate) fn scan_completion_paths(prefix: &str, state: &ShellState) -> Vec<Completion> {
+fn complete_directories(prefix: &str, state: &ShellState) -> Vec<Completion> {
+    let mut completions = scan_completion_paths(prefix, state, true);
+    completions.sort_by(|a, b| a.text.cmp(&b.text));
+    completions
+}
+
+/// A compgen word has already been through the shell. Keep the basename
+/// literal, including quotes and backslashes. No menu hints, case fallback
+/// or hidden-name suppression are needed in the script interface.
+pub(crate) fn append_compgen_paths(
+    results: &mut Vec<String>,
+    word: &str,
+    state: &ShellState,
+    directories_only: bool,
+) {
+    if word.len() > MAX_COMPLETION_TEXT_BYTES {
+        return;
+    }
+    let (typed_dir, prefix) = word.split_at(word.rfind('/').map_or(0, |i| i + 1));
+    let dir = if typed_dir.is_empty() {
+        ".".to_owned()
+    } else if leading_path_expansion(typed_dir).is_some() {
+        let Some(path) = expand_completion_prefix(&unescape_shell_word(typed_dir), state) else {
+            return;
+        };
+        path
+    } else {
+        unescape_shell_word(typed_dir)
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    // Preserve enumeration order. Only directory requests need to stat
+    // symlink targets, and ordinary files never use a directory slot.
+    let start = results.len();
+    for entry in entries.flatten().take(MAX_PATH_SCAN_ENTRIES) {
+        let name = entry.file_name();
+        if !name.as_encoded_bytes().starts_with(prefix.as_bytes()) {
+            continue;
+        }
+        if directories_only && !entry_is_dir(&entry, entry.file_type().ok()) {
+            continue;
+        }
+        if let Ok(name) = name.into_string() {
+            results.push(if typed_dir.is_empty() {
+                name
+            } else {
+                format!("{typed_dir}{name}")
+            });
+            if results.len() - start == MAX_COMPLETION_ITEMS {
+                break;
+            }
+        }
+    }
+}
+
+fn entry_is_dir(entry: &fs::DirEntry, kind: Option<fs::FileType>) -> bool {
+    kind.is_some_and(|ft| ft.is_dir() || (ft.is_symlink() && entry.path().is_dir()))
+}
+
+fn scan_completion_paths(
+    prefix: &str,
+    state: &ShellState,
+    directories_only: bool,
+) -> Vec<Completion> {
     if prefix.len() > MAX_COMPLETION_TEXT_BYTES {
         return Vec::new();
     }
@@ -4329,44 +4440,61 @@ pub(crate) fn scan_completion_paths(prefix: &str, state: &ShellState) -> Vec<Com
     let folded_prefix = lowered(file_prefix);
 
     let mut completions = Vec::new();
-    // Case-insensitive prefix matches, used only when nothing matches the
-    // typed case exactly (`cd doc<TAB>` → `Documents/`).
-    let mut case_fallback = Vec::new();
+    // Keep one tier at a time. Even a full fallback tier must leave the
+    // scan open for the first eligible exact-case match.
+    let mut exact_found = false;
 
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten().take(MAX_PATH_SCAN_ENTRIES) {
-            // Lossy conversion can turn one filename into a different,
-            // executable spelling. Only offer names the editor can preserve.
-            let Ok(name) = entry.file_name().into_string() else {
+            let name = entry.file_name();
+            let bytes = name.as_encoded_bytes();
+            if bytes.first() == Some(&b'.') && !file_prefix.starts_with('.') {
+                continue;
+            }
+            // Most entries in a large directory miss a specific prefix.
+            // Reject them before validating or folding the entire filename.
+            let exact = bytes.starts_with(file_prefix.as_bytes());
+            if !exact {
+                if exact_found || completions.len() >= MAX_COMPLETION_ITEMS {
+                    continue;
+                }
+                let folded_match = match bytes.get(..folded_prefix.len()) {
+                    Some(head) if head.is_ascii() => {
+                        head.eq_ignore_ascii_case(folded_prefix.as_bytes())
+                    }
+                    // Case conversion can change the byte length, e.g. İ.
+                    _ => name
+                        .to_str()
+                        .is_some_and(|s| lowered(s).starts_with(folded_prefix.as_ref())),
+                };
+                if !folded_match {
+                    continue;
+                }
+            }
+            let file_type = entry.file_type().ok();
+            let is_dir = entry_is_dir(&entry, file_type);
+            // For `cd doc<TAB>`, doc.txt must neither hide Documents/ nor
+            // use up a candidate or metadata slot before a directory.
+            if directories_only && !is_dir {
+                continue;
+            }
+            // Never offer a lossy spelling or let it suppress a valid fallback.
+            let Ok(name) = name.into_string() else {
                 continue;
             };
-            let exact = name.starts_with(file_prefix);
-            if !exact && !lowered(&name).starts_with(folded_prefix.as_ref()) {
-                continue;
+            if exact && !exact_found {
+                completions.clear();
+                exact_found = true;
             }
-            if name.starts_with('.') && !file_prefix.starts_with('.') {
-                continue;
-            }
-
-            let target = if exact {
-                &mut completions
-            } else {
-                &mut case_fallback
-            };
-            if target.len() >= MAX_COMPLETION_ITEMS {
-                continue;
-            }
-            let is_dir = entry
-                .file_type()
-                .is_ok_and(|kind| kind.is_dir() || (kind.is_symlink() && entry.path().is_dir()));
             // Escape only the discovered name. Re-escaping the directory
             // would turn `$HOME/` into a literal `\$HOME/`.
-            let mut text = typed_directory.to_string();
+            let mut text = String::with_capacity(typed_directory.len() + name.len() + 2);
+            text.push_str(typed_directory);
             if let Some(quote) = quote {
                 if directory_quote.is_none() {
                     text.push(quote);
                 }
-                text.push_str(&escape_in_quote(&name, quote));
+                push_in_quote(&mut text, &name, quote);
                 text.push(if is_dir { '/' } else { quote });
             } else {
                 // A generated leading tilde is a filename, not a request to
@@ -4374,25 +4502,21 @@ pub(crate) fn scan_completion_paths(prefix: &str, state: &ShellState) -> Vec<Com
                 if typed_directory.is_empty() && name.starts_with('~') {
                     text.push('\\');
                 }
-                text.push_str(&escape_shell_word(&name));
+                push_shell_word(&mut text, &name);
                 if is_dir {
                     text.push('/');
                 }
             }
 
-            let description = if target.len() < MAX_PATH_METADATA_ITEMS {
-                path_metadata_desc(&entry)
+            let description = if completions.len() < MAX_PATH_METADATA_ITEMS {
+                file_type.and_then(|ft| path_metadata_desc(&entry, ft))
             } else {
                 None
             };
 
             let completion = Completion {
                 text,
-                display: if is_dir {
-                    format!("{}/", name)
-                } else {
-                    name.clone()
-                },
+                display: if is_dir { format!("{}/", name) } else { name },
                 description,
                 kind: if is_dir {
                     CompletionKind::Directory
@@ -4401,18 +4525,14 @@ pub(crate) fn scan_completion_paths(prefix: &str, state: &ShellState) -> Vec<Com
                 },
                 is_dir,
             };
-            target.push(completion);
-            if completions.len() >= MAX_COMPLETION_ITEMS {
+            completions.push(completion);
+            if exact_found && completions.len() >= MAX_COMPLETION_ITEMS {
                 break;
             }
         }
     }
 
-    if completions.is_empty() {
-        case_fallback
-    } else {
-        completions
-    }
+    completions
 }
 
 thread_local! {
@@ -7836,9 +7956,11 @@ mod tests {
     #[test]
     fn cd_offers_the_destinations_that_are_not_paths() {
         let mut state = ShellState::new(false);
-        state
-            .dir_stack
-            .push(std::path::PathBuf::from("/home/user/elsewhere"));
+        state.dir_stack.push("/home/user/stack".into());
+        state.globals.insert(
+            "OLDPWD".into(),
+            crate::variables::Variable::exported("/home/user/elsewhere"),
+        );
 
         clear_cache();
         let buffer = "cd -";
@@ -7860,9 +7982,9 @@ mod tests {
         assert!(up.description.is_some(), "says which directory that is");
 
         // With no previous directory there is nothing to go back to.
-        let mut fresh = ShellState::new(false);
+        state.globals.remove("OLDPWD");
         clear_cache();
-        let (_, completions) = complete("cd -", 4, &mut fresh);
+        let (_, completions) = complete("cd -", 4, &mut state);
         assert!(completions.iter().all(|item| item.text != "-"));
     }
 

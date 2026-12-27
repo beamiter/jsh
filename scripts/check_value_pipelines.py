@@ -144,15 +144,20 @@ def randomized(exe: Path, work: Path, trials: int, seed: int) -> None:
         filtered = [number for number in scores if number > threshold]
         events = [{"id": i, "n": number} for i, number in enumerate(scores)]
         events_json = encode(events)
+        events_ndjson = b"\n".join(map(encode, events))
+        (work / "events.json").write_bytes(events_json)
+        (work / "events.jsonl").write_bytes(events_ndjson)
         buf = io.StringIO(newline="")
         writer = csv.DictWriter(buf, fieldnames=["id", "n"])
         writer.writeheader()
         writer.writerows(events)
         for reader, source in (
-            ("from-ndjson", b"\n".join(map(encode, events))),
+            ("from-ndjson", events_ndjson),
             ("from-json", events_json),
             ("from-json --stream", events_json),
             ("from-csv", buf.getvalue().encode()),
+            ("open events.json", b""),
+            ("open events.jsonl", b""),
         ):
             # Test the row window independently of the fold. Vary the
             # bounds while leaving at least one numeric value for math.

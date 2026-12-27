@@ -76,6 +76,7 @@ def cases():
     for reducer, expected in [
         (SUM, -7 * 39), ("math sum p", 503 * 39), ("count", 39),
         ("math min ms", -7), ("math avg ms", -7),
+        ("get p | math sum", 503 * 39), ("get p | count", 39),
     ]:
         yield Check(data, FILTER + reducer, expected)
 
@@ -90,6 +91,7 @@ def cases():
     data = ACCEPT * 13 + mixed + REJECT * 17 + ACCEPT * 4
     yield Check(data, FILTER + "count", 17 + 6)
     yield Check(data, FILTER + SUM, -7 * 17 + 2.5 + 11 + 1 - 5)
+    yield Check(data, FILTER + "get p | math sum", 503 * 17 + sum((501.5, 503, 503, 505, 504, 501)))
 
     # In strict mode a rejected record must still report malformed input.
     for bad in [
@@ -100,6 +102,8 @@ def cases():
         data = ACCEPT * 12 + REJECT * 8 + bad + ACCEPT * 3
         yield Check(data, FILTER + SUM, None, bad_line=21)
         yield Check(data, FILTER + SUM, -7 * 15, strict=False)
+        yield Check(data, FILTER + "get p | count", None, bad_line=21)
+        yield Check(data, FILTER + "get p | count", 15, strict=False)
 
     for cut in [
         1, ACCEPT.index("东".encode()) + 1, ACCEPT.index(b"503") + 1,
@@ -107,6 +111,7 @@ def cases():
     ]:
         data, _ = crossing(ACCEPT, cut)
         yield Check(data, FILTER + SUM, -7 * 14)
+        yield Check(data, FILTER + "get p | math sum", 503 * 14)
     bad = REJECT.replace(b"17", b"01")
     for cut in [bad.index(b"01") + 1, len(bad) - 1]:
         data, line = crossing(bad, cut)

@@ -165,3 +165,38 @@ fn quoted_bracket_members_do_not_negate_or_create_ranges() {
         "RbR-c\nRb^RR\nRbR-c\nRb^RR\naRRRR\nRR^-R\n"
     );
 }
+
+#[test]
+fn stars_choose_nonoverlapping_runs_in_both_directions() {
+    assert_eq!(
+        run(r#"
+            x='雪/src/src/bin.雪.tar'
+            printf '[%s]' "${x#*/}" "${x##*/}" "${x%.*}" "${x%%.*}" \
+                "${x#*src*src*}" "${x%%*src*src*}"
+            a=(xaaaabz xaabaxb ab abba 雪a雪b雪 '')
+            printf '[%s]' "${a[@]//a**a*b/<&>}" "${a[@]//*/<&>}" \
+                "${a[@]/#a*b/!}" "${a[@]/%a*b/!}"
+        "#),
+        concat!(
+            "[src/src/bin.雪.tar][bin.雪.tar][雪/src/src/bin.雪][雪/src/src/bin][/bin.雪.tar][]",
+            "[x<aaaab>z][x<aabaxb>][ab][abba][雪a雪b雪][]",
+            "[<xaaaabz>][<xaabaxb>][<ab>][<abba>][<雪a雪b雪>][<>]",
+            "[xaaaabz][xaabaxb][!][!a][雪a雪b雪][]",
+            "[xaaaabz][x!][!][abba][雪a雪b雪][]"
+        )
+    );
+}
+
+#[test]
+fn quoted_stars_at_the_end_of_a_substitution_follow_bash() {
+    assert_eq!(
+        run(r#"
+            x='a*b*c'
+            printf '[%s]' "${x#*\*}" "${x##*\*}" "${x//*\*/!}" "${x//a*\*/!}" \
+                "${x/\**/!}" "${x/*"*"/!}"
+            x='a*b*'
+            printf '[%s]' "${x//*\*/!}" "${x/#*\*/!}" "${x/%*\*/!}" "${x//"*"*/!}"
+        "#),
+        "[b*c][c][a*b*c][!c][a!][a*b*c][!][!][!][a!]"
+    );
+}

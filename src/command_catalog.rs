@@ -366,7 +366,7 @@ fn fallback_usage(name: &str) -> Option<&'static str> {
         "read" => "read [-Eers] [-a array] [-d delim] [-i text] [-n nchars] [-N nchars] [-p prompt] [-t timeout] [-u fd] [name ...]",
         "test" => "test expr",
         "set" => "set [-/+euxo option]",
-        "local" => "local [option] name[=value] ...",
+        "local" => "local [option] [name[=value] ...]",
         "shift" => "shift [N]",
         "let" => "let expression...",
         "jobs" => "jobs [-prs]",
@@ -394,7 +394,7 @@ fn fallback_usage(name: &str) -> Option<&'static str> {
         "kill" => "kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... or kill -l [sigspec]",
         "enable" => "enable [-a] [-nps] [name ...]",
         "complete" => "complete [-W words] [-F func] cmd",
-        "compgen" => "compgen [-V array] [-abcdefgjksuv] [-A action] [-W words] [-G glob] [-X filter] [-P prefix] [-S suffix] [word]",
+        "compgen" => "compgen [-V array] [-abcdefgjksuv] [-A action] [-o option] [-W words] [-G glob] [-X filter] [-P prefix] [-S suffix] [word]",
         "disown" => "disown [-a] [%N]",
         "shopt" => "shopt [-su] opt...",
         "exec" => "exec [-cl] [-a name] [--] [command [args...]]",
@@ -412,9 +412,16 @@ fn fallback_usage(name: &str) -> Option<&'static str> {
 fn fallback_detail(name: &str) -> Option<&'static str> {
     Some(match name {
         "source" => "Use source -p lib:shared setup to search only the specified directories for a bare filename. An empty entry searches the current directory. Explicit ./, ../ and absolute paths bypass the search.",
-        "compgen" => "Use compgen -V hits -W 'red rose blue' r to store matches in an indexed array without printing them. No matches clears the array and returns 1. Word lists support quoted and escaped spaces without running shell code.",
+        "compgen" => concat!(
+            "Use compgen -V hits -W 'red rose blue' r to store matches in an indexed array ",
+            "without printing them. No matches clears the array and returns 1. Word lists ",
+            "support quoted and escaped spaces without running shell code.\n\n",
+            "Use -o dirnames to try directories if nothing matches, -o plusdirs to append ",
+            "directories, or -o default to try filenames if no candidates remain."
+        ),
         "read" => "Use read -Er name for Bash 5.3 scripts reading from a pipe or file. Jsh accepts -E, -e and -i but does not run Readline during read.",
-        "cd" => "Use `cd -` to return to the previous directory.",
+        "cd" => "Use cd - to return to the previous directory in OLDPWD. In Jsh, cd +N and cd -N select a directory from the left or right of the dirs listing, starting at zero.",
+        "dirs" | "pushd" | "popd" => "Use dirs -v to see the stack. +0 is the current directory and -0 is the rightmost entry. Type + or - and press Tab to preview the destinations.",
         "exit" => "Without N, exits with the most recent command status.",
         "exec" => concat!(
             "Replace the current process, preserving its PID. Without a command, keep ",
@@ -428,7 +435,29 @@ fn fallback_detail(name: &str) -> Option<&'static str> {
         ),
         "export" => "Use -f to export a function to a Bash child. Use -n to remove the export attribute without deleting the value or definition.",
         "readonly" => "Use -f to prevent a function from being redefined or unset.",
-        "declare" | "typeset" => "Use -F to list functions, -fr to protect a function, -ft to inherit DEBUG and RETURN traps, and -fx to export it to Bash children.",
+        "declare" | "typeset" => concat!(
+            "Inside a function, use -g for a global variable or -I to inherit a value and ",
+            "attributes for a new local. Inheritance excludes the nameref attribute.\n\n",
+            "Use -F to list functions, -fr to protect a function, -ft to inherit DEBUG ",
+            "and RETURN traps, and -fx to export it to Bash children."
+        ),
+        "local" => concat!(
+            "Use local -I name to copy an outer value and its attributes except nameref. ",
+            "Enable this for new locals with shopt -s localvar_inherit. ",
+            "A new local shadows an outer name reference.\n\n",
+            "Use local -p to list this function's declarations. Use local - to restore set ",
+            "options on return. The query local -p - checks for a saved option set."
+        ),
+        "unset" => concat!(
+            "Use unset -n ref to remove the name reference itself. Use unset 'a[@]' to ",
+            "clear an indexed array while keeping its declaration. With shopt -s localvar_unset, ",
+            "unsetting a caller's local keeps outer values hidden until that caller returns."
+        ),
+        "open" => concat!(
+            "For a complete .json document, even take 1 checks the rest of the file. ",
+            "Files ending in .jsonl or .ndjson use strict line parsing and can stop early.\n\n",
+            "  open requests.jsonl | where status -ge 500 | math sum ms"
+        ),
         "echo" => "Use -n to omit the newline and -e to interpret escapes.",
         "printf" => concat!(
             "Write to stdout or assign with -v NAME. %q quotes a shell word, ",
@@ -462,6 +491,7 @@ fn fallback_detail(name: &str) -> Option<&'static str> {
         "from-ndjson" => concat!(
             "Use --strict to stop on malformed input. Use -- before a path starting with '-'.\n\n",
             "  from-ndjson --strict requests.jsonl | where status -ge 500 | math sum ms\n",
+            "  from-ndjson --strict requests.jsonl | where ms -ge 20 | get ms | math sum\n",
             "  from-ndjson --strict | count"
         ),
         "enable" => "-n disables a builtin so its name runs a function or file instead; -a lists all builtins.",

@@ -88,7 +88,9 @@ impl ArrayFold {
             RowProjection::Columns(plan) => {
                 plan.fold_integer_rows(window, JsonRecordEnd::Comma, element, push)
             }
-            RowProjection::Filter(_) => window,
+            RowProjection::Filter(test) => {
+                test.fold_integer_rows(window, JsonRecordEnd::Comma, element, push)
+            }
         };
         let used = window.len() - rest.len();
         self.previous_window = if used == 0 { window.len() } else { 0 };

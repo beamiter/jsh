@@ -41,6 +41,70 @@ pub(crate) fn reader_args<'a>(name: &str, args: &'a [String]) -> Result<ReaderAr
     })
 }
 
+/// Classify only resolved builtins. An open operand is always a filename,
+/// even with a leading dash. It must not be reparsed as a from-* option.
+pub(crate) enum QueryInput<'a> {
+    Document(Option<&'a str>),
+    Stream(StreamInput<'a>),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum StreamInput<'a> {
+    Array(Option<&'a str>),
+    Csv(Option<&'a str>),
+    Ndjson {
+        command: &'static str,
+        path: Option<&'a str>,
+        strict: bool,
+    },
+}
+
+impl<'a> QueryInput<'a> {
+    pub(crate) fn resolve(name: &str, args: &'a [String]) -> Option<Self> {
+        if name == "open" {
+            let (path, false) = super::open_operand(args)? else {
+                return None;
+            };
+            return match super::detect_format(path) {
+                "json" => Some(Self::Document(Some(path))),
+                "ndjson" => Some(Self::Stream(StreamInput::Ndjson {
+                    command: "open",
+                    path: Some(path),
+                    strict: true,
+                })),
+                // In particular, open on CSV requires a complete document.
+                _ => None,
+            };
+        }
+        if !matches!(name, "from-json" | "from-csv" | "from-ndjson") {
+            return None;
+        }
+        let ReaderArgs {
+            path,
+            stream,
+            strict,
+        } = reader_args(name, args).ok()?;
+        Some(match name {
+            "from-json" if !stream => Self::Document(path),
+            "from-json" => Self::Stream(StreamInput::Array(path)),
+            "from-csv" => Self::Stream(StreamInput::Csv(path)),
+            _ => Self::Stream(StreamInput::Ndjson {
+                command: "from-ndjson",
+                path,
+                strict,
+            }),
+        })
+    }
+}
+
+impl StreamInput<'_> {
+    pub(crate) fn is_file(&self) -> bool {
+        match self {
+            Self::Array(path) | Self::Csv(path) | Self::Ndjson { path, .. } => path.is_some(),
+        }
+    }
+}
+
 fn usage(message: String) -> i32 {
     crate::io_guard::diagnostic(format_args!("{message}"));
     2
@@ -90,6 +154,27 @@ pub(crate) enum RowProjection {
     Reduce(StreamProjection),
     Columns(Box<ColumnProjection>),
     Filter(Box<super::FieldComparison>),
+}
+
+impl super::FieldComparison {
+    /// For `where n ... | get n` the predicate and output are the same
+    /// cell. Consume only validated, terminated integer records. On a miss
+    /// keep the single-field decoder for nested, escaped and mixed input.
+    pub(super) fn fold_integer_rows<'a>(
+        &self,
+        bytes: &'a [u8],
+        end: JsonRecordEnd,
+        row_number: &mut usize,
+        mut push: impl FnMut(Option<NumericValue>),
+    ) -> &'a [u8] {
+        NumberProjection::Field(&self.field).integer_rows(bytes, end, |cell| {
+            *row_number += 1;
+            if let Some(n) = cell.filter(|n| self.matches_integer(*n)) {
+                push(Some(NumericValue::Int(n)));
+            }
+            crate::signal::pending_status().is_none()
+        })
+    }
 }
 
 impl RowProjection {
@@ -262,31 +347,37 @@ impl ReadTarget for ReduceRows {
 /// Keep the same readers, read-ahead policy, caps, interrupt points and
 /// source diagnostics as the ordinary row pipeline.
 pub(crate) fn projected_stream<T: ReadTarget>(
-    name: &str,
-    options: &ReaderArgs<'_>,
+    source: StreamInput<'_>,
     projection: RowProjection,
     read_ahead: bool,
     target: T,
 ) -> Result<T::Output, i32> {
-    if name == "from-ndjson" {
-        let parser = LineParser::new(LineFormat::Json {
-            strict: options.strict,
-            projection: Some(projection),
-        });
-        return Ok(match options.path {
-            Some(path) => target.accept_lines(parser, file_source("from-ndjson", path)?),
-            None => target.accept_lines(parser, stdin_source(read_ahead)),
-        });
-    }
-    Ok(match (name, options.path) {
-        ("from-csv", Some(path)) => {
-            target.accept(csv_members(file_reader(name, path)?, Some(projection)))
+    Ok(match source {
+        StreamInput::Ndjson {
+            command,
+            path,
+            strict,
+        } => {
+            let parser = LineParser::new(LineFormat::Json {
+                strict,
+                projection: Some(projection),
+            });
+            match path {
+                Some(path) => target.accept_lines(parser, file_source(command, path)?),
+                None => target.accept_lines(parser, stdin_source(read_ahead)),
+            }
         }
-        ("from-csv", None) => {
+        StreamInput::Csv(Some(path)) => target.accept(csv_members(
+            file_reader("from-csv", path)?,
+            Some(projection),
+        )),
+        StreamInput::Csv(None) => {
             target.accept(csv_members(stdin_reader(read_ahead), Some(projection)))
         }
-        (_, Some(path)) => target.accept_array(file_reader(name, path)?, projection),
-        (_, None) => target.accept_array(stdin_reader(read_ahead), projection),
+        StreamInput::Array(Some(path)) => {
+            target.accept_array(file_reader("from-json", path)?, projection)
+        }
+        StreamInput::Array(None) => target.accept_array(stdin_reader(read_ahead), projection),
     })
 }
 
@@ -314,7 +405,7 @@ fn file_reader(name: &str, path: &str) -> Result<BufReader<io::Take<PrivateFd>>,
             Ok(PrivateFd::from_file(file)?.take(end))
         })
         .map(|file| match name {
-            "from-json" | "from-ndjson" => {
+            "from-json" | "from-ndjson" | "open" => {
                 BufReader::with_capacity(super::json_array::BUFFER_BYTES, file)
             }
             _ => BufReader::new(file),
@@ -325,12 +416,20 @@ fn file_reader(name: &str, path: &str) -> Result<BufReader<io::Take<PrivateFd>>,
         })
 }
 
-pub(crate) fn document_bytes(
+pub(super) fn document_bytes(
     name: &str,
     input: PipelineData,
     args: &[String],
 ) -> Result<Vec<u8>, i32> {
-    if let Some(path) = reader_args(name, args).map_err(usage)?.path {
+    document_input(name, input, reader_args(name, args).map_err(usage)?.path)
+}
+
+pub(crate) fn document_input(
+    name: &str,
+    input: PipelineData,
+    path: Option<&str>,
+) -> Result<Vec<u8>, i32> {
+    if let Some(path) = path {
         return read_document(name, path);
     }
     match input.materialize_deferred_values()? {
@@ -432,27 +531,36 @@ pub(super) fn vb_lines(
 }
 
 pub(super) fn sorted_stream(
-    name: &str,
-    options: &ReaderArgs<'_>,
+    source: StreamInput<'_>,
     read_ahead: bool,
     order: RecordOrder,
 ) -> Result<PipelineData, i32> {
-    if name == "from-ndjson" {
-        let format = LineFormat::Ordered {
-            strict: options.strict,
-            order: Box::new(order),
-        };
-        return match options.path {
-            Some(path) => file_lines("from-ndjson", path, format),
-            None => Ok(lines_from_stdin(format, read_ahead)),
-        };
+    match source {
+        StreamInput::Ndjson {
+            command,
+            path,
+            strict,
+        } => {
+            let format = LineFormat::Ordered {
+                strict,
+                order: Box::new(order),
+            };
+            match path {
+                Some(path) => file_lines(command, path, format),
+                None => Ok(lines_from_stdin(format, read_ahead)),
+            }
+        }
+        StreamInput::Csv(Some(path)) => Ok(sorted_csv(file_reader("from-csv", path)?, order)),
+        StreamInput::Csv(None) => Ok(sorted_csv(stdin_reader(read_ahead), order)),
+        StreamInput::Array(Some(path)) => Ok(super::json_array::ordered_rows(
+            file_reader("from-json", path)?,
+            order,
+        )),
+        StreamInput::Array(None) => Ok(super::json_array::ordered_rows(
+            stdin_reader(read_ahead),
+            order,
+        )),
     }
-    Ok(match (name, options.path) {
-        ("from-csv", Some(path)) => sorted_csv(file_reader(name, path)?, order),
-        ("from-csv", None) => sorted_csv(stdin_reader(read_ahead), order),
-        (_, Some(path)) => super::json_array::ordered_rows(file_reader(name, path)?, order),
-        (_, None) => super::json_array::ordered_rows(stdin_reader(read_ahead), order),
-    })
 }
 
 fn line_stream(
@@ -621,6 +729,7 @@ enum LineFormat {
 pub(crate) struct LineParser {
     fold: Option<Box<super::JsonReduction>>,
     line_number: usize,
+    failed_window: usize,
     format: LineFormat,
     finished: bool,
 }
@@ -630,6 +739,7 @@ impl LineParser {
         Self {
             fold: None,
             line_number: 0,
+            failed_window: 0,
             format,
             finished: false,
         }
@@ -787,19 +897,26 @@ impl LineParser {
             let consumed = Self::buffered_numbers(numbers, fold, bytes, &mut self.line_number);
             return (consumed != 0).then_some((None, consumed));
         }
-        if let RowProjection::Columns(columns) = plan {
+        if matches!(plan, RowProjection::Columns(_)) || self.fold.is_some() {
+            // parse_line already tries the compact decoder. After a failed
+            // batch, avoid probing the same general JSON twice per line
+            // until a refill or 4 KiB of progress.
+            if self.failed_window >= bytes.len() && self.failed_window - bytes.len() < 4096 {
+                return None;
+            }
             let mut push = self.fold.as_mut().map(|fold| fold.number_sink());
-            let mut rest = match &mut push {
-                Some(push) => columns.fold_integer_rows(
-                    bytes,
-                    JsonRecordEnd::Line,
-                    &mut self.line_number,
-                    push,
-                ),
-                None => bytes,
+            let end = JsonRecordEnd::Line;
+            let mut rest = match (&*plan, &mut push) {
+                (RowProjection::Filter(test), Some(push)) => {
+                    test.fold_integer_rows(bytes, end, &mut self.line_number, push)
+                }
+                (RowProjection::Columns(columns), Some(push)) => {
+                    columns.fold_integer_rows(bytes, end, &mut self.line_number, push)
+                }
+                _ => bytes,
             };
             while !rest.is_empty() && crate::signal::pending_status().is_none() {
-                let Some((value, used)) = columns.compact_prefix(rest) else {
+                let Some((value, used)) = plan.compact_prefix(rest) else {
                     break;
                 };
                 let Some(len) = Self::line_length(rest, used) else {
@@ -819,6 +936,11 @@ impl LineParser {
             // Leave a split line or unsupported record for normal framing
             // and strict diagnostics, even when its predicate would fail.
             let consumed = bytes.len() - rest.len();
+            self.failed_window = if consumed == 0 && push.is_some() {
+                bytes.len()
+            } else {
+                0
+            };
             return (consumed != 0).then_some((None, consumed));
         }
         let (value, used) = plan.compact_prefix(bytes)?;
@@ -1493,6 +1615,40 @@ mod reader_tests {
             let result = parser.fold.unwrap().finish_standalone().unwrap();
             assert_eq!(result, Value::Float(1006.25));
         }
+    }
+
+    #[test]
+    fn same_field_get_batches_reductions_but_keeps_prefix_reads_lazy() {
+        use crate::value_builtins::{FieldComparison, GetColumn, JsonReduction};
+
+        let plan = || {
+            let test = FieldComparison::new("n", "-gt", "5").unwrap();
+            let column = GetColumn::new(&["n".into()], Some(test)).unwrap();
+            LineParser::new(LineFormat::Json {
+                strict: true,
+                projection: Some(column.stream()),
+            })
+        };
+        let row = "{\"n\":8}\r\n";
+        let complete = format!("{row}{{\"n\":2}}\r\n").repeat(256);
+        let bytes = format!("{complete}{{\"n\":9}}\r");
+        let mut lazy = plan();
+        assert_eq!(
+            lazy.buffered_projection(bytes.as_bytes()),
+            Some((Some(Value::Int(8)), row.len()))
+        );
+        assert_eq!(lazy.line_number, 1);
+
+        let mut eager = plan();
+        let sum = JsonReduction::new("math", &["sum".into()]).unwrap();
+        eager.fold = Some(Box::new(sum));
+        assert_eq!(
+            eager.buffered_projection(bytes.as_bytes()),
+            Some((None, complete.len()))
+        );
+        assert_eq!(eager.line_number, 512);
+        let (total, n) = eager.fold.as_mut().unwrap().integer_total().unwrap();
+        assert_eq!((*total, *n), (2048, 256));
     }
 
     #[test]

@@ -552,3 +552,16 @@ fn list_defaults_distinguish_empty_lists_null_elements_and_empty_star_joins() {
         )
     );
 }
+
+#[test]
+fn substring_boundaries_skip_length_side_effects_only_out_of_range() {
+    assert_eq!(
+        run(r#"
+            x='甲é🙂z'; i=0
+            printf '[%s]' "${x: -4:1}" "${x: -3:-1}" "${x:2:-2}" \
+                "${x:4:++i}" "${x:5:++i}" "${x: -5:++i}" \
+                "${x: 9223372036854775807:++i}" "${x: -9223372036854775807-1:++i}" "$i"
+        "#),
+        "[甲][é🙂][][][][][][][1]"
+    );
+}

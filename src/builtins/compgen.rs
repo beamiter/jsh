@@ -1,5 +1,6 @@
 //! Generate completions without applying the interactive editor's quoting.
 use super::{read_array_target, short_flag_action, StdoutFd};
+use crate::completer::append_compgen_paths;
 use crate::environment::ShellState;
 use std::io::Write;
 
@@ -59,6 +60,9 @@ struct Options<'a> {
     suffix: &'a str,
     array: Option<&'a str>,
     word: &'a str,
+    dirnames: bool,
+    plusdirs: bool,
+    default_files: bool,
 }
 
 fn parse(mut args: &[String]) -> Result<Option<Options<'_>>, String> {
@@ -119,8 +123,14 @@ fn parse(mut args: &[String]) -> Result<Option<Options<'_>>, String> {
                 'o' if !COMPLETION_OPTIONS.contains(&value) => {
                     return Err(format!("{value}: invalid option name"));
                 }
+                'o' => match value {
+                    "dirnames" => opts.dirnames = true,
+                    "plusdirs" => opts.plusdirs = true,
+                    "default" => opts.default_files = true,
+                    _ => {}
+                },
                 // Do not run a shell function or command to generate matches.
-                'F' | 'C' | 'o' => {}
+                'F' | 'C' => {}
                 _ => unreachable!(),
             }
             break;
@@ -159,14 +169,7 @@ fn matches(opts: &Options<'_>, state: &mut ShellState) -> Vec<String> {
             continue;
         }
         if matches!(action, "file" | "directory") {
-            let dir = opts.word.rfind('/').map_or("", |i| &opts.word[..=i]);
-            results.extend(
-                crate::completer::scan_completion_paths(opts.word, state)
-                    .into_iter()
-                    .filter(|c| action != "directory" || c.is_dir)
-                    .map(|c| format!("{dir}{}", c.display.trim_end_matches('/')))
-                    .filter(|s| s.starts_with(opts.word)),
-            );
+            append_compgen_paths(&mut results, opts.word, state, action == "directory");
             continue;
         }
         let mut found: Vec<String> = crate::completer::action_candidates(action, opts.word, state)
@@ -190,9 +193,7 @@ fn matches(opts: &Options<'_>, state: &mut ShellState) -> Vec<String> {
         }
     }
     if let Some(words) = opts.words {
-        results.extend(
-            crate::completer::literal_completion_words(words).filter(|s| s.starts_with(opts.word)),
-        );
+        results.extend(crate::completer::literal_completion_words(words, opts.word));
     }
     if let Some(filter) = opts.filter {
         let mut pattern = String::new();
@@ -218,6 +219,15 @@ fn matches(opts: &Options<'_>, state: &mut ShellState) -> Vec<String> {
             word.insert_str(0, opts.prefix);
             word.push_str(opts.suffix);
         }
+    }
+    // Bash applies -X/-P/-S to generated matches only. A directory pass
+    // runs at most once, even when both options are set. The final file
+    // fallback sees the combined result.
+    if opts.plusdirs || (opts.dirnames && results.is_empty()) {
+        append_compgen_paths(&mut results, opts.word, state, true);
+    }
+    if opts.default_files && results.is_empty() {
+        append_compgen_paths(&mut results, opts.word, state, false);
     }
     results
 }

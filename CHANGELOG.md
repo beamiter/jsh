@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+### 2026-12-27 — same-field reductions and Bash builtin queries
+
+- Batch integer records when `where` and `get` use the same field before
+  a numeric reduction on NDJSON or a streamed JSON array. Preserve lazy
+  prefix reads, duplicate-key handling and physical line numbers.
+- Restrict `local -p` to the current function and include unassigned
+  declarations. Keep `local -p -` from saving or changing shell options.
+- Honor `compgen -o dirnames`, `-o plusdirs` and `-o default`. Match
+  filesystem basenames literally and omit interactive hints in scripts.
+
+### 2026-12-27 — file queries, local variables and path completion
+
+- Plan queries through `open` for JSON, JSONL and NDJSON files. Keep the
+  full-document check for JSON and strict, incremental reads for JSON Lines.
+- Implement `local -I`, `localvar_inherit` and `localvar_unset`. Preserve
+  array declarations on `unset 'a[@]'` for indexed arrays and remove a
+  name reference itself with `unset -n`.
+- Prepare a pattern once for array trims and substitutions. Search literal
+  segments between stars directly and slice Unicode strings without an
+  offset table. Fix replacement on an empty assigned value.
+- Filter directory candidates before applying completion limits. Preview
+  directory stack indices and use `OLDPWD` for the destination of `cd -`.
+  Reject oversized negative stack indices without panicking.
+- Add [paired timings and memory measurements](docs/PERFORMANCE_SHELL_2026-12-27.md)
+  and differential checks for local scopes and parameter patterns.
+
 ### 2026-12-26 — numeric queries, scattered array reads and Bash 5.3 options
 
 - Validate rotating NDJSON layouts in a shared loop. Reuse the eight-digit
