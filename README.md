@@ -2190,11 +2190,14 @@ stdout bytes, exit status and the presence of diagnostics. Choose the
 same version as your reference Bash using `--printf-compat 5.2` or
 `--printf-compat 5.3`. Without this flag the audit uses Jsh's default.
 It includes binary widths, byte counts and incomplete UTF-8, and exits with
-status 1 for any mismatch. Run the standard comparisons with
+status 1 for any mismatch. The declaration comparison checks assignment
+status and variable state for arrays, name references, command prefixes
+and local scopes against Bash 5.2 or 5.3. Run the standard comparisons with
 
 ```sh
 cargo test --test bash_differential_tests -- --ignored
 python3 scripts/check_local_scope.py --jsh target/debug/jsh
+python3 scripts/check_declaration_attributes.py --jsh target/debug/jsh
 python3 scripts/check_parameter_patterns.py --jsh target/debug/jsh
 python3 scripts/check_list_splitting.py --jsh target/debug/jsh
 python3 scripts/check_read_fields.py --jsh target/debug/jsh
@@ -2217,11 +2220,18 @@ Use `--exec-compat default` to test Jsh with `JSH_EXEC_COMPAT` unset.
 The source lookup comparison also selects the version automatically.
 It includes 288 extra `source -p` cases on Bash 5.3. For `compgen -V`,
 `read -E` and other option checks run `check_builtin_options.py` against
-the same reference shell.
+the same reference shell. `compgen -A builtin` lists jsh's builtins,
+including its native pipeline commands. The `enabled` and `disabled`
+actions follow `enable`. For a nonrecursive `compgen -G` pattern with
+a fixed parent directory, jsh sorts the matches by default. Set
+`JSH_EXEC_COMPAT=5.2` to use reverse directory order.
 The numeric checks independently verify the sum or input error.
 Add `--shuffled` to `check_numeric_rows.py` to exercise unordered records.
 Use `check_ndjson_filters.py` for numeric boundaries, duplicate keys and
-malformed rows rejected by a filter. On Linux with `strace` fault
+malformed rows rejected by a filter. Add `--large-count` to check a
+million-line file, including strict failures and recovery. See the
+[NDJSON count benchmark](docs/NDJSON_COUNT.md) for a paired comparison.
+On Linux with `strace` fault
 injection support, `check_mapfile_pages.py` checks that full output
 and file offsets survive a failed page preparation request.
 Pass `--baseline` for an additional byte comparison against an earlier
