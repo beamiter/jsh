@@ -442,10 +442,35 @@ impl<const N: usize> IntegerRow<N> {
     #[inline(never)]
     fn consume_run<'a>(
         &self,
-        mut rest: &'a [u8],
+        rest: &'a [u8],
         visit: &mut impl FnMut([i64; N]) -> bool,
     ) -> (&'a [u8], bool) {
-        while let Some((values, used)) = self.scan(rest) {
+        // For one short unsigned field, align the load at its end. Bytes
+        // preceding the field are padding, masked out once per layout.
+        // This avoids a variable shift and sign check on every row.
+        if let [field] = self.fields.as_slice() {
+            let end = usize::from(field.end);
+            if !field.negative && field.shift < 64 && (8..=WINDOW).contains(&end) {
+                let mask = 0x0f0f_0f0f_0f0f_0f0fu64 << field.shift;
+                return self.consume_with(rest, visit, |input| {
+                    let bytes = input[end - 8..end].try_into().unwrap();
+                    [Digits::merge(u64::from_le_bytes(bytes) & mask); N]
+                });
+            }
+        }
+        self.consume_with(rest, visit, |input| self.decode(input))
+    }
+
+    #[inline(always)]
+    fn consume_with<'a>(
+        &self,
+        mut rest: &'a [u8],
+        visit: &mut impl FnMut([i64; N]) -> bool,
+        decode: impl Fn(&[u8; WINDOW]) -> [i64; N],
+    ) -> (&'a [u8], bool) {
+        let used = usize::from(self.used);
+        while let Some(input) = self.validate(rest) {
+            let values = decode(input);
             rest = &rest[used..];
             if !visit(values) {
                 return (rest, false);
@@ -570,6 +595,11 @@ impl<const N: usize> IntegerRow<N> {
 
     #[inline(always)]
     fn scan(&self, bytes: &[u8]) -> Option<([i64; N], usize)> {
+        Some((self.decode(self.validate(bytes)?), usize::from(self.used)))
+    }
+
+    #[inline(always)]
+    fn validate<'a>(&self, bytes: &'a [u8]) -> Option<&'a [u8; WINDOW]> {
         let input = bytes.first_chunk::<WINDOW>()?;
         // Every learned interval lies within 0..=255, so bytes below its
         // lower bound wrap above the allowed width. Use fixed-size loops
@@ -584,9 +614,11 @@ impl<const N: usize> IntegerRow<N> {
                 valid &= (byte.wrapping_sub(self.offset[64 + i]) as i8) <= self.limit[64 + i];
             }
         }
-        if !valid {
-            return None;
-        }
+        valid.then_some(input)
+    }
+
+    #[inline(always)]
+    fn decode(&self, input: &[u8; WINDOW]) -> [i64; N] {
         // Decode directly into the fixed-size result after validating
         // every byte. This keeps both digit ranges in the run loop for
         // a two-column filter, avoiding an out-of-line array map.
@@ -594,7 +626,7 @@ impl<const N: usize> IntegerRow<N> {
         for (value, field) in values.iter_mut().zip(&self.fields) {
             *value = field.decode(input);
         }
-        Some((values, usize::from(self.used)))
+        values
     }
 }
 
@@ -762,6 +794,52 @@ mod tests {
                         let field = Digits::new(start as u8, (start + len) as u8, negative);
                         assert_eq!(field.decode(&bytes), if negative { -value } else { value });
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn single_column_runs_mask_only_bytes_before_the_selected_digits() {
+        for digits in [
+            "0",
+            "9",
+            "12",
+            "123",
+            "4567",
+            "56789",
+            "602013",
+            "9000111",
+            "99999999",
+            "100000000",
+            "-123456",
+        ] {
+            // Put the end of the number on either side of the eight-byte
+            // load boundary and near the end of the validation window.
+            let prefix = r#"{"n":"#;
+            for spaces in [0, 1, 2, WINDOW - prefix.len() - digits.len() - 3] {
+                let line = format!("{prefix}{}{digits}}}\r\n", " ".repeat(spaces));
+                let bytes = padded(line.as_bytes());
+                let row = IntegerRow::learn_terminated(&bytes, ["n"], JsonRecordEnd::Line).unwrap();
+                let expected = digits.parse::<i64>().unwrap();
+                let mut seen = Vec::new();
+                let (rest, keep_going) = row.consume_run(&bytes, &mut |[n]| {
+                    seen.push(n);
+                    false
+                });
+                assert_eq!(seen, [expected]);
+                assert!(!keep_going);
+                assert_eq!(rest, &bytes[line.len()..]);
+
+                // Ignored prefix bytes, the selected digits and terminator
+                // all still belong to the strict validation mask.
+                for i in 0..line.len() {
+                    let mut bad = bytes;
+                    bad[i] = 0xff;
+                    assert_eq!(
+                        row.consume_run(&bad, &mut |_| panic!()),
+                        (bad.as_slice(), true)
+                    );
                 }
             }
         }

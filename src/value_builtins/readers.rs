@@ -893,16 +893,19 @@ impl LineParser {
         else {
             return None;
         };
-        if let (RowProjection::Reduce(numbers), Some(fold)) = (&*plan, &mut self.fold) {
-            let consumed = Self::buffered_numbers(numbers, fold, bytes, &mut self.line_number);
-            return (consumed != 0).then_some((None, consumed));
-        }
         if matches!(plan, RowProjection::Columns(_)) || self.fold.is_some() {
             // parse_line already tries the compact decoder. After a failed
-            // batch, avoid probing the same general JSON twice per line
-            // until a refill or 4 KiB of progress.
+            // batch, use the remaining length as a hint. Retry when the
+            // buffer grows, 4 KiB pass or a compact line is recognized.
             if self.failed_window >= bytes.len() && self.failed_window - bytes.len() < 4096 {
                 return None;
+            }
+            if let (RowProjection::Reduce(numbers), Some(fold)) = (&*plan, &mut self.fold) {
+                let consumed = Self::buffered_numbers(numbers, fold, bytes, &mut self.line_number);
+                // Even a successful run already probed its first
+                // unconsumed line. Frame that line before trying again.
+                self.failed_window = bytes.len() - consumed;
+                return (consumed != 0).then_some((None, consumed));
             }
             let mut push = self.fold.as_mut().map(|fold| fold.number_sink());
             let end = JsonRecordEnd::Line;
@@ -969,6 +972,9 @@ impl LineParser {
             } => {
                 if let Some((value, used)) = plan.compact_prefix(bytes) {
                     if used == bytes.len() {
+                        // An isolated general record must not hold back the
+                        // next run of compact rows for an entire window.
+                        self.failed_window = 0;
                         return value;
                     }
                 }
@@ -1580,6 +1586,36 @@ mod reader_tests {
             let (total, n) = parser.fold.as_mut().unwrap().integer_total().unwrap();
             assert_eq!((*total, *n), (2 * count as i128, count as u64));
         }
+    }
+
+    #[test]
+    fn numeric_batches_resume_after_general_json_without_skipping_a_record() {
+        use crate::value_builtins::JsonReduction;
+
+        let mut sum = JsonReduction::new("math", &["sum".into(), "n".into()]).unwrap();
+        let mut parser = LineParser::new(LineFormat::Json {
+            strict: true,
+            projection: sum.stream_projection(None),
+        });
+        parser.fold = Some(Box::new(sum));
+        let nested = "{\"n\":3,\"meta\":[1]}\n";
+        let escaped = "{\"\\u006e\":5}\r\n";
+        let compact = "{\"n\":7}\n";
+        let run = compact.repeat(64);
+        let input = format!("{nested}{escaped}{run}");
+        let mut bytes = input.as_bytes();
+        for line in [nested, escaped, compact] {
+            assert!(parser.buffered_projection(bytes).is_none());
+            // Only the first miss should try to learn a layout.
+            assert_eq!(parser.failed_window, input.len());
+            let row = parser.parse_line(&bytes[..line.len() - 1]).unwrap();
+            parser.fold.as_mut().unwrap().push_projected(&row);
+            bytes = &bytes[line.len()..];
+        }
+        assert_eq!(parser.buffered_projection(bytes), Some((None, bytes.len())));
+        assert_eq!(parser.line_number, 66);
+        let (total, n) = parser.fold.as_mut().unwrap().integer_total().unwrap();
+        assert_eq!((*total, *n), (3 + 5 + 7 * 64, 66));
     }
 
     #[test]

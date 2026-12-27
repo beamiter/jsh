@@ -1211,12 +1211,19 @@ def main() -> None:
             for name, template in (
                 ("ndjson_crlf_sum", b'{"n":%d,"v":true,"tag":"text"}\r\n'),
                 ("ndjson_escaped_sum", b'{"n":%d,"v":true,"tag":"a\\nb"}\n'),
+                ("ndjson_nested_sum", b'{"n":%d,"meta":{"v":true,"tag":"text"}}\n'),
+                ("ndjson_resume_sum", b'{"n":%d,"v":true,"tag":"text"}\n'),
             ):
                 if args.case and name in args.case:
                     path = work / (name + ".jsonl")
                     with path.open("wb") as stream:
                         for i in range(args.rows):
-                            stream.write(template % i)
+                            # Short compact runs separated by an escaped key
+                            # expose excessive backoff after a batch miss.
+                            if name == "ndjson_resume_sum" and i % 64 == 0:
+                                stream.write(b'{"\\u006e":%d,"v":true,"tag":"text"}\n' % i)
+                            else:
+                                stream.write(template % i)
                     workloads[name] = Case(
                         "from-ndjson --strict | math sum n",
                         number(args.rows * (args.rows - 1) // 2),
