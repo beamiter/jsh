@@ -303,3 +303,171 @@ f
         "named=1\nlisting=0\n",
     );
 }
+
+#[test]
+fn export_and_readonly_apply_attributes_even_with_print_options() {
+    check(
+        r#"
+f() {
+    local x=old
+    export -p x+=new
+    /bin/sh -c 'echo "$x"'
+    readonly -p x
+    export -np x=refused 2>/dev/null
+    echo status=$?
+    declare -p x
+    /bin/sh -c 'echo "${x-unset}"'
+}
+f
+export -n missing
+declare -p missing 2>/dev/null
+echo status=$?
+"#,
+        "oldnew\nstatus=1\ndeclare -r x=\"oldnew\"\nunset\nstatus=1\n",
+    );
+}
+
+#[test]
+fn attributes_follow_references_without_replacing_element_references() {
+    check(
+        r#"
+a=(one two)
+declare -n ref='a[i++]'
+i=0
+export ref+=A 2>/dev/null
+readonly ref=B 2>/dev/null
+echo "$?:$i:${a[*]}"
+declare -p ref
+export a[i++]=bad 2>/dev/null
+echo "$?:$i:${a[*]}"
+export 'a=(literal text)'
+echo "${a[*]}"
+"#,
+        "0:2:oneA B\ndeclare -n ref=\"a[i++]\"\n1:2:oneA B\n(literal text) B\n",
+    );
+}
+
+#[test]
+fn indirect_attribute_assignments_cannot_initialize_a_bare_nameref() {
+    check(
+        r#"
+declare -n x=y
+declare -n y
+export x=valid 2>/dev/null
+echo export=$?
+readonly x+=valid 2>/dev/null
+echo readonly=$?
+declare -p x y valid 2>/dev/null
+echo lookup=$?
+export y=direct
+declare -p y direct
+"#,
+        "export=1\nreadonly=1\ndeclare -n x=\"y\"\ndeclare -n y\nlookup=1\ndeclare -n y=\"direct\"\ndeclare -x direct\n",
+    );
+}
+
+#[test]
+fn compound_attributes_replace_unbound_and_circular_references() {
+    check(
+        r#"
+{
+    declare -n x=y
+    declare -n y=x
+    readonly x+=(a b)
+    declare -p x y
+    declare -n ref
+    export ref=(one two)
+    declare -p ref
+} 2>/dev/null
+"#,
+        r#"declare -ar x=([0]="a" [1]="b")
+declare -n y="x"
+declare -ax ref=([0]="one" [1]="two")
+"#,
+    );
+}
+
+#[test]
+fn arithmetic_failure_stops_export_and_readonly_before_setting_attributes() {
+    for command in ["export", "readonly", "export -p", "readonly -p"] {
+        check(
+            &format!(
+                r#"(
+    declare -i x=3
+    trap 'declare -p x y 2>/dev/null' EXIT
+    {command} 'x=1/0' y=after
+    echo continued
+) 2>/dev/null
+echo status=$?"#
+            ),
+            "declare -i x=\"3\"\nstatus=1\n",
+        );
+    }
+}
+
+#[test]
+fn circular_attribute_targets_warn_but_preserve_assignment_status() {
+    check(
+        r#"
+declare -n x=y
+declare -n y=x
+export -p x 2>/dev/null
+echo export=$?
+readonly -p x 2>/dev/null
+echo readonly=$?
+export x=value 2>/dev/null
+echo assignment=$?
+declare -p x y
+declare -n z
+export -n z=z 2>/dev/null
+echo unexport=$?
+declare -p z
+"#,
+        "export=0\nreadonly=0\nassignment=1\ndeclare -n x=\"y\"\ndeclare -n y=\"x\"\nunexport=0\ndeclare -n z=\"z\"\n",
+    );
+}
+
+#[test]
+fn declaration_diagnostics_keep_operand_order_on_combined_output() {
+    check(
+        r#"
+f() { local x=inner; local -p x missing x 2>&1; }
+x=outer
+declare -p x missing x 2>&1
+f
+declare -Fp f missing f 2>&1
+:
+"#,
+        r#"declare -- x="outer"
+jsh: declare: missing: not found
+declare -- x="outer"
+declare -- x="inner"
+jsh: local: missing: not found
+declare -- x="inner"
+declare -f f
+jsh: declare: missing: not found
+declare -f f
+"#,
+    );
+}
+
+#[test]
+fn declaration_listings_handle_closed_output_without_replaying_data() {
+    check(
+        r#"
+f() { :; }
+x=inside
+declare -p x >&- 2>&-
+echo named=$?
+declare -p >&- 2>&-
+echo listing=$?
+declare -f f >&- 2>&-
+echo function=$?
+export -p >&- 2>&-
+echo export=$?
+readonly -p >&- 2>&-
+echo readonly=$?
+"#,
+        "named=1\nlisting=0\nfunction=1\nexport=1\nreadonly=1\n",
+    );
+}

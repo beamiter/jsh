@@ -32,9 +32,64 @@ def programs():
                f"{snapshot}; {query}; echo status=$?; set -f; }}; parent; "
                'case $- in *f*) echo globoff;; *) echo globon;; esac')
 
-    for query in ("local", "local -p", "local -p x"):
+    # The diagnostic and status on a failed write depend on the builtin
+    # and on whether this is a listing or a query for a specific name.
+    for query in (
+        "local", "local -p", "local -p x", "local -F f", "declare", "declare -p",
+        "declare -p x", "typeset -p x", "declare -F", "declare -f f", "declare -x",
+        "export", "export -p", "export -f", "readonly", "readonly -p", "readonly -f",
+    ):
         for redirect in ("1>&-", ">/dev/full 2>&1") if Path("/dev/full").exists() else ("1>&-",):
-            yield f"f() {{ local x=inside; {query} {redirect}; echo status=$?; }}; f"
+            yield (f"f() {{ local x=inside; {query} {redirect}; echo status=$?; }}; "
+                   "export -f f; readonly -f f; f")
+
+    # Diagnostics must not panic when stdout and stderr share a full file.
+    if Path("/dev/full").exists():
+        for command in ("readonly x=new", "export -p x=new", "unset x", "declare -p missing"):
+            yield f"readonly x=old; {command} >/dev/full 2>&1; echo status=$?; declare -p x"
+
+    for query in ("export -n", "export -np", "declare -rx", "declare -ir", "declare -arx"):
+        yield ("probe_a=a; export probe_b=b; readonly probe_c=c; declare -i probe_d=4; "
+               "declare -ar probe_e=(e); declare -a probe_f=(f); "
+               f"{query} | grep '^declare -[^ ]* probe_'")
+
+    # A circular reference has no target to mark. A failed assignment
+    # through the same reference must still produce a nonzero status.
+    for action in ("export -p x", "readonly -p x", "export x=value", "readonly x=value"):
+        yield f"declare -n x=y; declare -n y=x; {action}; echo status=$?; declare -p x y"
+    yield "declare -n x; export -n x=x; echo status=$?; declare -p x"
+    for command in ("export", "readonly", "export -p", "readonly -p"):
+        yield ("declare -i x=3; trap 'declare -p x y 2>/dev/null' EXIT; "
+               f"{command} 'x=1/0' y=after; echo continued")
+
+    for reference, action, operator in product(
+        ("declare -n x", "declare -n x=y; declare -n y", "declare -n x=y; declare -n y=x"),
+        ("export", "export -n", "readonly", "readonly -a", "readonly -A"),
+        ("=", "+="),
+    ):
+        yield (f"{reference}; {action} x{operator}(a b); echo status=$?; "
+               "declare -p x y 2>/dev/null; :")
+
+    # Indirect writes cannot turn a bare nameref into a new reference.
+    for chain, command, operand in product(
+        ("declare -n x=y", "declare -n x=z; declare -n z=y"),
+        ("export", "export -n", "readonly", "readonly -p", "export -p"),
+        ("x=val", "x+=val", "x=", "x=x", "x=1", "x=y[i++]", "'x=bad name'"),
+    ):
+        yield (f"i=0; {chain}; declare -n y; {command} {operand}; echo status=$? i=$i; "
+               "declare -p x y z val 2>/dev/null; :")
+
+    # Unlike declare -p, export -p and readonly -p still act on operands.
+    for binding, command, operand in product(
+        (
+            ":", "local x=old", "local -x x=old", "local -r x=old", "local -rx x=old",
+            "local -a x=(a b)", "local -n x=y", "local -n x='y[i++]'; y=(a b)",
+        ),
+        ("export", "export -p", "export -n", "export -np", "readonly", "readonly -p"),
+        ("x", "x=new", "x+=more", "'x=(one two)'", "x[i++]=new"),
+    ):
+        yield (f"f() {{ local i=0; {binding}; {command} {operand}; echo status=$? index=$i; "
+               "declare -p x y 2>/dev/null; :; }; f")
 
     # Both switches default to off. Cross them to check that one never
     # changes the other and that the default still reveals a caller's parent.

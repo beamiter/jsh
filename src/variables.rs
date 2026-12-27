@@ -1865,7 +1865,7 @@ impl ShellState {
     /// Report a refused assignment the way bash does — immediately, on
     /// stderr — and remember it for [`Self::take_assignment_failure`].
     pub(crate) fn report_assignment_error(&mut self, message: &str) {
-        eprintln!("jsh: {message}");
+        crate::io_guard::diagnostic(format_args!("jsh: {message}"));
         self.assignment_failed = true;
         self.assignment_failure_fatal = false;
     }

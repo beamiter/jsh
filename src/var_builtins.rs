@@ -13,6 +13,7 @@ use std::borrow::Cow;
 use std::io::{self, Write};
 
 use crate::environment::{is_valid_identifier, AbortKind, ShellState};
+use crate::io_guard::diagnostic;
 use crate::variables::{
     declare_line, split_subscripted, CompoundElement, Slot, VarAttrs, VarValue, Variable,
 };
@@ -94,14 +95,18 @@ pub fn readonly(args: &[String], state: &mut ShellState) -> i32 {
 }
 
 fn usage_error(kind: DeclKind, option: &str) -> i32 {
-    eprintln!("jsh: {}: {}: invalid option", kind.name(), option);
+    diagnostic(format_args!(
+        "jsh: {}: {}: invalid option",
+        kind.name(),
+        option
+    ));
     let usage = match kind {
         DeclKind::Declare => "declare [-aAfFgiIlnrtux] [-p] [name[=value] ...]",
         DeclKind::Local => "local [option] name[=value] ...",
         DeclKind::Export => "export [-fn] [name[=value] ...] or export -p",
         DeclKind::Readonly => "readonly [-aAf] [name[=value] ...] or readonly -p",
     };
-    eprintln!("{}: usage: {}", kind.name(), usage);
+    diagnostic(format_args!("{}: usage: {}", kind.name(), usage));
     2
 }
 
@@ -180,8 +185,8 @@ fn parse_options(kind: DeclKind, args: &[String]) -> Result<(DeclOptions, usize)
         DeclKind::Readonly => opts.on.insert(VarAttrs::READONLY),
         _ => {}
     }
-    // `export -n` wins over the implied `-x`.
-    if opts.off.contains(VarAttrs::EXPORT) {
+    // With no operands `export -n` still lists only exported names.
+    if opts.off.contains(VarAttrs::EXPORT) && i < args.len() {
         opts.on.remove(VarAttrs::EXPORT);
     }
     Ok((opts, i))
@@ -227,7 +232,7 @@ fn declaration(kind: DeclKind, args: &[String], compound: &[usize], state: &mut 
 
     if kind == DeclKind::Local {
         let Some(scope) = state.function_scope() else {
-            crate::io_guard::diagnostic(format_args!("jsh: local: can only be used in a function"));
+            diagnostic(format_args!("jsh: local: can only be used in a function"));
             return 1;
         };
         if operands.is_empty() || (opts.print && !opts.functions) {
@@ -243,8 +248,9 @@ fn declaration(kind: DeclKind, args: &[String], compound: &[usize], state: &mut 
         return list_variables(kind, &opts, state);
     }
 
-    if opts.print {
-        return print_variables(kind, operands, state);
+    // With operands, export and readonly apply attributes even with -p.
+    if kind == DeclKind::Declare && opts.print {
+        return print_variables(operands, state);
     }
 
     let mut status = 0;
@@ -302,7 +308,9 @@ impl ShellState {
 
     fn unset_function(&mut self, name: &str) -> bool {
         if self.function_attributes(name).contains(VarAttrs::READONLY) {
-            eprintln!("jsh: unset: {name}: cannot unset: readonly function");
+            diagnostic(format_args!(
+                "jsh: unset: {name}: cannot unset: readonly function"
+            ));
             return false;
         }
         self.set_function_attributes(name, VarAttrs::NONE);
@@ -312,19 +320,48 @@ impl ShellState {
     }
 }
 
-fn print_function(state: &ShellState, name: &str, names_only: bool, show_attrs: bool) {
+/// Use a buffer private to the builtin so a failed redirect cannot replay
+/// output after fd 1 has been restored. Bash diagnoses all write errors, but
+/// some unqualified listings return success even after a failed write.
+fn declaration_output(
+    kind: DeclKind,
+    fail_on_write: bool,
+    write: impl FnOnce(&mut io::BufWriter<crate::builtins::StdoutFd>) -> io::Result<i32>,
+) -> i32 {
+    let _ = io::stdout().flush();
+    let mut output = io::BufWriter::new(crate::builtins::StdoutFd);
+    let result = write(&mut output).and_then(|status| output.flush().map(|()| status));
+    let _ = output.into_parts();
+    match result {
+        Ok(status) => status,
+        Err(error) => {
+            diagnostic(format_args!("jsh: {}: write error: {error}", kind.name()));
+            i32::from(fail_on_write)
+        }
+    }
+}
+
+fn print_function(
+    output: &mut impl Write,
+    state: &ShellState,
+    name: &str,
+    names_only: bool,
+    show_attrs: bool,
+) -> io::Result<()> {
     if !names_only {
-        println!(
+        writeln!(
+            output,
             "{}",
             crate::parser::unparse::format_function(name, &state.functions[name])
-        );
+        )?;
     }
     let attrs = state.function_attributes(name);
     if names_only && !show_attrs {
-        println!("{name}");
+        writeln!(output, "{name}")?;
     } else if show_attrs && (names_only || !attrs.is_empty()) {
-        println!("declare -f{} {name}", attrs.letters());
+        writeln!(output, "declare -f{} {name}", attrs.letters())?;
     }
+    Ok(())
 }
 
 /// A listing with no operands selects functions by attribute. With operands
@@ -337,43 +374,62 @@ fn declare_functions(
 ) -> i32 {
     let changes = opts.on.union(opts.off);
     if !FUNCTION_ATTRIBUTES.contains(changes) {
-        eprintln!("jsh: {}: invalid function attributes", kind.name());
+        diagnostic(format_args!(
+            "jsh: {}: invalid function attributes",
+            kind.name()
+        ));
         return 1;
     }
+    let declares = matches!(kind, DeclKind::Declare | DeclKind::Local);
     if operands.is_empty() {
-        let mut names: Vec<_> = state.functions.keys().collect();
-        names.sort_unstable();
-        for name in names {
-            if opts.on.is_empty() || state.function_attributes(name).intersects(opts.on) {
-                print_function(state, name, opts.function_names, true);
+        return declaration_output(kind, !declares, |output| {
+            let mut names: Vec<_> = state.functions.keys().collect();
+            names.sort_unstable();
+            for name in names {
+                if opts.on.is_empty() || state.function_attributes(name).intersects(opts.on) {
+                    print_function(output, state, name, opts.function_names, true)?;
+                }
             }
-        }
-        return 0;
+            Ok(0)
+        });
+    }
+    if declares && (opts.print || changes.is_empty()) {
+        return declaration_output(kind, true, |output| {
+            let mut status = 0;
+            for name in operands {
+                if !state.functions.contains_key(name) {
+                    if opts.print {
+                        output.flush()?;
+                        diagnostic(format_args!("jsh: {}: {name}: not found", kind.name()));
+                    }
+                    status = 1;
+                } else if !opts.plus_function {
+                    print_function(output, state, name, opts.function_names, opts.print)?;
+                }
+            }
+            Ok(status)
+        });
     }
     let mut status = 0;
     for name in operands {
         if !state.functions.contains_key(name) {
-            if matches!(kind, DeclKind::Readonly | DeclKind::Export) {
-                eprintln!("jsh: {}: {name}: not a function", kind.name());
+            if !declares {
+                diagnostic(format_args!("jsh: {}: {name}: not a function", kind.name()));
             }
             status = 1;
-            continue;
-        }
-        if matches!(kind, DeclKind::Declare | DeclKind::Local) && (opts.print || changes.is_empty())
-        {
-            if !opts.plus_function {
-                print_function(state, name, opts.function_names, opts.print);
-            }
             continue;
         }
         let mut attrs = state.function_attributes(name);
         if attrs.contains(VarAttrs::READONLY) && opts.off.contains(VarAttrs::READONLY) {
-            eprintln!("jsh: {}: {name}: readonly function", kind.name());
+            diagnostic(format_args!(
+                "jsh: {}: {name}: readonly function",
+                kind.name()
+            ));
             status = 1;
             continue;
         }
         if opts.on.contains(VarAttrs::EXPORT) && name.contains(['/', '=', '\0']) {
-            eprintln!("jsh: {}: {name}: cannot export", kind.name());
+            diagnostic(format_args!("jsh: {}: {name}: cannot export", kind.name()));
             status = 1;
             continue;
         }
@@ -387,13 +443,16 @@ fn declare_functions(
 /// Does `var` pass the attribute filter of `declare -x` / `readonly -p` style
 /// listings?
 fn matches_filter(var: &Variable, on: VarAttrs) -> bool {
-    let mut attrs = var.attrs;
-    match var.value {
-        VarValue::Indexed(_) => attrs.insert(VarAttrs::ARRAY),
-        VarValue::Assoc(_) => attrs.insert(VarAttrs::ASSOC),
-        _ => {}
+    // -a and -A restrict the array kind. Other flags match any of the
+    // requested attributes: -rx lists readonly or exported variables.
+    if (on.contains(VarAttrs::ARRAY) && !var.is_indexed())
+        || (on.contains(VarAttrs::ASSOC) && !var.is_assoc())
+    {
+        return false;
     }
-    attrs.contains(on)
+    let mut attrs = on;
+    attrs.remove(VarAttrs::ARRAY.union(VarAttrs::ASSOC));
+    attrs.is_empty() || var.attrs.intersects(attrs)
 }
 
 /// List the current function's declarations, including unset ones. Bare
@@ -401,10 +460,8 @@ fn matches_filter(var: &Variable, on: VarAttrs) -> bool {
 /// the environment. Named queries preserve operand order and duplicates.
 fn print_locals(scope: usize, names: &[String], opts: &DeclOptions, state: &ShellState) -> i32 {
     let locals = &state.local_vars_stack[scope].vars;
-    let _ = io::stdout().flush();
-    let mut output = io::BufWriter::new(crate::builtins::StdoutFd);
-    let mut status = 0;
-    let result = (|| -> io::Result<()> {
+    declaration_output(DeclKind::Local, !names.is_empty(), |output| {
+        let mut status = 0;
         if names.is_empty() {
             if state.has_saved_options(true) {
                 writeln!(output, "local -")?;
@@ -436,52 +493,44 @@ fn print_locals(scope: usize, names: &[String], opts: &DeclOptions, state: &Shel
                 {
                     writeln!(output, "{}", declare_line(name, var))?;
                 } else {
-                    crate::io_guard::diagnostic(format_args!("jsh: local: {name}: not found"));
+                    output.flush()?;
+                    diagnostic(format_args!("jsh: local: {name}: not found"));
                     status = 1;
                 }
             }
         }
-        output.flush()
-    })();
-    // Never retry a failed write after the redirection has been restored.
-    let _ = output.into_parts();
-    if let Err(error) = result {
-        crate::io_guard::diagnostic(format_args!("jsh: local: write error: {error}"));
-        // Bash diagnoses a failed listing but only a named query fails.
-        return i32::from(!names.is_empty());
-    }
-    status
+        Ok(status)
+    })
 }
 
 /// `declare`, `declare -p`, `export`, `readonly` and friends with no names.
 fn list_variables(kind: DeclKind, opts: &DeclOptions, state: &ShellState) -> i32 {
     // Bare `declare`/`typeset` print `name=value` lines like `set`.
     let set_style = !opts.print && opts.on.is_empty() && kind == DeclKind::Declare;
-    if opts.print
-        && opts.on.is_empty()
-        && kind == DeclKind::Declare
-        && state.has_saved_options(false)
-    {
-        println!("local -");
-    }
-    for (name, _, var) in state.visible_variables() {
-        // Environment entries whose names are not identifiers (exported
-        // functions, `BASH_FUNC_f%%`) are passed through, never listed.
-        if !is_valid_identifier(name) {
-            continue;
+    declaration_output(kind, set_style || kind != DeclKind::Declare, |output| {
+        if opts.print
+            && opts.on.is_empty()
+            && kind == DeclKind::Declare
+            && state.has_saved_options(false)
+        {
+            writeln!(output, "local -")?;
         }
-        if !matches_filter(var, opts.on) {
-            continue;
-        }
-        if set_style {
-            if let Some(line) = set_style_line(name, var) {
-                println!("{line}");
+        for (name, _, var) in state.visible_variables() {
+            // Environment entries whose names are not identifiers (exported
+            // functions, `BASH_FUNC_f%%`) are passed through, never listed.
+            if !is_valid_identifier(name) || !matches_filter(var, opts.on) {
+                continue;
             }
-        } else {
-            println!("{}", declare_line(name, var));
+            if set_style {
+                if let Some(line) = set_style_line(name, var) {
+                    writeln!(output, "{line}")?;
+                }
+            } else {
+                writeln!(output, "{}", declare_line(name, var))?;
+            }
         }
-    }
-    0
+        Ok(0)
+    })
 }
 
 /// One line of `set` / bare `declare` output: `name=value` with the value
@@ -514,37 +563,23 @@ fn quote_for_set(value: &str) -> String {
     }
 }
 
-/// `declare -p NAME...` (and `export -p NAME`, `readonly -p NAME`).
-fn print_variables(kind: DeclKind, names: &[String], state: &ShellState) -> i32 {
-    let mut status = 0;
-    for name in names {
-        if kind == DeclKind::Declare && name == "-" && state.has_saved_options(false) {
-            println!("declare -- -");
-            continue;
-        }
-        let found = state.find_variable(name).filter(|var| {
-            // `export -p NAME` only shows NAME if it is exported, and so on.
-            kind == DeclKind::Declare || matches_filter(var, opts_filter(kind))
-        });
-        match found {
-            Some(var) => println!("{}", declare_line(name, var)),
-            None => {
-                if kind == DeclKind::Declare {
-                    eprintln!("jsh: {}: {}: not found", kind.name(), name);
-                    status = 1;
-                }
+/// `declare -p NAME...` inspects each name regardless of its attributes.
+fn print_variables(names: &[String], state: &ShellState) -> i32 {
+    declaration_output(DeclKind::Declare, true, |output| {
+        let mut status = 0;
+        for name in names {
+            if name == "-" && state.has_saved_options(false) {
+                writeln!(output, "declare -- -")?;
+            } else if let Some(var) = state.find_variable(name) {
+                writeln!(output, "{}", declare_line(name, var))?;
+            } else {
+                output.flush()?;
+                diagnostic(format_args!("jsh: declare: {name}: not found"));
+                status = 1;
             }
         }
-    }
-    status
-}
-
-fn opts_filter(kind: DeclKind) -> VarAttrs {
-    match kind {
-        DeclKind::Export => VarAttrs::EXPORT,
-        DeclKind::Readonly => VarAttrs::READONLY,
-        _ => VarAttrs::NONE,
-    }
+        Ok(status)
+    })
 }
 
 /// The parts of one operand.
@@ -580,7 +615,7 @@ fn split_operand(text: &str) -> Operand<'_> {
 
 /// Report an error for one operand; the builtin's status becomes 1.
 fn fail(kind: DeclKind, message: String) -> Result<(), ()> {
-    eprintln!("jsh: {}: {}", kind.name(), message);
+    diagnostic(format_args!("jsh: {}: {}", kind.name(), message));
     Err(())
 }
 
@@ -631,6 +666,102 @@ fn declaration_prior_variable<'a>(
     }
 }
 
+/// Export and readonly perform ordinary assignments before setting attributes.
+/// The attribute step is independent: even a refused write to a readonly
+/// value can change whether that value reaches the child environment.
+fn set_variable_attribute(
+    kind: DeclKind,
+    opts: &DeclOptions,
+    operand: &Operand<'_>,
+    state: &mut ShellState,
+) -> Result<(), ()> {
+    let name = operand.name;
+    let mut assigned = Ok(());
+    if let Some(value) = operand.value {
+        if let Some(reference) = state
+            .find_variable(name)
+            .filter(|var| var.attrs.contains(VarAttrs::NAMEREF))
+        {
+            // A direct assignment can initialize a bare nameref. An
+            // assignment through another reference cannot supply its name.
+            if reference.scalar_value().is_none() {
+                if !(is_valid_identifier(value) || split_subscripted(value).is_some()) {
+                    return fail(kind, format!("`{value}': not a valid identifier"));
+                }
+            } else if state.resolve_nameref(name).is_ok_and(|target| {
+                target.subscript.is_none()
+                    && state.find_variable(&target.name).is_some_and(|var| {
+                        var.attrs.contains(VarAttrs::NAMEREF) && var.scalar_value().is_none()
+                    })
+            }) {
+                if opts.off.contains(VarAttrs::EXPORT) {
+                    return Err(());
+                }
+                return fail(kind, "`': not a valid identifier".to_string());
+            }
+        }
+        if let Err((message, error_kind)) = state.try_assign_scalar(name, value, operand.append) {
+            // An expansion error stops this command before attributes
+            // or later operands are applied. A readonly refusal does not.
+            if error_kind != AbortKind::Line {
+                state.raise_expansion_error(message, error_kind);
+                return Err(());
+            }
+            state.report_assignment_error(&message);
+            assigned = Err(());
+        }
+    }
+    let target = match state.resolve_nameref(name) {
+        Ok(target) => target,
+        Err(message) => {
+            // A circular reference has no target to mark. Bash warns
+            // but preserves the result of any preceding assignment.
+            diagnostic(format_args!("jsh: warning: {message}"));
+            return assigned;
+        }
+    };
+    let unexport = opts.off.contains(VarAttrs::EXPORT);
+    // An element can receive a value, but cannot itself have attributes.
+    // Resolving its spelling here must not evaluate the subscript again.
+    if let Some(index) = target.subscript {
+        if !unexport {
+            diagnostic(format_args!(
+                "jsh: {}: `{}[{index}]': not a valid identifier",
+                kind.name(),
+                target.name
+            ));
+        }
+        return assigned;
+    }
+    let name = target.name;
+    let slot = match state.slot_of(&name) {
+        Some(slot) => slot,
+        None if unexport => return assigned,
+        None => state.declare_global(&name),
+    };
+    let var = state
+        .var_at_mut(slot, &name)
+        .expect("attribute slot exists");
+    if var.attrs.contains(VarAttrs::NAMEREF) {
+        if !unexport {
+            diagnostic(format_args!(
+                "jsh: {}: `': not a valid identifier",
+                kind.name()
+            ));
+        }
+        return assigned;
+    }
+    if unexport {
+        var.attrs.remove(VarAttrs::EXPORT);
+    } else if kind == DeclKind::Export {
+        var.attrs.insert(VarAttrs::EXPORT);
+    } else {
+        var.attrs.insert(VarAttrs::READONLY);
+    }
+    state.sync_env(&name);
+    assigned
+}
+
 fn declare_one(
     kind: DeclKind,
     opts: &DeclOptions,
@@ -641,6 +772,21 @@ fn declare_one(
     let operand = split_operand(text);
     if !is_valid_identifier(operand.name) {
         return fail(kind, format!("`{text}': not a valid identifier"));
+    }
+    if matches!(kind, DeclKind::Export | DeclKind::Readonly) {
+        if let Some(subscript) = operand.subscript {
+            return fail(
+                kind,
+                format!("`{}[{subscript}]': not a valid identifier", operand.name),
+            );
+        }
+        // Only typed or syntactic array initializers need the full
+        // declaration machinery. Quoted scalar values stay literal.
+        if operand.value.is_none()
+            || (!is_compound && !opts.on.intersects(VarAttrs::ARRAY.union(VarAttrs::ASSOC)))
+        {
+            return set_variable_attribute(kind, opts, &operand, state);
+        }
     }
     let mut name = Cow::Borrowed(operand.name);
     let mut element_target = None;
@@ -682,9 +828,26 @@ fn declare_one(
                 state.resolve_nameref(&name)
             };
             match resolved {
-                Ok(target) if target.subscript.is_none() => name = Cow::Owned(target.name),
+                Ok(target) if target.subscript.is_none() => {
+                    // An explicitly typed array replaces the original name
+                    // when its reference chain ends at an unset nameref.
+                    let replace_reference = kind == DeclKind::Readonly
+                        && is_compound
+                        && opts.on.intersects(VarAttrs::ARRAY.union(VarAttrs::ASSOC))
+                        && state.find_variable(&target.name).is_some_and(|var| {
+                            var.attrs.contains(VarAttrs::NAMEREF) && var.scalar_value().is_none()
+                        });
+                    if !replace_reference {
+                        name = Cow::Owned(target.name);
+                    }
+                }
                 Ok(target) if is_compound => element_target = Some(target),
                 Ok(_) => {}
+                Err(message)
+                    if is_compound && matches!(kind, DeclKind::Export | DeclKind::Readonly) =>
+                {
+                    diagnostic(format_args!("jsh: warning: {message}"));
+                }
                 Err(message) => return fail(kind, message),
             }
         }
@@ -822,6 +985,20 @@ fn declare_one(
         let var = state
             .var_at_mut(slot, &name)
             .expect("declaration_slot created it");
+        // An unbound or circular reference has no value to retain at
+        // index zero, even for +=. Check writability before replacing it.
+        if expanded_elements.is_some()
+            && matches!(kind, DeclKind::Export | DeclKind::Readonly)
+            && var.attrs.contains(VarAttrs::NAMEREF)
+        {
+            if !opts.on.intersects(VarAttrs::ARRAY.union(VarAttrs::ASSOC)) {
+                diagnostic(format_args!(
+                    "jsh: warning: {name}: removing nameref attribute"
+                ));
+            }
+            var.attrs.remove(VarAttrs::NAMEREF);
+            var.value = VarValue::Unset;
+        }
         let mut on = opts.on;
         let off = opts.off;
         // READONLY is applied after the value is in place.
@@ -1014,8 +1191,10 @@ pub fn unset(args: &[String], state: &mut ShellState) -> i32 {
                 'v' => variables = true,
                 'n' => nameref = true,
                 _ => {
-                    eprintln!("jsh: unset: -{letter}: invalid option");
-                    eprintln!("unset: usage: unset [-f] [-v] [-n] [name ...]");
+                    diagnostic(format_args!("jsh: unset: -{letter}: invalid option"));
+                    diagnostic(format_args!(
+                        "unset: usage: unset [-f] [-v] [-n] [name ...]"
+                    ));
                     return 2;
                 }
             }
@@ -1024,7 +1203,9 @@ pub fn unset(args: &[String], state: &mut ShellState) -> i32 {
     }
 
     if functions && variables {
-        eprintln!("jsh: unset: cannot simultaneously unset a function and a variable");
+        diagnostic(format_args!(
+            "jsh: unset: cannot simultaneously unset a function and a variable"
+        ));
         return 1;
     }
     let mut status = 0;
@@ -1045,7 +1226,7 @@ pub fn unset(args: &[String], state: &mut ShellState) -> i32 {
             // Bash only complains when the kind was pinned with `-v`/`-f`; a
             // bare `unset a=b` is a silent no-op.
             if variables {
-                eprintln!("jsh: unset: `{name}': not a valid identifier");
+                diagnostic(format_args!("jsh: unset: `{name}': not a valid identifier"));
                 status = 1;
             }
             continue;
@@ -1085,7 +1266,7 @@ pub fn unset(args: &[String], state: &mut ShellState) -> i32 {
             }
         };
         if let Err(message) = result {
-            eprintln!("jsh: unset: {message}");
+            diagnostic(format_args!("jsh: unset: {message}"));
             status = 1;
             // A fatal subscript error also stops processing later names.
             if state.abort_current_program {
