@@ -221,3 +221,70 @@ declare -p x
         "3:0 2:LOCALEND MORE\nLOCALEND MORE\ndeclare -ax x=([0]=\"first\" [1]=\"second\" [2]=\"tail\")\n",
     );
 }
+
+#[test]
+fn local_queries_only_report_the_current_functions_bindings() {
+    check(
+        r#"
+global=global
+parent() { local outer=caller; prefix=temp child; }
+child() {
+    local z='two words' empty
+    local -n ref=outer
+    local
+    local -p global z outer prefix z 2>/dev/null
+    echo status=$?
+    z=temporary local -p z 2>/dev/null
+    echo status=$?
+    local -p ref empty
+}
+parent
+"#,
+        "declare -- empty\ndeclare -n ref=\"outer\"\ndeclare -- z=\"two words\"\n\
+         declare -- z=\"two words\"\ndeclare -- z=\"two words\"\nstatus=1\nstatus=1\n\
+         declare -n ref=\"outer\"\ndeclare -- empty\n",
+    );
+}
+
+#[test]
+fn local_option_queries_do_not_create_snapshots_or_capture_callers() {
+    check(
+        r#"
+parent() {
+    local - x=inside
+    local -p
+    local -p -
+    JSH_EXEC_COMPAT=5.2 local -p -
+    child
+    [[ $- == *f* ]] && echo child-changed
+}
+child() {
+    local -p - 2>/dev/null
+    echo status=$?
+    declare -p -
+    set -f
+}
+parent
+[[ $- != *f* ]] && echo restored
+"#,
+        "local -\ndeclare -- x=\"inside\"\nlocal -\ndeclare -- -\nstatus=1\n\
+         declare -- -\nchild-changed\nrestored\n",
+    );
+}
+
+#[test]
+fn failed_local_listing_does_not_replay_on_restored_output() {
+    check(
+        r#"
+f() {
+    local x=inside
+    local -p x >&- 2>&-
+    echo named=$?
+    local >&- 2>&-
+    echo listing=$?
+}
+f
+"#,
+        "named=1\nlisting=0\n",
+    );
+}

@@ -385,6 +385,22 @@ impl ShellState {
         self.sync_call_stack_vars(false);
     }
 
+    /// A saved option set is visible to `declare -p -` throughout a call
+    /// chain, but `local -p -` only sees the current function's own set.
+    pub(crate) fn has_saved_options(&self, local_only: bool) -> bool {
+        let mut functions = self
+            .call_stack
+            .frames
+            .iter()
+            .rev()
+            .filter(|f| f.is_function);
+        if local_only {
+            functions.next().is_some_and(|f| f.saved_options.is_some())
+        } else {
+            functions.any(|f| f.saved_options.is_some())
+        }
+    }
+
     /// `local -`: restore the `set` options when the innermost function
     /// returns. Returns false outside a function.
     pub fn save_options_for_function(&mut self) -> bool {

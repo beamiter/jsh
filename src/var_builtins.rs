@@ -10,6 +10,7 @@
 //! (`declare -a 'xs=(1 2)'`) is only treated as compound for an array.
 
 use std::borrow::Cow;
+use std::io::{self, Write};
 
 use crate::environment::{is_valid_identifier, AbortKind, ShellState};
 use crate::variables::{
@@ -120,14 +121,8 @@ fn parse_options(kind: DeclKind, args: &[String]) -> Result<(DeclOptions, usize)
             i += 1;
             break;
         }
-        // A lone `-` is `local -`, whose option-scoping belongs to the
-        // executor; accept it here so it never declares a variable named `-`.
-        // (It must be checked before the option split below, which stops at
-        // any one-character argument.)
-        if arg == "-" {
-            i += 1;
-            continue;
-        }
+        // A lone `-` is an operand. In particular, `local -p -` queries
+        // the option snapshot without taking one.
         let (turn_on, letters) = match arg.as_bytes().first() {
             Some(b'-') if arg.len() > 1 => (true, &arg[1..]),
             Some(b'+') if arg.len() > 1 => (false, &arg[1..]),
@@ -139,7 +134,7 @@ fn parse_options(kind: DeclKind, args: &[String]) -> Result<(DeclOptions, usize)
                 return Err(format!("{}{}", &arg[..1], letter));
             }
             match (kind, letter) {
-                (_, 'p') => opts.print = turn_on,
+                (_, 'p') => opts.print = true,
                 (_, 'g') => opts.global = turn_on,
                 // Like -g, -I controls scope rather than a stored attribute.
                 // Bash requests inheritance for both -I and +I.
@@ -226,9 +221,14 @@ fn declaration(kind: DeclKind, args: &[String], compound: &[usize], state: &mut 
     };
     let operands = &args[first..];
 
-    if kind == DeclKind::Local && !state.in_function() {
-        eprintln!("jsh: local: can only be used in a function");
-        return 1;
+    if kind == DeclKind::Local {
+        let Some(scope) = state.function_scope() else {
+            crate::io_guard::diagnostic(format_args!("jsh: local: can only be used in a function"));
+            return 1;
+        };
+        if operands.is_empty() || (opts.print && !opts.functions) {
+            return print_locals(scope, operands, &opts, state);
+        }
     }
 
     if opts.functions {
@@ -245,6 +245,12 @@ fn declaration(kind: DeclKind, args: &[String], compound: &[usize], state: &mut 
 
     let mut status = 0;
     for (offset, operand) in operands.iter().enumerate() {
+        if kind == DeclKind::Local && operand == "-" {
+            if !state.save_options_for_function() {
+                status = 1;
+            }
+            continue;
+        }
         let is_compound = compound.contains(&(first + offset));
         if declare_one(kind, &opts, operand, is_compound, state).is_err() {
             if let Some(code) = crate::executor::report_expansion_error(state) {
@@ -349,7 +355,8 @@ fn declare_functions(
             status = 1;
             continue;
         }
-        if kind == DeclKind::Declare && (opts.print || changes.is_empty()) {
+        if matches!(kind, DeclKind::Declare | DeclKind::Local) && (opts.print || changes.is_empty())
+        {
             if !opts.plus_function {
                 print_function(state, name, opts.function_names, opts.print);
             }
@@ -385,19 +392,78 @@ fn matches_filter(var: &Variable, on: VarAttrs) -> bool {
     attrs.contains(on)
 }
 
+/// List the current function's declarations, including unset ones. Bare
+/// `local` and `local -p` sort only this scope, independent of the size of
+/// the environment. Named queries preserve operand order and duplicates.
+fn print_locals(scope: usize, names: &[String], opts: &DeclOptions, state: &ShellState) -> i32 {
+    let locals = &state.local_vars_stack[scope].vars;
+    let _ = io::stdout().flush();
+    let mut output = io::BufWriter::new(crate::builtins::StdoutFd);
+    let mut status = 0;
+    let result = (|| -> io::Result<()> {
+        if names.is_empty() {
+            if state.has_saved_options(true) {
+                writeln!(output, "local -")?;
+            }
+            let mut entries: Vec<_> = locals.iter().collect();
+            entries.sort_unstable_by_key(|(name, _)| *name);
+            for (name, var) in entries {
+                if opts.function_names && !var.is_array() {
+                    let declaration = Variable {
+                        attrs: var.attrs,
+                        value: VarValue::Unset,
+                    };
+                    writeln!(output, "{}", declare_line(name, &declaration))?;
+                } else {
+                    writeln!(output, "{}", declare_line(name, var))?;
+                }
+            }
+        } else {
+            for name in names {
+                if name == "-" && state.has_saved_options(true) {
+                    if state.get_var("JSH_EXEC_COMPAT") == Some("5.2") {
+                        writeln!(output, "declare -- -")?;
+                    } else {
+                        writeln!(output, "local -")?;
+                    }
+                } else if let Some(var) = locals
+                    .get(name)
+                    .filter(|_| state.slot_of(name) == Some(Slot::Local(scope)))
+                {
+                    writeln!(output, "{}", declare_line(name, var))?;
+                } else {
+                    crate::io_guard::diagnostic(format_args!("jsh: local: {name}: not found"));
+                    status = 1;
+                }
+            }
+        }
+        output.flush()
+    })();
+    // Never retry a failed write after the redirection has been restored.
+    let _ = output.into_parts();
+    if let Err(error) = result {
+        crate::io_guard::diagnostic(format_args!("jsh: local: write error: {error}"));
+        // Bash diagnoses a failed listing but only a named query fails.
+        return i32::from(!names.is_empty());
+    }
+    status
+}
+
 /// `declare`, `declare -p`, `export`, `readonly` and friends with no names.
 fn list_variables(kind: DeclKind, opts: &DeclOptions, state: &ShellState) -> i32 {
-    // Bare `declare`/`typeset`/`local` print `name=value` lines like `set`.
-    let set_style =
-        !opts.print && opts.on.is_empty() && matches!(kind, DeclKind::Declare | DeclKind::Local);
-    let local_only = kind == DeclKind::Local;
-    for (name, slot, var) in state.visible_variables() {
+    // Bare `declare`/`typeset` print `name=value` lines like `set`.
+    let set_style = !opts.print && opts.on.is_empty() && kind == DeclKind::Declare;
+    if opts.print
+        && opts.on.is_empty()
+        && kind == DeclKind::Declare
+        && state.has_saved_options(false)
+    {
+        println!("local -");
+    }
+    for (name, _, var) in state.visible_variables() {
         // Environment entries whose names are not identifiers (exported
         // functions, `BASH_FUNC_f%%`) are passed through, never listed.
         if !is_valid_identifier(name) {
-            continue;
-        }
-        if local_only && !matches!(slot, Slot::Local(i) if Some(i) == state.function_scope()) {
             continue;
         }
         if !matches_filter(var, opts.on) {
@@ -448,16 +514,18 @@ fn quote_for_set(value: &str) -> String {
 fn print_variables(kind: DeclKind, names: &[String], state: &ShellState) -> i32 {
     let mut status = 0;
     for name in names {
+        if kind == DeclKind::Declare && name == "-" && state.has_saved_options(false) {
+            println!("declare -- -");
+            continue;
+        }
         let found = state.find_variable(name).filter(|var| {
             // `export -p NAME` only shows NAME if it is exported, and so on.
-            kind == DeclKind::Declare
-                || kind == DeclKind::Local
-                || matches_filter(var, opts_filter(kind))
+            kind == DeclKind::Declare || matches_filter(var, opts_filter(kind))
         });
         match found {
             Some(var) => println!("{}", declare_line(name, var)),
             None => {
-                if matches!(kind, DeclKind::Declare | DeclKind::Local) {
+                if kind == DeclKind::Declare {
                     eprintln!("jsh: {}: {}: not found", kind.name(), name);
                     status = 1;
                 }

@@ -13,6 +13,29 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def programs():
+    # A named query must not expose callers or silently capture set options.
+    # A full listing reads the function's own scope even under a new prefix.
+    for caller, snapshot, query in product(
+        (":", "local -", "local -x outer=caller", "local - outer=caller"),
+        (":", "local -", "local -- -"),
+        (
+            "local", "local -p", "local -pi", "local -x", "local -F",
+            "local -p outer", "local -p x missing x", "local -p un ref a x",
+            "local -p -", "local -p -- -", "declare -p -", "local -p - x",
+            "local +p outer", "x=prefix local -p x", "x=prefix local -p",
+            "local -p prefix",
+        ),
+    ):
+        yield ("outer=global; "
+               f"parent() {{ {caller}; prefix=temp child; }}; "
+               "child() { local x=inside un; local -n ref=outer; local -a a=(one two); "
+               f"{snapshot}; {query}; echo status=$?; set -f; }}; parent; "
+               'case $- in *f*) echo globoff;; *) echo globon;; esac')
+
+    for query in ("local", "local -p", "local -p x"):
+        for redirect in ("1>&-", ">/dev/full 2>&1") if Path("/dev/full").exists() else ("1>&-",):
+            yield f"f() {{ local x=inside; {query} {redirect}; echo status=$?; }}; f"
+
     # Both switches default to off. Cross them to check that one never
     # changes the other and that the default still reveals a caller's parent.
     for inherit, unset in product(("", "localvar_inherit"), ("", "localvar_unset")):
@@ -108,6 +131,9 @@ def check(work: Path, bash: Path, jsh: Path) -> int:
     version = run(bash, 'echo "$BASH_VERSION"')[1].decode().strip()
     if not version.startswith(("5.2.", "5.3.")):
         raise ValueError("expected a Bash 5.2 or 5.3 reference")
+    # Named local -p - reports the snapshot as 'declare -- -' in 5.2.
+    if version.startswith("5.2."):
+        env["JSH_EXEC_COMPAT"] = "5.2"
     total = differences = 0
     for code in programs():
         total += 1
