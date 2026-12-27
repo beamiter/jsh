@@ -197,6 +197,7 @@ available to the next command. Use a regular file for a file operand.
 from-csv sales.csv | summarize --by region count sum amount | save totals.csv
 from-json --stream orders.json | where total -gt 100 | take 10 | to-ndjson
 from-ndjson --strict events.jsonl | sort-by -r duration | take 5 | to-table
+open examples/pipelines/requests.jsonl | where status -ge 500 | math sum ms
 lines server.log | take 5 | to-json
 from-yaml settings.yaml | to-json
 open --raw events.jsonl | save copy.bin
@@ -217,12 +218,14 @@ limited to 64 MiB. Complete documents and input read from stdin have a
 64 MiB total budget. With a streaming reader, `take` can finish before EOF
 and leaves the tail unvalidated. Drain the stream with `count`, `summarize`
 or `save` to check every record. Use `--strict` when validating NDJSON.
-`open` reads `.csv` as a complete document. It now streams `.jsonl` and
-`.ndjson` in strict mode. Use `open --raw` to keep the original bytes.
+`open` reads `.csv` and `.json` as complete documents and streams `.jsonl`
+and `.ndjson` in strict mode. Use `open --raw` to keep the original bytes.
+The `open` example above returns `40`. It reads just the two requested
+fields while validating the rest of each record.
 
-For complete JSON arrays, `from-json` can retain the document bytes
-and decode one member at a time. This applies when the next in-process
-command has predictable arguments and is one of the following.
+For complete JSON arrays, `from-json` and `open file.json` can retain the
+document bytes and decode one member at a time. This applies when the next
+in-process command has predictable arguments and is one of the following.
 
 - `take`, `first` and `last` retain at most the requested number of rows.
   Even `take 0` validates the entire input in document mode. Small tails
@@ -247,10 +250,11 @@ A failed parse still tries the ordinary NDJSON fallback. Use
 `from-json --stream` to read a larger file or stop at an early prefix.
 
 With an immediately following `count`, `length` or numeric `math` reduction,
-`from-json --stream`, `from-ndjson` and `from-csv` can extract just the
-requested number as each record arrives. Grouped summaries, histograms and
-field predicates can use different columns in the same pass. CSV readers find
-the columns once in the header. Unselected fields are still validated.
+`from-json --stream`, `from-ndjson`, `open file.jsonl`, `open file.ndjson`
+and `from-csv` can extract just the requested number as each record arrives.
+Grouped summaries, histograms and field predicates can use different columns
+in the same pass. CSV readers find the columns once in the header.
+Unselected fields are still validated.
 For complete reductions over NDJSON and streamed JSON arrays, Jsh can
 reuse the validated bytes around changing integer fields within one input
 buffer. It checks each line ending or array separator before advancing.
@@ -975,6 +979,13 @@ named classes such as `[[:digit:]]` and `[[:alpha:]]`. For example,
 Class membership uses Unicode properties with ASCII digit and hexadecimal
 classes. Results can differ from Bash under locale-specific collation.
 
+Use `"${paths[@]##*/}"` to extract each basename, including names with
+spaces. For trims and substitutions with literal text and unquoted stars,
+Jsh searches for the literal parts in order. It prepares the pattern once
+for the whole array. A star can match an empty string, so `"${x//*/new}"`
+also replaces an empty, assigned value. Substrings such as `"${x: -3:2}"`
+count Unicode characters from the end without building an offset table.
+
 A prefix such as `A=one B=$A printenv B` expands left to right and exports
 the values for that command. Its arguments and redirect targets see the
 caller's variables. Without a command, assignments persist and redirect
@@ -1078,6 +1089,32 @@ line one.
 function, and `command_not_found_handle` is honoured. The `time [-p]` reserved
 word reports a pipeline's real, user and system time on the shell's stderr using
 `TIMEFORMAT`, keeping the pipeline's status.
+
+### Function-local variables
+
+Use `local -I name` to copy a visible variable into a new local. To make
+inheritance the default for new locals, use `shopt -s localvar_inherit`.
+This also applies to `declare` inside a function. It copies array elements
+and attributes such as integer and export. A name reference contributes
+its target's spelling without the reference attribute.
+
+```sh
+declare -i retries=2
+retry() {
+    local -I retries
+    retries+=1
+    echo "$retries"
+}
+retry             # 3
+echo "$retries"   # 2
+```
+
+If a nested function unsets a caller's local, an outer binding normally
+becomes visible. With `shopt -s localvar_unset`, that name stays unset
+in the caller's scope until reassigned or the caller returns. Both
+`localvar_*` options default to off. Use `unset -n ref` to remove a
+reference itself. Use `unset 'a[@]'` to clear an indexed array and keep
+its declaration. In an associative array, `@` is a literal key.
 
 ### Arguments in sourced files
 
@@ -1827,6 +1864,14 @@ up to 65,536 directory entries are examined and up to 4,096 candidates returned.
 Descriptions are read for at most 64 candidates per matching pass, and directory
 item counts stop at 257 entries and display `256+ items` above 256.
 
+For directory arguments such as `cd` and `pushd`, ordinary files consume
+no candidate slots and cannot hide a directory with different casing.
+For example, `cd doc<TAB>` can suggest `Documents/` even alongside `doc.txt`.
+The same directory filter applies to `compgen -d`, which keeps case-sensitive
+matching and directory enumeration order. With a populated directory stack,
+type `+` or `-` after `cd`, `pushd`, `popd` or `dirs` and press Tab to
+preview numbered entries. A bare `cd -` shows the destination in `OLDPWD`.
+
 Docker, Git and systemd completion sources use fixed, trusted binaries under a
 timeout and an output cap, once per command line; other sources read files.
 Helpers inherit the user's configuration, so Docker can contact a remote daemon
@@ -1930,7 +1975,9 @@ cargo bench --bench bench_streaming
 ```
 
 The streaming benchmark compares individual operations on identical generated
-inputs. The [predicate, nested array and completion report](docs/PERFORMANCE_GUARDS_2026-12-26.md)
+inputs. The [file queries and shell report](docs/PERFORMANCE_SHELL_2026-12-27.md)
+measures `open` on JSON and NDJSON, array basenames, Unicode slicing and
+directory completion. The [predicate, nested array and completion report](docs/PERFORMANCE_GUARDS_2026-12-26.md)
 covers single-command checks, large environments, streamed counts and
 Tab filtering, with raw samples and a same-binary control.
 The [script execution, JSON and history report](docs/PERFORMANCE_EXECUTION_2026-12-26.md)
@@ -2111,6 +2158,8 @@ status 1 for any mismatch. Run the standard comparisons with
 
 ```sh
 cargo test --test bash_differential_tests -- --ignored
+python3 scripts/check_local_scope.py --jsh target/debug/jsh
+python3 scripts/check_parameter_patterns.py --jsh target/debug/jsh
 python3 scripts/check_list_splitting.py --jsh target/debug/jsh
 python3 scripts/check_read_fields.py --jsh target/debug/jsh
 python3 scripts/check_read_fields.py --jsh target/debug/jsh --pipe

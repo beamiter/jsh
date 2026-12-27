@@ -180,6 +180,13 @@ op show""",
             "from-ndjson --strict | math sum n", number(total), "events.ndjson"
         ),
         "ndjson_file_count": Case("from-ndjson --strict events.ndjson | count", number(n)),
+        "open_json_filtered_sum": Case(
+            f"open events.json | where n -gt {threshold} | get n | math sum", filtered
+        ),
+        "open_ndjson_filtered_sum": Case(
+            f"open events.ndjson | where n -gt {threshold} | get n | math sum", filtered
+        ),
+        "open_json_head": Case("open events.json | take 5 | to-json", pretty(first)),
         "json_stream_count": Case("from-json --stream events.json | count", number(n)),
         "ndjson_save_json": Case(
             "from-ndjson | save saved.json", full_json.hexdigest(), "events.ndjson", "saved.json"
@@ -588,6 +595,7 @@ def references(cases: dict[str, Case], n: int) -> dict[str, list[str]]:
                 "mapfile_lines", "mapfile_verbatim", "mapfile_verbatim_unterminated",
                 "mapfile_load", "mapfile_counted", "mapfile_skip",
                 "mapfile_index", "mapfile_distributed", "mapfile_nul_output",
+                "array_basenames", "unicode_slice", "compgen_directories",
             )
             if name in cases
         },
@@ -972,6 +980,34 @@ def main() -> None:
         work = Path(root)
         workloads = fixtures(work, args.rows)
         if args.baseline:
+            if args.case and "array_basenames" in args.case:
+                expected = hashlib.sha256()
+                with (work / "paths").open("wb") as paths:
+                    for index in range(args.rows):
+                        name = b"entry-%d.txt\n" % index
+                        paths.write(b"src/lib/" + name)
+                        expected.update(name)
+                workloads["array_basenames"] = Case(
+                    r'''mapfile -t paths < paths && printf '%s\n' "${paths[@]##*/}"''',
+                    expected.hexdigest(),
+                )
+            if args.case and "unicode_slice" in args.case:
+                (work / "unicode.txt").write_bytes("a雪".encode() * args.rows)
+                workloads["unicode_slice"] = Case(
+                    'v=$(<unicode.txt); for ((i=0;i<20;i++)); do echo "${v: -3:2}"; done',
+                    digest("雪a\n".encode() * 20),
+                )
+            if args.case and "compgen_directories" in args.case:
+                # Stay under the 4096-result budget on both versions.
+                pool = work / "pool"
+                pool.mkdir()
+                for index in range(4000):
+                    (pool / f"entry-{index}").touch()
+                (pool / "entry-dir").mkdir()
+                workloads["compgen_directories"] = Case(
+                    "for ((i=0;i<25;i++)); do compgen -d pool/entry-; done",
+                    digest(b"pool/entry-dir\n" * 25),
+                )
             if args.case and {"ndjson_float_sum", "ndjson_mixed_sum", "csv_float_mean"}.intersection(
                 args.case
             ):

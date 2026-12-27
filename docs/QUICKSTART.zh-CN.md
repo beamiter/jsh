@@ -107,6 +107,14 @@ echo '[1e50, 1, 1e100, -1e50, -1e100]' | from-json | math sum
 
 完整文档与标准输入有 64 MiB 总量上限。更大的文件请直接给流式读取命令传文件名。单项记录也有大小限制。分组过多或选取很大的字段仍会占用较多内存。
 
+也可以用 `open` 按文件扩展名读取。下面的命令只需提取状态码和耗时，就能算出失败请求的总耗时为 40 毫秒。
+
+```sh
+open examples/pipelines/requests.jsonl | where status -ge 500 | math sum ms
+```
+
+`open data.json` 读取完整文档，接 `take 1` 也会检查结尾。`.jsonl` 和 `.ndjson` 按行严格解析，接 `take` 时可能提前停止。要检查每一行，请接 `count`。读取原始字节请用 `open --raw`。
+
 流式 JSON 数组、NDJSON 和 CSV 后直接接 `count` 或 `math sum 字段` 时，Jsh 可以逐条提取所需数值。CSV 读取器在表头定位列，其余字段仍会校验。下列命令分别得到 126 毫秒和 6 条记录。
 
 ```sh
@@ -268,6 +276,33 @@ wait "$!"
 `exec -c` 会先用当前 `PATH` 找到命令，再清空新程序的环境。找到可执行文件但解释器缺失时，会停止搜索。对于没有 `#!` 的可执行文本文件，命令行版通常用 jsh 运行，`exec -a worker ./job` 会把脚本里的 `$0` 设为 `worker`。内嵌调用和含非 UTF-8 参数的调用沿用 `/bin/sh`。
 
 在 Linux 上，如果脚本可读且可执行，但 `#!` 指定的解释器不存在，`exec` 默认按 Bash 5.3 返回 126。诊断中的 `^M` 表示解释器名末尾带有回车符，通常可以把脚本的换行改为 LF。需要 Bash 5.2 的返回值时，可运行 `JSH_EXEC_COMPAT=5.2 jsh -c 'exec ./job'`，这种情况会返回 127。命令本身不存在或符号链接失效时，两种模式都返回 127。运行 `help exec` 可以查看说明。
+
+## 函数变量和路径处理
+
+用 `local -I` 复制外层变量的值和属性，函数返回后外层值保持原样。下面的两次输出分别是 `3` 和 `2`。
+
+```sh
+declare -i retries=2
+retry() {
+    local -I retries
+    retries+=1
+    echo "$retries"
+}
+retry
+echo "$retries"
+```
+
+`shopt -s localvar_inherit` 会让新建的局部变量默认继承外层值和属性。遇到名称引用时，只复制目标名称，不继承引用属性。启用 `shopt -s localvar_unset` 后，内层函数对调用方的局部变量执行 `unset`，更外层的同名变量仍然被遮蔽，直到调用方返回。两项默认关闭。
+
+用 `unset -n ref` 删除引用本身。要清空索引数组并保留声明，请用 `unset 'a[@]'`。对关联数组，同一条命令只删除键名为 `@` 的元素。
+
+下面的写法对数组中的每条路径分别去掉目录，再从文件名末尾取两个字符。输出是 `客户 甲.txt`、`报告 乙.md` 和 `md`。
+
+```sh
+paths=('data/客户 甲.txt' 'out/季度/报告 乙.md')
+names=("${paths[@]##*/}")
+printf '%s\n' "${names[@]}" "${names[1]: -2}"
+```
 
 ## 用 source 和 getopts 处理脚本参数
 
@@ -450,6 +485,8 @@ echo '{"items":[{"sku":"A7"}]}' | from-json | get items | flatten | select sku |
 
 - 在 `echo '[{"service":"api"}]' | from-json | get ser` 后按 Tab，可补全 `service`。
 - 试试 `~/`、`~+/`、`~-/`，分别补全主目录、当前目录、上一个目录。补全 `$DIR/` 时，路径含空格或通配符会自动为变量加引号。
+- 同一目录里有 `doc.txt` 和 `Documents/` 时，输入 `cd doc` 再按 Tab，可以补全到 `Documents/`。普通文件不占目录候选名额。`compgen -d` 仍按输入的大小写匹配。
+- 用 `dirs -v` 查看目录栈。栈里已有保存的目录时，在 `cd`、`pushd`、`popd` 或 `dirs` 后输入空格和 `+` 或 `-`，再按 Tab 预览编号和路径。`+0` 从当前目录算起，`-0` 从最右侧算起。单独的 `cd -` 返回 `OLDPWD` 指向的目录。
 - 在 Emacs 或 Vi 插入模式下，Ctrl-U、Ctrl-K 分别剪切到行首、行尾。Ctrl-W 或 Alt-Backspace 剪切前一个词，Alt-D 从光标向右剪切到词尾。连续剪切的内容按原顺序合为一条。
 - 按 Ctrl-Y 粘贴，紧接着按 Alt-Y 可用更早的剪切内容替换刚粘贴的文字。连按 Alt-Y 可循环选择，按其他键或从终端粘贴会结束切换。整组操作只需撤销一次。下次按 Ctrl-Y 仍会粘贴选中的内容，直到再次剪切。
 - 剪切记录在新提示符下仍可使用。编辑器最多保留 10 条，合计不超过 1 MiB。如果最新一条超过 1 MiB，编辑器只保留这一条，内容完整。
