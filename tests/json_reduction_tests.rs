@@ -368,6 +368,31 @@ fn ndjson_numeric_batches_resume_at_refills_and_report_the_first_bad_line() {
 }
 
 #[test]
+fn ndjson_file_counts_only_valid_records_across_batches() {
+    let dir = tempfile::tempdir().unwrap();
+    // The first blank line puts the final CR and LF of this run on
+    // opposite sides of a 64 KiB refill.
+    let row = "{\"n\":12345,\"v\":true,\"tag\":\"z\"}\r\n";
+    let block = row.repeat(2048);
+    assert_eq!(block.len(), 64 * 1024);
+    let bad = row.replace("12345", "01234");
+    let data = format!(
+        "\n{block}null\n[{{}}]\n \t\r\n{block}{bad}{}{{}}",
+        row.repeat(16)
+    );
+    fs::write(dir.path().join("rows.jsonl"), data).unwrap();
+
+    // The scalar, array and unterminated final object all count. Neither
+    // blank lines nor the malformed integer do, even with no fields read.
+    let (out, err) = run(dir.path(), "from-ndjson rows.jsonl | count", b"");
+    assert_eq!(out, "4115\nstatus 0 0 0\n", "{err}");
+    assert!(err.is_empty(), "{err}");
+    let (out, err) = run(dir.path(), "from-ndjson --strict rows.jsonl | count", b"");
+    assert_eq!(out, "status 1 1 1\n", "{err}");
+    assert!(err.contains("line 4101, column"), "{err}");
+}
+
+#[test]
 fn varying_numeric_layouts_validate_unselected_values_and_key_order() {
     // Exercise both sides of the bounded layout cache. A duplicate,
     // reordered key or missing field must change the selected sample.

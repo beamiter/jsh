@@ -795,6 +795,10 @@ impl LineParser {
                 *sum += subtotal;
                 *n += rows as u64;
                 tail
+            } else if let Some(n) = fold.count_total() {
+                let tail = Self::integer_lines(visitor, bytes, |_| rows += 1);
+                *n += rows as u64;
+                tail
             } else {
                 let mut push = fold.number_sink();
                 Self::integer_lines(visitor, bytes, |number| {

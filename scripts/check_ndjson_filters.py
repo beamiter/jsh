@@ -4,6 +4,7 @@
 Uses only the Python standard library. With --baseline, also compare exit
 status, stdout and stderr byte for byte. Use regular files for both stdin
 and named inputs to place selected bytes on a 64 KiB refill boundary.
+With --large-count, also check a million physical lines in a named file.
 """
 
 import argparse
@@ -28,6 +29,7 @@ class Check:
     expected: int | float | None
     bad_line: int | None = None
     strict: bool = True
+    file_only: bool = False
 
 
 def comparison_cases():
@@ -68,7 +70,30 @@ def crossing(row: bytes, cut: int) -> tuple[bytes, int]:
     return prefix + row + ACCEPT * 12 + ACCEPT[:-2], count + 2
 
 
-def cases():
+def large_count_cases():
+    # Each block has two blank lines, eight general records and 990 flat
+    # objects. Only the escaped key and p=500..990 pass the filter.
+    mixed = (
+        b'\n \t\r\nnull\nfalse\n0\n[]\n{}\n{"p":null}\n'
+        b'{"p":503,"p":12}\n{"\\u0070":503,"meta":{"n":1}}\n'
+    )
+    block = mixed + b"".join(b'{"p":%d}\r\n' % i for i in range(1, 991))
+    parts = [block] * 1000
+    parts[-1] = block.removesuffix(b"\r\n")
+    data = b"".join(parts)
+    yield Check(data, "count", 998_000, file_only=True)
+    yield Check(data, FILTER + "count", 492_000, file_only=True)
+
+    # Damage one repeated layout without changing its width. A second
+    # malformed record after recovery must also be skipped in lenient mode.
+    parts[749] = block.replace(b":777}", b":077}").replace(b":900}", b":900}junk")
+    data = b"".join(parts)
+    yield Check(data, "count", None, bad_line=749_787, file_only=True)
+    yield Check(data, "count", 997_998, strict=False, file_only=True)
+    yield Check(data, FILTER + "count", 491_998, strict=False, file_only=True)
+
+
+def cases(large_count: bool = False):
     yield from comparison_cases()
 
     # Both the predicate key and the output key must use their last occurrence.
@@ -117,6 +142,9 @@ def cases():
         data, line = crossing(bad, cut)
         yield Check(data, FILTER + SUM, None, bad_line=line)
 
+    if large_count:
+        yield from large_count_cases()
+
 
 def run(shell: Path, work: Path, command: str, stdin: Path):
     env = {"HOME": str(work), "TMPDIR": str(work), "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"}
@@ -144,6 +172,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--jsh", required=True, type=Path)
     parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--large-count", action="store_true",
+                        help="also verify counting and error recovery over a million lines")
     args = parser.parse_args()
     candidate = args.jsh.resolve(strict=True)
     baseline = args.baseline.resolve(strict=True) if args.baseline else None
@@ -152,10 +182,10 @@ def main() -> None:
         # A named reader must open the file, even when stdin is empty.
         empty = work / "empty"
         empty.touch()
-        for count, case in enumerate(cases(), 1):
+        for count, case in enumerate(cases(args.large_count), 1):
             (work / SOURCE).write_bytes(case.data)
             flags = " --strict" if case.strict else ""
-            source = f" -- '{SOURCE}'" if count % 2 == 0 else ""
+            source = f" -- '{SOURCE}'" if case.file_only or count % 2 == 0 else ""
             stdin = empty if source else work / SOURCE
             header = "set -euo pipefail; " if count % 3 == 2 else ""
             command = f"{header}from-ndjson{flags}{source} | {case.tail}"

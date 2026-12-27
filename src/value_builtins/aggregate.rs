@@ -459,6 +459,16 @@ impl JsonReduction {
         }
     }
 
+    /// A count can reuse the number of validated records in a batch.
+    pub(super) fn count_total(&mut self) -> Option<&mut u64> {
+        match &mut self.0 {
+            Reduction::Numeric(plan) if matches!(plan.acc.fold, Fold::Count) => {
+                Some(&mut plan.acc.n)
+            }
+            _ => None,
+        }
+    }
+
     /// A validated integer prefix can update the total and sample count
     /// once. After the first float all additions must use the mixed total.
     pub(super) fn integer_total(&mut self) -> Option<(&mut i128, &mut u64)> {
