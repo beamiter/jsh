@@ -304,6 +304,8 @@ echo "$retries"
 
 用 `unset -n ref` 删除引用本身。要清空索引数组并保留声明，请用 `unset 'a[@]'`。对关联数组，同一条命令只删除键名为 `@` 的元素。
 
+用 `declare -p name` 查看单个变量。单独运行 `export -p` 或 `readonly -p` 可以列出已导出或只读的变量。如果带上变量名，这两条命令仍会修改变量。例如，`export -p mode=fast` 会赋值并导出 `mode`，再运行 `readonly -p mode` 会将它设为只读。
+
 下面的写法对数组中的每条路径分别去掉目录，再从文件名末尾取两个字符。输出是 `客户 甲.txt`、`报告 乙.md` 和 `md`。
 
 ```sh
@@ -496,6 +498,7 @@ echo '{"items":[{"sku":"A7"}]}' | from-json | get items | flatten | select sku |
 - 在 `echo '[{"service":"api"}]' | from-json | get ser` 后按 Tab，可补全 `service`。
 - 试试 `~/`、`~+/`、`~-/`，分别补全主目录、当前目录、上一个目录。补全 `$DIR/` 时，路径含空格或通配符会自动为变量加引号。
 - 同一目录里有 `doc.txt` 和 `Documents/` 时，输入 `cd doc` 再按 Tab，可以补全到 `Documents/`。普通文件不占目录候选名额。`compgen -d` 仍按输入的大小写匹配。
+- `compgen -d dir/.` 会按目录顺序列出 `dir/.`、`dir/..` 和其他隐藏目录。`compgen -d dir/` 省略前两项。`compgen -df` 和 `compgen -fd` 都会先列出所有匹配路径，再列一次匹配的目录。
 - 用 `dirs -v` 查看目录栈。栈里已有保存的目录时，在 `cd`、`pushd`、`popd` 或 `dirs` 后输入空格和 `+` 或 `-`，再按 Tab 预览编号和路径。`+0` 从当前目录算起，`-0` 从最右侧算起。单独的 `cd -` 返回 `OLDPWD` 指向的目录。
 - 在 Emacs 或 Vi 插入模式下，Ctrl-U、Ctrl-K 分别剪切到行首、行尾。Ctrl-W 或 Alt-Backspace 剪切前一个词，Alt-D 从光标向右剪切到词尾。连续剪切的内容按原顺序合为一条。
 - 按 Ctrl-Y 粘贴，紧接着按 Alt-Y 可用更早的剪切内容替换刚粘贴的文字。连按 Alt-Y 可循环选择，按其他键或从终端粘贴会结束切换。整组操作只需撤销一次。下次按 Ctrl-Y 仍会粘贴选中的内容，直到再次剪切。

@@ -298,6 +298,11 @@ covers the LF or CRLF ending. A plain `count` validates each record
 without decoding a selected integer. A filtered count decodes only
 the predicate. Even a rejected row must pass strict validation.
 
+An escaped key or a nested value can require the general JSON decoder.
+After a batch miss, the reader checks lines individually. The next
+complete compact object lets it resume batching on the following line.
+Strict errors still report the physical line and column.
+
 For a strict `get`, the first matching record can supply a spelling
 suggestion. If it lacks the requested field, `get` looks for another
 match to distinguish a singleton error from a null in a table. Use
@@ -1132,6 +1137,12 @@ in the caller's scope until reassigned or the caller returns. Both
 reference itself. Use `unset 'a[@]'` to clear an indexed array and keep
 its declaration. In an associative array, `@` is a literal key.
 
+To inspect one variable, use `declare -p name`. With no operands,
+`export -p` and `readonly -p` list variables with the corresponding
+attribute. Supplying a name changes the variable, even with `-p`.
+For example, `export -p mode=fast` sets and exports `mode`, and
+`readonly -p mode` then prevents changes to its value.
+
 ### Arguments in sourced files
 
 For a bare name, `source` and `.` search the shell's current `PATH`, including
@@ -1916,7 +1927,9 @@ list is empty, `-o plusdirs` to append them even when there are matches, and
 `-o default` to try filenames if the combined list is empty. The additional
 paths come after the `-X`, `-P` and `-S` steps. Scripted filename completion
 keeps the original spelling, including spaces and quotes. An empty basename
-can match hidden entries. The filesystem iterator omits `.` and `..`.
+can match hidden entries but skips `.` and `..`. Use `compgen -d dir/.` to
+include `dir/.` and `dir/..` in directory order. Both `-df` and `-fd` list
+all matching paths first, then repeat the matching directories.
 
 Programmable completion keeps quoted/escaped arguments together in
 `COMP_WORDS`, supports function `return`, and restores prior completion arrays,

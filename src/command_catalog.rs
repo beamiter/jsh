@@ -417,7 +417,8 @@ fn fallback_detail(name: &str) -> Option<&'static str> {
             "without printing them. No matches clears the array and returns 1. Word lists ",
             "support quoted and escaped spaces without running shell code.\n\n",
             "Use -o dirnames to try directories if nothing matches, -o plusdirs to append ",
-            "directories, or -o default to try filenames if no candidates remain."
+            "directories, or -o default to try filenames if no candidates remain. ",
+            "Use compgen -d dir/. to include dir/. and dir/.. alongside hidden directories."
         ),
         "read" => "Use read -Er name for Bash 5.3 scripts reading from a pipe or file. Jsh accepts -E, -e and -i but does not run Readline during read.",
         "cd" => "Use cd - to return to the previous directory in OLDPWD. In Jsh, cd +N and cd -N select a directory from the left or right of the dirs listing, starting at zero.",
@@ -433,8 +434,8 @@ fn fallback_detail(name: &str) -> Option<&'static str> {
             "Set JSH_EXEC_COMPAT=5.2 to return 127 for that missing interpreter ",
             "and drop those temporary ignores."
         ),
-        "export" => "Use -f to export a function to a Bash child. Use -n to remove the export attribute without deleting the value or definition.",
-        "readonly" => "Use -f to prevent a function from being redefined or unset.",
+        "export" => "Use -f to export a function to a Bash child. Use -n to remove the export attribute without deleting the value or definition. With no names, export -p lists exported variables. With names, it still exports them.",
+        "readonly" => "Use -f to prevent a function from being redefined or unset. With no names, readonly -p lists readonly variables. With names, it still marks them readonly.",
         "declare" | "typeset" => concat!(
             "Inside a function, use -g for a global variable or -I to inherit a value and ",
             "attributes for a new local. Inheritance excludes the nameref attribute.\n\n",
