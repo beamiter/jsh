@@ -75,6 +75,15 @@ def cases(modern):
         ):
             yield (f"compgen {output} -o {option} {source} {word}; "
                    'echo status=$?; printf "<%s>\\n" "${hits[@]}"'), b""
+        # Compare the actual enumeration order, including . and .., on
+        # the same filesystem. Bash emits directories after files for -df.
+        for action, word in product(
+            ("-d", "-f", "-df", "-fd", "-o dirnames", "-o default",
+             "-f -o plusdirs", "-d -P pre -S post -o plusdirs", "-d -X '*' -o dirnames"),
+            ("dots/", "dots/.", "dots/..", "dots/...", "dots/.n", "missing/."),
+        ):
+            yield (f"compgen {output} {action} {word}; "
+                   'echo status=$?; printf "<%s>\\n" "${hits[@]}"'), b""
         for action in ("arrayvar", "variable"):
             yield (variables + f"compgen {output} -A {action} probe_; "
                    'echo "$?:${hits[*]}"'), b""
@@ -112,6 +121,12 @@ def audit(root, bash, jsh):
             (path / filename).write_text('echo "${BASH_SOURCE[0]}:$#:$1:$2"; return 7\n')
     (root / "glob dir").mkdir()
     (root / "glob file").touch()
+    dots = root / "dots"
+    dots.mkdir()
+    (dots / ".name").touch()
+    (dots / "..nested").mkdir()
+    (dots / ".navigate").symlink_to("..nested", target_is_directory=True)
+    (dots / ".missing").symlink_to("absent")
     env = {"HOME": str(root / "alt"), "PATH": "lib:/usr/bin:/bin", "LC_ALL": "C"}
 
     def run(shell, code, data=b""):

@@ -4317,10 +4317,10 @@ fn complete_directories(prefix: &str, state: &ShellState) -> Vec<Completion> {
 /// literal, including quotes and backslashes. No menu hints, case fallback
 /// or hidden-name suppression are needed in the script interface.
 pub(crate) fn append_compgen_paths(
-    results: &mut Vec<String>,
     word: &str,
     state: &ShellState,
-    directories_only: bool,
+    mut files: Option<&mut Vec<String>>,
+    mut directories: Option<&mut Vec<String>>,
 ) {
     if word.len() > MAX_COMPLETION_TEXT_BYTES {
         return;
@@ -4336,27 +4336,86 @@ pub(crate) fn append_compgen_paths(
     } else {
         unescape_shell_word(typed_dir)
     };
+    // -f includes directories. If both actions were requested, collect
+    // them in one pass but keep their candidate budgets independent.
+    let file_limit = files.as_ref().map_or(0, |v| v.len() + MAX_COMPLETION_ITEMS);
+    let dir_limit = directories
+        .as_ref()
+        .map_or(0, |v| v.len() + MAX_COMPLETION_ITEMS);
+    let need_dirs = directories.is_some();
+    let dirs_only = files.is_none();
+    let mut emit = |name: String, is_dir: bool| {
+        if files.is_none() && !is_dir {
+            return false;
+        }
+        let path = if typed_dir.is_empty() {
+            name
+        } else {
+            format!("{typed_dir}{name}")
+        };
+        let dir_match = directories.as_mut().filter(|_| is_dir);
+        if let Some(output) = files.as_mut() {
+            if let Some(dirs) = dir_match {
+                dirs.push(path.clone());
+            }
+            output.push(path);
+            if output.len() >= file_limit {
+                files = None;
+            }
+        } else if let Some(dirs) = dir_match {
+            dirs.push(path);
+        }
+        if directories.as_ref().is_some_and(|v| v.len() >= dir_limit) {
+            directories = None;
+        }
+        files.is_none() && directories.is_none()
+    };
+
+    // std::fs::read_dir removes `.` and `..`. Bash keeps them for an
+    // explicit dot prefix, in their actual positions among hidden entries.
+    if matches!(prefix, "." | "..") {
+        use nix::dir::{Dir, Type};
+        use nix::fcntl::OFlag;
+        use nix::sys::stat::Mode;
+        let flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_DIRECTORY | OFlag::O_NONBLOCK;
+        let Ok(entries) = Dir::open(dir.as_str(), flags, Mode::empty()) else {
+            return;
+        };
+        for entry in entries.into_iter().take(MAX_PATH_SCAN_ENTRIES) {
+            let Ok(entry) = entry else { break };
+            let Ok(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            if !name.starts_with(prefix) {
+                continue;
+            }
+            let is_dir = need_dirs
+                && match entry.file_type() {
+                    Some(Type::Directory) => true,
+                    Some(Type::Symlink) | None => Path::new(&dir).join(name).is_dir(),
+                    _ => false,
+                };
+            if (!dirs_only || is_dir) && emit(name.to_owned(), is_dir) {
+                break;
+            }
+        }
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    // Preserve enumeration order. Only directory requests need to stat
-    // symlink targets, and ordinary files never use a directory slot.
-    let start = results.len();
-    for entry in entries.flatten().take(MAX_PATH_SCAN_ENTRIES) {
+    for entry in entries.take(MAX_PATH_SCAN_ENTRIES) {
+        let Ok(entry) = entry else { break };
         let name = entry.file_name();
         if !name.as_encoded_bytes().starts_with(prefix.as_bytes()) {
             continue;
         }
-        if directories_only && !entry_is_dir(&entry, entry.file_type().ok()) {
+        let is_dir = need_dirs && entry_is_dir(&entry, entry.file_type().ok());
+        if dirs_only && !is_dir {
             continue;
         }
         if let Ok(name) = name.into_string() {
-            results.push(if typed_dir.is_empty() {
-                name
-            } else {
-                format!("{typed_dir}{name}")
-            });
-            if results.len() - start == MAX_COMPLETION_ITEMS {
+            if emit(name, is_dir) {
                 break;
             }
         }

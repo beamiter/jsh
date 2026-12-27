@@ -196,6 +196,11 @@ fn directories_after_the_file_candidate_budget_remain_visible() {
     let raw = run_in(base, "compgen -f pool/item", 0);
     let mut expected: Vec<_> = names[..4096].iter().map(|s| format!("pool/{s}")).collect();
     assert_eq!(raw, expected);
+    for options in ["-fd", "-df", "-f -o plusdirs"] {
+        let combined = run_in(base, &format!("compgen {options} pool/item"), 0);
+        assert_eq!(&combined[..4096], expected);
+        assert_eq!(&combined[4096..], [format!("pool/{late}")]);
+    }
     let items = menu(&format!("cat {}/item", paths.display()), &mut state);
     let files: Vec<_> = items
         .iter()
@@ -286,4 +291,61 @@ compgen -W "'foo\z' fooz" 'foo"\z"'
         run_in(temp.path(), script, 0),
         ["fooz", "fooz", "fooz", r"foo\z"]
     );
+}
+
+#[test]
+fn compgen_includes_dot_directories_only_for_explicit_dot_prefixes() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let pool = base.join("pool");
+    fs::create_dir(&pool).unwrap();
+    fs::create_dir(pool.join("..nested")).unwrap();
+    fs::write(pool.join(".name"), "").unwrap();
+
+    let mut dirs = run_in(base, "compgen -d pool/.", 0);
+    dirs.sort();
+    assert_eq!(dirs, ["pool/.", "pool/..", "pool/..nested"]);
+    let mut files = run_in(base, "compgen -o default pool/.", 0);
+    files.sort();
+    assert_eq!(files, ["pool/.", "pool/..", "pool/..nested", "pool/.name"]);
+    let mut parent = run_in(base, "compgen -o dirnames pool/..", 0);
+    parent.sort();
+    assert_eq!(parent, ["pool/..", "pool/..nested"]);
+    assert_eq!(run_in(base, "compgen -d pool/", 0), ["pool/..nested"]);
+    assert!(run_in(base, "compgen -d pool/...", 1).is_empty());
+    assert!(run_in(base, "compgen -f missing/.", 1).is_empty());
+}
+
+#[test]
+fn compgen_combines_actions_in_bash_order_and_reuses_raw_directory_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    fs::create_dir(base.join("doc folder")).unwrap();
+    fs::write(base.join("doc.txt"), "").unwrap();
+
+    let mut expected = run_in(base, "compgen -f doc", 0);
+    expected.push("doc folder".into());
+    assert_eq!(run_in(base, "compgen -df doc", 0), expected);
+    assert_eq!(run_in(base, "compgen -fd doc", 0), expected);
+    assert_eq!(run_in(base, "compgen -f -o plusdirs doc", 0), expected);
+    assert_eq!(
+        run_in(base, "compgen -df -X '*' -o plusdirs -P pre doc", 0),
+        ["doc folder"]
+    );
+}
+
+#[test]
+fn compgen_orders_mixed_actions_independently_of_option_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    fs::create_dir(base.join("foo_dir")).unwrap();
+    fs::write(base.join("foo.txt"), "").unwrap();
+    let mut expected = vec!["for".to_string()];
+    expected.extend(run_in(base, "foo_var=yes; compgen -v fo", 0));
+    expected.extend(run_in(base, "compgen -f fo", 0));
+    expected.push("foo_dir".into());
+    for options in ["-dfvk", "-kvfd", "-A file -kd -A variable -f"] {
+        let script = format!("foo_var=yes; compgen {options} -- fo");
+        assert_eq!(run_in(base, &script, 0), expected, "{options}");
+    }
 }

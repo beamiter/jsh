@@ -10,31 +10,33 @@ const BASH_KEYWORDS: &[&str] = &[
     "done", "in", "function", "time", "{", "}", "!", "[[", "]]", "coproc",
 ];
 
+// Bash generates each action once in this order, independent of the
+// spelling and order of short flags and -A options.
 const ACTIONS: &[&str] = &[
     "alias",
     "arrayvar",
     "binding",
     "builtin",
-    "command",
-    "directory",
     "disabled",
     "enabled",
     "export",
-    "file",
     "function",
-    "group",
     "helptopic",
     "hostname",
     "job",
     "keyword",
     "running",
-    "service",
     "setopt",
     "shopt",
     "signal",
     "stopped",
-    "user",
     "variable",
+    "command",
+    "file",
+    "user",
+    "group",
+    "service",
+    "directory",
 ];
 
 // Bash 5.3 accepts fullquote in addition to the older completion options.
@@ -136,12 +138,16 @@ fn parse(mut args: &[String]) -> Result<Option<Options<'_>>, String> {
             break;
         }
     }
+    opts.actions
+        .sort_unstable_by_key(|action| ACTIONS.iter().position(|item| item == action));
     opts.word = args.first().map_or("", String::as_str);
     Ok(any.then_some(opts))
 }
 
 fn matches(opts: &Options<'_>, state: &mut ShellState) -> Vec<String> {
     let mut results = Vec::new();
+    let directory_action = opts.actions.contains(&"directory");
+    let mut directories = None;
     for &action in &opts.actions {
         if action == "keyword" {
             results.extend(
@@ -168,8 +174,12 @@ fn matches(opts: &Options<'_>, state: &mut ShellState) -> Vec<String> {
             );
             continue;
         }
-        if matches!(action, "file" | "directory") {
-            append_compgen_paths(&mut results, opts.word, state, action == "directory");
+        if action == "file" {
+            let extra = (directory_action || opts.plusdirs).then(|| directories.insert(Vec::new()));
+            append_compgen_paths(opts.word, state, Some(&mut results), extra);
+            continue;
+        }
+        if action == "directory" {
             continue;
         }
         let mut found: Vec<String> = crate::completer::action_candidates(action, opts.word, state)
@@ -180,6 +190,22 @@ fn matches(opts: &Options<'_>, state: &mut ShellState) -> Vec<String> {
         found.sort();
         found.dedup();
         results.extend(found);
+    }
+
+    // Bash emits directory matches last among actions, even for -df.
+    // Keep the raw list for a post-filter fallback or -o plusdirs.
+    let read_directories = || {
+        let mut dirs = Vec::new();
+        append_compgen_paths(opts.word, state, None, Some(&mut dirs));
+        dirs
+    };
+    if directory_action {
+        let dirs = directories.get_or_insert_with(read_directories);
+        if opts.plusdirs || opts.dirnames {
+            results.extend_from_slice(dirs);
+        } else {
+            results.append(dirs);
+        }
     }
 
     // -G supplies its own pattern, independent of the typed word.
@@ -224,10 +250,10 @@ fn matches(opts: &Options<'_>, state: &mut ShellState) -> Vec<String> {
     // runs at most once, even when both options are set. The final file
     // fallback sees the combined result.
     if opts.plusdirs || (opts.dirnames && results.is_empty()) {
-        append_compgen_paths(&mut results, opts.word, state, true);
+        results.extend(directories.unwrap_or_else(read_directories));
     }
     if opts.default_files && results.is_empty() {
-        append_compgen_paths(&mut results, opts.word, state, false);
+        append_compgen_paths(opts.word, state, Some(&mut results), None);
     }
     results
 }
