@@ -723,12 +723,12 @@ fn rejected_ndjson_rows_still_check_framing_and_count_crlf_lines() {
 
 #[test]
 fn filtered_integers_use_the_last_status_and_ms_at_the_window_boundary() {
-    // Keep the last two fields beyond byte 64 while the closing brace
-    // moves from just inside the 96-byte window to just outside it.
+    // Keep both projected fields beyond byte 64. Include object widths
+    // where the closing brace fits the 128-byte window but CRLF does not.
     let row = |tag: &str, status, ms| {
         format!(r#"{{"status": 599, "ms": 9999, "tag": "{tag}", "status": {status}, "ms": {ms}}}"#)
     };
-    for width in [95, 96, 97] {
+    for width in [95, 96, 97, 125, 126, 127, 128, 129] {
         let tag = "x".repeat(width - row("", 499, 1111).len());
         let rejected = row(&tag, 499, 1111);
         let accepted = row(&tag, 500, 2345);

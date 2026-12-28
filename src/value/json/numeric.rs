@@ -414,7 +414,7 @@ impl<'a> NumberLayout<'a> {
     }
 }
 
-const WINDOW: usize = 96;
+const WINDOW: usize = 128;
 // Store offsets into the validation window in a single byte.
 const _: () = assert!(WINDOW <= u8::MAX as usize);
 
@@ -456,19 +456,33 @@ impl<const N: usize> IntegerRow<N> {
                     let bytes = input[end - 8..end].try_into().unwrap();
                     [Digits::merge(u64::from_le_bytes(bytes) & mask); N]
                 };
-                // Choose the validation width once for an entire run. Short
-                // rows avoid reading and comparing an extra 16-byte lane.
-                if self.used <= 48 {
-                    return self.consume_with::<48>(rest, visit, decode);
-                }
-                return self.consume_with::<64>(rest, visit, decode);
+                return self.consume_compact(rest, visit, decode);
             }
         }
-        // Counts also need only the validation masks for the current row.
-        if N == 0 && self.used <= 48 {
-            return self.consume_with::<48>(rest, visit, |input| self.decode(input));
+        if N == 0 {
+            return self.consume_compact(rest, visit, |input| self.decode(input));
         }
         self.consume_with::<64>(rest, visit, |input| self.decode(input))
+    }
+
+    // Select a complete validation prefix once per run. Keep the less
+    // frequent signed, wide-integer and multi-field decoders shared.
+    #[inline(always)]
+    fn consume_compact<'a>(
+        &self,
+        rest: &'a [u8],
+        visit: &mut impl FnMut([i64; N]) -> bool,
+        decode: impl Fn(&[u8; WINDOW]) -> [i64; N],
+    ) -> (&'a [u8], bool) {
+        match self.used {
+            ..=32 => self.consume_with::<32>(rest, visit, decode),
+            ..=48 => self.consume_with::<48>(rest, visit, decode),
+            ..=64 => self.consume_with::<64>(rest, visit, decode),
+            ..=80 => self.consume_with::<80>(rest, visit, decode),
+            ..=96 => self.consume_with::<96>(rest, visit, decode),
+            ..=112 => self.consume_with::<112>(rest, visit, decode),
+            _ => self.consume_with::<WINDOW>(rest, visit, decode),
+        }
     }
 
     #[inline(always)]
@@ -1022,11 +1036,16 @@ mod tests {
             (JsonRecordEnd::Comma, ","),
             (JsonRecordEnd::Comma, " \t,"),
         ] {
-            for len in [47, 48, 49, 63, 64, 65, WINDOW - 1, WINDOW, WINDOW + 1] {
+            // Cross every compact validation prefix, including the largest
+            // one where an additional byte requires ordinary decoding.
+            for len in (32..=WINDOW)
+                .step_by(16)
+                .flat_map(|limit| [limit - 1, limit, limit + 1])
+            {
                 let prefix = r#"{"n":-1,"n":42"#;
                 let pad = " ".repeat(len - prefix.len() - 1 - ending.len());
                 let line = format!("{prefix}{pad}}}{ending}");
-                let input = line.repeat(5);
+                let input = line.repeat(10);
                 let mut seen = 0;
                 let rest = field.integer_rows(input.as_bytes(), end, |n| {
                     assert_eq!(n, Some(42));

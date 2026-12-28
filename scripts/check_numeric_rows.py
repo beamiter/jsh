@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check sums and diagnostics for compact JSON and NDJSON around the 96-byte boundary.
+"""Check sums and diagnostics for compact JSON and NDJSON around 96 and 128 bytes.
 
 Uses only the Python standard library. With --baseline, also compare the two
 shells' exit status, stdout (including PIPESTATUS) and stderr byte for byte.
@@ -13,7 +13,9 @@ import re
 import subprocess
 import tempfile
 
-WIDTHS = (64, 78, 94, 95, 96, 97, 98, 113, 128)
+# Widths exclude the delimiter. A compact run needs space for both
+# the object and a comma (one byte) or CRLF (two bytes).
+WIDTHS = (64, 78, 94, 95, 96, 97, 98, 113, 125, 126, 127, 128, 129)
 READERS = ("from-ndjson --strict", "from-ndjson", "from-json")
 COMMAND = r''' | math sum n; set -- "$?" "${PIPESTATUS[*]}"; printf 'stages=%s\n' "$2"; exit "$1"'''
 

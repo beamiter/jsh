@@ -288,7 +288,7 @@ reduction can check several changing fields together. This applies to
 JSON arrays and NDJSON, for example `from-ndjson --strict | math sum ms`.
 With `where status -ge 500 | math sum ms`, one check can validate
 both the predicate and the projected integer. The scanner checks objects
-up to 96 bytes, including spaces and UTF-8 text. Each requested integer
+up to 128 bytes, including spaces and UTF-8 text. Each requested integer
 can have up to 18 digits. Every row must match the expected punctuation,
 key bytes and allowed value ranges. A mismatch returns to field parsing.
 The last occurrence of each duplicate key still wins. A filtered query
