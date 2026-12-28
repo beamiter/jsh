@@ -105,8 +105,28 @@ def cases(modern):
             ("", "./read*"), ("", "read*/"), ("", "dots/*"), ("", "dots/.*"),
             ("shopt -u globskipdots; ", "./dots/.*"), ("shopt -s dotglob; ", "dots/*"),
             ("shopt -s nocaseglob; ", "READ-*"), ("", "missing/*"),
+            ("", ""), ("", "tree/a/["), ("", "tree/a/one.txt\\"),
+            ("", "./tree/*/*.txt"), ("", "tree/?/child/"),
+            ("", "tree/./a/one.txt"), ("", "tree/*/none/"),
+            ("", r"tree/star\*/*.txt"), ("", "tree/*/.hide*"),
+            ("shopt -s extglob; ", "tree/@(a|b)/child/*"),
+            ("shopt -s dotglob; ", "tree/*/*.txt"),
+            ("shopt -s nocaseglob; ", "tree/[AB]/*.TXT"),
+            # Set globstar explicitly because jsh enables it by default.
+            ("shopt -u globstar; ", "tree/**/*.txt"),
+            ("shopt -s globstar; ", "tree/**"),
+            ("shopt -s globstar; ", "tree/**/"),
+            ("shopt -s globstar; ", "./tree/*/**"),
+            ("shopt -s globstar; ", "tree/*//**"),
+            ("shopt -s globstar; ", "tree/**/*.txt"),
+            ("shopt -s globstar; ", "tree/**/**/deep.txt"),
+            ("shopt -s globstar dotglob; ", "tree/**/"),
         ):
             yield (setup + f"compgen {output} -G '{pattern}' -- unrelated; "
+                   'echo status=$?; printf "<%s>\\n" "${hits[@]}"'), b""
+        for pattern in ("!&b*", "!@(VERB|VERBOSE)", "vers*"):
+            yield (f"shopt -s extglob nocasematch; compgen {output} "
+                   f"-W 'verb verbose version' -X '{pattern}' ver; "
                    'echo status=$?; printf "<%s>\\n" "${hits[@]}"'), b""
         # Exercise action order and fallback with both directory and builtin
         # matches. The glob and word list contribute their own duplicates.
@@ -164,6 +184,15 @@ def audit(root, bash, jsh):
     (dots / "..nested").mkdir()
     (dots / ".navigate").symlink_to("..nested", target_is_directory=True)
     (dots / ".missing").symlink_to("absent")
+    tree = root / "tree"
+    for name in ("a", "b", ".hidden", "star*"):
+        path = tree / name
+        (path / "child").mkdir(parents=True)
+        for filename in ("one.txt", ".hide.txt", "child/deep.txt"):
+            (path / filename).touch()
+    (tree / "a" / "[").touch()
+    (tree / "link").symlink_to("a", target_is_directory=True)
+    (tree / "broken").symlink_to("missing")
     env = {"HOME": str(root / "alt"), "PATH": "lib:/usr/bin:/bin", "LC_ALL": "C"}
 
     def run(shell, code, data=b""):

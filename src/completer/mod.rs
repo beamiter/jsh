@@ -291,6 +291,7 @@ pub(crate) fn complete_with_history(
             let completions =
                 finalize_completions(apply_completion_spec(&spec, &word, line, state));
             if !completions.is_empty() {
+                record_source("programmable completion");
                 COMPLETION_CACHE.with(|cache| {
                     cache.borrow_mut().insert(cache_key, completions.clone());
                 });
@@ -520,6 +521,39 @@ fn finalize_completions(completions: Vec<Completion>) -> Vec<Completion> {
         .collect()
 }
 
+/// Compile -X once for the entire result set. An unescaped & denotes the
+/// current word, and a leading ! keeps only matches instead of rejecting them.
+pub(crate) fn completion_filter(
+    filter: &str,
+    word: &str,
+    state: &ShellState,
+) -> impl Fn(&str) -> bool {
+    use crate::glob_match::{CompiledPattern, MatchOptions};
+    let mut pattern = String::new();
+    let mut chars = filter.strip_prefix('!').unwrap_or(filter).chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '&' => pattern.push_str(word),
+            '\\' => {
+                pattern.push(ch);
+                if let Some(next) = chars.next() {
+                    pattern.push(next);
+                }
+            }
+            _ => pattern.push(ch),
+        }
+    }
+    let matcher = CompiledPattern::new(
+        &pattern,
+        MatchOptions {
+            extglob: state.shell_opts.extglob,
+            nocase: crate::expand::nocasematch(state),
+        },
+    );
+    let inverted = filter.starts_with('!');
+    move |text| matcher.matches(&matcher.prepare(text)) == inverted
+}
+
 fn apply_completion_spec(
     spec: &crate::environment::CompletionSpec,
     prefix: &str,
@@ -693,7 +727,8 @@ fn apply_completion_spec(
 
     // -X filter pattern
     if let Some(ref pattern) = spec.filter_pattern {
-        completions.retain(|c| !crate::glob_match::glob_match(pattern, &c.text));
+        let keep = completion_filter(pattern, prefix, state);
+        completions.retain(|c| keep(&c.text));
     }
 
     // -P prefix, -S suffix
@@ -7907,6 +7942,9 @@ mod tests {
         let buffer = "jshtestcmd roo";
         let (_, completions) = complete(buffer, buffer.len(), &mut state);
         assert!(completions.iter().any(|item| item.text == "root"));
+        assert_eq!(last_source(), Some("programmable completion"));
+        complete(buffer, buffer.len(), &mut state);
+        assert_eq!(last_source(), Some("cache"));
     }
 
     #[test]

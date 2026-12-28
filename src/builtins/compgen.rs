@@ -158,66 +158,232 @@ pub(crate) fn builtin_action_names<'a>(
     })
 }
 
-fn append_glob_matches(pattern: &str, state: &ShellState, results: &mut Vec<String>) {
-    use crate::glob_match::{contains_extglob, CompiledPattern, MatchOptions};
-    let path = pattern.trim_end_matches('/');
-    let (prefix, basename) = path.split_at(path.rfind('/').map_or(0, |i| i + 1));
-    // A single directory can be read directly in native order. Keep the
-    // general walker for literal paths, wildcard parents and recursive **.
-    if prefix.contains(['*', '?', '[', '\\'])
-        || contains_extglob(prefix)
-        || (basename == "**" && state.shell_opts.globstar)
-        || !(basename.contains(['*', '?', '[']) || contains_extglob(basename))
-    {
-        if let Ok(paths) = glob::glob(pattern) {
-            results.extend(
-                paths
-                    .flatten()
-                    .filter_map(|path| path.into_os_string().into_string().ok()),
-            );
-        }
-        return;
+// A compgen pattern has already gone through shell quoting. Only a
+// backslash quotes the next character here, including a literal wildcard.
+fn literal_glob_part(part: &str) -> Option<std::borrow::Cow<'_, str>> {
+    if crate::glob_match::contains_extglob(part) {
+        return None;
     }
+    if !part.contains(['\\', '[']) {
+        return (!part.contains(['*', '?'])).then_some(part.into());
+    }
+    let mut literal = String::with_capacity(part.len());
+    let mut bracket = false;
+    let mut chars = part.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' | '?' => return None,
+            ']' if bracket => return None,
+            '\\' => literal.extend(chars.next()),
+            _ => {
+                bracket |= c == '[';
+                literal.push(c);
+            }
+        }
+    }
+    Some(literal.into())
+}
+
+fn append_glob_matches(pattern: &str, state: &ShellState, results: &mut Vec<String>) {
+    use crate::glob_match::{CompiledPattern, MatchOptions};
+    use std::path::Path;
+
+    let bash52 = state.get_var("JSH_EXEC_COMPAT") == Some("5.2");
+    let dotglob = !bash52 && state.shell_opts.dotglob;
+    let skip_dots = super::shopt_enabled(state, "globskipdots");
+    let options = MatchOptions {
+        extglob: state.shell_opts.extglob,
+        nocase: state.shell_opts.nocaseglob,
+    };
+    // Keep the spelling of literal prefixes (including ./ and repeated
+    // separators). Each wildcard expands the current list of directories.
+    let mut rest = pattern.trim_start_matches('/');
+    // An empty pattern supplies one empty match, including with -V.
+    let mut paths = vec![pattern[..pattern.len() - rest.len()].to_owned()];
+    let mut expanded = false;
+    while !rest.is_empty() && !paths.is_empty() {
+        let written = &pattern[..pattern.len() - rest.len()];
+        let (part, mut tail) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        let recursive = part == "**" && state.shell_opts.globstar;
+        let mut collapsed = false;
+        // Adjacent recursive components represent a single walk.
+        while recursive && (tail == "/**" || tail.starts_with("/**/")) {
+            tail = &tail[3..];
+            collapsed = true;
+        }
+        rest = tail.trim_start_matches('/');
+        let dirs_only = !tail.is_empty();
+        if let Some(literal) = literal_glob_part(part) {
+            // Bash returns the written directory verbatim when the final
+            // component is empty and no wildcard has been expanded.
+            if !expanded && dirs_only && rest.is_empty() {
+                results.push(pattern.to_owned());
+                return;
+            }
+            let separator = if expanded && dirs_only {
+                "/"
+            } else {
+                &tail[..tail.len() - rest.len()]
+            };
+            for path in &mut paths {
+                path.push_str(&literal);
+                path.push_str(separator);
+            }
+            if rest.is_empty() {
+                paths.retain(|p| Path::new(p).symlink_metadata().is_ok());
+            }
+            continue;
+        }
+
+        let mut next = Vec::new();
+        if recursive {
+            if rest == "**" || rest.starts_with("**/") {
+                expanded = true;
+                continue;
+            }
+            for prefix in &paths {
+                if !prefix.is_empty() && !Path::new(prefix).is_dir() {
+                    continue;
+                }
+                // A trailing ** contributes the root itself. Bash removes one
+                // separator from an expanded prefix, retaining explicit //.
+                let strip = !dirs_only && (collapsed || (expanded && !written.ends_with("//")));
+                let root = if strip {
+                    prefix
+                        .strip_suffix('/')
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(prefix)
+                } else {
+                    prefix
+                };
+                if !root.is_empty() || !rest.is_empty() {
+                    next.push(root.to_owned());
+                }
+                let dir = if root.ends_with('/') { root } else { prefix };
+                append_globstar(dir, dirs_only, rest.is_empty(), dotglob, &mut next);
+            }
+        } else {
+            let matcher = CompiledPattern::new(part, options);
+            for prefix in &paths {
+                let start = next.len();
+                append_glob_component(prefix, &matcher, dirs_only, dotglob, skip_dots, &mut next);
+                // Bash 5.2 prepends matches within each directory.
+                if bash52 {
+                    next[start..].reverse();
+                }
+            }
+        }
+        paths = next;
+        expanded = true;
+    }
+    if !bash52 {
+        paths.sort_unstable();
+    }
+    if results.is_empty() {
+        *results = paths;
+    } else {
+        results.append(&mut paths);
+    }
+}
+
+fn append_glob_component(
+    prefix: &str,
+    matcher: &crate::glob_match::CompiledPattern,
+    dirs_only: bool,
+    dotglob: bool,
+    skip_dots: bool,
+    paths: &mut Vec<String>,
+) {
+    use nix::dir::Type;
+    use std::path::Path;
     let dir = if prefix.is_empty() { "." } else { prefix };
     let Ok(entries) = crate::completer::open_compgen_dir(dir) else {
         return;
     };
-    let matcher = CompiledPattern::new(
-        basename,
-        MatchOptions {
-            extglob: state.shell_opts.extglob,
-            nocase: state.shell_opts.nocaseglob,
-        },
-    );
-    let bash52 = state.get_var("JSH_EXEC_COMPAT") == Some("5.2");
-    let dotglob = !bash52 && state.shell_opts.dotglob;
-    let skip_dots = super::shopt_enabled(state, "globskipdots");
-    let dirs_only = path.len() != pattern.len();
-    let start = results.len();
+    let mut chars = Vec::new();
     for entry in entries.into_iter().map_while(Result::ok) {
         let Ok(name) = entry.file_name().to_str() else {
             continue;
         };
         let special = matches!(name, "." | "..");
-        if (special && skip_dots)
-            || !matcher.matches_filename(&matcher.prepare(name), !special && dotglob)
-        {
+        chars.clear();
+        chars.extend(name.chars());
+        if (special && skip_dots) || !matcher.matches_filename(&chars, !special && dotglob) {
             continue;
         }
         let mut value = format!("{prefix}{name}");
         if dirs_only {
-            if !std::path::Path::new(&value).is_dir() {
-                continue;
+            match entry.file_type() {
+                Some(Type::Directory) => (),
+                Some(Type::Symlink) | None if Path::new(&value).is_dir() => (),
+                _ => continue,
             }
             value.push('/');
         }
-        results.push(value);
+        paths.push(value);
     }
-    // Bash 5.2 prepends each match. 5.3 sorts only the glob's contribution.
-    if bash52 {
-        results[start..].reverse();
-    } else {
-        results[start..].sort_unstable();
+}
+
+// Never descend through a symlink found by **. Keep traversal iterative
+// and close each directory before visiting the next. Bash 5.2 prepends
+// each subtree, reversing its traversal order at every level.
+fn append_globstar(
+    prefix: &str,
+    dirs_only: bool,
+    terminal: bool,
+    dotglob: bool,
+    paths: &mut Vec<String>,
+) {
+    enum Pending {
+        Scan(String, bool),
+        Emit(String),
+    }
+    // A leading **/ used to find parents skips symlinks. A named root
+    // can also match a link as the parent of the next component.
+    let include_links = terminal || !prefix.is_empty();
+    let mut stack = vec![Pending::Scan(prefix.to_owned(), false)];
+    while let Some(task) = stack.pop() {
+        let (parent, reverse) = match task {
+            Pending::Emit(path) => {
+                paths.push(path);
+                continue;
+            }
+            Pending::Scan(parent, reverse) => (parent, reverse),
+        };
+        let dir = if parent.is_empty() { "." } else { &parent };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let start = stack.len();
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            // In **/*.txt, avoid allocating a name and a full path for
+            // every file before matching the final component.
+            if dirs_only
+                && !(kind.is_dir() || (include_links && kind.is_symlink() && entry.path().is_dir()))
+            {
+                continue;
+            }
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !dotglob && name.starts_with('.') {
+                continue;
+            }
+            if kind.is_dir() {
+                stack.push(Pending::Scan(format!("{parent}{name}/"), !reverse));
+            }
+            let mut path = format!("{parent}{name}");
+            if dirs_only {
+                path.push('/');
+            }
+            stack.push(Pending::Emit(path));
+        }
+        if reverse {
+            stack[start..].reverse();
+        }
     }
 }
 
@@ -302,23 +468,8 @@ fn matches(opts: &Options<'_>, state: &mut ShellState) -> Vec<String> {
         results.extend(crate::completer::literal_completion_words(words, opts.word));
     }
     if let Some(filter) = opts.filter {
-        let mut pattern = String::new();
-        let mut chars = filter.strip_prefix('!').unwrap_or(filter).chars();
-        while let Some(ch) = chars.next() {
-            match ch {
-                '&' => pattern.push_str(opts.word),
-                '\\' => {
-                    pattern.push(ch);
-                    if let Some(next) = chars.next() {
-                        pattern.push(next);
-                    }
-                }
-                _ => pattern.push(ch),
-            }
-        }
-        results.retain(|s| {
-            crate::expand::pattern_matches(&pattern, s, state) == filter.starts_with('!')
-        });
+        let keep = crate::completer::completion_filter(filter, opts.word, state);
+        results.retain(|s| keep(s));
     }
     if !opts.prefix.is_empty() || !opts.suffix.is_empty() {
         for word in &mut results {

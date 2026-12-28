@@ -399,3 +399,114 @@ fn compgen_orders_mixed_actions_independently_of_option_order() {
         assert_eq!(run_in(base, &script, 0), expected, "{options}");
     }
 }
+
+#[test]
+fn debug_completion_reports_the_rule_that_answered_this_query() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("local-file"), "").unwrap();
+    let lines = run_in(
+        temp.path(),
+        r#"complete -W 'blue green' paint
+           debug-completion 'echo $HO'
+           debug-completion 'paint bl'
+           debug-completion 'paint local-f'"#,
+        0,
+    );
+    let sources: Vec<_> = lines
+        .iter()
+        .filter_map(|s| s.strip_prefix("source: "))
+        .collect();
+    assert_eq!(sources, ["variable", "programmable completion", "path"]);
+}
+
+#[test]
+fn registered_filters_and_compgen_use_the_same_word_and_match_options() {
+    let temp = tempfile::tempdir().unwrap();
+    for filter in ["!&b*", "!@(VERB|VERBOSE)", "vers*"] {
+        let options = format!("-W 'verb verbose version' -X '{filter}'");
+        let setup = "shopt -s extglob nocasematch";
+        let expected = run_in(temp.path(), &format!("{setup}; compgen {options} ver"), 0);
+        let lines = run_in(
+            temp.path(),
+            &format!("{setup}; complete {options} probe; debug-completion 'probe ver'"),
+            0,
+        );
+        let actual: Vec<_> = lines.iter().filter_map(|s| s.strip_prefix("  ")).collect();
+        assert_eq!(actual, expected, "{filter}");
+    }
+}
+
+#[test]
+fn compgen_glob_applies_each_component_and_keeps_the_literal_prefix() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    for dir in ["dir a", "dir b", ".dir c", "dir*"] {
+        fs::create_dir(base.join(dir)).unwrap();
+        for file in ["key.txt", ".hide.txt"] {
+            fs::write(base.join(dir).join(file), "").unwrap();
+        }
+    }
+    let modern = "JSH_EXEC_COMPAT=5.3";
+    assert_eq!(
+        run_in(
+            base,
+            &format!("{modern}; compgen -G './* ?/*.txt' unrelated"),
+            0
+        ),
+        ["./dir a/key.txt", "./dir b/key.txt"]
+    );
+    assert_eq!(
+        run_in(base, r"compgen -G './dir\*/key.txt'", 0),
+        ["./dir*/key.txt"]
+    );
+    assert_eq!(
+        run_in(
+            base,
+            &format!("{modern}; shopt -s dotglob; compgen -G './* ?/.h*'"),
+            0
+        ),
+        [
+            "./.dir c/.hide.txt",
+            "./dir a/.hide.txt",
+            "./dir b/.hide.txt"
+        ]
+    );
+    assert!(run_in(base, "compgen -G './* ?/missing/'", 1).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn compgen_globstar_stops_at_links_and_includes_zero_levels() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    fs::create_dir_all(base.join("tree/nest")).unwrap();
+    fs::write(base.join("tree/item"), "").unwrap();
+    fs::write(base.join("tree/nest/item"), "").unwrap();
+    symlink(".", base.join("tree/nest/loop")).unwrap();
+    symlink("missing", base.join("tree/broken")).unwrap();
+    let glob = |pattern| {
+        run_in(
+            base,
+            &format!("JSH_EXEC_COMPAT=5.3; shopt -s globstar; compgen -G '{pattern}'"),
+            0,
+        )
+    };
+    assert_eq!(
+        glob("tree/**"),
+        [
+            "tree/",
+            "tree/broken",
+            "tree/item",
+            "tree/nest",
+            "tree/nest/item",
+            "tree/nest/loop"
+        ]
+    );
+    assert_eq!(glob("tree/**/"), ["tree/", "tree/nest/", "tree/nest/loop/"]);
+    assert_eq!(glob("**/**/item"), ["tree/item", "tree/nest/item"]);
+    assert_eq!(
+        run_in(base, "shopt -u globstar; compgen -G 'tree/**/item'", 0),
+        ["tree/nest/item"]
+    );
+}
