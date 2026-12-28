@@ -297,6 +297,9 @@ buffer refills. For runs of matching NDJSON layouts, the same check
 covers the LF or CRLF ending. A plain `count` validates each record
 without decoding a selected integer. A filtered count decodes only
 the predicate. Even a rejected row must pass strict validation.
+When an integer range filter and a sum or average use the same field,
+the reader accumulates matching integers in batches. It still counts
+every input record when reporting the position of a malformed row.
 
 An escaped key or a nested value can require the general JSON decoder.
 After a batch miss, the reader checks lines individually. The next
@@ -1098,6 +1101,15 @@ redirections before running `EXIT`. After `eval` or `source`, an outer trap
 sees the invoking command in `BASH_COMMAND`. A script's shebang counts as
 line one.
 
+`shopt -s extdebug` enables both trace flags. A nonzero `DEBUG` result
+skips the next command before word expansion. A result of 2 also returns
+from the innermost function or sourced file. Each arithmetic `for` clause
+gets its own `DEBUG` event. To find a function definition, run
+`declare -F NAME` with `extdebug` on. The output includes the header line
+and source when jsh has recorded them. Functions defined by `-c` use
+`environment` as their source by default and `$0` with `JSH_EXEC_COMPAT=5.3`.
+`shopt -u extdebug` turns off both trace flags.
+
 `$LINENO`, `BASH_COMMAND`, `$_`, `FUNCNAME`, `BASH_SOURCE`, `BASH_LINENO` and
 `caller` follow Bash's call stack, `local -` makes `set` options local to a
 function, and `command_not_found_handle` is honoured. The `time [-p]` reserved
@@ -1153,6 +1165,8 @@ of a readonly variable. Use `JSH_EXEC_COMPAT=5.2` for the older behavior.
 This setting also selects Bash 5.2's handling of a prefix assigned through
 a function's local name reference. The temporary target can propagate to
 the caller when the function returns. Unsetting it cancels that write.
+If a prefixed declaration hides an existing local of the same name,
+a callee that unsets the new binding can uncover the earlier one.
 
 ### Arguments in sourced files
 
@@ -1955,9 +1969,10 @@ of the dynamic sources above, and a spec may `wraps` another command when it
 is the same interface under a different name — `podman` ships as nothing but
 a link to `docker`.
 
-`debug-completion '<command line>'` shows what completion would answer at the
-end of that line, and which source answered: a list says what is on offer but
-never why, and why is the first question when an answer looks wrong.
+`debug-completion '<command line>'` shows the candidates at the end of
+the line and identifies the source, including user-defined completion
+rules and cached results. Both `complete -X` and `compgen -X` substitute
+the current word for an unescaped `&`. A leading `!` keeps only matches.
 
 ## Workflows
 
@@ -2234,9 +2249,11 @@ It includes 288 extra `source -p` cases on Bash 5.3. For `compgen -V`,
 `read -E` and other option checks run `check_builtin_options.py` against
 the same reference shell. `compgen -A builtin` lists jsh's builtins,
 including its native pipeline commands. The `enabled` and `disabled`
-actions follow `enable`. For a nonrecursive `compgen -G` pattern with
-a fixed parent directory, jsh sorts the matches by default. Set
-`JSH_EXEC_COMPAT=5.2` to use reverse directory order.
+actions follow `enable`. `compgen -G` expands wildcards in parent directories
+and preserves an initial `./`. jsh sorts matches by default. Set
+`JSH_EXEC_COMPAT=5.2` to use Bash 5.2's directory traversal order.
+For recursive `**` matching, jsh enables `globstar` by default. Use
+`shopt -u globstar` to treat `**` as an ordinary wildcard.
 The numeric checks independently verify the sum or input error.
 Add `--shuffled` to `check_numeric_rows.py` to exercise unordered records.
 Use `check_ndjson_filters.py` for numeric boundaries, duplicate keys and
@@ -2295,7 +2312,8 @@ Known differences and limits:
   during startup. The legacy `$[expr]` arithmetic spelling uses jsh's
   arithmetic evaluator. Prefer `$((expr))` for new scripts.
 - A trapped signal does not interrupt a blocking `read`; its action runs once
-  the read completes. `extdebug` (DEBUG-trap skipping) is not modelled.
+  the read completes. The `extdebug` argument stacks `BASH_ARGC` and
+  `BASH_ARGV` are not modelled.
 - `shopt -s lastpipe` runs the final pipeline stage in the current shell when
   job control (`monitor`) is off. Interactive shells keep `monitor` on by
   default, matching Bash.
