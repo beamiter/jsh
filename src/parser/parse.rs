@@ -978,7 +978,7 @@ impl<'a> Parser<'a> {
 
         if self.at_double_paren() {
             self.finish_recording(outer_recording);
-            return self.parse_c_style_for();
+            return self.parse_c_style_for(line);
         }
 
         let header = self.parse_loop_header();
@@ -1033,7 +1033,7 @@ impl<'a> Parser<'a> {
         Ok((var, words))
     }
 
-    fn parse_c_style_for(&mut self) -> Result<Command, ParseError> {
+    fn parse_c_style_for(&mut self, line: usize) -> Result<Command, ParseError> {
         // The header is read from the source text, so `;;` in `for ((;;))` and
         // operators such as `<=` never pass through the shell lexer.
         let Some(raw) = self.read_double_paren_body()? else {
@@ -1058,6 +1058,7 @@ impl<'a> Parser<'a> {
         let redirects = self.parse_optional_redirects()?;
 
         Ok(Command::Compound(CompoundCommand::CStyleFor {
+            line,
             init: init.trim().to_string(),
             condition: condition.trim().to_string(),
             update: update.trim().to_string(),
@@ -1219,11 +1220,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_arithmetic_command(&mut self) -> Result<Command, ParseError> {
+        let line = self.end_line(self.current.span);
         let Some(expr) = self.read_double_paren_body()? else {
             return self.parse_subshell();
         };
         let redirects = self.parse_optional_redirects()?;
         Ok(Command::Compound(CompoundCommand::Arithmetic {
+            line,
             expr: if self.checking {
                 String::new()
             } else {
@@ -1281,7 +1284,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_function_body(&mut self, name: String) -> Result<Command, ParseError> {
+    fn parse_function_body(&mut self, name: String, line: usize) -> Result<Command, ParseError> {
         self.skip_newlines();
         // Bash treats [[ ... ]] as a compound command. Jsh represents the
         // conditional as a simple command, so give it a group for the
@@ -1314,6 +1317,7 @@ impl<'a> Parser<'a> {
         self.require_command_boundary()?;
         Ok(Command::FunctionDef {
             name,
+            line,
             body: Box::new(body),
         })
     }
@@ -1325,6 +1329,7 @@ impl<'a> Parser<'a> {
         if matches!(&self.current.token, Token::Word(name) if !is_reserved_word(name))
             && matches!(self.peek(), Token::LParen)
         {
+            let line = self.end_line(self.current.span);
             let name = self.expect_word()?;
             self.advance(); // consume (
             match &self.current.token {
@@ -1336,7 +1341,7 @@ impl<'a> Parser<'a> {
                     )))
                 }
             }
-            return self.parse_function_body(name);
+            return self.parse_function_body(name, line);
         }
 
         // Check for compound commands
@@ -1375,6 +1380,7 @@ impl<'a> Parser<'a> {
                 }))
             }
             Token::Word(w) if w == "function" => {
+                let line = self.end_line(self.current.span);
                 self.advance(); // consume "function"
                 let name = self.expect_word()?;
                 // Only an empty pair belongs to the header. In
@@ -1384,7 +1390,7 @@ impl<'a> Parser<'a> {
                     self.advance();
                     self.advance();
                 }
-                self.parse_function_body(name)
+                self.parse_function_body(name, line)
             }
             _ => self.parse_simple_command(),
         }

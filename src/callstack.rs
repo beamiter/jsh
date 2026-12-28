@@ -73,6 +73,8 @@ impl CallFrame {
 struct FunctionOrigin {
     /// What `BASH_SOURCE` reports for the function's frame.
     source: String,
+    /// Absolute header line for `declare -F` with extdebug.
+    line: usize,
     /// `line_offset` of the program that defined it, so its body keeps
     /// reporting the lines it was written on.
     line_offset: usize,
@@ -210,6 +212,11 @@ impl CallStack {
         self.origins.remove(name);
     }
 
+    pub(crate) fn function_location(&self, name: &str) -> Option<(usize, &str)> {
+        let origin = self.origins.get(name)?;
+        Some((origin.line, &origin.source))
+    }
+
     pub(crate) fn current_function(&self) -> Option<&str> {
         self.frames
             .last()
@@ -312,15 +319,28 @@ fn default_function_source(interactive: bool) -> &'static str {
 impl ShellState {
     /// Record where function `name` is being defined.
     pub fn note_function_definition(&mut self, name: &str) {
+        self.note_function_definition_at(name, 0);
+    }
+
+    pub(crate) fn note_function_definition_at(&mut self, name: &str, header: usize) {
         let source = match self.call_stack.frames.last() {
             Some(frame) => frame.source.clone(),
+            None if !self.interactive && self.get_var("JSH_EXEC_COMPAT") == Some("5.3") => {
+                self.arg0.clone()
+            }
             None => default_function_source(self.interactive).to_string(),
         };
         let line_offset = self.call_stack.line_offset;
+        let line = if header == 0 {
+            self.call_stack.lineno()
+        } else {
+            header.saturating_add(line_offset)
+        };
         self.call_stack.origins.insert(
             name.to_string(),
             FunctionOrigin {
                 source,
+                line,
                 line_offset,
             },
         );

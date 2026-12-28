@@ -504,9 +504,9 @@ fn print_signal_list() -> i32 {
 /// Run a trap action in the current shell. `$?` and the current line are
 /// restored afterwards, so the interrupted program carries on as if nothing
 /// happened — unless the action exits the shell.
-pub fn run_trap_action(action: &str, state: &mut ShellState) {
+pub fn run_trap_action(action: &str, state: &mut ShellState) -> i32 {
     let Ok(commands) = crate::parser::parse_shared(action) else {
-        return;
+        return 2;
     };
     let saved_status = state.last_exit_code;
     let saved_line = state.call_stack.lineno();
@@ -524,7 +524,7 @@ pub fn run_trap_action(action: &str, state: &mut ShellState) {
         std::mem::take(&mut state.return_value),
     );
     state.trap_runtime.running += 1;
-    crate::executor::execute_trap_commands(&commands, state);
+    let status = crate::executor::execute_trap_commands(&commands, state);
     state.trap_runtime.running -= 1;
     if !(state.loop_break || state.loop_continue || state.return_requested) {
         (
@@ -541,6 +541,7 @@ pub fn run_trap_action(action: &str, state: &mut ShellState) {
     if !crate::builtins::EXIT_REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
         state.last_exit_code = saved_status;
     }
+    status
 }
 
 /// Run the actions of trapped signals that have arrived. Called at safe
@@ -601,17 +602,36 @@ pub fn run_err_trap(state: &mut ShellState) {
 
 /// Run the DEBUG trap before a command. `BASH_COMMAND` and `$LINENO` must
 /// already describe that command. Bash runs it inside other traps' actions
-/// too, but never inside its own.
-pub fn run_debug_trap(state: &mut ShellState) {
+/// too, but never inside its own. Only extdebug exposes the action's
+/// nonzero status to the caller as a request to skip the command.
+#[must_use]
+pub fn run_debug_trap(state: &mut ShellState) -> i32 {
     if state.trap_runtime.in_debug_trap {
-        return;
+        return 0;
     }
     let Some(action) = state.traps.get("DEBUG").filter(|a| !a.is_empty()).cloned() else {
-        return;
+        return 0;
     };
     state.trap_runtime.in_debug_trap = true;
-    run_trap_action(&action, state);
+    let saved = state.pipestatus.clone();
+    let status = run_trap_action(&action, state);
+    state.set_pipeline_statuses(&saved);
     state.trap_runtime.in_debug_trap = false;
+    // An explicit `return N` already carries N in return_value. The
+    // builtin itself reports the previous status, which can even be zero.
+    if state.return_requested
+        || crate::builtins::EXIT_REQUESTED.load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return 1;
+    }
+    if state.shell_opts.shopt_opts.get("extdebug") != Some(&true) {
+        return 0;
+    }
+    if status == 2 && state.return_depth != 0 {
+        state.return_requested = true;
+        state.return_value = 2;
+    }
+    status
 }
 
 /// Run the RETURN trap as a function or sourced file finishes, with `$?`

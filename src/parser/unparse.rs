@@ -211,7 +211,7 @@ impl Printer {
         match command {
             Command::Simple(simple) => self.simple(simple),
             Command::Compound(compound) => self.compound(compound),
-            Command::FunctionDef { name, body } => {
+            Command::FunctionDef { name, body, .. } => {
                 // Bash spells a nested definition with the `function` keyword.
                 self.out.push_str("function ");
                 self.out.push_str(name);
@@ -275,6 +275,7 @@ impl Printer {
                 update,
                 body,
                 redirects,
+                ..
             } => {
                 // Bash stores an omitted expression as `1`.
                 let or_one = |text: &str| {
@@ -318,7 +319,9 @@ impl Printer {
                 self.case(word, arms);
                 redirects
             }
-            CompoundCommand::Arithmetic { expr, redirects } => {
+            CompoundCommand::Arithmetic {
+                expr, redirects, ..
+            } => {
                 self.out.push_str("(( ");
                 self.out.push_str(expr.trim());
                 self.out.push_str(" ))");
@@ -955,7 +958,7 @@ mod tests {
         let program = parse(source).unwrap_or_else(|e| panic!("parse {source:?}: {e}"));
         assert_eq!(program.len(), 1, "{source:?}");
         match &program[0].list.first.commands[..] {
-            [Command::FunctionDef { name, body }] => (name.clone(), (**body).clone()),
+            [Command::FunctionDef { name, body, .. }] => (name.clone(), (**body).clone()),
             other => panic!("not a function definition: {other:?}"),
         }
     }
@@ -1279,8 +1282,9 @@ mod tests {
             match command {
                 Command::Simple(simple) => Command::Simple(Self::simple(simple)),
                 Command::Compound(compound) => Command::Compound(Self::compound(compound)),
-                Command::FunctionDef { name, body } => Command::FunctionDef {
+                Command::FunctionDef { name, body, .. } => Command::FunctionDef {
                     name: name.clone(),
+                    line: 0,
                     body: Box::new(Self::function_body(body)),
                 },
             }
@@ -1396,6 +1400,7 @@ mod tests {
                     update,
                     body,
                     redirects,
+                    ..
                 } => {
                     let or_one = |text: &String| {
                         if text.trim().is_empty() {
@@ -1405,6 +1410,7 @@ mod tests {
                         }
                     };
                     C::CStyleFor {
+                        line: 0,
                         init: or_one(init),
                         condition: or_one(condition),
                         update: or_one(update),
@@ -1449,7 +1455,10 @@ mod tests {
                         .collect(),
                     redirects: Self::redirects(redirects),
                 },
-                C::Arithmetic { expr, redirects } => C::Arithmetic {
+                C::Arithmetic {
+                    expr, redirects, ..
+                } => C::Arithmetic {
+                    line: 0,
                     expr: expr.trim().to_string(),
                     redirects: Self::redirects(redirects),
                 },

@@ -177,6 +177,8 @@ pub enum CompoundCommand {
         text: String,
     },
     CStyleFor {
+        #[serde(default)]
+        line: usize,
         init: String,
         condition: String,
         update: String,
@@ -215,6 +217,8 @@ pub enum CompoundCommand {
         text: String,
     },
     Arithmetic {
+        #[serde(default)]
+        line: usize,
         expr: String,
         redirects: Vec<Redirect>,
     },
@@ -233,6 +237,9 @@ pub enum Command {
     Compound(CompoundCommand),
     FunctionDef {
         name: String,
+        /// Line of the header, which can precede the body by several lines.
+        #[serde(default)]
+        line: usize,
         body: Box<CompoundCommand>,
     },
 }

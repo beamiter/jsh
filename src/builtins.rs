@@ -3416,9 +3416,8 @@ fn is_executable(path: &str) -> bool {
 /// `shell_opts.tracked_opts` so they are neither silently mistaken for
 /// positional parameters nor lost across `eval "$(set +o)"`.
 ///
-/// `errtrace` remains stored in the generic tracked map, but command
-/// substitution enforces its ERR-trap inheritance effect. Remembered but not
-/// otherwise enforced today: allexport, braceexpand, functrace, hashall,
+/// The trap handlers consult the tracked `errtrace` and `functrace` flags.
+/// Remembered but not otherwise enforced today: allexport, braceexpand, hashall,
 /// histexpand, history, ignoreeof, interactive-comments, keyword, monitor,
 /// noclobber, noexec, nolog, notify, onecmd, physical, privileged,
 /// verbose. Rejecting them instead would be worse: bash accepts them, so
@@ -5355,6 +5354,12 @@ fn shopt_enabled(state: &ShellState, name: &str) -> bool {
 
 /// Apply one `shopt -s NAME` / `shopt -u NAME`.
 pub fn set_shopt_option(state: &mut ShellState, name: &str, enable: bool) {
+    // Bash changes both trace flags on every explicit extdebug setting.
+    // A subsequent `set +T` or `set +E` can still turn either one off.
+    if name == "extdebug" {
+        apply_shell_option(state, "functrace", enable);
+        apply_shell_option(state, "errtrace", enable);
+    }
     match name {
         "dotglob" => state.shell_opts.dotglob = enable,
         "nullglob" => state.shell_opts.nullglob = enable,

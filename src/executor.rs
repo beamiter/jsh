@@ -831,8 +831,9 @@ fn take_loop_control(state: &mut ShellState) -> LoopAction {
 
 /// A command parsed on `line` is about to run: update `$LINENO` and
 /// `BASH_COMMAND`, then run the DEBUG trap as bash does before simple
-/// commands and `for`/`case`/`select`/`((` headers.
-fn begin_command(state: &mut ShellState, line: usize, parts: &[&str]) {
+/// commands and `for`/`case`/`select`/`((` headers. A nonzero result
+/// asks the caller to skip this command before expanding its words.
+fn begin_command(state: &mut ShellState, line: usize, parts: &[&str]) -> i32 {
     state.call_stack.enter_line(line);
     // Inside a trap action, BASH_COMMAND keeps naming the command that was
     // executing when the trap fired.
@@ -840,11 +841,12 @@ fn begin_command(state: &mut ShellState, line: usize, parts: &[&str]) {
         state.call_stack.set_command_parts(parts);
     }
     if std::mem::take(&mut state.trap_runtime.skip_next_debug) {
-        return;
+        return 0;
     }
     if state.traps.contains_key("DEBUG") {
-        traps::run_debug_trap(state);
+        return traps::run_debug_trap(state);
     }
+    0
 }
 
 /// Leave a forked subshell: run the EXIT trap it set for itself (traps are
@@ -1014,6 +1016,22 @@ impl<'a> ArithmeticClause<'a> {
         Self { expr, tokens: None }
     }
 
+    /// Bash traces each arithmetic for clause, spelling an omitted one
+    /// as `1`. The debugger can suppress the evaluation and yield zero.
+    fn run_for(&mut self, state: &mut ShellState, line: usize) -> Result<i64, i32> {
+        if !state.traps.is_empty() {
+            let expr = if self.expr.is_empty() { "1" } else { self.expr };
+            if begin_command(state, line, &["((", expr, "))"]) != 0 {
+                return Ok(0);
+            }
+        }
+        if self.expr.is_empty() {
+            Ok(1)
+        } else {
+            self.run(state)
+        }
+    }
+
     fn run(&mut self, state: &mut ShellState) -> Result<i64, i32> {
         use std::borrow::Cow;
 
@@ -1130,6 +1148,7 @@ fn execute_complete_command_outcome(
                 let code = match lone_simple_command(&cmd.list) {
                     Some(simple) => {
                         execute_simple_with_mode(simple, state, false, ValuePipeStage::default())
+                            .unwrap_or(0)
                     }
                     None => {
                         execute_and_or(&cmd.list, state, ValuePipeStage::default(), unmonitored)
@@ -1648,6 +1667,15 @@ fn execute_untimed_pipeline(
             Command::Simple(cmd) if is_conditional(cmd) => {
                 return execute_conditional(cmd, state, value_stage, pipeline.negated);
             }
+            Command::Simple(cmd) => {
+                let Some(code) = execute_simple_with_mode(cmd, state, true, value_stage) else {
+                    // A skipped simple command succeeds without publishing
+                    // a new PIPESTATUS, even when the previous pipeline failed.
+                    return i32::from(pipeline.negated);
+                };
+                state.last_failure_exempt = false;
+                code
+            }
             _ => execute_command_with_pipe(command, state, true, value_stage),
         };
         // A failing nested list or expansion is already unwinding. Do
@@ -1686,9 +1714,10 @@ fn execute_untimed_pipeline(
     } else {
         crate::shadowing::redirected_value_output(cmds, state)
     };
-    if let Some(redirects) =
-        output_redirects.filter(|_| crate::shadowing::value_pipeline_runs_builtins(cmds, state))
-    {
+    if let Some(redirects) = output_redirects.filter(|_| {
+        !state.traps.contains_key("DEBUG")
+            && crate::shadowing::value_pipeline_runs_builtins(cmds, state)
+    }) {
         // A failed producer invalidates every dependent stage. Preserve
         // the original status as the pipeline's answer, including when a
         // lazy failure only becomes visible during final serialization.
@@ -1760,6 +1789,7 @@ fn execute_untimed_pipeline(
     let mut child_pids: Vec<Pid> = Vec::new();
     let mut pgid = state.job_pgid;
     let mut last_in_shell: Option<i32> = None;
+    let mut debug_return_from_pipeline = false;
     // What each stage's stdin carries; shadowing builtins such as `sort` only
     // take typed values from an upstream value stage (see shadowing.rs).
     let mut stage_origin = crate::shadowing::stdin_origin();
@@ -1845,7 +1875,23 @@ fn execute_untimed_pipeline(
         // Bash runs the DEBUG trap for each stage in the shell itself, before
         // the stage's process starts.
         if let Command::Simple(simple) = cmd {
-            begin_command(state, simple.line, &[&simple.text]);
+            let debug_status = begin_command(state, simple.line, &[&simple.text]);
+            if debug_status != 0 {
+                // No child and no PIPESTATUS slot. Close both sides of
+                // the skipped stage so neither adjacent stage can block.
+                drop(write_fd);
+                prev_read_fd = read_fd;
+                prev_value_file = None;
+                stage_origin = crate::shadowing::InputOrigin::Text;
+                if execution_unwind_requested(state) {
+                    // An implicit extdebug return finishes an already
+                    // started pipeline. An explicit return keeps its N.
+                    debug_return_from_pipeline = debug_status == 2 && state.return_requested;
+                    drop(prev_read_fd);
+                    break;
+                }
+                continue;
+            }
         }
         let demand = if value_stage.has_output() {
             crate::shadowing::stage_prefix_demand(cmd, &cmds[i + 1..], state)
@@ -1993,7 +2039,12 @@ fn execute_untimed_pipeline(
             return code;
         }
     }
-    state.set_pipeline_statuses(&pipestatus);
+    if !pipestatus.is_empty() {
+        if debug_return_from_pipeline {
+            state.return_value = last_status;
+        }
+        state.set_pipeline_statuses(&pipestatus);
+    }
     // A pipeline reports its aggregate status as a new command boundary.
     state.last_failure_exempt = false;
 
@@ -2106,7 +2157,8 @@ fn execute_command_with_pipe(
 ) -> i32 {
     match cmd {
         Command::Simple(simple) => {
-            let code = execute_simple_with_mode(simple, state, fork_external, value_stage);
+            let code =
+                execute_simple_with_mode(simple, state, fork_external, value_stage).unwrap_or(0);
             // Function/eval/source return statuses are new command statuses;
             // they do not inherit the body's final AND/OR exemption.
             if fork_external {
@@ -2115,7 +2167,7 @@ fn execute_command_with_pipe(
             code
         }
         Command::Compound(compound) => execute_compound(compound, state),
-        Command::FunctionDef { name, body } => {
+        Command::FunctionDef { name, line, body } => {
             if state
                 .function_attributes(name)
                 .contains(crate::variables::VarAttrs::READONLY)
@@ -2123,7 +2175,7 @@ fn execute_command_with_pipe(
                 eprintln!("jsh: {name}: readonly function");
                 return 1;
             }
-            state.note_function_definition(name);
+            state.note_function_definition_at(name, *line);
             state.functions.insert(name.clone(), *body.clone());
             state.refresh_function_export(name);
             0
@@ -2749,22 +2801,25 @@ pub(crate) fn resolve_simple_aliases<'a>(
     None
 }
 
+/// `None` means the debugger skipped the command entirely.
 fn execute_simple_with_mode(
     cmd: &SimpleCommand,
     state: &mut ShellState,
     fork_external: bool,
     value_stage: ValuePipeStage<'_>,
-) -> i32 {
+) -> Option<i32> {
     if is_conditional(cmd) {
-        return execute_conditional(cmd, state, value_stage, false);
+        return Some(execute_conditional(cmd, state, value_stage, false));
     }
     state.call_stack.enter_line(cmd.line);
     // Aliases are substituted for the command word before anything is expanded,
     // like bash does at parse time.
     if let Some(code) = try_alias(cmd, state, value_stage) {
-        return code;
+        return Some(code);
     }
-    begin_command(state, cmd.line, &[&cmd.text]);
+    if begin_command(state, cmd.line, &[&cmd.text]) != 0 {
+        return None;
+    }
 
     // `$_` becomes the command's last argument once it has finished, so the
     // command itself (a function body, an `eval` string) still sees the
@@ -2774,7 +2829,7 @@ fn execute_simple_with_mode(
     if let Some(argument) = last_argument {
         state.call_stack.set_last_argument(&argument);
     }
-    code
+    Some(code)
 }
 
 fn is_conditional(cmd: &SimpleCommand) -> bool {
@@ -2795,7 +2850,11 @@ fn execute_conditional(
         Ok(guard) => guard,
         Err(code) => return code,
     };
-    begin_command(state, cmd.line, &[&cmd.text]);
+    if begin_command(state, cmd.line, &[&cmd.text]) != 0 {
+        let code = i32::from(negated);
+        state.set_pipeline_statuses(&[code]);
+        return code;
+    }
     state.last_command_sub_status = None;
     state.assignment_failed = false;
     state.expansion_error = None;
@@ -3410,13 +3469,15 @@ fn call_function(
     let caller_loop_depth = std::mem::replace(&mut state.loop_depth, 0);
     let caller_offset = state.enter_function_frame(name);
     let saved_traps = traps::enter_function(state);
+    state.return_depth += 1;
     // With functrace the DEBUG trap is inherited, and bash runs it once more
     // as the body starts, still naming the call.
-    if state.traps.contains_key("DEBUG") {
-        traps::run_debug_trap(state);
-    }
-    state.return_depth += 1;
-    let code = execute_compound(body, state);
+    let debug_status = traps::run_debug_trap(state);
+    let code = if debug_status != 0 {
+        debug_status
+    } else {
+        execute_compound(body, state)
+    };
     if let Some(status) = state.errexit_status {
         if keep_exit_frame(state) {
             let nested = state.trap_runtime.nested_program.is_some();
@@ -3637,7 +3698,14 @@ fn try_execute_compound(
                 state.assignment_failed = false;
                 for w in &word_list {
                     // Bash reports the header before every iteration.
-                    begin_command(state, *line, &[text]);
+                    let debug_status = begin_command(state, *line, &[text]);
+                    if debug_status != 0 {
+                        code = debug_status;
+                        if execution_unwind_requested(state) {
+                            break;
+                        }
+                        continue;
+                    }
                     state.assign_loop_variable(var, w);
                     // Bash abandons the loop when its variable is readonly.
                     if state.take_assignment_failure() {
@@ -3657,6 +3725,7 @@ fn try_execute_compound(
             })
         }
         CompoundCommand::CStyleFor {
+            line,
             init,
             condition,
             update,
@@ -3668,11 +3737,9 @@ fn try_execute_compound(
                 // status 1, but bash does not apply errexit to that failure:
                 // `set -e; for ((i=0; i<1/0; i++)) ...; echo after` reaches
                 // `echo`. Hence the exemption on each failure below.
-                if !init.is_empty() {
-                    if let Err(code) = run_arith_clause(init, state) {
-                        state.last_failure_exempt = true;
-                        return code;
-                    }
+                if let Err(code) = ArithmeticClause::new(init).run_for(state, *line) {
+                    state.last_failure_exempt = true;
+                    return code;
                 }
 
                 let mut condition_clause = ArithmeticClause::new(condition);
@@ -3680,24 +3747,15 @@ fn try_execute_compound(
                 let mut code = 0;
                 let mut failure_exempt = false;
                 state.loop_depth += 1;
-                loop {
-                    // Check condition
-                    let cond_result = if condition.is_empty() {
-                        // Empty condition means infinite loop (like for ((;;)))
-                        true
-                    } else {
-                        match condition_clause.run(state) {
-                            Ok(value) => value != 0,
-                            Err(status) => {
-                                code = status;
-                                failure_exempt = true;
-                                break;
-                            }
+                while !execution_unwind_requested(state) {
+                    match condition_clause.run_for(state, *line) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(status) => {
+                            code = status;
+                            failure_exempt = true;
+                            break;
                         }
-                    };
-
-                    if !cond_result {
-                        break;
                     }
 
                     // Execute body
@@ -3714,12 +3772,10 @@ fn try_execute_compound(
                     }
 
                     // Execute update expression
-                    if !update.is_empty() {
-                        if let Err(status) = update_clause.run(state) {
-                            code = status;
-                            failure_exempt = true;
-                            break;
-                        }
+                    if let Err(status) = update_clause.run_for(state, *line) {
+                        code = status;
+                        failure_exempt = true;
+                        break;
                     }
                 }
                 state.loop_depth -= 1;
@@ -3784,7 +3840,9 @@ fn try_execute_compound(
             text,
         } => {
             with_redirects(redirects, state, |state| {
-                begin_command(state, *line, &[text]);
+                if begin_command(state, *line, &[text]) != 0 {
+                    return 0;
+                }
                 let value = expand_word_to_string(word, state);
                 if let Some(code) = report_expansion_error(state) {
                     return code;
@@ -3837,7 +3895,9 @@ fn try_execute_compound(
             line,
             text,
         } => with_redirects(redirects, state, |state| {
-            begin_command(state, *line, &[text]);
+            if begin_command(state, *line, &[text]) != 0 {
+                return 0;
+            }
             let items = match words {
                 Some(ws) => expand_words(ws, state),
                 None => state.positional_params.clone(),
@@ -3872,9 +3932,15 @@ fn try_execute_compound(
             state.loop_depth -= 1;
             code
         }),
-        CompoundCommand::Arithmetic { expr, redirects } => {
+        CompoundCommand::Arithmetic {
+            line,
+            expr,
+            redirects,
+        } => {
             with_redirects(redirects, state, |state| {
-                begin_command(state, 0, &["((", expr, "))"]);
+                if begin_command(state, *line, &["((", expr, "))"]) != 0 {
+                    return 0;
+                }
                 let code = match run_arith_clause(expr, state) {
                     Ok(value) => i32::from(value == 0),
                     Err(status) => status,

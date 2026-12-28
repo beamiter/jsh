@@ -365,6 +365,11 @@ fn print_function(
     }
     let attrs = state.function_attributes(name);
     if names_only && !show_attrs {
+        if state.shell_opts.shopt_opts.get("extdebug") == Some(&true) {
+            if let Some((line, source)) = state.call_stack.function_location(name) {
+                return writeln!(output, "{name} {line} {source}");
+            }
+        }
         writeln!(output, "{name}")?;
     } else if show_attrs && (names_only || !attrs.is_empty()) {
         writeln!(output, "declare -f{} {name}", attrs.letters())?;

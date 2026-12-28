@@ -1982,7 +1982,7 @@ mod tests {
     fn function_attributes_survive_a_bounded_snapshot_round_trip() {
         let mut state = ShellState::new(false);
         let definition = crate::parser::parse("protected() { :; }").unwrap();
-        let crate::parser::ast::Command::FunctionDef { name, body } =
+        let crate::parser::ast::Command::FunctionDef { name, body, .. } =
             &definition[0].list.first.commands[0]
         else {
             panic!("expected function")

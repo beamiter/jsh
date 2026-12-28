@@ -728,6 +728,188 @@ x
     );
 }
 
+#[test]
+fn debug_nonzero_without_extdebug_keeps_running() {
+    expect(
+        r#"trap 'false' DEBUG
+false | true
+echo "ran:$?:${PIPESTATUS[*]}"
+echo normal"#,
+        "ran:0:1 0\nnormal\n",
+        0,
+    );
+}
+
+#[test]
+fn extdebug_toggle_updates_both_trace_flags() {
+    expect(
+        r#"shopt -s extdebug
+[[ -o functrace && -o errtrace ]] && echo inherited
+set +T
+shopt -q extdebug && echo enabled
+shopt -u extdebug
+[[ ! -o functrace && ! -o errtrace ]] && echo off
+set -ET
+shopt -u extdebug
+[[ ! -o functrace && ! -o errtrace ]] && echo off"#,
+        "inherited\nenabled\noff\noff\n",
+        0,
+    );
+}
+
+#[test]
+fn extdebug_skips_before_expansion_and_preserves_pipeline_statuses() {
+    expect(
+        r#"shopt -s extdebug
+trap '[[ $BASH_COMMAND != *skip* ]]' DEBUG
+false | true
+echo skip "${missing:?bad}" > touched
+echo "status:$?:${PIPESTATUS[*]}"
+[[ ! -e touched ]] && echo clean
+echo skip && echo continued
+! echo skip
+echo negated:$?"#,
+        "status:0:1 0\nclean\ncontinued\nnegated:1\n",
+        0,
+    );
+}
+
+#[test]
+fn extdebug_skips_pipeline_stages_without_leaking_descriptors() {
+    expect(
+        r#"shopt -s extdebug
+trap '[[ $BASH_COMMAND != *skip* ]]' DEBUG
+echo skip | cat
+echo "first:$?:${PIPESTATUS[*]}"
+false | echo skip
+echo "last:$?:${PIPESTATUS[*]}"
+false | echo skip | cat
+echo "middle:$?:${PIPESTATUS[*]}"
+false | true
+echo skip | echo skip
+echo "none:$?:${PIPESTATUS[*]}""#,
+        "first:0:0\nlast:1:1\nmiddle:0:1 0\nnone:0:1 0\n",
+        0,
+    );
+}
+
+#[test]
+fn extdebug_returns_the_started_pipeline_status_only_for_implicit_return() {
+    expect(
+        r#"debug_two(){ return 2; }
+shopt -s extdebug
+trap 'if [[ $BASH_COMMAND == "echo skip" ]]; then debug_two; fi' DEBUG
+f(){ false | true | echo skip; echo unreachable; }
+f
+echo normal:$?
+set -o pipefail
+f
+echo pipefail:$?
+trap 'if [[ $BASH_COMMAND == "echo skip" ]]; then return 2; fi' DEBUG
+f
+echo explicit:$?"#,
+        "normal:0\npipefail:1\nexplicit:2\n",
+        0,
+    );
+}
+
+#[test]
+fn extdebug_status_two_unwinds_only_the_innermost_frame() {
+    expect(
+        r#"echo 'echo start; echo skip; echo tail' > example
+shopt -s extdebug
+trap 'if [[ $BASH_COMMAND == "echo skip" ]]; then (exit 2); fi' DEBUG
+inner(){ echo first; echo skip; echo last; }
+outer(){ inner; echo inner:$?; source ./example; echo source:$?; }
+outer
+echo skip
+echo outside:$?"#,
+        "first\ninner:2\nstart\nsource:2\noutside:0\n",
+        0,
+    );
+}
+
+#[test]
+fn debug_explicit_return_suppresses_current_command() {
+    expect(
+        r#"set -T
+trap 'if [[ $BASH_COMMAND == "echo skip" ]]; then return 7; fi' DEBUG
+f(){ echo first; echo skip; echo last; }
+f
+echo function:$?"#,
+        "first\nfunction:7\n",
+        0,
+    );
+}
+
+#[test]
+fn extdebug_can_reject_function_entry() {
+    expect(
+        r#"shopt -s extdebug
+trap 'if [[ $BASH_COMMAND == f && -n ${FUNCNAME[0]} ]]; then false; fi' DEBUG
+f(){ echo body; }
+f
+echo function:$?"#,
+        "function:1\n",
+        0,
+    );
+}
+
+#[test]
+fn extdebug_skips_headers_and_arithmetic() {
+    expect(
+        r#"shopt -s extdebug
+trap '[[ $BASH_COMMAND != *skip* ]]' DEBUG
+x=0
+(( x++, skip++ ))
+echo arithmetic:$?:$x
+[[ a == skip ]] && echo condition
+for k in skip two; do echo body; done
+echo for:$?:$k
+case skip in *) echo matched;; esac
+echo case:$?
+select v in skip two; do echo nope; break; done < /dev/null
+echo select:$?"#,
+        "arithmetic:0:0\ncondition\nfor:1:\ncase:0\nselect:0\n",
+        0,
+    );
+}
+
+#[test]
+fn debug_visits_arithmetic_loop_clauses_on_the_header_line() {
+    expect(
+        r#"shopt -s extdebug
+trap 'echo "$LINENO:$BASH_COMMAND"; [[ $BASH_COMMAND != *stop* ]]' DEBUG
+for ((i=0;i<1;i++)); do
+    :
+done
+for ((;stop;)); do echo nope; break; done
+(( i++ ))"#,
+        "3:((i=0))\n3:((i<1))\n4::\n3:((i++))\n3:((i<1))\n6:((1))\n6:((stop))\n7:(( i++ ))\n",
+        0,
+    );
+}
+
+#[test]
+fn extdebug_reports_function_definition_sites() {
+    expect(
+        r#"JSH_EXEC_COMPAT=5.2
+f()
+{ :; }
+function g { :; }
+echo 'f(){ :; }' > example
+shopt -s extdebug
+declare -F f g
+source ./example
+declare -F f
+declare -Fp f
+shopt -u extdebug
+declare -F f"#,
+        "f 2 environment\ng 4 environment\nf 1 ./example\ndeclare -f f\nf\n",
+        0,
+    );
+}
+
 /// DEBUG also runs before the commands of other trap actions.
 #[test]
 fn debug_trap_runs_inside_other_traps() {
