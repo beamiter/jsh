@@ -157,6 +157,21 @@ pub(crate) enum RowProjection {
 }
 
 impl super::FieldComparison {
+    /// Resolve simple integer comparisons once per buffer. Keep impossible
+    /// strict bounds and noninteger operands on the normal comparison path.
+    fn integer_range(&self) -> Option<std::ops::RangeInclusive<i64>> {
+        use super::{FieldOp, Relation};
+        let FieldOp::Order(relation, Some(NumericValue::Int(rhs))) = &self.op else {
+            return None;
+        };
+        Some(match relation {
+            Relation::Greater => rhs.checked_add(1)?..=i64::MAX,
+            Relation::GreaterEqual => *rhs..=i64::MAX,
+            Relation::Less => i64::MIN..=rhs.checked_sub(1)?,
+            Relation::LessEqual => i64::MIN..=*rhs,
+        })
+    }
+
     /// For `where n ... | get n` the predicate and output are the same
     /// cell. Consume only validated, terminated integer records. On a miss
     /// keep the single-field decoder for nested, escaped and mixed input.
@@ -165,9 +180,31 @@ impl super::FieldComparison {
         bytes: &'a [u8],
         end: JsonRecordEnd,
         row_number: &mut usize,
-        mut push: impl FnMut(Option<NumericValue>),
+        fold: &mut super::JsonReduction,
     ) -> &'a [u8] {
-        NumberProjection::Field(&self.field).integer_rows(bytes, end, |cell| {
+        let visitor = NumberProjection::Field(&self.field);
+        if let (Some(range), Some((sum, n))) = (self.integer_range(), fold.integer_total()) {
+            // Every validated record advances the physical position. Only
+            // hits contribute to the total and the divisor for an average.
+            let mut rows = 0;
+            let mut hits = 0;
+            let mut subtotal = 0i128;
+            let tail = visitor.integer_rows(bytes, end, |cell| {
+                rows += 1;
+                let value = cell.expect("integer field");
+                if range.contains(&value) {
+                    subtotal += i128::from(value);
+                    hits += 1;
+                }
+                crate::signal::pending_status().is_none()
+            });
+            *row_number += rows;
+            *sum += subtotal;
+            *n += hits;
+            return tail;
+        }
+        let mut push = fold.number_sink();
+        visitor.integer_rows(bytes, end, |cell| {
             *row_number += 1;
             if let Some(n) = cell.filter(|n| self.matches_integer(*n)) {
                 push(Some(NumericValue::Int(n)));
@@ -911,17 +948,17 @@ impl LineParser {
                 self.failed_window = bytes.len() - consumed;
                 return (consumed != 0).then_some((None, consumed));
             }
-            let mut push = self.fold.as_mut().map(|fold| fold.number_sink());
             let end = JsonRecordEnd::Line;
-            let mut rest = match (&*plan, &mut push) {
-                (RowProjection::Filter(test), Some(push)) => {
-                    test.fold_integer_rows(bytes, end, &mut self.line_number, push)
+            let mut rest = match (&*plan, &mut self.fold) {
+                (RowProjection::Filter(test), Some(fold)) => {
+                    test.fold_integer_rows(bytes, end, &mut self.line_number, fold)
                 }
-                (RowProjection::Columns(columns), Some(push)) => {
-                    columns.fold_integer_rows(bytes, end, &mut self.line_number, push)
+                (RowProjection::Columns(columns), Some(fold)) => {
+                    columns.fold_integer_rows(bytes, end, &mut self.line_number, fold.number_sink())
                 }
                 _ => bytes,
             };
+            let mut push = self.fold.as_mut().map(|fold| fold.number_sink());
             while !rest.is_empty() && crate::signal::pending_status().is_none() {
                 let Some((value, used)) = plan.compact_prefix(rest) else {
                     break;

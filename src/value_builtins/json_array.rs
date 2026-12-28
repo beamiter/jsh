@@ -78,18 +78,23 @@ impl ArrayFold {
     }
 
     fn consume(&mut self, projection: &RowProjection, window: &[u8], element: &mut usize) -> usize {
-        let mut push = self.reducer.number_sink();
         let rest = match projection {
-            RowProjection::Reduce(plan) => plan.visitor().array_rows(window, |n| {
-                *element += 1;
-                push(n.map(NumericValue::Int));
-                crate::signal::pending_status().is_none()
-            }),
-            RowProjection::Columns(plan) => {
-                plan.fold_integer_rows(window, JsonRecordEnd::Comma, element, push)
+            RowProjection::Reduce(plan) => {
+                let mut push = self.reducer.number_sink();
+                plan.visitor().array_rows(window, |n| {
+                    *element += 1;
+                    push(n.map(NumericValue::Int));
+                    crate::signal::pending_status().is_none()
+                })
             }
+            RowProjection::Columns(plan) => plan.fold_integer_rows(
+                window,
+                JsonRecordEnd::Comma,
+                element,
+                self.reducer.number_sink(),
+            ),
             RowProjection::Filter(test) => {
-                test.fold_integer_rows(window, JsonRecordEnd::Comma, element, push)
+                test.fold_integer_rows(window, JsonRecordEnd::Comma, element, &mut self.reducer)
             }
         };
         let used = window.len() - rest.len();

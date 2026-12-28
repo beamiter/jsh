@@ -452,24 +452,34 @@ impl<const N: usize> IntegerRow<N> {
             let end = usize::from(field.end);
             if !field.negative && field.shift < 64 && (8..=WINDOW).contains(&end) {
                 let mask = 0x0f0f_0f0f_0f0f_0f0fu64 << field.shift;
-                return self.consume_with(rest, visit, |input| {
+                let decode = |input: &[u8; WINDOW]| {
                     let bytes = input[end - 8..end].try_into().unwrap();
                     [Digits::merge(u64::from_le_bytes(bytes) & mask); N]
-                });
+                };
+                // Choose the validation width once for an entire run. Short
+                // rows avoid reading and comparing an extra 16-byte lane.
+                if self.used <= 48 {
+                    return self.consume_with::<48>(rest, visit, decode);
+                }
+                return self.consume_with::<64>(rest, visit, decode);
             }
         }
-        self.consume_with(rest, visit, |input| self.decode(input))
+        // Counts also need only the validation masks for the current row.
+        if N == 0 && self.used <= 48 {
+            return self.consume_with::<48>(rest, visit, |input| self.decode(input));
+        }
+        self.consume_with::<64>(rest, visit, |input| self.decode(input))
     }
 
     #[inline(always)]
-    fn consume_with<'a>(
+    fn consume_with<'a, const PREFIX: usize>(
         &self,
         mut rest: &'a [u8],
         visit: &mut impl FnMut([i64; N]) -> bool,
         decode: impl Fn(&[u8; WINDOW]) -> [i64; N],
     ) -> (&'a [u8], bool) {
         let used = usize::from(self.used);
-        while let Some(input) = self.validate(rest) {
+        while let Some(input) = self.validate::<PREFIX>(rest) {
             let values = decode(input);
             rest = &rest[used..];
             if !visit(values) {
@@ -595,23 +605,27 @@ impl<const N: usize> IntegerRow<N> {
 
     #[inline(always)]
     fn scan(&self, bytes: &[u8]) -> Option<([i64; N], usize)> {
-        Some((self.decode(self.validate(bytes)?), usize::from(self.used)))
+        Some((
+            self.decode(self.validate::<64>(bytes)?),
+            usize::from(self.used),
+        ))
     }
 
     #[inline(always)]
-    fn validate<'a>(&self, bytes: &'a [u8]) -> Option<&'a [u8; WINDOW]> {
+    fn validate<'a, const PREFIX: usize>(&self, bytes: &'a [u8]) -> Option<&'a [u8; WINDOW]> {
         let input = bytes.first_chunk::<WINDOW>()?;
         // Every learned interval lies within 0..=255, so bytes below its
         // lower bound wrap above the allowed width. Use fixed-size loops
         // so the compiler can compare in parallel. Bytes past the object
-        // are unconstrained, so short rows need only the first 64 bytes.
+        // are unconstrained. Skip the suffix only when the prefix covers the row.
         let mut valid = true;
-        for (i, &byte) in input[..64].iter().enumerate() {
+        for (i, &byte) in input[..PREFIX].iter().enumerate() {
             valid &= (byte.wrapping_sub(self.offset[i]) as i8) <= self.limit[i];
         }
-        if self.used > 64 {
-            for (i, &byte) in input[64..].iter().enumerate() {
-                valid &= (byte.wrapping_sub(self.offset[64 + i]) as i8) <= self.limit[64 + i];
+        if usize::from(self.used) > PREFIX {
+            for (i, &byte) in input[PREFIX..].iter().enumerate() {
+                valid &=
+                    (byte.wrapping_sub(self.offset[PREFIX + i]) as i8) <= self.limit[PREFIX + i];
             }
         }
         valid.then_some(input)
@@ -1008,7 +1022,7 @@ mod tests {
             (JsonRecordEnd::Comma, ","),
             (JsonRecordEnd::Comma, " \t,"),
         ] {
-            for len in [63, 64, 65, WINDOW - 1, WINDOW, WINDOW + 1] {
+            for len in [47, 48, 49, 63, 64, 65, WINDOW - 1, WINDOW, WINDOW + 1] {
                 let prefix = r#"{"n":-1,"n":42"#;
                 let pad = " ".repeat(len - prefix.len() - 1 - ending.len());
                 let line = format!("{prefix}{pad}}}{ending}");
@@ -1027,8 +1041,10 @@ mod tests {
                 for i in len - ending.len()..len {
                     let mut bytes = input.as_bytes().to_vec();
                     bytes[2 * len + i] = b'x';
-                    let rest = field.integer_rows(&bytes, end, |_| true);
-                    assert_eq!(rest, &bytes[expected * len..]);
+                    for projection in [field, NumberProjection::Skip] {
+                        let rest = projection.integer_rows(&bytes, end, |_| true);
+                        assert_eq!(rest, &bytes[expected * len..]);
+                    }
                 }
             }
         }

@@ -104,14 +104,48 @@ fn rejected_rows_advance_line_numbers_and_still_require_complete_validation() {
 }
 
 #[test]
+fn integer_bounds_count_only_matching_rows_in_an_average() {
+    let mut input = Vec::new();
+    for n in -9..=9 {
+        for _ in 0..64 {
+            writeln!(input, r#"{{"n":{n}}}"#).unwrap();
+        }
+    }
+    for (predicate, expected) in [
+        ("-gt 3", "6.5"),
+        ("-ge 3", "6"),
+        ("-lt -3", "-6.5"),
+        ("-le -3", "-6"),
+        ("-ge -9223372036854775808", "0"),
+        ("-le 9223372036854775807", "0"),
+    ] {
+        let (out, err) = compare(&input, true, predicate, "math avg");
+        assert!(err.is_empty(), "{predicate}: {err}");
+        assert_eq!(
+            out,
+            format!("{expected}\nstatus 0 0 0 0 0\n"),
+            "{predicate}"
+        );
+    }
+    for predicate in ["-gt 9223372036854775807", "-lt -9223372036854775808"] {
+        let (out, err) = compare(&input, true, predicate, "math avg");
+        assert_eq!(out, "status 1 0 0 0 1\n", "{predicate}");
+        assert!(err.contains("no numeric values"), "{predicate}: {err}");
+    }
+}
+
+#[test]
 fn exact_integer_comparisons_distinguish_display_spelling_and_missing_keys() {
+    // Keep adjacent integers beyond f64 precision inside the same run.
     let input = format!(
-        "{}{}{}",
+        "{}{}{}{}",
         "{\"n\":9007199254740992}\n".repeat(1024),
+        "{\"n\":9007199254740993}\n",
         "{\"n\":1}\n".repeat(1024),
-        "{\"n\":9007199254740993}\n{\"n\":\"01\"}\n{\"n\":null}\n{}"
+        "{\"n\":\"01\"}\n{\"n\":null}\n{}"
     );
     for (predicate, consumer, expected) in [
+        ("-gt 9007199254740992", "math sum", "9007199254740993"),
         ("-gt 9007199254740992.0", "math sum", "9007199254740993"),
         ("== 01", "count", "1"),
         ("!= 0", "count", "2051"),
