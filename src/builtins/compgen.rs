@@ -236,7 +236,10 @@ fn append_glob_matches(pattern: &str, state: &ShellState, results: &mut Vec<Stri
         }
 
         let mut next = Vec::new();
-        if recursive {
+        let leaf = rest.trim_end_matches('/');
+        let combined =
+            recursive && leaf != "**" && !leaf.contains('/') && literal_glob_part(leaf).is_none();
+        if recursive && !combined {
             if rest == "**" || rest.starts_with("**/") {
                 expanded = true;
                 continue;
@@ -263,14 +266,33 @@ fn append_glob_matches(pattern: &str, state: &ShellState, results: &mut Vec<Stri
                 append_globstar(dir, dirs_only, rest.is_empty(), dotglob, &mut next);
             }
         } else {
-            let matcher = CompiledPattern::new(part, options);
+            let pattern = if combined { leaf } else { part };
+            let component = GlobComponent {
+                matcher: CompiledPattern::new(pattern, options),
+                // A case-sensitive literal suffix needs no character buffer.
+                suffix: if options.nocase
+                    || (options.extglob && crate::glob_match::contains_extglob(pattern))
+                {
+                    None
+                } else {
+                    pattern
+                        .strip_prefix('*')
+                        .filter(|s| !s.contains(['*', '?', '[', '\\']))
+                },
+                dirs_only: if combined {
+                    rest.ends_with('/')
+                } else {
+                    dirs_only
+                },
+                dotglob,
+                skip_dots,
+                bash52,
+            };
             for prefix in &paths {
-                let start = next.len();
-                append_glob_component(prefix, &matcher, dirs_only, dotglob, skip_dots, &mut next);
-                // Bash 5.2 prepends matches within each directory.
-                if bash52 {
-                    next[start..].reverse();
-                }
+                component.append(prefix, combined, &mut next);
+            }
+            if combined {
+                rest = "";
             }
         }
         paths = next;
@@ -286,41 +308,122 @@ fn append_glob_matches(pattern: &str, state: &ShellState, results: &mut Vec<Stri
     }
 }
 
-fn append_glob_component(
-    prefix: &str,
-    matcher: &crate::glob_match::CompiledPattern,
+struct GlobComponent<'a> {
+    matcher: crate::glob_match::CompiledPattern,
+    suffix: Option<&'a str>,
     dirs_only: bool,
     dotglob: bool,
     skip_dots: bool,
-    paths: &mut Vec<String>,
-) {
-    use nix::dir::Type;
-    use std::path::Path;
-    let dir = if prefix.is_empty() { "." } else { prefix };
-    let Ok(entries) = crate::completer::open_compgen_dir(dir) else {
-        return;
-    };
-    let mut chars = Vec::new();
-    for entry in entries.into_iter().map_while(Result::ok) {
-        let Ok(name) = entry.file_name().to_str() else {
-            continue;
-        };
-        let special = matches!(name, "." | "..");
-        chars.clear();
-        chars.extend(name.chars());
-        if (special && skip_dots) || !matcher.matches_filename(&chars, !special && dotglob) {
-            continue;
+    bash52: bool,
+}
+
+impl GlobComponent<'_> {
+    // A terminal **/pattern can select children and match the pattern from
+    // the same directory stream. Never descend through . or .., or through
+    // a symlink. A named root may still match the immediate contents of a
+    // symlink directory, just as in the separate ** and component passes.
+    fn append(&self, prefix: &str, recursive: bool, paths: &mut Vec<String>) {
+        use nix::dir::Type;
+        use std::path::Path;
+
+        enum Pending {
+            Scan {
+                parent: String,
+                descend: bool,
+                reverse: bool,
+            },
+            Matches(Vec<String>),
         }
-        let mut value = format!("{prefix}{name}");
-        if dirs_only {
-            match entry.file_type() {
-                Some(Type::Directory) => (),
-                Some(Type::Symlink) | None if Path::new(&value).is_dir() => (),
-                _ => continue,
+        let mut stack = vec![Pending::Scan {
+            parent: prefix.to_owned(),
+            descend: recursive,
+            reverse: false,
+        }];
+        let mut chars = Vec::new();
+        while let Some(task) = stack.pop() {
+            let (parent, descend, reverse) = match task {
+                Pending::Matches(mut matches) => {
+                    paths.append(&mut matches);
+                    continue;
+                }
+                Pending::Scan {
+                    parent,
+                    descend,
+                    reverse,
+                } => (parent, descend, reverse),
+            };
+            let dir = if parent.is_empty() { "." } else { &parent };
+            let Ok(entries) = crate::completer::open_compgen_dir(dir) else {
+                continue;
+            };
+            let children = stack.len();
+            let start = paths.len();
+            for entry in entries.into_iter().map_while(Result::ok) {
+                let Ok(name) = entry.file_name().to_str() else {
+                    continue;
+                };
+                let special = matches!(name, "." | "..");
+                if special && self.skip_dots {
+                    continue;
+                }
+                let visible = !special && (self.dotglob || !name.starts_with('.'));
+                if descend && visible {
+                    let child = match entry.file_type() {
+                        Some(Type::Directory) => Some(true),
+                        Some(Type::Symlink) if !prefix.is_empty() => Some(false),
+                        None => Path::new(dir)
+                            .join(name)
+                            .symlink_metadata()
+                            .ok()
+                            .filter(|m| m.is_dir() || (m.is_symlink() && !prefix.is_empty()))
+                            .map(|m| m.is_dir()),
+                        _ => None,
+                    };
+                    if let Some(descend) = child {
+                        stack.push(Pending::Scan {
+                            parent: format!("{parent}{name}/"),
+                            descend,
+                            reverse: !reverse,
+                        });
+                    }
+                }
+                let matched = if let Some(suffix) = self.suffix {
+                    visible && name.ends_with(suffix)
+                } else {
+                    chars.clear();
+                    chars.extend(name.chars());
+                    self.matcher
+                        .matches_filename(&chars, self.dotglob && !special)
+                };
+                if !matched {
+                    continue;
+                }
+                let mut value =
+                    String::with_capacity(parent.len() + name.len() + usize::from(self.dirs_only));
+                value.push_str(&parent);
+                value.push_str(name);
+                if self.dirs_only {
+                    match entry.file_type() {
+                        Some(Type::Directory) => (),
+                        Some(Type::Symlink) | None if Path::new(&value).is_dir() => (),
+                        _ => continue,
+                    }
+                    value.push('/');
+                }
+                paths.push(value);
             }
-            value.push('/');
+            if self.bash52 {
+                // Each directory prepends its own matches. Globstar also
+                // reverses each subtree, so non-root even levels contribute
+                // their own matches after their descendants.
+                paths[start..].reverse();
+                if reverse {
+                    stack[children..].reverse();
+                } else if parent != prefix && children < stack.len() && start < paths.len() {
+                    stack.insert(children, Pending::Matches(paths.split_off(start)));
+                }
+            }
         }
-        paths.push(value);
     }
 }
 

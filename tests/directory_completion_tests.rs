@@ -510,3 +510,36 @@ fn compgen_globstar_stops_at_links_and_includes_zero_levels() {
         ["tree/nest/item"]
     );
 }
+
+#[test]
+fn globstar_leaf_matches_keep_bash_subtree_order_and_extglob_groups() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    for dir in ["tree", "tree/a", "tree/a/b", "tree/a/b/c", "tree/a/b/c/d"] {
+        fs::create_dir(base.join(dir)).unwrap();
+        fs::write(base.join(dir).join("file.dat"), "").unwrap();
+    }
+    for leaf in ["*.dat", "*(file).dat"] {
+        let script = format!("shopt -s globstar extglob; compgen -G 'tree/**/{leaf}'");
+        assert_eq!(
+            run_in(base, &format!("JSH_EXEC_COMPAT=5.2; {script}"), 0),
+            [
+                "tree/file.dat",
+                "tree/a/file.dat",
+                "tree/a/b/c/file.dat",
+                "tree/a/b/c/d/file.dat",
+                "tree/a/b/file.dat",
+            ]
+        );
+        assert_eq!(
+            run_in(base, &format!("JSH_EXEC_COMPAT=5.3; {script}"), 0),
+            [
+                "tree/a/b/c/d/file.dat",
+                "tree/a/b/c/file.dat",
+                "tree/a/b/file.dat",
+                "tree/a/file.dat",
+                "tree/file.dat",
+            ]
+        );
+    }
+}
