@@ -1986,6 +1986,11 @@ fn execute_untimed_pipeline(
         }
     }
 
+    // A completely skipped pipeline leaves the preceding PIPESTATUS
+    // untouched. A real job stopped by Ctrl-Z publishes an empty array.
+    if child_pids.is_empty() && last_in_shell.is_none() {
+        return i32::from(pipeline.negated);
+    }
     let (last_status, pipestatus) = if let Some(group) = pgid.filter(|_| monitor) {
         let foreground = ForegroundJob::claim(group, state.interactive);
         if let Some(launch) = launch {
@@ -2047,12 +2052,10 @@ fn execute_untimed_pipeline(
             return code;
         }
     }
-    if !pipestatus.is_empty() {
-        if debug_return_from_pipeline {
-            state.return_value = last_status;
-        }
-        state.set_pipeline_statuses(&pipestatus);
+    if debug_return_from_pipeline {
+        state.return_value = last_status;
     }
+    state.set_pipeline_statuses(&pipestatus);
     // A pipeline reports its aggregate status as a new command boundary.
     state.last_failure_exempt = false;
 
