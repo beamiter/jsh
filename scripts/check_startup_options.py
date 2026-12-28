@@ -48,6 +48,25 @@ def invocations():
         suffix = f"/{len(positional)}/" + "".join(f"<{value}>\n" for value in fields)
         yield argv + positional, stdin, suffix.encode()
 
+    # Explicit changes override startup defaults, including jsh's globstar.
+    # Bash -O extdebug tries to load the external bashdb debugger.
+    shopts = (
+        "dotglob", "execfail", "extglob", "failglob", "globskipdots", "globstar",
+        "inherit_errexit", "lastpipe", "localvar_inherit", "localvar_unset",
+        "nocaseglob", "nocasematch", "nullglob", "patsub_replacement", "sourcepath",
+    )
+    for name, flags in product(shopts, (("-O",), ("+O",), ("-O", "+O"), ("+O", "-O"))):
+        source = f'shopt -q {name}; echo "$?/$#/$1"'
+        suffix = b"0/1/-x\n" if flags[-1] == "-O" else b"1/1/-x\n"
+        argv = [arg for flag in flags for arg in (flag, name)]
+        yield [*argv, "-c", source, "task", "-x"], "", suffix
+        yield ["-s", *argv, "--", "-x"], source, suffix
+
+    # Named options apply after all of the regular shell flags.
+    for flags in (["-ET"], ["-o", "functrace"], ["-o", "errtrace"]):
+        for argv in (["+O", "extdebug", *flags], [*flags, "+O", "extdebug"]):
+            yield [*argv, "-c", 'echo "$-"'], "", b"hBc\n"
+
 
 def check(work: Path, bash: Path, jsh: Path) -> int:
     (work / "probe").write_bytes((SOURCE + "\n").encode())

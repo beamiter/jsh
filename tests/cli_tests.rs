@@ -879,6 +879,52 @@ fn startup_options_control_globs_clobbering_and_export() {
 }
 
 #[test]
+fn named_shopt_startup_changes_apply_before_execution_in_argument_order() {
+    let script = r#"printf 'good\n' | read result; set -- missing-glob*; echo "$result:$#""#;
+    let dir = tempfile::tempdir().unwrap();
+    let command = jsh()
+        .current_dir(dir.path())
+        .args(["-O", "lastpipe", "-cO", "nullglob", script])
+        .output()
+        .unwrap();
+    assert!(command.status.success(), "{command:?}");
+    assert_eq!(command.stdout, b"good:0\n");
+    assert!(command.stderr.is_empty());
+
+    let stdin = run_stdin(
+        &["-sO", "nullglob", "+O", "nullglob", "--", "-O"],
+        "shopt -q nullglob; echo \"$?:$1\"\n",
+    );
+    assert_eq!(stdin.stdout, b"1:-O\n");
+
+    let path = dir.path().join("script");
+    std::fs::write(&path, "shopt -q globstar; echo status:$?").unwrap();
+    let script = jsh().args(["+O", "globstar"]).arg(path).output().unwrap();
+    assert_eq!(script.stdout, b"status:1\n");
+
+    let flags = run(&["-O", "extdebug", "+T", "-c", "echo $-"]);
+    assert_eq!(flags.stdout, b"hBETc\n");
+    let flags = run(&["+O", "extdebug", "-ET", "-c", "echo $-"]);
+    assert_eq!(flags.stdout, b"hBc\n");
+}
+
+#[test]
+fn invalid_startup_shopts_do_not_execute_the_command() {
+    for args in [
+        &["-O"][..],
+        &["+O"],
+        &["-O", "not_a_shopt", "-c", "echo unexpected"],
+        &["+O", "pipefail", "-c", "echo unexpected"],
+        &["-O", "restricted_shell", "-c", "echo unexpected"],
+    ] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(!output.stderr.is_empty());
+    }
+}
+
+#[test]
 fn option_letters_distinguish_invocation_modes_and_survive_set() {
     let command = run(&["-aefuxCETc", r#"echo "$-"; set +x; echo "$-""#]);
     assert_eq!(command.stdout, b"aefhuxBCETc\naefhuBCETc\n");

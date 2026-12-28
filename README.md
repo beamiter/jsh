@@ -629,6 +629,11 @@ Important options:
   `-cs` the command string wins and both mode letters appear in `$-`.
   The long form `--command` takes the next word literally. After
   `--stdin` and an optional `--`, all words are positional arguments.
+- Use `-O NAME` and `+O NAME` to enable or disable a supported `shopt`
+  setting before the first command. For example, `jsh -O lastpipe -c
+  'printf "ok\n" | read result; echo "$result"'` prints `ok`. The shell
+  applies `shopt` settings in order after processing regular shell flags.
+  `-O extdebug` enables jsh's own tracing without loading bashdb.
 - `-n, --noexec, --check` parses input without executing it. It reads the
   complete source and releases parsed commands as it goes, including
   commands inside a function. A syntax error returns status 2.
@@ -2205,7 +2210,7 @@ including nested defaults, empty arrays and custom field separators.
 The `read` comparison checks 52,200 combinations of input, field
 separators and destinations per input mode. The `mapfile` comparison
 includes 10,716 cases covering delimiters, numeric options, destination
-arrays and callbacks. Another 1,288 cases check startup flags, positional
+arrays and callbacks. Another 1,414 cases check startup flags, positional
 arguments and xtrace for command, script and stdin input. The source
 comparison checks 1,120 combinations of search paths, shell options,
 filenames, builtins and input modes. It compares output, exit status
@@ -2218,7 +2223,7 @@ same version as your reference Bash using `--printf-compat 5.2` or
 It includes binary widths, byte counts and incomplete UTF-8, and exits with
 status 1 for any mismatch. The declaration comparison checks assignment
 status and variable state for arrays, name references, command prefixes
-and local scopes in 12,116 cases against Bash 5.2 or 5.3. Run the standard
+and local scopes in 12,346 cases against Bash 5.2 or 5.3. Run the standard
 comparisons with
 
 ```sh

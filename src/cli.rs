@@ -78,6 +78,9 @@ impl std::error::Error for CliError {}
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct StartupOptions {
     changes: Vec<(&'static str, bool)>,
+    // Bash applies -O and +O in their own order after all set flags.
+    // In particular, +O extdebug also clears a later -T or -E.
+    shopt_changes: Vec<(&'static str, bool)>,
     // Bash's -s and -c may both be set. The command string wins, but
     // both flags remain visible to scripts through $-.
     stdin: bool,
@@ -89,7 +92,7 @@ pub struct StartupOptions {
 
 impl StartupOptions {
     pub(crate) fn is_empty(&self) -> bool {
-        self.changes.is_empty() && !self.stdin
+        self.changes.is_empty() && self.shopt_changes.is_empty() && !self.stdin
     }
 
     /// A standalone builtin or single numeric pipeline has one final
@@ -97,6 +100,7 @@ impl StartupOptions {
     /// Keep the options intact for every other dispatch, including xtrace.
     pub(crate) fn allows_standalone(&self) -> bool {
         !self.stdin
+            && self.shopt_changes.is_empty()
             && self
                 .changes
                 .iter()
@@ -107,6 +111,29 @@ impl StartupOptions {
         state.stdin_input |= self.stdin;
         for &(name, enabled) in &self.changes {
             crate::builtins::apply_shell_option(state, name, enabled);
+        }
+        for &(name, enabled) in &self.shopt_changes {
+            crate::builtins::set_shopt_option(state, name, enabled);
+        }
+    }
+
+    fn add_shopt(&mut self, name: &str, enable: bool) -> Result<(), CliError> {
+        let name = crate::builtins::SHOPT_OPTIONS
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(n, _)| *n)
+            .ok_or_else(|| CliError::new(format!("unknown shopt option '{name}'")))?;
+        match name {
+            "dotglob" | "execfail" | "extdebug" | "extglob" | "failglob" | "globskipdots"
+            | "globstar" | "inherit_errexit" | "lastpipe" | "localvar_inherit"
+            | "localvar_unset" | "nocaseglob" | "nocasematch" | "nullglob"
+            | "patsub_replacement" | "sourcepath" => {
+                self.shopt_changes.push((name, enable));
+                Ok(())
+            }
+            _ => Err(CliError::new(format!(
+                "unsupported startup option '{name}'"
+            ))),
         }
     }
 
@@ -132,12 +159,18 @@ impl StartupOptions {
                 *noexec = true;
                 continue;
             }
-            let name = if flag == 'o' {
+            let name = if matches!(flag, 'o' | 'O') {
                 *index += 1;
                 let name = args
                     .get(*index)
                     .and_then(|arg| arg.to_str())
-                    .ok_or_else(|| CliError::new("option '-o/+o' requires an option name"))?;
+                    .ok_or_else(|| {
+                        CliError::new(format!("option '-{flag}/+{flag}' requires an option name"))
+                    })?;
+                if flag == 'O' {
+                    self.add_shopt(name, enable)?;
+                    continue;
+                }
                 crate::builtins::SET_OPTIONS
                     .iter()
                     .find(|(n, _)| *n == name)
@@ -177,6 +210,7 @@ pub const HELP: &str = concat!(
     "  -n, --noexec, --check  Parse input without executing it\n",
     "  -aefuxCET              Set shell options, e.g. -euc COMMAND\n",
     "  -o NAME, +o NAME       Enable or disable a shell option, e.g. -o pipefail\n",
+    "  -O NAME, +O NAME       Set or clear a supported shopt option, e.g. -O nullglob\n",
     "  -i, --interactive      Require an editor (incompatible with --check/input)\n\n",
     "Startup (interactive shells only):\n",
     "      --norc             Do not load a startup file\n",
@@ -610,7 +644,8 @@ fn parse_args(mut args: Vec<OsString>, supervised: bool) -> Result<ParseResult, 
                 return Err(CliError::new(format!("unknown option '{option}'")));
             }
             _ if option.starts_with('+')
-                && (option.len() == 1 || !option[1..].chars().all(|c| "aefuxCETo".contains(c))) =>
+                && (option.len() == 1
+                    || !option[1..].chars().all(|c| "aefuxCEToO".contains(c))) =>
             {
                 break;
             }
@@ -765,6 +800,8 @@ mod tests {
             (&["-s"], false),
             (&["-x"], false),
             (&["-e", "-f"], false),
+            (&["-O", "lastpipe"], false),
+            (&["+O", "globstar"], false),
         ] {
             let args = std::iter::once("jsh")
                 .chain(flags.iter().copied())
