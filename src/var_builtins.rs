@@ -271,12 +271,10 @@ fn declaration(kind: DeclKind, args: &[String], compound: &[usize], state: &mut 
             status = 1;
         }
     }
-    for name in merge {
-        if let Some(mut prefix) = state.command_prefix_variable(&name).cloned() {
-            if kind == DeclKind::Readonly {
-                prefix.attrs.insert(VarAttrs::READONLY);
-            }
-            state.merge_reference_prefix(name, prefix);
+    if !merge.is_empty() {
+        state.merge_command_prefixes(merge, kind == DeclKind::Readonly);
+        if let Some(code) = crate::executor::report_expansion_error(state) {
+            return code;
         }
     }
     status
@@ -1045,7 +1043,14 @@ fn local_reference_prefix(
     if !var.attrs.contains(VarAttrs::NAMEREF) {
         return None;
     }
-    let target = var.scalar_value()?.to_owned();
+    // The prefix was installed on the final target, even if more than
+    // one reference separates it from the operand. Element references
+    // keep their own spelling and must not evaluate the index here.
+    let target = state.resolve_nameref(operand.name).ok()?;
+    if target.subscript.is_some() {
+        return None;
+    }
+    let target = target.name;
     // Keep the prefix visible to arithmetic, but write to the caller.
     let slot = prefix_caller_slot(state, &target)?;
     if state

@@ -369,6 +369,8 @@ pub struct ShellState {
     /// Function scopes, and the temporary scopes of `NAME=value cmd` prefix
     /// assignments, innermost last.
     pub local_vars_stack: Vec<crate::variables::VarScope>,
+    /// Locals hidden by a later prefixed declaration in the same function.
+    pub(crate) shadowed_locals: Vec<crate::variables::ShadowedLocal>,
     /// While expanding a command's prefix, earlier bindings are visible
     /// to later values. Redirect targets still use the caller's scope.
     pub(crate) expanding_prefix: Option<crate::variables::PendingPrefix>,
@@ -602,6 +604,7 @@ impl ShellState {
         let mut state = ShellState {
             globals,
             local_vars_stack: Vec::new(),
+            shadowed_locals: Vec::new(),
             expanding_prefix: None,
             has_command_prefix: false,
             dynamic: crate::variables::DynamicVars::for_pid(

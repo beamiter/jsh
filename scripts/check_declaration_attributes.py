@@ -99,6 +99,7 @@ def programs():
                "declare -p x a 'bad name'; :")
     yield from extended_prefix_cases()
     yield from local_reference_cases()
+    yield from reference_return_cases()
 
 
 def extended_prefix_cases():
@@ -199,6 +200,51 @@ def local_reference_cases():
     ):
         yield (f"i=0; {outer}; f() {{ local -n x; {prefix} {command} {args}; "
                "echo st=$? i=$i; declare -p x y z a b temp; }; f; declare -p x y z a b temp; :")
+
+
+def reference_return_cases():
+    """Follow chains to the final prefix and observe each scope after conversion."""
+    for first, second, prefix, command in product(
+        ("local -n x=ref", "declare -gn x=ref"),
+        ("local -n ref=y", "declare -gn ref=y"),
+        ("x=temp", "ref=temp", "y=temp"),
+        ("export x", "export x=v", "export -n x=v", "readonly x", "readonly x+=v"),
+    ):
+        yield (f"y=old; f() {{ {first}; {second}; {prefix} {command}; echo status=$?; "
+               "declare -p x ref y; }; f; declare -p x ref y; :")
+
+    # The temporary environment is gone before the integer conversion.
+    # An invalid expression may fail only on return to a typed caller.
+    for outer, local, prefix, command in product(
+        ("y=outer", "declare -i y=4"), (":", "local -i y=3"),
+        ("x=y+1", "x=i++", "x=i++ i=7", "x=1/0"),
+        ("export x", "readonly x=5"),
+    ):
+        yield (f"{outer}; i=3; f() {{ local -n x=y; {local}; {prefix} {command}; "
+               "echo inside=$? i=$i; declare -p y; }; f; echo outer=$? i=$i; declare -p y; :")
+
+    for before, inner, after in product(
+        (":", "local y=before", "local -u y=before"),
+        ("local y", "local -I y", "local -x y"),
+        ("y=new", "unset y"),
+    ):
+        yield (f"y=outer; child() {{ {inner}; declare -p y; {after}; }}; "
+               f"f() {{ local -n x=y; {before}; x=tmp export x; child; "
+               "local -p y; echo status=$?; declare -p y; }; f; declare -p y; :")
+
+    # A prefixed local declaration can hide a previous local of the
+    # same name. An unset in a callee can reveal that older binding.
+    for before, layer, action in product(
+        ("local y=first", "local -u y=first", "local -a y=(one two)",
+         "local -n x=y; x=first export x", "local -n x=y; local -u y=old; x=first export x"),
+        ("y=second local y", "y=second local y; y=third local y",
+         "y=second declare y=a y=b", "y=second local -r y"),
+        ("inner", "inner; inner", "unset y", "unset y; inner", "y=changed",
+         "shopt -s localvar_unset; inner"),
+    ):
+        yield ("y=outer; inner() { unset y; echo unset=$?; declare -p y; }; "
+               f"f() {{ {before}; {layer}; {action}; echo status=$?; declare -p y; }}; "
+               "f; declare -p y; :")
 
 
 def check(work: Path, bash: Path, jsh: Path) -> int:

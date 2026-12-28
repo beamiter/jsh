@@ -3447,7 +3447,8 @@ fn call_function(
     state.pop_positional_params();
     state.pop_local_scope();
     crate::shadowing::set_stdin_origin(origin);
-    status
+    // Merging a Bash 5.2 prefix into an integer in the caller can fail.
+    report_expansion_error(state).unwrap_or(status)
 }
 
 const COMMAND_NOT_FOUND_HANDLE: &str = "command_not_found_handle";

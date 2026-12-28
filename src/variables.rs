@@ -1179,6 +1179,14 @@ pub struct VarScope {
     pub temporary: bool,
 }
 
+/// A prefixed declaration can introduce another binding of the same
+/// name in one function. Only the newest belongs in ordinary lookup.
+pub(crate) struct ShadowedLocal {
+    scope: usize,
+    name: String,
+    var: Variable,
+}
+
 /// Where a variable lives in the scope chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Slot {
@@ -2231,6 +2239,13 @@ impl ShellState {
                 && !self.var_at(slot, name).is_some_and(|v| v.attrs.contains(VarAttrs::TEMP_TARGET))
                 && (Some(i) == self.function_scope()
                     || self.shell_opts.shopt_opts.get("localvar_unset") == Some(&true)));
+        // A callee can uncover the previous binding. An unset that
+        // retains the local instead replaces that binding with a tombstone.
+        let previous = self
+            .shadowed_locals
+            .iter()
+            .rposition(|old| slot == Slot::Local(old.scope) && old.name == name)
+            .map(|index| self.shadowed_locals.remove(index));
         if keep_shadow {
             if let Some(var) = self.var_at_mut(slot, name) {
                 let exported_prefix = var.attrs.contains(VarAttrs::EXPORT)
@@ -2242,6 +2257,8 @@ impl ShellState {
                     var.attrs.insert(VarAttrs::EXPORT);
                 }
             }
+        } else if let Some(old) = previous {
+            self.table_mut(slot).insert(old.name, old.var);
         } else {
             self.table_mut(slot).remove(name);
         }
@@ -3305,20 +3322,57 @@ impl ShellState {
             return;
         };
         for (name, var) in scope.vars {
-            if !scope.temporary && var.attrs.contains(VarAttrs::PROPAGATE) {
+            if !scope.temporary
+                && var.attrs.contains(VarAttrs::PROPAGATE)
+                && self.expansion_error.is_none()
+            {
                 self.merge_reference_prefix(name, var);
             } else {
                 self.sync_env(&name);
             }
         }
+        // A hidden binding is no longer visible, but a pending Bash 5.2
+        // merge still runs on return, newest binding first.
+        let index = self.local_vars_stack.len();
+        while let Some(old) = self.shadowed_locals.pop_if(|old| old.scope == index) {
+            if old.var.attrs.contains(VarAttrs::PROPAGATE) && self.expansion_error.is_none() {
+                self.merge_reference_prefix(old.name, old.var);
+            }
+        }
+    }
+
+    /// Bash 5.2 removes the command's entire temporary environment before
+    /// converting the promoted values. Arithmetic must read and update the
+    /// caller's variables, including those shadowed by other assignments.
+    pub(crate) fn merge_command_prefixes(&mut self, names: Vec<String>, readonly: bool) {
+        let Some(mut scope) = self.detach_scope() else {
+            return;
+        };
+        debug_assert!(scope.temporary && self.has_command_prefix);
+        self.has_command_prefix = false;
+        for name in names {
+            if let Some(mut var) = scope.vars.remove(&name) {
+                if readonly {
+                    var.attrs.insert(VarAttrs::READONLY);
+                }
+                self.merge_reference_prefix(name, var);
+                if self.expansion_error.is_some() {
+                    break;
+                }
+            }
+        }
+        self.has_command_prefix = true;
+        self.restore_prefix(scope);
     }
 
     /// Each function receives a separate binding in Bash 5.2. A scalar
     /// is converted by the receiving scope (including array element zero).
     /// An array replaces the entire value. Assignments later in the
     /// function therefore affect the value its caller eventually sees.
-    pub(crate) fn merge_reference_prefix(&mut self, name: String, mut incoming: Variable) {
+    fn merge_reference_prefix(&mut self, name: String, mut incoming: Variable) {
         let slot = self.function_scope().map_or(Slot::Global, Slot::Local);
+        let returning = incoming.attrs.contains(VarAttrs::PROPAGATE);
+        let temporary = !returning || incoming.attrs.contains(VarAttrs::TEMP_TARGET);
         incoming
             .attrs
             .remove(VarAttrs::PROPAGATE.union(VarAttrs::TEMP_TARGET));
@@ -3329,20 +3383,37 @@ impl ShellState {
         }
         if slot != Slot::Global {
             incoming.attrs.insert(VarAttrs::PROPAGATE);
-            if prior.is_none() {
+            if temporary && prior.is_none_or(|a| a.contains(VarAttrs::TEMP_TARGET)) {
                 incoming.attrs.insert(VarAttrs::TEMP_TARGET);
             }
         }
         if prior.is_some_and(|a| a.contains(VarAttrs::READONLY)) {
             crate::io_guard::diagnostic(format_args!("jsh: {name}: readonly variable"));
+            // A refused write cannot change the receiving value's shape.
+            incoming
+                .attrs
+                .remove(VarAttrs::ARRAY.union(VarAttrs::ASSOC));
         } else if incoming.is_array() {
             let var = self.table_mut(slot).entry(name.clone()).or_default();
             var.attrs.remove(VarAttrs::ARRAY.union(VarAttrs::ASSOC));
             var.value = incoming.value;
         } else if let Some(value) = incoming.scalar_value() {
-            self.assign_scalar_at(slot, &name, value, false);
+            if let Err((message, kind)) = self.try_assign_scalar_at(slot, &name, value, false) {
+                // During the initial merge Bash keeps the literal text on
+                // a failed integer conversion. A failure while returning
+                // to a typed caller aborts the command line instead.
+                if !returning && kind == AbortKind::AssignmentArithmetic {
+                    crate::io_guard::diagnostic(format_args!("jsh: {message}"));
+                    self.store_scalar_at(slot, &name, value.to_owned());
+                } else {
+                    self.raise_expansion_error(message, kind);
+                    self.sync_env(&name);
+                    return;
+                }
+            }
         }
         if let Some(var) = self.var_at_mut(slot, &name) {
+            var.attrs.remove(VarAttrs::TEMP_TARGET);
             var.attrs.insert(incoming.attrs);
         }
         self.sync_env(&name);
@@ -3566,9 +3637,16 @@ impl ShellState {
         // A prefix on the declaration itself supplies a fresh binding,
         // even when this function already has a local with that name.
         if let Some(var) = self.command_prefix_variable(name).cloned() {
-            self.local_vars_stack[scope]
+            if let Some(old) = self.local_vars_stack[scope]
                 .vars
-                .insert(name.to_owned(), var);
+                .insert(name.to_owned(), var)
+            {
+                self.shadowed_locals.push(ShadowedLocal {
+                    scope,
+                    name: name.to_owned(),
+                    var: old,
+                });
+            }
             return Ok(Slot::Local(scope));
         }
         if let Some(var) = self.local_vars_stack[scope].vars.get_mut(name) {
@@ -3597,11 +3675,10 @@ impl ShellState {
                 // Copy the binding itself. A nameref contributes its target's
                 // spelling, never the ability to write through the reference.
                 var = outer.clone();
-                var.attrs.remove(
-                    VarAttrs::NAMEREF
-                        .union(VarAttrs::PROPAGATE)
-                        .union(VarAttrs::TEMP_TARGET),
-                );
+                // An inherited local remains eligible for the Bash 5.2
+                // return-time merge, but is now a named local itself.
+                var.attrs
+                    .remove(VarAttrs::NAMEREF.union(VarAttrs::TEMP_TARGET));
                 if prefix.is_some() {
                     var.attrs.insert(VarAttrs::FROM_PREFIX);
                 }
@@ -3610,7 +3687,10 @@ impl ShellState {
                     var.attrs.insert(VarAttrs::EXPORT);
                 }
                 // Another function's prefix supplies the initial text only.
-                if (prefix.is_some() || outer.attrs.contains(VarAttrs::FROM_PREFIX))
+                if (prefix.is_some()
+                    || outer
+                        .attrs
+                        .intersects(VarAttrs::FROM_PREFIX.union(VarAttrs::PROPAGATE)))
                     && matches!(
                         outer.value,
                         VarValue::Scalar(_) | VarValue::ByteScalar { .. }

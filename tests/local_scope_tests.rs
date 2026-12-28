@@ -892,3 +892,132 @@ declare -p y
         "declare -n x=\"y\"\ndeclare -x y=\"x\"\ndeclare -x y=\"xtail\"\n",
     );
 }
+
+#[test]
+fn chained_references_promote_the_final_target_for_the_selected_bash_version() {
+    check(
+        r#"
+y=old
+f() {
+    local -n x=ref
+    local -n ref=y
+    x=temp export x+=tail
+    declare -p x ref y
+}
+f
+declare -p y
+JSH_EXEC_COMPAT=5.2
+y=old
+f
+declare -p y
+"#,
+        r#"declare -n x="ref"
+declare -n ref="y"
+declare -- y="oldtail"
+declare -- y="oldtail"
+declare -n x="ref"
+declare -n ref="y"
+declare -x y="temp"
+declare -x y="temp"
+"#,
+    );
+}
+
+#[test]
+fn bash_52_converts_the_prefix_in_the_receiving_scope_and_propagates_errors() {
+    check(
+        r#"
+JSH_EXEC_COMPAT=5.2
+i=4
+f() {
+    local -n x=y
+    local -i y=2
+    x=y+1 export x
+    echo "$y:$i"
+    x=i++ i=9 readonly x
+    echo "$y:$i"
+}
+f
+declare -p y
+(
+    declare -i z=8
+    g() { local -n ref=z; ref=1/0 export ref; echo inside; }
+    g; echo unreachable
+) 2>/dev/null
+echo status=$?
+"#,
+        "3:4\n4:5\ndeclare -irx y=\"4\"\ninside\nstatus=1\n",
+    );
+}
+
+#[test]
+fn bash_52_only_inherited_locals_pass_changes_back_to_the_prefix() {
+    check(
+        r#"
+JSH_EXEC_COMPAT=5.2
+reader() { local y; echo "seen=$y"; y=private; }
+inheritor() { local -I y; y=returned; }
+f() {
+    local -n x=y
+    x=tmp export x
+    reader
+    echo "unchanged=$y"
+    inheritor
+    local -p y
+}
+f
+declare -p y
+"#,
+        "seen=tmp\nunchanged=tmp\ndeclare -x y=\"returned\"\ndeclare -x y=\"returned\"\n",
+    );
+}
+
+#[test]
+fn a_callee_can_uncover_each_shadowed_local_and_its_environment() {
+    check(
+        r#"
+y=outer
+clear_y() { unset y; }
+f() {
+    local -x y=first
+    y=second local y
+    y=third local y
+    clear_y
+    /bin/sh -c 'echo "$y"'
+    clear_y
+    /bin/sh -c 'echo "$y"'
+}
+f
+declare -p y
+"#,
+        "second\nfirst\ndeclare -- y=\"outer\"\n",
+    );
+}
+
+#[test]
+fn bash_52_preserves_a_hidden_pending_merge_until_an_explicit_unset() {
+    check(
+        r#"
+JSH_EXEC_COMPAT=5.2
+y=outer
+f() {
+    local -n x=y
+    x=first export x
+    y=second local y
+    y=changed
+    echo "$y"
+}
+f
+declare -p y
+g() {
+    local -n x=y
+    x=discarded export x
+    y=second local y
+    unset y
+}
+g
+declare -p y
+"#,
+        "changed\ndeclare -x y=\"first\"\ndeclare -x y=\"first\"\n",
+    );
+}
