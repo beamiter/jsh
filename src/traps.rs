@@ -614,12 +614,18 @@ pub fn run_debug_trap(state: &mut ShellState) -> i32 {
     };
     state.trap_runtime.in_debug_trap = true;
     let saved = state.pipestatus.clone();
+    // The action has its own conditional contexts. A surrounding `!`,
+    // `if` or `||` protects the pending command, not the debugger.
+    let suppression = std::mem::take(&mut state.errexit_suppression_depth);
     let status = run_trap_action(&action, state);
+    state.errexit_suppression_depth = suppression;
     state.set_pipeline_statuses(&saved);
     state.trap_runtime.in_debug_trap = false;
     // An explicit `return N` already carries N in return_value. The
     // builtin itself reports the previous status, which can even be zero.
     if state.return_requested
+        || state.errexit_status.is_some()
+        || state.abort_current_program
         || crate::builtins::EXIT_REQUESTED.load(std::sync::atomic::Ordering::SeqCst)
     {
         return 1;

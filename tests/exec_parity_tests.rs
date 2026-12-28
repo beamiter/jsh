@@ -741,6 +741,44 @@ echo normal"#,
 }
 
 #[test]
+fn debug_action_has_its_own_errexit_context() {
+    for command in [
+        "echo run",
+        "! echo run",
+        "echo run || :",
+        "if echo run; then :; fi",
+    ] {
+        for mode in ["set -e", "set -e; shopt -s extdebug"] {
+            expect(
+                &format!(
+                    r#"{mode}; trap '[[ $BASH_COMMAND != "echo run" ]]' DEBUG; {command}; echo unreachable"#
+                ),
+                "",
+                1,
+            );
+        }
+    }
+    expect("set -e; trap 'false || true' DEBUG; echo ran", "ran\n", 0);
+}
+
+#[test]
+fn extdebug_lastpipe_with_no_upstream_child() {
+    expect(
+        r#"shopt -s lastpipe extdebug
+trap '[[ $BASH_COMMAND != *skip* ]]' DEBUG
+echo skip | true
+echo "plain:$?:${PIPESTATUS[*]}"
+set -o pipefail
+echo skip | false
+echo "pipefail:$?:${PIPESTATUS[*]}"
+false | echo skip | true
+echo "partial:$?:${PIPESTATUS[*]}""#,
+        "plain:0:0\npipefail:127:1\npartial:1:1 0\n",
+        0,
+    );
+}
+
+#[test]
 fn extdebug_toggle_updates_both_trace_flags() {
     expect(
         r#"shopt -s extdebug

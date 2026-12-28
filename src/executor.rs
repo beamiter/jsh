@@ -2024,12 +2024,20 @@ fn execute_untimed_pipeline(
         if own_group {
             signal::set_foreground_pgid(None);
         }
-        let status = pipestatus
-            .iter()
-            .rev()
-            .copied()
-            .find(|&code| !state.shell_opts.pipefail || code != 0)
-            .unwrap_or(0);
+        // When DEBUG skips every forked stage, Bash's lastpipe wait has
+        // no child. Under pipefail its status is 127, while PIPESTATUS
+        // still contains just the in-shell stage's actual result.
+        let status =
+            if last_in_shell.is_some() && pipestatus.len() == 1 && state.shell_opts.pipefail {
+                127
+            } else {
+                pipestatus
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&code| !state.shell_opts.pipefail || code != 0)
+                    .unwrap_or(0)
+            };
         (status, pipestatus)
     };
     // A fatal failure in the current shell already set the status for
