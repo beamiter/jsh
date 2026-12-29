@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### History filtering, Make goals and positional parameters
+
+- Prepare both cases of a single ASCII search key once per Ctrl-R refresh.
+  Initialize candidate slots only for matching commands.
+- Complete additional Make and gmake goals after options such as `-sj4`,
+  `-j 4` and `--silent`. Prefer the nearest project and use GNU Make's
+  file precedence within that directory.
+- Match Bash's decimal parsing and `shift_verbose` handling for `shift`.
+  Recover at the next input line after extra operands in a script or
+  interactive session, and stop the command string with `-c`.
+- Compact records once when `reject` removes multiple fields. Preserve
+  field order and lazy consumption even when row schemas change.
+
 ### Search corrections, project completion and streaming merges
 
 - Reuse a bounded set of Ctrl-R matches when a search suffix is erased

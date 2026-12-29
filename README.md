@@ -474,6 +474,10 @@ invalid or negative counts. `compact a b` requires both fields to be present
 and non-null. `default 0 a b` fills missing or null values in both columns,
 preserving existing values including `false` and zero.
 
+`reject debug trace_id` removes both fields in one pass over each record,
+preserving the order of the other fields. Missing and repeated names are
+harmless. A following `take` can stop a streamed input early.
+
 `count`, `length`, `reduce`, and the simple `math` aggregates consume streams
 without retaining every input row. `last N` retains only the final N rows.
 `math variance` and `math stddev` update running moments in constant space.
@@ -1248,6 +1252,12 @@ call stack in this case.
 before the option string to end builtin option processing. A later
 `--` in the arguments being scanned ends the caller's options.
 
+`shift` accepts a decimal count after an optional `--`. A count larger
+than `$#` returns 1 and leaves the arguments unchanged. Use
+`shopt -s shift_verbose` to print a diagnostic in that case. Passing
+extra operands after a valid number discards the rest of the current
+input line. With `-c`, it ends the command string.
+
 Use `alias -p` to print the current definitions in shell syntax. With
 assignments on the same command line, the listing comes first. Use
 `alias -- -g='git status'` to define a name that starts with a dash
@@ -1929,8 +1939,10 @@ of text. Larger drafts cannot be saved as undo or redo steps.
   binaries, examples, tests, benchmarks, features and packages, and Compose
   services. Try `npm run --silent te<TAB>` or `npm run-script te<TAB>`.
   The menu shows script names as written and escapes spaces and shell
-  punctuation on insertion. In `make clean bu<TAB>`, Tab offers another
-  target and skips `clean`. In `cargo test --test` and `cargo bench --bench`, Tab includes
+  punctuation on insertion. In `make -sj4 clean bu<TAB>`, Tab offers another
+  target and skips `clean`. This works with `gmake` and `--jobs=4` too.
+  Options such as `-C` and `-f` disable target discovery from the current
+  project. In `cargo test --test` and `cargo bench --bench`, Tab includes
   explicitly declared targets and respects the manifest's automatic
   discovery settings. In `cargo build -Fserde,js<TAB>` the editor completes
   the last feature and skips `serde`. This also works with `--features=`.
@@ -2174,7 +2186,9 @@ For a narrower comparison, pass `--case json_window_sum --case ndjson_get_sum`
 to the value benchmark. Use `--case transpose_column --rows 100000` to
 transpose a column and check its first and last cells. Use
 `--case merge_prefix --rows 100000` to merge one field into a streamed
-table and verify the first row. For the editor,
+table and verify the first row. With `--case reject_wide --rows 5000`
+the benchmark drops alternating fields from 128 columns and verifies
+the entire CSV, including header order. For the editor,
 `--case scrolled --case completion` exercises a command longer than the screen
 and a menu with 1,000 candidates.
 Use `--enter cr` or `--enter crlf` for a known terminal convention. The default
@@ -2189,7 +2203,11 @@ matcher, run
 in a checkout containing all three revisions. This compiles the private
 Rust matcher from each revision, rotates execution order and checks the
 aggregate score for 50,000 commands before reporting median microseconds.
-Use only trusted revisions. Replace `HEAD` with `worktree` for local changes.
+To include candidate filtering, ranking and highlighting, run
+`python3 scripts/bench_history_search.py --panel 99d0e84 HEAD --samples 63`.
+This measures typing `clippy8412` over 10,000 ASCII or mixed-language
+entries and checks the visible results after each key. Use only trusted
+revisions. Replace `HEAD` with `worktree` for local changes.
 
 Add `--blocking-wait` to the pipeline benchmark to wait for each child
 with a separate 120-second alarm. This avoids polling on Python versions
@@ -2288,7 +2306,7 @@ arguments and xtrace for command, script and stdin input. The source
 comparison checks 1,120 combinations of search paths, shell options,
 filenames, builtins and input modes. It compares output, exit status
 and the presence of diagnostics with Bash 5.2. A separate
-65-case Linux gate checks stdout, stderr, status and selected files with
+68-case Linux gate checks stdout, stderr, status and selected files with
 no exceptions. The optional `scripts/check_printf.py` audit compares
 stdout bytes, exit status and the presence of diagnostics. Choose the
 same version as your reference Bash using `--printf-compat 5.2` or
