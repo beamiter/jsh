@@ -633,7 +633,8 @@ Important options:
   setting before the first command. For example, `jsh -O lastpipe -c
   'printf "ok\n" | read result; echo "$result"'` prints `ok`. The shell
   applies `shopt` settings in order after processing regular shell flags.
-  `-O extdebug` enables jsh's own tracing without loading bashdb.
+  Both forms require a name. `-O extdebug` enables jsh's own tracing
+  without loading bashdb.
 - `-n, --noexec, --check` parses input without executing it. It reads the
   complete source and releases parsed commands as it goes, including
   commands inside a function. A syntax error returns status 2.
@@ -1107,7 +1108,8 @@ sees the invoking command in `BASH_COMMAND`. A script's shebang counts as
 line one.
 
 `shopt -s extdebug` enables both trace flags. A nonzero `DEBUG` result
-skips the next command before word expansion. A result of 2 also returns
+skips a pending simple command before word expansion. A `for` loop expands
+its word list before the first iteration's trap. A result of 2 also returns
 from the innermost function or sourced file. Each arithmetic `for` clause
 gets its own `DEBUG` event. To find a function definition, run
 `declare -F NAME` with `extdebug` on. The output includes the header line
@@ -1974,9 +1976,10 @@ of the dynamic sources above, and a spec may `wraps` another command when it
 is the same interface under a different name — `podman` ships as nothing but
 a link to `docker`.
 
-`debug-completion '<command line>'` shows the candidates at the end of
-the line and identifies the source, including user-defined completion
-rules and cached results. Both `complete -X` and `compgen -X` substitute
+`debug-completion '<command line>'` clears the completion cache before
+each query. It shows the candidates at the end of the line and identifies
+their source, including user-defined completion rules.
+Both `complete -X` and `compgen -X` substitute
 the current word for an unescaped `&`. A leading `!` keeps only matches.
 
 ## Workflows
