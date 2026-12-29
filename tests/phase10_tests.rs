@@ -156,6 +156,22 @@ fn transpose_basic() {
 }
 
 #[test]
+fn transpose_accepts_custom_labels_in_value_pipelines() {
+    let (out, err, status) = run(
+        "from-json | transpose field 'first row' second | to-json",
+        r#"[{"a":1},{"b":2},{"a":3}]"#,
+    );
+    assert_eq!(status, 0, "{err}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&out).unwrap(),
+        serde_json::json!([
+            {"field":"a", "first row":1, "second":null, "row2":3},
+            {"field":"b", "first row":null, "second":2, "row2":null}
+        ])
+    );
+}
+
+#[test]
 fn unique_count() {
     let (out, _, _) = run("from-json | unique -c | to-json", "[1, 1, 2, 3, 3, 3]");
     // Three distinct values, sorted by descending count.

@@ -2861,28 +2861,26 @@ fn vb_transpose(
     args: &[String],
     _state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
-    let vs = input.into_values()?;
-    // Collect column order from the first record; later records contribute
-    // missing keys at the end.
-    let mut cols: Vec<String> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for v in &vs {
-        if let Value::Record(rec) = v {
-            for k in rec.keys() {
-                if seen.insert(k.clone()) {
-                    cols.push(k.clone());
-                }
+    // Move each cell into its column in first-seen order. Keep columns
+    // sparse until the entire input is validated, including stream errors.
+    let mut columns: IndexMap<String, Vec<(usize, Value)>> = IndexMap::new();
+    let mut n_rows = 0;
+    for row in input.into_value_iter()? {
+        if let Value::Record(fields) = row {
+            for (name, value) in fields {
+                columns.entry(name).or_default().push((n_rows, value));
             }
         }
+        n_rows += 1;
     }
-    if cols.is_empty() {
+    crate::pipeline_data::check_stream_completion()?;
+    if columns.is_empty() {
         return Ok(PipelineData::Values(Vec::new()));
     }
     let header_label = args
         .first()
         .cloned()
         .unwrap_or_else(|| "column".to_string());
-    let n_rows = vs.len();
     let row_labels: Vec<String> = (0..n_rows)
         .map(|i| {
             args.get(i + 1)
@@ -2890,13 +2888,16 @@ fn vb_transpose(
                 .unwrap_or_else(|| format!("row{}", i))
         })
         .collect();
-    let mut out = Vec::with_capacity(cols.len());
-    for c in &cols {
-        let mut rec = IndexMap::new();
-        rec.insert(header_label.clone(), Value::String(c.clone()));
-        for (i, v) in vs.iter().enumerate() {
-            let cell = v.get(c).cloned().unwrap_or(Value::Null);
-            rec.insert(row_labels[i].clone(), cell);
+    let mut out = Vec::with_capacity(columns.len());
+    for (name, cells) in columns {
+        let mut rec = IndexMap::with_capacity(n_rows + 1);
+        rec.insert(header_label.clone(), Value::String(name));
+        let mut cells = cells.into_iter().peekable();
+        for (i, label) in row_labels.iter().enumerate() {
+            let value = cells
+                .next_if(|(row, _)| *row == i)
+                .map_or(Value::Null, |(_, value)| value);
+            rec.insert(label.clone(), value);
         }
         out.push(Value::Record(rec));
     }

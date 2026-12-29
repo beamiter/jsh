@@ -788,8 +788,8 @@ const SIGS: &[Signature] = &[
         name: "transpose",
         input: Type::Table,
         output: Type::Table,
-        params: &[],
-        desc: "Swap rows and columns of a table.",
+        params: &[p_rest("labels", Type::String)],
+        desc: "Swap rows and columns. Labels replace column, row0, row1, ... in order.",
     },
     Signature {
         name: "shuffle",

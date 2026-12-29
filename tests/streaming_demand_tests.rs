@@ -344,6 +344,74 @@ fn headers_preserves_duplicate_names_scalar_rows_and_padding() {
 }
 
 #[test]
+fn transpose_preserves_sparse_column_order_and_duplicate_labels() {
+    let mut state = ShellState::new(false);
+    let rows = vec![
+        Value::Null,
+        Value::from_json(json!({"b": 2, "a": [1]})),
+        Value::from_json(json!({"c": {"nested": true}, "b": 3})),
+        Value::Int(9),
+    ];
+    for input in [counted(rows.clone()).0, PipelineData::Values(rows.clone())] {
+        let result = apply("transpose", input, &["field", "first"], &mut state).unwrap();
+        assert_eq!(
+            json_values(result),
+            json!([
+                {"field":"b","first":null,"row1":2,"row2":3,"row3":null},
+                {"field":"a","first":null,"row1":[1],"row2":null,"row3":null},
+                {"field":"c","first":null,"row1":null,"row2":{"nested":true},"row3":null}
+            ])
+        );
+    }
+    let result = apply(
+        "transpose",
+        counted(rows).0,
+        &["column", "column", "x", "x", "last"],
+        &mut state,
+    )
+    .unwrap();
+    assert_eq!(
+        json_values(result),
+        json!([
+            {"column":null,"x":3,"last":null},
+            {"column":null,"x":null,"last":null},
+            {"column":null,"x":{"nested":true},"last":null}
+        ])
+    );
+}
+
+#[test]
+fn transpose_releases_non_record_inputs_while_reading() {
+    let mut state = ShellState::new(false);
+    let payload = Arc::new(ClosureData {
+        params: vec![],
+        body_src: String::new(),
+        captured: HashMap::new(),
+    });
+    let source = (0..100).map(move |_| {
+        assert_eq!(Arc::strong_count(&payload), 1);
+        Value::Closure(Arc::clone(&payload))
+    });
+    let input = PipelineData::Stream(Box::new(source));
+    let result = apply("transpose", input, &[], &mut state).unwrap();
+    assert_eq!(json_values(result), json!([]));
+}
+
+#[test]
+fn transpose_rejects_incomplete_streams_before_rendering() {
+    let out = Command::new(env!("CARGO_BIN_EXE_jsh"))
+        .args([
+            "-c",
+            "range 0..3 | each {|n| 1 / (2 - $n)} | wrap n | transpose | to-json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("division by zero"));
+}
+
+#[test]
 fn chunks_keep_partial_tail_and_move_rows_without_cloning_payloads() {
     let mut state = ShellState::new(false);
     let payload = Arc::new(ClosureData {

@@ -980,6 +980,14 @@ def main() -> None:
         work = Path(root)
         workloads = fixtures(work, args.rows)
         if args.baseline:
+            if args.case and "transpose_column" in args.case:
+                # Consume the whole stream and check both ends of the result
+                # without measuring serialization of a very wide record.
+                last = f"row{args.rows - 1}"
+                workloads["transpose_column"] = Case(
+                    f"range 1..{args.rows} | wrap n | transpose | select column row0 {last} | to-json",
+                    pretty([{"column": "n", "row0": 1, last: args.rows}]),
+                )
             if args.case and "array_basenames" in args.case:
                 expected = hashlib.sha256()
                 with (work / "paths").open("wb") as paths:
