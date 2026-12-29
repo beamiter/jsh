@@ -478,8 +478,10 @@ impl<const N: usize> IntegerRow<N> {
             ..=32 => self.consume_with::<32>(rest, visit, decode),
             33..=48 => self.consume_with::<48>(rest, visit, decode),
             49..=64 => self.consume_with::<64>(rest, visit, decode),
-            65..=80 => self.consume_with::<80>(rest, visit, decode),
-            81..=96 => self.consume_with::<96>(rest, visit, decode),
+            // Five 16-byte lanes can force a scalar reduction and a
+            // broadcast back to SIMD. Six keep the comparisons in vectors.
+            // The learned mask ignores bytes past the record terminator.
+            65..=96 => self.consume_with::<96>(rest, visit, decode),
             97..=112 => self.consume_with::<112>(rest, visit, decode),
             _ => self.consume_with::<WINDOW>(rest, visit, decode),
         }
