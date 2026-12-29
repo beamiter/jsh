@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Search corrections, project completion and streaming merges
+
+- Reuse a bounded set of Ctrl-R matches when a search suffix is erased
+  or replaced. Keep matches outside the visible list eligible for promotion.
+- Complete npm run-script, recognize common script switches and suggest
+  additional Make goals. Escape special characters on insertion while
+  displaying the original script, package or target name in the menu.
+- Match Bash option handling for `alias` and `unalias`, including `--`,
+  repeated flags and listing definitions before updates with `alias -p`.
+  Import dash-prefixed aliases and literal quotes from Bash startup files.
+  Preserve quotes and substitutions after a literal tilde in a word.
+- Read `merge` inputs on demand in streaming value pipelines. Propagate
+  known array limits through connected forked stages.
+
 ### Table transposition, Bash builtins and keyboard navigation
 
 - Move cells into columns in a single pass through `transpose` input.

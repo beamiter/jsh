@@ -503,6 +503,13 @@ on demand. For example, `range 0..10000000 | chunks 2 | headers | first 1`
 reads just two pairs. A short row gets nulls for missing cells. Errors in
 rows past the requested prefix are never evaluated.
 
+`merge` with a JSON object adds or replaces fields in each input record.
+For example, `range 1..100000 | wrap n | merge '{"ok":true}' | first 1`
+reads just the first row. With a JSON array, `merge` pairs rows by position
+and stops when either side ends. In forked pipelines, jsh can limit
+upstream reads for a known JSON array. Object merges and dynamic arguments
+may still read ahead and report errors.
+
 `any` and `all` stop at the first deciding result or predicate error;
 `is-empty` needs at most two input items to preserve its singleton-empty rules.
 
@@ -1241,6 +1248,11 @@ call stack in this case.
 before the option string to end builtin option processing. A later
 `--` in the arguments being scanned ends the caller's options.
 
+Use `alias -p` to print the current definitions in shell syntax. With
+assignments on the same command line, the listing comes first. Use
+`alias -- -g='git status'` to define a name that starts with a dash
+and `unalias -- -g` to remove it.
+
 `pwd -LP` resolves symbolic links and `pwd -PL` prints the logical path.
 The last flag wins. Use `hash -p PATH NAME` or `hash -pPATH NAME` to record
 a command location and `hash -l` to list entries with shell quoting.
@@ -1915,7 +1927,10 @@ of text. Larger drafts cannot be saved as undo or redo steps.
   environment.
 - **Project files**: npm scripts and dependencies, `make` targets, Cargo
   binaries, examples, tests, benchmarks, features and packages, and Compose
-  services. In `cargo test --test` and `cargo bench --bench`, Tab includes
+  services. Try `npm run --silent te<TAB>` or `npm run-script te<TAB>`.
+  The menu shows script names as written and escapes spaces and shell
+  punctuation on insertion. In `make clean bu<TAB>`, Tab offers another
+  target and skips `clean`. In `cargo test --test` and `cargo bench --bench`, Tab includes
   explicitly declared targets and respects the manifest's automatic
   discovery settings. In `cargo build -Fserde,js<TAB>` the editor completes
   the last feature and skips `serde`. This also works with `--features=`.
@@ -2157,14 +2172,19 @@ python3 scripts/bench_editor.py --baseline /path/to/old/jsh \
 
 For a narrower comparison, pass `--case json_window_sum --case ndjson_get_sum`
 to the value benchmark. Use `--case transpose_column --rows 100000` to
-transpose a column and check its first and last cells. For the editor,
+transpose a column and check its first and last cells. Use
+`--case merge_prefix --rows 100000` to merge one field into a streamed
+table and verify the first row. For the editor,
 `--case scrolled --case completion` exercises a command longer than the screen
 and a menu with 1,000 candidates.
 Use `--enter cr` or `--enter crlf` for a known terminal convention. The default
 keeps the editor's wait for a possible LF after CR.
 
 Use `--case history` with the editor benchmark to include the terminal round
-trip for Ctrl-R. To isolate the incremental matcher, run
+trip for Ctrl-R. Add `--case history-correction` to insert and erase a
+typo 20 times in a search across 10,000 commands. The benchmark checks
+each miss and the final selected command. To isolate the incremental
+matcher, run
 `python3 scripts/bench_history_search.py dc39c52 fddcaa6 HEAD --samples 63`
 in a checkout containing all three revisions. This compiles the private
 Rust matcher from each revision, rotates execution order and checks the
@@ -2268,7 +2288,7 @@ arguments and xtrace for command, script and stdin input. The source
 comparison checks 1,120 combinations of search paths, shell options,
 filenames, builtins and input modes. It compares output, exit status
 and the presence of diagnostics with Bash 5.2. A separate
-60-case Linux gate checks stdout, stderr, status and selected files with
+65-case Linux gate checks stdout, stderr, status and selected files with
 no exceptions. The optional `scripts/check_printf.py` audit compares
 stdout bytes, exit status and the presence of diagnostics. Choose the
 same version as your reference Bash using `--printf-compat 5.2` or

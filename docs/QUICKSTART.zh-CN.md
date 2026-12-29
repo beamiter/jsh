@@ -111,6 +111,8 @@ echo '[1e50, 1, 1e100, -1e50, -1e100]' | from-json | math sum
 jsh -c 'range 0..10000000 | chunks 2 | headers | first 1 | to-json'
 ```
 
+给 `merge` 传入 JSON 对象可以为每条记录增加字段，重名字段会被覆盖。例如，`range 1..100000 | wrap n | merge '{"ok":true}' | first 1` 只读取第一条记录。传入 JSON 数组时，`merge` 按顺序逐行配对，任一侧结束就停止。跨进程管道可按已知的数组长度限制上游读取。使用对象或动态参数时，上游仍可能提前读取后续行并报错。
+
 用 `transpose` 把列转为行。默认列名为 `column`、`row0`、`row1` 等，可以依次指定新名称。下面的命令输出一行，包含 `metric`、`before` 和 `after` 三列。转置需要读完整个输入，缺少的单元格填入 `null`。
 
 ```sh
@@ -367,6 +369,8 @@ printf '%s %s\n' "$env_name" "$1"
 
 新 Shell 会把 `OPTIND` 和 `OPTERR` 初始化为 1。需要再次扫描参数时，先设置 `OPTIND=1`。[脚本、流式 JSON 数组与历史搜索实测](PERFORMANCE_EXECUTION_2026-12-26.md)给出了可复现的对照数据。
 
+`alias -p` 输出可重新加载的别名定义。同一条命令中如果还包含赋值，会先列出原定义，再执行赋值。别名以短横线开头时，用 `alias -- -g='git status'` 定义，用 `unalias -- -g` 删除。
+
 `pwd -LP` 显示解析符号链接后的物理路径，`pwd -PL` 显示逻辑路径，最后一个选项生效。用 `hash -p路径 名称` 记录命令位置，`hash -l` 会为含空格等特殊字符的路径加上引号。此表用于查询，实际执行命令时仍然搜索 `PATH`。
 
 ## 为命令参数加引号、统计输出字节
@@ -529,6 +533,7 @@ echo '{"items":[{"sku":"A7"}]}' | from-json | get items | flatten | select sku |
 - 用 Alt-B、Alt-F 按词移动。光标在输入末尾且有建议时，Alt-F 接受建议中的下一个词。
 - `history 10` 只显示最后十条已保存的命令，保留原编号。Ctrl-R 面板中用 Ctrl-W 或 Alt-Backspace 删除前一个词或路径分段，用 Ctrl-U 清空查询并返回最近命令列表。
 - 补全菜单中用 PageUp 和 PageDown 翻页，用 Home 和 End 跳到筛选结果的首尾。按 Enter 接受预览，按 Esc 恢复已输入的文字。
+- 在 Node 项目里，输入 `npm run --silent te` 或 `npm run-script te` 再按 Tab 补全脚本名。菜单显示原名，插入时自动转义空格和特殊符号。输入 `make clean bu` 再按 Tab 可补全下一个目标，跳过已选的 `clean`。
 - 在 Rust 项目里，`cargo test --test`、`cargo bench --bench` 后可按 Tab 选择目标。输入 `cargo build -Fserde,js` 再按 Tab 只补全最后一项，保留 `serde` 并跳过已选功能。
 - 输入内容超过一屏时，编辑器会跟随光标滚动。有足够空间时，补全菜单会为当前输入留出位置。在菜单中按退格键删除筛选字符，可以重新看到先前被过滤掉的候选项。
 - 在支持括号粘贴的终端中，Windows 换行会转为可编辑的多行文本。检查内容后再按 Enter。如果粘贴尚未结束就收到中断信号，编辑器会丢弃终端队列中已有的输入，包括已排队的按键。之后才到达的字节会作为新输入处理。
