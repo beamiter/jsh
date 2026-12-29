@@ -1005,25 +1005,33 @@ fn subcommand_completions(
     }
 
     if cmd == "cargo" {
-        if let Some((option, value)) = prefix.split_once('=') {
-            let kind = match option {
-                "--bin" => Some(CargoArgKind::Bin),
-                "--example" => Some(CargoArgKind::Example),
-                "--package" => Some(CargoArgKind::Package),
-                "--features" => Some(CargoArgKind::Feature),
-                _ => None,
-            };
-            if let Some(kind) = kind {
-                let results = rank_prefix_then_fuzzy(complete_cargo_argument("", kind), value)
-                    .into_iter()
-                    .map(|mut completion| {
-                        completion.text = format!("{}={}", option, completion.text);
-                        completion
-                    })
-                    .collect::<Vec<_>>();
-                if !results.is_empty() {
-                    return Some(results);
+        // Keep the inline flag in the insertion but rank only its value.
+        let (option, value) = match prefix.split_once('=') {
+            Some((flag, value)) if flag.starts_with('-') => (flag, value),
+            _ if prefix.len() > 2 && (prefix.starts_with("-F") || prefix.starts_with("-p")) => {
+                prefix.split_at(2)
+            }
+            _ if word_count >= 3 && !prefix.starts_with('-') => (words[word_count - 1], prefix),
+            _ => ("", prefix),
+        };
+        let kind = match option {
+            "--bin" => Some(CargoArgKind::Bin),
+            "--example" => Some(CargoArgKind::Example),
+            "--test" => Some(CargoArgKind::Test),
+            "--bench" => Some(CargoArgKind::Bench),
+            "--package" | "-p" => Some(CargoArgKind::Package),
+            "--features" | "-F" => Some(CargoArgKind::Feature),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            let mut results = complete_cargo_argument(value, kind);
+            if !results.is_empty() || (matches!(kind, CargoArgKind::Feature) && value.contains(','))
+            {
+                let flag = &prefix[..prefix.len() - value.len()];
+                for result in &mut results {
+                    result.text.insert_str(0, flag);
                 }
+                return Some(results);
             }
         }
     }
@@ -1061,21 +1069,6 @@ fn subcommand_completions(
             let results = rank_prefix_then_fuzzy(complete_make_targets(""), prefix);
             if !results.is_empty() {
                 return Some(results);
-            }
-        }
-        if cmd == "cargo" && word_count >= 3 {
-            let kind = match words.last().copied() {
-                Some("--bin") => Some(CargoArgKind::Bin),
-                Some("--example") => Some(CargoArgKind::Example),
-                Some("--package" | "-p") => Some(CargoArgKind::Package),
-                Some("--features" | "-F") => Some(CargoArgKind::Feature),
-                _ => None,
-            };
-            if let Some(kind) = kind {
-                let results = rank_prefix_then_fuzzy(complete_cargo_argument("", kind), prefix);
-                if !results.is_empty() {
-                    return Some(results);
-                }
             }
         }
     }
@@ -5090,6 +5083,8 @@ enum CargoArgKind {
     Package,
     Bin,
     Example,
+    Test,
+    Bench,
     Feature,
 }
 
@@ -5097,25 +5092,43 @@ fn complete_cargo_argument(prefix: &str, kind: CargoArgKind) -> Vec<Completion> 
     let Some(manifest) = find_upwards("Cargo.toml") else {
         return Vec::new();
     };
-    cargo_values_from_manifest(&manifest, prefix, kind)
+    cargo_matches(&manifest, prefix, kind)
+}
+
+fn cargo_matches(manifest: &Path, prefix: &str, kind: CargoArgKind) -> Vec<Completion> {
+    // Only the last feature is being edited. Preserve earlier selections
+    // verbatim and exclude them from both prefix and fuzzy results.
+    let (base, partial) = if matches!(kind, CargoArgKind::Feature) {
+        prefix.split_at(prefix.rfind(',').map_or(0, |i| i + 1))
+    } else {
+        ("", prefix)
+    };
+    let chosen: std::collections::HashSet<_> = base.split_terminator(',').collect();
+    let candidates = cargo_values_from_manifest(manifest, kind)
         .into_iter()
+        .filter(|value| !chosen.contains(value.as_str()))
         .map(|value| {
             let description = match kind {
                 CargoArgKind::Package => "workspace package",
                 CargoArgKind::Bin => "binary target",
                 CargoArgKind::Example => "example target",
+                CargoArgKind::Test => "integration test",
+                CargoArgKind::Bench => "benchmark target",
                 CargoArgKind::Feature => "Cargo feature",
             };
             project_value_completion(value, description)
         })
-        .collect()
+        .collect();
+    let mut results = rank_prefix_then_fuzzy(candidates, partial);
+    for result in &mut results {
+        result.text.clear();
+        result.text.push_str(base);
+        push_shell_word(&mut result.text, &result.display);
+    }
+    results
 }
 
-fn cargo_values_from_manifest(
-    manifest_path: &std::path::Path,
-    prefix: &str,
-    kind: CargoArgKind,
-) -> Vec<String> {
+fn cargo_values_from_manifest(manifest_path: &Path, kind: CargoArgKind) -> Vec<String> {
     let Ok(content) =
         crate::io_guard::read_regular_text(manifest_path, MAX_COMPLETION_PROJECT_FILE_BYTES)
     else {
@@ -5135,26 +5148,33 @@ fn cargo_values_from_manifest(
                 values.extend(features.keys().cloned());
             }
         }
-        CargoArgKind::Bin => {
-            if root.join("src/main.rs").is_file() {
-                if let Some(name) = manifest
-                    .get("package")
-                    .and_then(|package| package.get("name"))
-                    .and_then(toml::Value::as_str)
-                {
-                    values.push(name.to_string());
-                }
-            }
-            if let Some(bins) = manifest.get("bin").and_then(toml::Value::as_array) {
-                values.extend(bins.iter().filter_map(|bin| {
-                    bin.get("name")
+        CargoArgKind::Bin | CargoArgKind::Example | CargoArgKind::Test | CargoArgKind::Bench => {
+            let (table, auto, dir) = match kind {
+                CargoArgKind::Bin => ("bin", "autobins", "src/bin"),
+                CargoArgKind::Example => ("example", "autoexamples", "examples"),
+                CargoArgKind::Test => ("test", "autotests", "tests"),
+                CargoArgKind::Bench => ("bench", "autobenches", "benches"),
+                _ => unreachable!(),
+            };
+            if let Some(targets) = manifest.get(table).and_then(toml::Value::as_array) {
+                values.extend(targets.iter().filter_map(|target| {
+                    target
+                        .get("name")
                         .and_then(toml::Value::as_str)
                         .map(str::to_string)
                 }));
             }
-            values.extend(rust_target_names(&root.join("src/bin")));
+            if let Some(package) = manifest.get("package") {
+                if package.get(auto).and_then(toml::Value::as_bool) != Some(false) {
+                    if matches!(kind, CargoArgKind::Bin) && root.join("src/main.rs").is_file() {
+                        if let Some(name) = package.get("name").and_then(toml::Value::as_str) {
+                            values.push(name.to_string());
+                        }
+                    }
+                    values.extend(rust_target_names(&root.join(dir)));
+                }
+            }
         }
-        CargoArgKind::Example => values.extend(rust_target_names(&root.join("examples"))),
         CargoArgKind::Package => {
             if let Some(name) = manifest
                 .get("package")
@@ -5198,22 +5218,7 @@ fn cargo_values_from_manifest(
 
     values.sort();
     values.dedup();
-    let (base, partial) = if matches!(kind, CargoArgKind::Feature) {
-        prefix.rsplit_once(',').unwrap_or(("", prefix))
-    } else {
-        ("", prefix)
-    };
     values
-        .into_iter()
-        .filter(|value| value.starts_with(partial))
-        .map(|value| {
-            if base.is_empty() {
-                value
-            } else {
-                format!("{},{}", base, value)
-            }
-        })
-        .collect()
 }
 
 fn rust_target_names(dir: &std::path::Path) -> Vec<String> {
@@ -5630,21 +5635,104 @@ mod tests {
         let manifest = tmp.path().join("Cargo.toml");
 
         assert_eq!(
-            cargo_values_from_manifest(&manifest, "", CargoArgKind::Bin),
+            cargo_values_from_manifest(&manifest, CargoArgKind::Bin),
             vec!["admin".to_string(), "app".to_string()]
         );
         assert_eq!(
-            cargo_values_from_manifest(&manifest, "d", CargoArgKind::Example),
+            cargo_values_from_manifest(&manifest, CargoArgKind::Example),
             vec!["demo".to_string()]
         );
         assert_eq!(
-            cargo_values_from_manifest(&manifest, "default,s", CargoArgKind::Feature),
+            cargo_matches(&manifest, "default,s", CargoArgKind::Feature)
+                .into_iter()
+                .map(|item| item.text)
+                .collect::<Vec<_>>(),
             vec!["default,serde".to_string()]
         );
         assert_eq!(
-            cargo_values_from_manifest(&manifest, "h", CargoArgKind::Package),
+            cargo_matches(&manifest, "h", CargoArgKind::Package)
+                .into_iter()
+                .map(|item| item.text)
+                .collect::<Vec<_>>(),
             vec!["helper".to_string()]
         );
+    }
+
+    #[test]
+    fn cargo_target_discovery_respects_manifest_overrides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let manifest = root.join("Cargo.toml");
+        fs::write(
+            &manifest,
+            r#"
+            [package]
+            name = "app"
+            version = "0.1.0"
+            edition = "2021"
+            autobenches = false
+            [[bench]]
+            name = "explicit"
+            path = "benches/disabled.rs"
+            [[test]]
+            name = "custom"
+            path = "integration.rs"
+        "#,
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("tests/nested")).unwrap();
+        fs::create_dir_all(root.join("benches")).unwrap();
+        for file in [
+            "tests/nested/main.rs",
+            "tests/simple.rs",
+            "tests/data.txt",
+            "benches/disabled.rs",
+            "integration.rs",
+        ] {
+            fs::write(root.join(file), "").unwrap();
+        }
+        assert_eq!(
+            cargo_values_from_manifest(&manifest, CargoArgKind::Test),
+            ["custom", "nested", "simple"]
+        );
+        assert_eq!(
+            cargo_values_from_manifest(&manifest, CargoArgKind::Bench),
+            ["explicit"]
+        );
+        fs::write(&manifest, "[invalid").unwrap();
+        assert!(cargo_matches(&manifest, "a,", CargoArgKind::Feature).is_empty());
+        assert!(cargo_matches(&manifest, "", CargoArgKind::Test).is_empty());
+    }
+
+    #[test]
+    fn cargo_completes_targets_and_only_the_active_feature() {
+        let mut state = ShellState::new(false);
+        state.aliases.insert("cbuild".into(), "cargo build".into());
+        for (line, expected) in [
+            ("cbuild -Fdefault,a", "-Fdefault,ai"),
+            ("cargo build -pjsh", "-pjsh"),
+            ("cargo build --features=default,a", "--features=default,ai"),
+            ("cargo check -F default,a", "default,ai"),
+            ("cargo build --features ai,dft", "ai,default"),
+            ("cargo test --test builtin_op", "builtin_options_tests"),
+            ("cargo bench --bench=bench_co", "--bench=bench_completion"),
+        ] {
+            clear_cache();
+            let (_, items) = complete(line, line.len(), &mut state);
+            assert!(
+                items.iter().any(|item| item.text == expected),
+                "{line}: {items:?}"
+            );
+            assert!(!items
+                .iter()
+                .any(|item| item.text.contains("default,default")));
+        }
+        let line = "cargo build -F ai,";
+        let (_, items) = complete(line, line.len(), &mut state);
+        assert!(items.iter().any(|item| item.text == "ai,default"));
+        assert!(!items.iter().any(|item| item.text == "ai,ai"));
+        let line = "cargo build --features=default,ai,ai";
+        assert!(complete(line, line.len(), &mut state).1.is_empty());
     }
 
     #[test]
