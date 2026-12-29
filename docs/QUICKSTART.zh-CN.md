@@ -111,6 +111,12 @@ echo '[1e50, 1, 1e100, -1e50, -1e100]' | from-json | math sum
 jsh -c 'range 0..10000000 | chunks 2 | headers | first 1 | to-json'
 ```
 
+用 `transpose` 把列转为行。默认列名为 `column`、`row0`、`row1` 等，可以依次指定新名称。下面的命令输出一行，包含 `metric`、`before` 和 `after` 三列。转置需要读完整个输入，缺少的单元格填入 `null`。
+
+```sh
+printf '%s\n' '[{"ms":8},{"ms":5}]' | jsh -c 'from-json | transpose metric before after | to-json'
+```
+
 完整文档与标准输入有 64 MiB 总量上限。更大的文件请直接给流式读取命令传文件名。单项记录也有大小限制。分组过多或选取很大的字段仍会占用较多内存。
 
 也可以用 `open` 按文件扩展名读取。下面的命令只需提取状态码和耗时，就能算出失败请求的总耗时为 40 毫秒。
@@ -361,6 +367,8 @@ printf '%s %s\n' "$env_name" "$1"
 
 新 Shell 会把 `OPTIND` 和 `OPTERR` 初始化为 1。需要再次扫描参数时，先设置 `OPTIND=1`。[脚本、流式 JSON 数组与历史搜索实测](PERFORMANCE_EXECUTION_2026-12-26.md)给出了可复现的对照数据。
 
+`pwd -LP` 显示解析符号链接后的物理路径，`pwd -PL` 显示逻辑路径，最后一个选项生效。用 `hash -p路径 名称` 记录命令位置，`hash -l` 会为含空格等特殊字符的路径加上引号。此表用于查询，实际执行命令时仍然搜索 `PATH`。
+
 ## 为命令参数加引号、统计输出字节
 
 用 `printf '%q'` 可以把包含空格的参数转成可重用的 Shell 文本。要先截取输入再加引号，可以用 `%Q`，精度按字节计算。下面第一行保留 `a b`，第二行只保留 `a` 和紧随其后的空格。
@@ -519,6 +527,9 @@ echo '{"items":[{"sku":"A7"}]}' | from-json | get items | flatten | select sku |
 - Ctrl-T 交换同一行里的相邻字符，组合字符和表情会一起移动。Ctrl-F 向右移动一个字符。如果已启用 AI 且上一条命令失败，Ctrl-F 仍会请求修复建议。
 - 终端开启括号粘贴时，超过 64 MiB 或含无效 UTF-8 的粘贴会整段丢弃，正在编辑的草稿会保留。
 - 用 Alt-B、Alt-F 按词移动。光标在输入末尾且有建议时，Alt-F 接受建议中的下一个词。
+- `history 10` 只显示最后十条已保存的命令，保留原编号。Ctrl-R 面板中用 Ctrl-W 或 Alt-Backspace 删除前一个词或路径分段，用 Ctrl-U 清空查询并返回最近命令列表。
+- 补全菜单中用 PageUp 和 PageDown 翻页，用 Home 和 End 跳到筛选结果的首尾。按 Enter 接受预览，按 Esc 恢复已输入的文字。
+- 在 Rust 项目里，`cargo test --test`、`cargo bench --bench` 后可按 Tab 选择目标。输入 `cargo build -Fserde,js` 再按 Tab 只补全最后一项，保留 `serde` 并跳过已选功能。
 - 输入内容超过一屏时，编辑器会跟随光标滚动。有足够空间时，补全菜单会为当前输入留出位置。在菜单中按退格键删除筛选字符，可以重新看到先前被过滤掉的候选项。
 - 在支持括号粘贴的终端中，Windows 换行会转为可编辑的多行文本。检查内容后再按 Enter。如果粘贴尚未结束就收到中断信号，编辑器会丢弃终端队列中已有的输入，包括已排队的按键。之后才到达的字节会作为新输入处理。
 - 连续按上下方向键经过短行时，编辑器会记住原来的显示列。搜索历史时，Emacs 和 Vi 插入模式按 Ctrl-R，Vi 普通模式按 `/`。空查询显示最近的 20 条不重复命令。输入关键词筛选，用 PageUp、PageDown 翻页，Home、End 跳到首尾。按一次 Enter 将选中命令放入编辑区，再按一次才执行。按 Esc 取消搜索。

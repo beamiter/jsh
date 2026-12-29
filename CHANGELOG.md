@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Table transposition, Bash builtins and keyboard navigation
+
+- Move cells into columns in a single pass through `transpose` input.
+  Accept positional labels in value pipelines and fill missing cells with null.
+- Support `history N` with original entry numbers and grouped `pwd -LP`
+  options. Handle attached paths in `hash -pPATH`, quote `hash -l` entries
+  and reject directory targets without replacing existing entries.
+- Page through Tab results with PageUp and PageDown, or jump with Home
+  and End. Edit a Ctrl-R query with Ctrl-W, Alt-Backspace and Ctrl-U.
+  Render printable ASCII history highlights in contiguous runs.
+- Complete Cargo test and benchmark targets. Keep earlier choices in
+  comma-separated Cargo features and omit them from suggestions.
+
 ### Incremental search and large inputs
 
 - Update ASCII history matches in place. Check scoring and highlights

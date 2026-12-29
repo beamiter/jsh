@@ -506,6 +506,19 @@ rows past the requested prefix are never evaluated.
 `any` and `all` stop at the first deciding result or predicate error;
 `is-empty` needs at most two input items to preserve its singleton-empty rules.
 
+`transpose` turns each input field into a row. Field names follow their
+first appearance in the input. Missing cells become null. The default labels
+are `column`, `row0`, `row1` and so on. You can replace them from left to right.
+For example, this prints one row with `metric` set to `ms`, `before` to 8
+and `after` to 5.
+
+```sh
+printf '%s\n' '[{"ms":8},{"ms":5}]' | jsh -c 'from-json | transpose metric before after | to-json'
+```
+
+The command reads the whole input before emitting rows. It moves cells into
+their columns as it reads, then fills gaps in the output table.
+
 Integer `math sum` uses an exact i128 accumulator and requires the final result
 to fit in i64. For finite inputs, `sum` and `avg` in both `math` and
 `summarize` accumulate the decoded binary values exactly and round once
@@ -1228,6 +1241,11 @@ call stack in this case.
 before the option string to end builtin option processing. A later
 `--` in the arguments being scanned ends the caller's options.
 
+`pwd -LP` resolves symbolic links and `pwd -PL` prints the logical path.
+The last flag wins. Use `hash -p PATH NAME` or `hash -pPATH NAME` to record
+a command location and `hash -l` to list entries with shell quoting.
+The table is for inspection. Execution continues to search `PATH`.
+
 ## Startup and persistent state
 
 Interactive shells import `~/.bashrc` by default for compatibility. Use
@@ -1806,6 +1824,10 @@ arguments from the current session's history. Matches from this
 directory come first. Tab previews `!!`, `!^` and `!$` from the same
 history used on submission, even if another shell changes the file.
 
+Use `history 10` to show the last ten saved commands with their original
+entry numbers. `history 0` prints nothing. The listing reads jsh's history
+file and counts each multiline command once.
+
 History Up/Down preserves the current draft and cursor position, including
 empty and multiline drafts, in both Emacs and Vi editing modes.
 Search history with Ctrl-R in Emacs or Vi insert mode and `/` in Vi
@@ -1814,11 +1836,16 @@ with duplicates removed. Type or paste a single line to filter. Use
 PageUp and PageDown to move a page, Home and End to jump to the first
 or last match, or Ctrl-R to cycle. Enter brings the selected command
 into the editor. Press Enter again to run it. Esc cancels the search.
+In the search panel, Ctrl-W or Alt-Backspace removes the previous word
+or path component. Ctrl-U clears the query and restores the recent list.
+These edits leave the draft and the cut buffer alone.
 Backspace removes a full grapheme in search, completion and workflow input.
 
 Long drafts scroll around the cursor, leaving room for completions when
 possible. Backspace can restore candidates filtered out in the current
-menu without rerunning the completer. The selected candidate is marked
+menu without rerunning the completer. Use PageUp and PageDown to browse
+a page at a time, or Home and End to preview the first and last filtered
+items. Enter accepts the preview. The selected candidate is marked
 even with `NO_COLOR` when the terminal is wide enough.
 
 Use Ctrl-P and Ctrl-N to browse history, or to move between search results.
@@ -1887,7 +1914,11 @@ of text. Larger drafts cannot be saved as undo or redo steps.
   and namespaces, `nvm`/`pyenv`/`rbenv` versions, and a project's virtual
   environment.
 - **Project files**: npm scripts and dependencies, `make` targets, Cargo
-  binaries, examples, features and packages, and Compose services.
+  binaries, examples, tests, benchmarks, features and packages, and Compose
+  services. In `cargo test --test` and `cargo bench --bench`, Tab includes
+  explicitly declared targets and respects the manifest's automatic
+  discovery settings. In `cargo build -Fserde,js<TAB>` the editor completes
+  the last feature and skips `serde`. This also works with `--features=`.
 - **Typed pipelines** can suggest fields and types from a JSON, NDJSON, YAML,
   TOML or CSV file. For example, `from-csv sales.csv | summarize --by region
   sum amount | sort-by -r su<TAB>` suggests `sum_amount`. Tab follows known
@@ -2125,8 +2156,10 @@ python3 scripts/bench_editor.py --baseline /path/to/old/jsh \
 ```
 
 For a narrower comparison, pass `--case json_window_sum --case ndjson_get_sum`
-to the value benchmark. For the editor, `--case scrolled --case completion`
-exercises a command longer than the screen and a menu with 1,000 candidates.
+to the value benchmark. Use `--case transpose_column --rows 100000` to
+transpose a column and check its first and last cells. For the editor,
+`--case scrolled --case completion` exercises a command longer than the screen
+and a menu with 1,000 candidates.
 Use `--enter cr` or `--enter crlf` for a known terminal convention. The default
 keeps the editor's wait for a possible LF after CR.
 
