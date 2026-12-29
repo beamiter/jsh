@@ -1073,13 +1073,10 @@ fn subcommand_completions(
                 return Some(results);
             }
         }
-        if cmd == "make" && args.iter().all(|arg| !arg.starts_with('-')) {
+        if matches!(cmd, "make" | "gmake") {
+            let chosen = make_selected_goals(args, prefix)?;
             let mut targets = complete_make_targets("");
-            if !args.is_empty() {
-                let chosen: std::collections::HashSet<_> =
-                    args.iter().map(|arg| unescape_shell_word(arg)).collect();
-                targets.retain(|target| !chosen.contains(&target.text));
-            }
+            targets.retain(|target| !chosen.contains(&target.text));
             let results = rank_project_arguments(targets, prefix);
             if !results.is_empty() {
                 return Some(results);
@@ -5314,10 +5311,82 @@ fn rust_target_names(dir: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
+/// Recognize switches that keep the current Makefile and do not need a
+/// path argument. In particular, never guess goals for -C or -f, including
+/// when those options occur inside a short-option cluster.
+fn make_selected_goals(args: &[&str], prefix: &str) -> Option<std::collections::HashSet<String>> {
+    let count = |text: &str| !text.is_empty() && text.bytes().all(|ch| ch.is_ascii_digit());
+    let mut chosen = std::collections::HashSet::new();
+    let mut optional_jobs = false;
+    for raw in args {
+        // Quote removal cannot resolve expansions or ANSI-C quoting.
+        // They may introduce -C or -f, so defer to ordinary completion.
+        if raw.contains(['$', '`']) {
+            return None;
+        }
+        let word = unescape_shell_word(raw);
+        let jobs = std::mem::take(&mut optional_jobs);
+        if jobs && count(&word) {
+            continue;
+        }
+        if let Some(long) = word.strip_prefix("--") {
+            match long {
+                "jobs" => optional_jobs = true,
+                "always-make"
+                | "dry-run"
+                | "just-print"
+                | "silent"
+                | "quiet"
+                | "keep-going"
+                | "ignore-errors"
+                | "no-print-directory"
+                | "print-directory"
+                | "trace"
+                | "no-builtin-rules"
+                | "no-builtin-variables"
+                | "warn-undefined-variables" => {}
+                _ if long.strip_prefix("jobs=").is_some_and(count) => {}
+                _ => return None,
+            }
+        } else if let Some(flags) = word.strip_prefix('-') {
+            // -sj4 means -s -j4. A bare -j may consume a separate count.
+            let (switches, jobs) = match flags.split_once('j') {
+                Some((switches, size)) => (switches, Some(size)),
+                None => (flags, None),
+            };
+            if flags.is_empty() || !switches.chars().all(|ch| "BdeikLnpqrRsStw".contains(ch)) {
+                return None;
+            }
+            match jobs {
+                Some("") => optional_jobs = true,
+                Some(size) if !count(size) => return None,
+                _ => {}
+            }
+        } else if !word.contains('=') {
+            chosen.insert(word);
+        }
+    }
+    // Leave an in-progress job count alone, even if a target starts in digits.
+    if optional_jobs && count(&unescape_shell_word(prefix)) {
+        return None;
+    }
+    Some(chosen)
+}
+
+/// Prefer the nearest project, then GNU Make's default file order.
+fn project_makefile(start: &Path) -> Option<PathBuf> {
+    start.ancestors().find_map(|directory| {
+        ["GNUmakefile", "makefile", "Makefile"]
+            .into_iter()
+            .map(|name| directory.join(name))
+            .find(|path| path.is_file())
+    })
+}
+
 fn complete_make_targets(prefix: &str) -> Vec<Completion> {
-    let makefile = ["Makefile", "makefile", "GNUmakefile"]
-        .into_iter()
-        .find_map(find_upwards);
+    let makefile = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| project_makefile(&cwd));
     let Some(makefile) = makefile else {
         return Vec::new();
     };
@@ -5428,10 +5497,7 @@ pub fn complete_project_commands(prefix: &str) -> Vec<Completion> {
     }
 
     // Makefile → Make targets
-    let makefile = ["Makefile", "makefile", "GNUmakefile"]
-        .into_iter()
-        .find_map(|name| find_upwards_from(&cwd, name));
-    if let Some(mf_path) = makefile {
+    if let Some(mf_path) = project_makefile(&cwd) {
         for target in make_targets_from_path(&mf_path, "") {
             let cmd = format!("make {}", target);
             if prefix.is_empty() || cmd.starts_with(prefix) {
@@ -5754,6 +5820,61 @@ mod tests {
         assert_eq!(prefix(["test space", "test;unit"]), "test");
         assert_eq!(prefix(["test one", "test two"]), r"test\ ");
         assert_eq!(prefix([r"test\one", r"test\two"]), r"test\\");
+    }
+
+    #[test]
+    fn make_switches_keep_goals_and_job_counts_separate() {
+        for args in [
+            &["-s", "-j", "4", "build", r"docs\ notes"][..],
+            &["-sj8", "build", "'docs notes'", "--dry-run"],
+            &["--jobs=8", "build", "-k", "docs\\ notes", "MODE=debug"],
+            &["build", "docs\\ notes", "-j"],
+        ] {
+            let selected = make_selected_goals(args, "test").unwrap();
+            assert_eq!(selected.len(), 2);
+            assert!(selected.contains("build") && selected.contains("docs notes"));
+        }
+        for prefix in ["4", "\"4", "'4", r"\4"] {
+            assert!(make_selected_goals(&["-j"], prefix).is_none(), "{prefix}");
+        }
+        assert!(make_selected_goals(&["-j4"], "4").is_some());
+        for option in [
+            "-C",
+            "-Csub",
+            "-sf",
+            "-fother",
+            "'-f'",
+            "$flags",
+            "\"$flags\"",
+            "${flags}",
+            "$'-C'",
+            "$(flags)",
+            "`flags`",
+            "--directory=sub",
+            "--file",
+            "--makefile=other",
+            "-I",
+            "-jfoo",
+            "--unknown",
+        ] {
+            assert!(
+                make_selected_goals(&["-s", option, "other"], "").is_none(),
+                "{option}"
+            );
+        }
+    }
+
+    #[test]
+    fn makefile_lookup_prefers_nearest_project_and_gnu_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("sub");
+        fs::create_dir(&cwd).unwrap();
+        fs::write(tmp.path().join("Makefile"), "parent:").unwrap();
+        for name in ["makefile", "GNUmakefile"] {
+            let file = cwd.join(name);
+            fs::write(&file, "local:").unwrap();
+            assert_eq!(project_makefile(&cwd), Some(file));
+        }
     }
 
     #[test]

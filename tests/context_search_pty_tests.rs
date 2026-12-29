@@ -251,7 +251,7 @@ fn project_completion_passes_literal_script_names_and_make_goals() {
     .unwrap();
     fs::write(
         cwd.join("Makefile"),
-        "build test:\ncheck&lint:\ndocs\\ notes docs-index:\n",
+        "build test:\ncheck&lint:\ndocs\\ notes docs-index:\nlocal-only other-goal:\n",
     )
     .unwrap();
     for name in ["npm", "make"] {
@@ -272,6 +272,17 @@ fn project_completion_passes_literal_script_names_and_make_goals() {
         ("npm run 'test tw\t", "run\0test two;$x\0"),
         ("make build che\t", "build\0check&lint\0"),
         ("make 'docs notes' do\t", "docs notes\0docs-index\0"),
+        (
+            "make -sj4 'docs notes' do\t",
+            "-sj4\0docs notes\0docs-index\0",
+        ),
+        (
+            "make -j 4 build --silent che\t",
+            "-j\x004\0build\0--silent\0check&lint\0",
+        ),
+        ("make --jobs=8 te\t", "--jobs=8\0test\0"),
+        ("make -C bin loc\t", "-C\0bin\0loc\0"),
+        ("make -f custom.mk oth\t", "-f\0custom.mk\0oth\0"),
     ] {
         let transcript = shell.run(keys);
         let argv = fs::read(&fixture.marker)
