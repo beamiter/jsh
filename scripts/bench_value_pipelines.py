@@ -241,6 +241,20 @@ op show""",
     }
 
 
+def reject_wide(directory: Path, n: int) -> Case:
+    # Drop alternating columns. Check both surviving values and header order.
+    columns = [f"f{i}" for i in range(128)]
+    expected = hashlib.sha256((",".join(columns[1::2]) + "\n").encode())
+    with (directory / "reject.csv").open("w", encoding="ascii") as stream:
+        stream.write(",".join(columns) + "\n")
+        for i in range(min(n, 10_000)):
+            row = [str(i + j) for j in range(len(columns))]
+            stream.write(",".join(row) + "\n")
+            expected.update((",".join(row[1::2]) + "\n").encode())
+    args = " ".join(columns[::2])
+    return Case(f"from-csv reject.csv | reject {args} | to-csv", expected.hexdigest())
+
+
 def wide_csv_export(directory: Path, n: int) -> Case:
     # Keep the input and independent reference bounded even on million-row runs.
     columns = [f"field_{i}" for i in range(12)]
@@ -980,6 +994,8 @@ def main() -> None:
         work = Path(root)
         workloads = fixtures(work, args.rows)
         if args.baseline:
+            if args.case and "reject_wide" in args.case:
+                workloads["reject_wide"] = reject_wide(work, args.rows)
             if args.case and "merge_prefix" in args.case:
                 # Hold output size constant as the input grows. Verify both
                 # the original field and the broadcast value.

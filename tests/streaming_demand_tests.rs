@@ -256,6 +256,46 @@ fn window_retains_only_rows_needed_by_the_next_window() {
 }
 
 #[test]
+fn reject_preserves_column_order_across_changing_schemas() {
+    let mut state = ShellState::new(false);
+    let rows = [
+        json!({"a":0,"z":1,"b":2,"c":3,"y":[4],"x":5}),
+        json!({"x":0,"b":1,"z":2}),
+        json!({"c":0,"b":1,"a":2}),
+        json!({"b":0,"x":1,"a":2,"y":3,"c":4,"z":5}),
+        json!({"y":1,"x":2}),
+        json!(7),
+    ]
+    .map(Value::from_json)
+    .to_vec();
+    let expected =
+        r#"[{"z":1,"y":[4],"x":5},{"x":0,"z":2},{},{"x":1,"y":3,"z":5},{"y":1,"x":2},7]"#;
+    for input in [counted(rows.clone()).0, PipelineData::Values(rows)] {
+        let out = apply(
+            "reject",
+            input,
+            &["missing", "c", "a", "b", "a"],
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(json_values(out).to_string(), expected);
+    }
+}
+
+#[test]
+fn reject_drops_many_fields_without_reading_ahead() {
+    let mut state = ShellState::new(false);
+    let (input, count) = bounded_demand(2);
+    let wrapped = apply("wrap", input, &["n"], &mut state).unwrap();
+    let indexed = apply("enumerate", wrapped, &[], &mut state).unwrap();
+    let projected = apply("reject", indexed, &["index", "item"], &mut state).unwrap();
+    assert_eq!(count.load(Ordering::Relaxed), 0);
+    let taken = apply("take", projected, &["2"], &mut state).unwrap();
+    assert_eq!(json_values(taken), json!([{}, {}]));
+    assert_eq!(count.load(Ordering::Relaxed), 2);
+}
+
+#[test]
 fn moving_and_selecting_columns_preserves_requested_order() {
     let mut state = ShellState::new(false);
     for (name, args, expected) in [

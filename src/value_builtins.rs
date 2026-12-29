@@ -1935,14 +1935,33 @@ fn vb_reject(
         return Err(1);
     }
     let columns = args.to_vec();
-    input.map_values(move |v| match v {
-        Value::Record(mut record) => {
-            for column in &columns {
-                record.shift_remove(column);
-            }
-            Value::Record(record)
+    let mut removed = Vec::new();
+    input.map_values(move |mut row| {
+        let Value::Record(record) = &mut row else {
+            return row;
+        };
+        let mut hits = columns.iter().filter_map(|name| record.get_index_of(name));
+        let Some(first) = hits.next() else {
+            return row;
+        };
+        let Some(second) = hits.find(|&index| index != first) else {
+            record.shift_remove_index(first);
+            return row;
+        };
+
+        // Repeated shift_remove would move and reindex the tail for each
+        // hit. Mark original positions and compact once, in insertion order.
+        // Reuse the scratch buffer across rows, even when their schemas differ.
+        removed.clear();
+        removed.resize(record.len(), false);
+        removed[first] = true;
+        removed[second] = true;
+        for index in hits {
+            removed[index] = true;
         }
-        other => other,
+        let mut flags = removed.iter();
+        record.retain(|_, _| !*flags.next().unwrap());
+        row
     })
 }
 
