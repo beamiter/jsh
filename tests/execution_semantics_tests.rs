@@ -858,25 +858,46 @@ fn direct_hup_and_term_stop_noninteractive_program_and_child() {
 fn hup_and_term_interrupt_blocked_noninteractive_stdin() {
     use nix::sys::signal::{kill, Signal};
     use nix::unistd::Pid;
+    use std::os::fd::AsRawFd;
 
     let cases = [
         (vec!["-s"], Signal::SIGHUP, 129),
         (Vec::new(), Signal::SIGTERM, 143),
     ];
     for (args, signal, expected) in cases {
+        let (reader, mut input) = std::io::pipe().expect("stdin pipe");
         let mut child = Command::new(env!("CARGO_BIN_EXE_jsh"))
             .args(args)
-            .stdin(Stdio::piped())
+            .stdin(reader.try_clone().expect("clone stdin reader"))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn stdin-reading jsh");
-        let mut input = child.stdin.take().expect("piped stdin");
         input
             .write_all(b"echo SHOULD_NOT_RUN\n")
             .expect("write partial program");
 
-        std::thread::sleep(Duration::from_millis(100));
+        // The shell buffers stdin until EOF. Wait for it to consume the
+        // partial program before signalling, without closing the writer.
+        let mut watch = nix::libc::pollfd {
+            fd: reader.as_raw_fd(),
+            events: nix::libc::POLLIN,
+            revents: 0,
+        };
+        let ready_by = Instant::now() + Duration::from_secs(5);
+        loop {
+            // SAFETY: watch is one initialized pollfd and reader is still open.
+            let ready = unsafe { nix::libc::poll(&mut watch, 1, 0) };
+            if ready == 0 {
+                break;
+            }
+            if Instant::now() >= ready_by || child.try_wait().unwrap().is_some() {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("jsh did not consume the partial program");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let pid = Pid::from_raw(child.id() as i32);
         kill(pid, signal).expect("signal blocked jsh");
 
