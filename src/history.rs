@@ -731,11 +731,10 @@ impl History {
         let mut results: Vec<(i32, &HistoryEntry)> = Vec::with_capacity(MAX_FUZZY_RESULTS);
         let mut consider = |index: usize, progress: &mut FuzzyProgress| {
             let entry = &self.entries[index].entry;
-            let Some(next) = progress.extend(query, prefix, &entry.command, |_| {}) else {
+            let Some(()) = progress.extend(query, prefix, &entry.command, |_| {}) else {
                 return false;
             };
-            *progress = next;
-            let score = next.score;
+            let score = progress.score;
             if results.len() == MAX_FUZZY_RESULTS && results[MAX_FUZZY_RESULTS - 1].0 >= score {
                 return true;
             }
@@ -1281,35 +1280,47 @@ struct FuzzyProgress {
 }
 
 impl FuzzyProgress {
+    // Update surviving candidates in place. A miss may leave partial
+    // progress, which the caller discards along with the candidate.
     #[inline]
     fn extend(
-        self,
+        &mut self,
         query: &[char],
         prefix: usize,
         command: &str,
-        on_match: impl FnMut(usize),
-    ) -> Option<Self> {
-        if self.unicode_byte == 0 && (self.next != 0 || command.is_ascii()) {
-            if command.len() < query.len() {
-                return None;
-            }
-            let (progress, matched, previous) = if self.next == 0 {
-                (Self::new(command.len()), 0, ' ')
-            } else {
-                (self, prefix, char::from(command.as_bytes()[self.next - 1]))
-            };
-            return progress.scan(
-                query,
-                matched,
-                command.as_bytes()[self.next..]
-                    .iter()
-                    .copied()
-                    .map(|b| char::from(b.to_ascii_lowercase())),
-                previous,
-                on_match,
-            );
+        mut on_match: impl FnMut(usize),
+    ) -> Option<()> {
+        if self.unicode_byte != 0 || (self.next == 0 && !command.is_ascii()) {
+            *self = self.extend_unicode(query, prefix, command, on_match)?;
+            return Some(());
         }
-        self.extend_unicode(query, prefix, command, on_match)
+        let bytes = command.as_bytes();
+        if bytes.len() < query.len() {
+            return None;
+        }
+        let mut matched = prefix;
+        if self.next == 0 {
+            self.score = Self::new(bytes.len()).score;
+            matched = 0;
+        }
+        if matched == query.len() {
+            return Some(());
+        }
+        for (index, &byte) in bytes.iter().enumerate().skip(self.next) {
+            if char::from(byte.to_ascii_lowercase()) == query[matched] {
+                self.record(
+                    matched,
+                    index,
+                    index == 0 || !bytes[index - 1].is_ascii_alphanumeric(),
+                );
+                on_match(index);
+                matched += 1;
+                if matched == query.len() {
+                    return Some(());
+                }
+            }
+        }
+        None
     }
 
     fn extend_unicode(
@@ -1362,6 +1373,20 @@ impl FuzzyProgress {
     }
 
     #[inline]
+    fn record(&mut self, matched: usize, index: usize, boundary: bool) {
+        if matched > 0 && index == self.next {
+            self.score += 5;
+        }
+        if boundary {
+            self.score += 3;
+        }
+        if index == matched {
+            self.score += 2;
+        }
+        self.next = index + 1;
+    }
+
+    #[inline]
     fn scan(
         mut self,
         query: &[char],
@@ -1375,17 +1400,8 @@ impl FuzzyProgress {
         }
         for (index, character) in (self.next..).zip(candidate) {
             if character == query[matched] {
-                if matched > 0 && index == self.next {
-                    self.score += 5;
-                }
-                if !previous.is_alphanumeric() {
-                    self.score += 3;
-                }
-                if index == matched {
-                    self.score += 2;
-                }
+                self.record(matched, index, !previous.is_alphanumeric());
                 on_match(index);
-                self.next = index + 1;
                 matched += 1;
                 if matched == query.len() {
                     return Some(self);
@@ -1662,17 +1678,58 @@ mod tests {
             (3, 5, &[11, 12][..]),
         ] {
             let mut added = Vec::new();
-            progress = progress
+            progress
                 .extend(&query[..end], start, command, |i| added.push(i))
                 .unwrap();
             assert_eq!(added, expected);
-            let fresh = FuzzyProgress::default()
-                .extend(&query[..end], 0, command, |_| {})
-                .unwrap();
+            let mut fresh = FuzzyProgress::default();
+            fresh.extend(&query[..end], 0, command, |_| {}).unwrap();
             assert_eq!((progress.score, progress.next), (fresh.score, fresh.next));
         }
         // Three word starts, two adjacent matches and two exact prefix matches.
         assert_eq!(progress.score, 100 - 15 + 3 * 3 + 2 * 5 + 2 * 2);
+    }
+
+    #[test]
+    fn ascii_search_matches_scalar_scoring_at_every_split() {
+        for command in [
+            "",
+            "Git cherry-pick",
+            "a_B.a/BB",
+            "x123-x",
+            "a b",
+            "AaAa",
+            "X",
+        ] {
+            for query in [
+                "gcp", "git c", "gx", "ab", "abb", "x1x", "aaa", "a b", "x", "aé",
+            ] {
+                let query: Vec<_> = query.chars().collect();
+                let lower = command.to_lowercase();
+                let mut expected = Vec::new();
+                let reference =
+                    FuzzyProgress::new(command.len())
+                        .scan(&query, 0, lower.chars(), ' ', |i| expected.push(i));
+                for split in 0..=query.len() {
+                    let mut progress = FuzzyProgress::default();
+                    let mut positions = Vec::new();
+                    let found = progress
+                        .extend(&query[..split], 0, command, |i| positions.push(i))
+                        .and_then(|()| {
+                            progress.extend(&query, split, command, |i| positions.push(i))
+                        });
+                    assert_eq!(
+                        found.is_some(),
+                        reference.is_some(),
+                        "{command} {query:?} {split}"
+                    );
+                    if let Some(full) = reference {
+                        assert_eq!((progress.score, progress.next), (full.score, full.next));
+                        assert_eq!(positions, expected);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1687,7 +1744,7 @@ mod tests {
             (3, 5, &[4, 5][..], "部署 Kit"),
         ] {
             let mut added = Vec::new();
-            progress = progress
+            progress
                 .extend(&query[..end], start, command, |i| added.push(i))
                 .unwrap();
             assert_eq!(added, expected);
