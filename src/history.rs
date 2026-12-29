@@ -22,6 +22,9 @@ const MAX_HISTORY_FILE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_HISTORY_ENTRIES: usize = 100_000;
 const MAX_HISTORY_CWD_BYTES: usize = 64 * 1024;
 const MAX_FUZZY_RESULTS: usize = 20;
+// Bound the cost of retaining one previous search on each keystroke.
+const MAX_SAVED_CANDIDATES: usize = 4096;
+const MAX_SAVED_QUERY_CHARS: usize = 1024;
 const HISTORY_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 const HISTORY_LOCK_RETRY: Duration = Duration::from_millis(10);
 const SAFE_FILE_OPEN_FLAGS: i32 =
@@ -168,6 +171,8 @@ pub(crate) type HistoryMatch = (String, Vec<usize>, u64, Option<String>);
 pub(crate) struct HistorySearch {
     query: Vec<char>,
     candidates: Vec<(usize, FuzzyProgress)>,
+    saved_query: Vec<char>,
+    saved_candidates: Vec<(usize, FuzzyProgress)>,
 }
 
 impl HistorySearch {
@@ -176,6 +181,8 @@ impl HistorySearch {
         if lower.is_empty() {
             self.query.clear();
             self.candidates.clear();
+            self.saved_query.clear();
+            self.saved_candidates.clear();
             let mut seen = std::collections::HashSet::new();
             return history
                 .iter()
@@ -195,15 +202,30 @@ impl HistorySearch {
 
         // A subsequence miss stays a miss on extension. Compare the actual
         // lowercase forms because an appended letter can change a final ς.
-        if self.query.is_empty() || !lower.starts_with(&self.query) {
+        let prefix = if !self.query.is_empty() && lower.starts_with(&self.query) {
+            // Keep the last successful prefix through a run of typos. Include
+            // hidden matches so correcting the suffix can promote any row.
+            if lower.len() > self.query.len()
+                && self.query.len() <= MAX_SAVED_QUERY_CHARS
+                && (1..=MAX_SAVED_CANDIDATES).contains(&self.candidates.len())
+                && self.saved_query != self.query
+            {
+                self.saved_query.clone_from(&self.query);
+                self.saved_candidates.clone_from(&self.candidates);
+            }
+            self.query.len()
+        } else if !self.saved_query.is_empty() && lower.starts_with(&self.saved_query) {
+            self.candidates.clone_from(&self.saved_candidates);
+            self.saved_query.len()
+        } else {
             self.candidates.clear();
             self.candidates.extend(
                 (0..history.len())
                     .rev()
                     .map(|i| (i, FuzzyProgress::default())),
             );
-        }
-        let prefix = self.query.len();
+            0
+        };
         self.query = lower;
         history.fuzzy_results(&self.query, prefix, Some(&mut self.candidates))
     }
@@ -1786,6 +1808,52 @@ mod tests {
             } else if query == "ΟΣΑ" {
                 assert_eq!(matches[0].0, "ΟΣΑ");
             }
+        }
+    }
+
+    #[test]
+    fn history_search_corrects_misses_without_losing_hidden_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut history = load_test_history(&dir.path().join("history"), 64);
+        history.add_with_cwd("集成 test zebra", Some("/project"));
+        for index in 0..25 {
+            history.add(&format!("集成 test {index}"));
+        }
+        let mut panel = HistorySearch::default();
+        for query in ["集t", "集tx", "集txy", "集tx", "集T", "集tz", "集t2"] {
+            let matches = panel.refresh(&history, query);
+            assert_eq!(matches, history.search_fuzzy_rich(query), "{query:?}");
+            if query == "集txy" {
+                assert_eq!(panel.saved_query, ['集', 't']);
+                assert_eq!(panel.saved_candidates.len(), 26);
+            }
+            if query == "集tz" {
+                assert_eq!(matches[0].3.as_deref(), Some("/project"));
+            }
+        }
+        panel.refresh(&history, "");
+        assert!(panel.saved_query.is_empty());
+        assert!(panel.saved_candidates.is_empty());
+    }
+
+    #[test]
+    fn history_search_rescans_when_previous_prefix_exceeds_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut history = load_test_history(&dir.path().join("history"), MAX_SAVED_CANDIDATES + 2);
+        for index in 0..=MAX_SAVED_CANDIDATES {
+            history.add(&format!("echo {index}"));
+        }
+        let long = "a".repeat(MAX_SAVED_QUERY_CHARS + 1);
+        history.add(&long);
+        let mut panel = HistorySearch::default();
+        for prefix in ["e", &long] {
+            let expected = history.search_fuzzy_rich(prefix);
+            assert!(!expected.is_empty());
+            assert_eq!(panel.refresh(&history, prefix), expected);
+            assert!(panel.refresh(&history, &format!("{prefix}z")).is_empty());
+            assert!(panel.saved_query.is_empty());
+            assert_eq!(panel.refresh(&history, prefix), expected);
+            panel.refresh(&history, "");
         }
     }
 

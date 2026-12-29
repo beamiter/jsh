@@ -66,7 +66,7 @@ def exchange(fd: int, data: bytes = b"", marker: bytes = READY) -> tuple[bytes, 
 def measure(
     binary: Path, keys: bytes, expected: bytes, env: dict[str, str],
     menu_candidates: int = 0, history_entries: int = 0,
-    expected_counts: list[int] | None = None,
+    expected_counts: list[int] | None = None, corrections: int = 0,
 ) -> tuple[float, float, int]:
     with tempfile.TemporaryDirectory() as home, contextlib.ExitStack() as stack:
         # Prepare the directory outside the measured interval. Equal-length
@@ -101,6 +101,10 @@ def measure(
             result = result.partition(b"\x07")[2].partition(b"\x1b]133;D;0;")
             if submitted is None or not result[1] or result[0] != expected:
                 raise RuntimeError(f"{binary} returned unexpected output {result[0][:100]!r}")
+            if corrections:
+                frames = output.partition(SUBMIT)[0]
+                if frames.count(b"clippyz") != corrections or frames.count(b"[0/0]") != corrections:
+                    raise RuntimeError(f"{binary} did not render {corrections} search misses")
             if expected_counts is not None:
                 # The final selection alone could hide a skipped filter or erase.
                 frames = output.partition(SUBMIT)[0]
@@ -124,7 +128,10 @@ def main() -> None:
     parser.add_argument("--samples", type=int, default=10)
     parser.add_argument(
         "--case", action="append",
-        choices=(*CASES, "completion", "completion-filter", "history", "history-arguments"),
+        choices=(
+            *CASES, "completion", "completion-filter",
+            "history", "history-correction", "history-arguments",
+        ),
         help="repeat to select workloads (default: all four cursor-editing cases)",
     )
     parser.add_argument(
@@ -155,6 +162,7 @@ def main() -> None:
             "40 times, then filters for 1 and accepts demo_0001. "
             "The optional history case opens Ctrl-R on 10000 entries, types clippy8412 "
             "and accepts the fuzzy match for cargo clippy -p api-8412. "
+            "The history-correction case inserts and erases a typo 20 times after clippy. "
             "The history-arguments case completes a quoted argument with two Tabs "
             "against the same 10000 entries and accepts the newest matching value. "
             "The separate submit metric ends at the bracketed-paste disable marker, "
@@ -170,10 +178,13 @@ def main() -> None:
     }
     for name in args.case or CASES:
         expected_counts = None
-        if name == "history":
-            keys = b"\x12clippy8412" + enter * 2
+        if name in ("history", "history-correction"):
+            corrections = 20 if name == "history-correction" else 0
+            keys = b"\x12clippy" + b"z\x7f" * corrections + b"8412" + enter * 2
             expected = b"cargo clippy -p api-8412\r\n"
             workload = {"history_entries": 10000}
+            if corrections:
+                workload["corrections"] = corrections
         elif name == "history-arguments":
             # First Tab extends the common prefix of the ten most recent
             # matches to 99, the second opens their menu.
@@ -213,7 +224,7 @@ def main() -> None:
                 sample = measure(
                     binaries[key], keys, expected, env,
                     workload.get("menu_candidates", 0), workload.get("history_entries", 0),
-                    expected_counts,
+                    expected_counts, workload.get("corrections", 0),
                 )
                 if run:
                     runs[key].append(sample)
