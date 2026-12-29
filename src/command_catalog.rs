@@ -358,7 +358,7 @@ fn fallback_usage(name: &str) -> Option<&'static str> {
         "echo" => "echo [-neE] [args...]",
         "printf" => "printf [-v var] format [args...]",
         "pwd" => "pwd [-LP]",
-        "alias" => "alias [name[=value]...]",
+        "alias" => "alias [-p] [name[=value]...]",
         "unalias" => "unalias [-a] name...",
         "type" => "type [-afptP] name...",
         "source" => "source [-p path] [--] file [args...]",

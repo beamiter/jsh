@@ -473,6 +473,34 @@ pub(crate) fn import_bash_environment_frame<'a>(
     Some(&output[cursor..])
 }
 
+/// Decode one line of Bash's `alias -p` output as data. An embedded
+/// apostrophe closes the quoted segment, escapes the quote and reopens it.
+/// Bash also has a shorter representation for a lone apostrophe.
+fn parse_bash_alias(line: &str) -> Option<(&str, String)> {
+    let definition = line.strip_prefix("alias ")?;
+    let (name, encoded) = definition
+        .strip_prefix("-- ")
+        .unwrap_or(definition)
+        .split_once('=')?;
+    if name.is_empty() || name.contains([' ', '\t']) {
+        return None;
+    }
+    if encoded == r"\'" {
+        return Some((name, "'".to_owned()));
+    }
+    let mut rest = encoded.strip_prefix('\'')?;
+    let mut value = String::new();
+    loop {
+        let (part, tail) = rest.split_once('\'')?;
+        value.push_str(part);
+        if tail.is_empty() {
+            return Some((name, value));
+        }
+        rest = tail.strip_prefix(r"\''")?;
+        value.push('\'');
+    }
+}
+
 /// Parse bash output containing a NUL-framed environment followed by aliases,
 /// functions, and shopt settings.
 fn parse_bash_output(
@@ -505,17 +533,8 @@ fn parse_bash_output(
 
         match current_section {
             "ALIASES" => {
-                if line.is_empty() || !line.starts_with("alias ") {
-                    continue;
-                }
-                // Parse "alias name='value'" format
-                let alias_def = &line[6..]; // skip "alias "
-                if let Some(eq_pos) = alias_def.find('=') {
-                    let name = &alias_def[..eq_pos];
-                    let value = &alias_def[eq_pos + 1..];
-                    // Remove surrounding quotes
-                    let value = value.trim_matches('\'').trim_matches('"');
-                    state.aliases.insert(name.to_string(), value.to_string());
+                if let Some((name, value)) = parse_bash_alias(line) {
+                    state.aliases.insert(name.to_owned(), value);
                 }
             }
             "FUNCTIONS" => {
@@ -885,6 +904,34 @@ alias grep='grep --color=auto'
             state.aliases.get("grep"),
             Some(&"grep --color=auto".to_string())
         );
+    }
+
+    #[test]
+    fn bash_alias_listing_decodes_option_names_and_literal_quotes() {
+        let output = framed_bash_output(
+            &[],
+            r#"=== ALIASES ===
+alias -- -p='echo it'\''s ready'
+alias -- --='"$HOME"'
+alias edges=''\''a'\'''
+alias quote=\'
+alias empty=''
+alias literal='echo $(pwd) \n'
+alias broken='unfinished
+alias extra='x' trailing
+=== FUNCTIONS ===
+=== SHOPTS ==="#,
+        );
+        let mut state = ShellState::new(false);
+        assert!(parse_test_bash_output(&output, &mut state));
+        assert_eq!(state.aliases["-p"], "echo it's ready");
+        assert_eq!(state.aliases["--"], r#""$HOME""#);
+        assert_eq!(state.aliases["edges"], "'a'");
+        assert_eq!(state.aliases["quote"], "'");
+        assert_eq!(state.aliases["empty"], "");
+        assert_eq!(state.aliases["literal"], r"echo $(pwd) \n");
+        assert!(!state.aliases.contains_key("broken"));
+        assert!(!state.aliases.contains_key("extra"));
     }
 
     #[test]

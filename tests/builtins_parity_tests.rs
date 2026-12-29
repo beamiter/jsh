@@ -1118,6 +1118,47 @@ fn hash_option_precedence_paths_and_reusable_output_match_bash() {
 }
 
 #[test]
+fn alias_options_names_and_removal_match_bash() {
+    check(&[
+        (
+            "alias a=b; alias -pp a=z; alias",
+            "alias a='b'\nalias a='z'\n",
+            0,
+        ),
+        ("alias x=y; alias -p x", "alias x='y'\nalias x='y'\n", 0),
+        (
+            "alias -- -a=one -p=two --=three; alias; unalias -- -a; alias -- -p",
+            "alias -- --='three'\nalias -- -a='one'\nalias -- -p='two'\nalias -- -p='two'\n",
+            0,
+        ),
+        (
+            "alias x=y z=t; unalias x -a; echo $?; alias",
+            "1\nalias z='t'\n",
+            0,
+        ),
+        ("alias x=y; unalias -aa noname; echo $?; alias", "0\n", 0),
+        (
+            "alias a=b; unalias -az; echo $?; alias",
+            "2\nalias a='b'\n",
+            0,
+        ),
+        ("alias x=y -p; echo $?; alias", "1\nalias x='y'\n", 0),
+        (
+            "alias 'a b=one' 'a/b=two' 'a$b=three' '=four' 'a-b=five'; echo $?; alias",
+            "1\nalias a-b='five'\n",
+            0,
+        ),
+        (
+            r#"alias '~foo=x'; saved=$(alias -p); unalias -a; eval "$saved"; alias"#,
+            "alias ~foo='x'\n",
+            0,
+        ),
+        ("alias -x", "", 2),
+        ("unalias --", "", 2),
+    ]);
+}
+
+#[test]
 fn hash_lists_remembered_locations_like_bash() {
     let dir = tempfile::tempdir().unwrap();
     let (path, first, _) = private_path(dir.path());

@@ -2100,6 +2100,11 @@ H/y
 "#,
         0,
     );
+    check(
+        r#"v=oot; printf '[%s]\n' ~'root' ~"root"/dir ~r"$v" ~r${v} ~foo\ bar ~foo'$v'"#,
+        "[~root]\n[~root/dir]\n[~root]\n[~root]\n[~foo bar]\n[~foo$v]\n",
+        0,
+    );
     // x_tilde_plus_minus_unset
     check(
         r#"unset OLDPWD; echo ~-"#,

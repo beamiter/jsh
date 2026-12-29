@@ -1328,58 +1328,95 @@ fn builtin_pwd(args: &[String], state: &ShellState) -> i32 {
     }
 }
 
-fn builtin_alias(args: &[String], state: &mut ShellState) -> i32 {
-    // `-p` only asks for the listing, which is the default anyway.
-    let args: Vec<&String> = args
-        .iter()
-        .filter(|arg| *arg != "-p" && *arg != "--")
-        .collect();
-    let print = |name: &str, value: &str| {
-        println!("alias {name}={}", parser::unparse::single_quote(value));
-    };
-    if args.is_empty() {
-        let mut names: Vec<&String> = state.aliases.keys().collect();
-        names.sort();
-        for name in names {
-            print(name, &state.aliases[name]);
+/// Both alias builtins accept one repeatable flag. Once the first operand
+/// or `--` is seen, even `-a` and `-p` are ordinary alias names.
+fn alias_options<'a>(
+    args: &'a [String],
+    state: &ShellState,
+    builtin: &str,
+    flag: char,
+    usage: &str,
+) -> Result<(bool, &'a [String]), i32> {
+    let mut enabled = false;
+    for (index, arg) in args.iter().enumerate() {
+        if arg == "--" {
+            return Ok((enabled, &args[index + 1..]));
         }
-        return 0;
+        if arg == "--help" {
+            builtin_help(&[builtin.to_owned()], state);
+            return Err(2);
+        }
+        let Some(flags) = arg.strip_prefix('-').filter(|flags| !flags.is_empty()) else {
+            return Ok((enabled, &args[index..]));
+        };
+        if let Some(bad) = flags.chars().find(|&ch| ch != flag) {
+            eprintln!("jsh: {builtin}: -{bad}: invalid option");
+            eprintln!("{usage}");
+            return Err(2);
+        }
+        enabled = true;
+    }
+    Ok((enabled, &[]))
+}
+
+fn builtin_alias(args: &[String], state: &mut ShellState) -> i32 {
+    const USAGE: &str = "alias: usage: alias [-p] [name[=value] ... ]";
+    let (list, args) = match alias_options(args, state, "alias", 'p', USAGE) {
+        Ok(parsed) => parsed,
+        Err(status) => return status,
+    };
+    let print = |name: &str, value: &str| {
+        let end_options = if name.starts_with('-') { "-- " } else { "" };
+        println!(
+            "alias {end_options}{name}={}",
+            parser::unparse::single_quote(value)
+        );
+    };
+    // Bash lists the old definitions before processing assignments with -p.
+    if list || args.is_empty() {
+        let mut aliases: Vec<_> = state.aliases.iter().collect();
+        aliases.sort_unstable_by_key(|(name, _)| *name);
+        for (name, value) in aliases {
+            print(name, value);
+        }
     }
     let mut status = 0;
     for arg in args {
-        if let Some(eq_pos) = arg.find('=') {
-            // The value is stored exactly as given; quoting in it is
-            // interpreted when the alias is expanded.
-            let name = &arg[..eq_pos];
-            let value = &arg[eq_pos + 1..];
-            state.aliases.insert(name.to_string(), value.to_string());
-        } else {
-            match state.aliases.get(arg.as_str()) {
-                Some(value) => print(arg, value),
-                None => {
-                    eprintln!("jsh: alias: {}: not found", arg);
-                    status = 1;
-                }
+        if let Some((name, value)) = arg.split_once('=').filter(|(name, _)| !name.is_empty()) {
+            // Alias names may include punctuation, but not shell separators,
+            // quoting characters, substitutions or directory separators.
+            if name.bytes().any(|b| b" \t\n\"$&'()/;<>\\`|".contains(&b)) {
+                eprintln!("jsh: alias: `{name}': invalid alias name");
+                status = 1;
+                continue;
             }
+            state.aliases.insert(name.to_owned(), value.to_owned());
+        } else if let Some(value) = state.aliases.get(arg) {
+            print(arg, value);
+        } else {
+            eprintln!("jsh: alias: {arg}: not found");
+            status = 1;
         }
     }
     status
 }
 
 fn builtin_unalias(args: &[String], state: &mut ShellState) -> i32 {
+    const USAGE: &str = "unalias: usage: unalias [-a] name [name ...]";
+    let (clear, args) = match alias_options(args, state, "unalias", 'a', USAGE) {
+        Ok(parsed) => parsed,
+        Err(status) => return status,
+    };
+    if clear {
+        state.aliases.clear();
+        return 0;
+    }
     if args.is_empty() {
-        eprintln!("unalias: usage: unalias [-a] name [name ...]");
+        eprintln!("{USAGE}");
         return 2;
     }
     let mut status = 0;
     for name in args {
-        if name == "-a" {
-            state.aliases.clear();
-            continue;
-        }
-        if name == "--" {
-            continue;
-        }
         if state.aliases.remove(name).is_none() {
             eprintln!("jsh: unalias: {name}: not found");
             status = 1;

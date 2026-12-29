@@ -2850,15 +2850,17 @@ fn parse_word_parts_with_escapes(raw: &str, preserve_escapes: bool) -> Word {
             }
             '~' if literal.is_empty() && parts.is_empty() => {
                 chars.next();
-                let mut user = String::new();
-                while let Some(c2) = chars.peek_char() {
-                    if c2 == '/' || c2 == ':' {
-                        break;
-                    }
-                    user.push(c2);
-                    chars.next();
+                // Only an unquoted login name is eligible for expansion.
+                // Let the regular word parser handle quotes and substitutions
+                // before the first slash, including in alias ~name='value'.
+                let rest = chars.as_str();
+                let end = rest.find(['/', ':']).unwrap_or(rest.len());
+                if rest[..end].contains(['\'', '"', '\\', '$', '`']) {
+                    literal.push('~');
+                } else {
+                    parts.push(WordPart::Tilde(rest[..end].to_string()));
+                    chars = rest[end..].chars();
                 }
-                parts.push(WordPart::Tilde(user));
             }
             '<' | '>' if chars.clone().nth(1) == Some('(') => {
                 // Process substitution: <(cmd) or >(cmd)

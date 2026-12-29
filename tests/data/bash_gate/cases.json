@@ -332,5 +332,32 @@
     "name": "test_file_is_not_regular",
     "script": "test -f /dev/null",
     "files": []
+  },
+  {
+    "name": "alias_replay_saved_definitions",
+    "script": "alias -- -p=\"echo it's ready\" greet='echo \"$USER\"'; alias -p > aliases; unalias -a; . ./aliases; alias -- -p greet",
+    "files": [
+      "aliases"
+    ]
+  },
+  {
+    "name": "alias_snapshot_before_update",
+    "script": "alias build='echo old'; saved=$(alias -pp build='echo next'); unalias build; eval \"$saved\"; alias build",
+    "files": []
+  },
+  {
+    "name": "unalias_literal_option_names",
+    "script": "alias -- -a=one --=two keep=three; unalias -- -a; alias; unalias keep --; alias",
+    "files": []
+  },
+  {
+    "name": "unalias_validate_before_clearing",
+    "script": "alias keep=one; unalias -az 2>/dev/null; echo $?; alias; unalias -aa missing; echo $?; alias",
+    "files": []
+  },
+  {
+    "name": "alias_invalid_name_continues",
+    "script": "alias 'bad name=x' 'a/b=y' 'good-name=z' 2>/dev/null; echo $?; alias",
+    "files": []
   }
 ]
