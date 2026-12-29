@@ -2313,16 +2313,18 @@ struct ReadOptions {
     fd: std::os::fd::RawFd,
 }
 
-// Bash reads a signed decimal first (so -0 is legal), then checks the
-// unsigned int range. Only spaces and tabs may follow the number.
-fn parse_read_count(value: &str) -> Option<u32> {
+// Bash accepts a signed decimal (including -0) with leading C whitespace.
+// Only spaces and tabs may follow the number.
+fn parse_signed_decimal(value: &str) -> Option<i64> {
     value
         .trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r'])
         .trim_end_matches([' ', '\t'])
         .parse::<i64>()
-        .ok()?
-        .try_into()
         .ok()
+}
+
+fn parse_read_count(value: &str) -> Option<u32> {
+    parse_signed_decimal(value)?.try_into().ok()
 }
 
 /// `read`'s options, which may cluster (`-rn 2`) or carry their value in the
@@ -4085,25 +4087,45 @@ fn builtin_let(args: &[String], state: &mut ShellState) -> i32 {
 }
 
 fn builtin_shift(args: &[String], state: &mut ShellState) -> i32 {
-    if args.len() > 1 {
-        eprintln!("jsh: shift: too many arguments");
-        return 1;
-    }
-    let count = match args.first() {
-        Some(value) => match value.parse::<usize>() {
-            Ok(count) => count,
-            Err(_) => {
-                eprintln!("jsh: shift: {}: numeric argument required", value);
+    let operands = match args {
+        [flag, rest @ ..] if flag == "--" => rest,
+        [flag, ..] if flag == "--help" => {
+            builtin_help(&["shift".to_owned()], state);
+            return 2;
+        }
+        _ => args,
+    };
+    // Bash validates the first operand before checking for extra ones.
+    // Only a valid number followed by more arguments aborts the input line.
+    let count = match operands.first() {
+        None => 1,
+        Some(value) => match parse_signed_decimal(value) {
+            Some(count) => count,
+            None => {
+                eprintln!("jsh: shift: {value}: numeric argument required");
                 return 1;
             }
         },
-        None => 1,
     };
-    if count > state.positional_params.len() {
-        eprintln!("jsh: shift: shift count out of range");
+    if operands.len() > 1 {
+        eprintln!("jsh: shift: too many arguments");
+        state.abort_program(crate::environment::AbortKind::ShiftUsage);
         return 1;
     }
-    state.positional_params.drain(..count);
+    let Some(n) = usize::try_from(count)
+        .ok()
+        .filter(|&n| n <= state.positional_params.len())
+    else {
+        if count < 0 || shopt_enabled(state, "shift_verbose") {
+            if let Some(value) = args.first() {
+                eprintln!("jsh: shift: {value}: shift count out of range");
+            } else {
+                eprintln!("jsh: shift: shift count out of range");
+            }
+        }
+        return 1;
+    };
+    state.positional_params.drain(..n);
     0
 }
 

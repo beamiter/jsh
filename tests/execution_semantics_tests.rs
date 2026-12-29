@@ -146,7 +146,36 @@ fn shift_accepts_a_count_and_rejects_out_of_range_without_mutation() {
     let output = run_c("set -- a; shift 2; printf '%s:%s' \"$?\" \"$1\"");
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(stdout(&output), "1:a");
+    assert!(stderr(&output).is_empty());
+
+    let output = run_c(r#"shopt -s shift_verbose; set -- a; shift 2; printf '%s:%s' "$?" "$1""#);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout(&output), "1:a");
     assert!(stderr(&output).contains("shift count out of range"));
+}
+
+#[test]
+fn extra_shift_operands_abort_the_outer_line_or_command_string() {
+    let script = r#"set -e
+set -- a b
+f() { shift 1 extra; echo skipped; }
+f inner || echo skipped; echo skipped
+printf 'function:%s:%s\n' "$?" "$*"
+eval 'shift 0 extra; echo skipped'; echo skipped
+printf 'eval:%s:%s\n' "$?" "$*"
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shift.sh");
+    std::fs::write(&path, script).unwrap();
+    for output in [jsh(&[path.to_str().unwrap()], ""), jsh(&["-s"], script)] {
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(stdout(&output), "function:1:a b\neval:1:a b\n");
+        assert_eq!(stderr(&output).matches("too many arguments").count(), 2);
+    }
+    let output = run_c(script);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(stderr(&output).matches("too many arguments").count(), 1);
 }
 
 #[test]

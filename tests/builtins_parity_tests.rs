@@ -1118,6 +1118,20 @@ fn hash_option_precedence_paths_and_reusable_output_match_bash() {
 }
 
 #[test]
+fn shift_distinguishes_bad_numbers_and_fatal_extra_arguments() {
+    check(&[
+        ("set -- a b; shift --help >/dev/null; echo $?:$#; shift -- --help; echo $?:$#", "2:2\n1:2\n", 0),
+        ("set -- a b; shift -1; echo $?:$*; shift -9223372036854775808; echo $?:$*", "1:a b\n1:a b\n", 0),
+        ("set -- a b; shift 9223372036854775808 x; echo $?:$*; shift -9223372036854775809; echo $?:$*", "1:a b\n1:a b\n", 0),
+        ("set -- a b; shift ''; echo $?:$*; shift 1x two; echo $?:$*; shift '1\n'; echo $?:$*", "1:a b\n1:a b\n1:a b\n", 0),
+        ("shift 1 2; echo unreachable", "", 1),
+        ("shift 1 2 || echo unreachable; echo after", "", 1),
+        ("f() { shift 1 2; echo unreachable; }; f a b; echo after", "", 1),
+        ("(shift 1 2); echo $?:after", "1:after\n", 0),
+    ]);
+}
+
+#[test]
 fn alias_options_names_and_removal_match_bash() {
     check(&[
         (

@@ -1,6 +1,6 @@
 # Bash 5.2 stable contract
 
-This mandatory 65-case Linux CI gate is separate from the host-dependent
+This mandatory 68-case Linux CI gate is separate from the host-dependent
 1,269-probe corpus. It has no allowlist. It covers byte-level behavior,
 including function attributes, EXIT redirections, errexit, arithmetic,
 read field splitting, integer whitespace, option flags, literal output,
@@ -13,6 +13,8 @@ The separate `scripts/check_printf.py --version-cases` audit also covers
 the default Bash 5.3 behavior.
 Array fixtures also cover appends after deletions and the highest signed index.
 Alias fixtures cover saved definitions, invalid names and literal option names.
+The `shift` cases check decimal operands, argument preservation on failure
+and control flow after extra operands inside a function.
 Bash must identify as 5.2.x or the gate fails (Ubuntu 24.04); its exact patch banner
 is printed. Both shells receive the same clean environment and isolated working
 directory. Raw stdout/stderr bytes and exit status are compared. Selected fixtures

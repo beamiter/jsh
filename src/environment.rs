@@ -281,6 +281,9 @@ pub enum AbortKind {
     /// An assignment or index calculation stopped. A command string ends;
     /// file input skips to its next line after unwinding nested execution.
     AssignmentArithmetic,
+    /// Extra shift operands discard the outer command line, or the whole
+    /// program for -c, even when the error occurs inside a function.
+    ShiftUsage,
     /// End the program.
     Fatal,
     /// End the program, with status 127 for a `-c` string: an unset
@@ -757,7 +760,7 @@ impl ShellState {
             AbortKind::Fatal | AbortKind::Unbound => true,
             AbortKind::Line | AbortKind::AssignmentExpansion => self.shell_opts.errexit,
             AbortKind::Arithmetic => false,
-            AbortKind::AssignmentArithmetic => {
+            AbortKind::AssignmentArithmetic | AbortKind::ShiftUsage => {
                 self.abort_to_outer_line = true;
                 self.command_string
             }

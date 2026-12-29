@@ -359,5 +359,20 @@
     "name": "alias_invalid_name_continues",
     "script": "alias 'bad name=x' 'a/b=y' 'good-name=z' 2>/dev/null; echo $?; alias",
     "files": []
+  },
+  {
+    "name": "shift_decimal_and_terminator",
+    "script": "set -- a 'b c' d; shift -- -0; echo \"$?:$#:$*\"; shift $'\\n+01\\t'; echo \"$?:$#:$*\"; shift --; echo \"$?:$#:$*\"",
+    "files": []
+  },
+  {
+    "name": "shift_range_preserves_arguments",
+    "script": "set -- first '' tail; shift 4; echo \"$?:$#:$1:$2:$3\"; shift 9223372036854775807; echo \"$?:$#:$*\"; shift 3; shift; echo \"$?:$#\"",
+    "files": []
+  },
+  {
+    "name": "shift_extra_arguments_in_function",
+    "script": "f() { shift -- 1 extra 2>/dev/null || echo unexpected; }; f one two; echo unreachable",
+    "files": []
   }
 ]

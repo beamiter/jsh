@@ -170,6 +170,25 @@ impl Drop for TerminalShell {
 }
 
 #[test]
+fn shift_usage_error_aborts_only_the_current_prompt() {
+    let mut shell = TerminalShell::start();
+    for command in [
+        "shift 1 2",
+        "command shift 1 2",
+        "builtin shift 1 2",
+        "f() { shift 1 2; echo bad >ran; }; f x y",
+    ] {
+        shell.send(&format!("{command}; echo bad >ran\r"));
+        shell.expect("shift: too many arguments");
+        shell.expect(PROMPT_READY);
+        assert!(!shell.home.path().join("ran").exists(), "{command}");
+        shell.send("echo next:$?\r");
+        shell.expect("next:1\r\n");
+        shell.expect(PROMPT_READY);
+    }
+}
+
+#[test]
 fn explicit_descriptor_redirections_leave_the_editor_usable() {
     let mut shell = TerminalShell::start();
     shell.send("exec 3> redirected 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- 10>&- 11>&-\r");
