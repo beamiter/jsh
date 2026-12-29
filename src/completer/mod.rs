@@ -13,7 +13,7 @@ mod tables;
 
 pub(crate) use ranking::matches_subsequence;
 pub use ranking::{common_prefix, filter_completions, fuzzy_match_score, match_positions};
-use ranking::{lowered, promote_accepted, rank_prefix_then_fuzzy};
+use ranking::{lowered, promote_accepted, rank_prefix_then_fuzzy, top_matches};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -4117,30 +4117,12 @@ fn complete_command(
         extra = complete_path(prefix, state);
     }
 
-    let mut scored: Vec<(&Completion, i32)> = candidates
-        .iter()
-        .chain(extra.iter())
-        .filter(|candidate| {
-            include_context_only
-                || crate::command_catalog::get(&candidate.text)
-                    .is_none_or(|command| command.is_builtin())
-                || state.command_in_path(&candidate.text)
-        })
-        .map(|candidate| (candidate, fuzzy_match_score(&candidate.text, prefix)))
-        .filter(|(_, score)| *score > 0)
-        .collect();
-    scored.sort_by(|a, b| {
-        b.1.cmp(&a.1)
-            .then_with(|| a.0.text.len().cmp(&b.0.text.len()))
-    });
-
-    let mut seen = std::collections::HashSet::new();
-    scored
-        .into_iter()
-        .filter(|(candidate, _)| seen.insert(candidate.text.as_str()))
-        .take(50)
-        .map(|(candidate, _)| candidate.clone())
-        .collect()
+    top_matches(candidates.iter().chain(&extra), prefix, true, |candidate| {
+        include_context_only
+            || crate::command_catalog::get(&candidate.text)
+                .is_none_or(|command| command.is_builtin())
+            || state.command_in_path(&candidate.text)
+    })
 }
 
 fn buffer_contains_pipeline(buffer: &str) -> bool {
@@ -4661,20 +4643,7 @@ fn complete_variable(prefix: &str, state: &ShellState) -> Vec<Completion> {
         built
     });
 
-    let mut scored: Vec<(&Completion, i32)> = candidates
-        .iter()
-        .map(|candidate| (candidate, fuzzy_match_score(&candidate.text, prefix)))
-        .filter(|(_, score)| *score > 0)
-        .collect();
-    scored.sort_by(|a, b| {
-        b.1.cmp(&a.1)
-            .then_with(|| a.0.text.len().cmp(&b.0.text.len()))
-    });
-    scored
-        .into_iter()
-        .take(50)
-        .map(|(candidate, _)| candidate.clone())
-        .collect()
+    top_matches(candidates.iter(), prefix, false, |_| true)
 }
 
 fn build_variable_candidates(state: &ShellState) -> Vec<Completion> {

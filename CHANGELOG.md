@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Incremental search and large inputs
+
+- Update ASCII history matches in place. Check scoring and highlights
+  against a scalar scan for every split of the test queries.
+- Bound command and variable completion ranking to 50 candidates while
+  preserving tie order and command deduplication.
+- Search long `read` fields for up to three ASCII separators in one byte
+  scan when no escapes remain.
+- Stream `headers` after consuming the column names. A following `first`
+  or `take` can stop before later records or errors are reached.
+
 ### Interactive search, structured records and timed reads
 
 - Resume Ctrl-R searches in multilingual commands at the last matched

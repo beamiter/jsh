@@ -157,6 +157,49 @@ fn walk_matches(text: &str, pattern: &str, mut matched: impl FnMut(usize, usize)
     })
 }
 
+/// Commands and variables expose at most 50 rows. Keep only contenders
+/// while scanning the cached list, cloning the winners once at the end.
+/// Insert after equal keys to preserve the source order of tied results.
+pub(super) fn top_matches<'a>(
+    candidates: impl Iterator<Item = &'a Completion>,
+    pattern: &str,
+    unique_names: bool,
+    mut eligible: impl FnMut(&Completion) -> bool,
+) -> Vec<Completion> {
+    const LIMIT: usize = 50;
+    let mut best: Vec<(_, &Completion)> = Vec::new();
+    for candidate in candidates {
+        let score = fuzzy_match_score(&candidate.text, pattern);
+        if score == 0 {
+            continue;
+        }
+        let key = (std::cmp::Reverse(score), candidate.text.len());
+        if best.len() == LIMIT && best.last().is_some_and(|(worst, _)| *worst <= key) {
+            continue;
+        }
+        if !eligible(candidate) {
+            continue;
+        }
+        let index = best.partition_point(|(other, _)| *other <= key);
+        // Duplicates have the same rank. An evicted name can never make
+        // the cut again, so only the selected names need to be checked.
+        if unique_names
+            && best[..index]
+                .iter()
+                .rev()
+                .take_while(|(other, _)| *other == key)
+                .any(|(_, item)| item.text == candidate.text)
+        {
+            continue;
+        }
+        if best.len() == LIMIT {
+            best.pop();
+        }
+        best.insert(index, (key, candidate));
+    }
+    best.into_iter().map(|(_, item)| item.clone()).collect()
+}
+
 /// Prefix matches in their source order when any exist; otherwise
 /// fuzzy-ranked subsequence matches, so `git chk<TAB>` still finds checkout
 /// without prefix matches losing their curated order.
@@ -164,7 +207,10 @@ pub(super) fn rank_prefix_then_fuzzy(
     completions: Vec<Completion>,
     pattern: &str,
 ) -> Vec<Completion> {
-    if pattern.is_empty() || completions.iter().any(|c| c.text.starts_with(pattern)) {
+    if pattern.is_empty() {
+        return completions;
+    }
+    if completions.iter().any(|c| c.text.starts_with(pattern)) {
         completions
             .into_iter()
             .filter(|c| c.text.starts_with(pattern))
@@ -201,6 +247,41 @@ pub fn filter_completions(completions: Vec<Completion>, pattern: &str) -> Vec<Co
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_ranking_matches_full_stable_sort() {
+        let candidates: Vec<_> = (0..1500)
+            .map(|i| {
+                let stem = ["other", "checkout", "cache", "cmd", "cherry", "中"][i % 6];
+                let text = format!("{stem}{}", i % 117);
+                Completion::new(text, super::super::CompletionKind::Command)
+                    .with_desc(&i.to_string())
+            })
+            .collect();
+        for pattern in ["", "c", "ch", "中", "c1", "missing"] {
+            for unique in [true, false] {
+                let eligible = |c: &Completion| !c.text.ends_with('7');
+                let selected = top_matches(candidates.iter(), pattern, unique, eligible);
+                let mut seen = std::collections::HashSet::new();
+                let expected: Vec<_> = filter_completions(candidates.clone(), pattern)
+                    .into_iter()
+                    .filter(eligible)
+                    .filter(|c| !unique || seen.insert(c.text.clone()))
+                    .take(50)
+                    .map(|c| c.description)
+                    .collect();
+                // The description uniquely identifies the original row,
+                // including which duplicate survived the cut.
+                assert_eq!(
+                    selected
+                        .into_iter()
+                        .map(|c| c.description)
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+            }
+        }
+    }
 
     #[test]
     fn ranking_and_menu_use_the_same_unicode_matches() {

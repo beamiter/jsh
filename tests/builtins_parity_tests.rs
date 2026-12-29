@@ -1170,6 +1170,32 @@ fn terminal_test_invalid_descriptors_do_not_abort_shell() {
 }
 
 #[test]
+fn read_splits_wide_fields_without_breaking_multibyte_or_escaped_separators() {
+    check(&[
+        (
+            r#"IFS=: read a b c <<< 'x\:y:雪山雪山雪山:tail'; printf '<%s>' "$a" "$b" "$c""#,
+            "<x:y><雪山雪山雪山><tail>",
+            0,
+        ),
+        (
+            r#"IFS=',:' read -ra a <<< '雪山雪山雪山:,tail'; printf '<%s>' "${a[@]}""#,
+            "<雪山雪山雪山><><tail>",
+            0,
+        ),
+        (
+            r#"read -r a b <<< $'雪山雪山雪山\t tail end  '; printf '<%s>' "$a" "$b""#,
+            "<雪山雪山雪山><tail end>",
+            0,
+        ),
+        (
+            r#"IFS=雪 read -r a b <<< '雲雲雲雲雲雲雪tail'; printf '<%s>' "$a" "$b""#,
+            "<雲雲雲雲雲雲><tail>",
+            0,
+        ),
+    ]);
+}
+
+#[test]
 fn read_splitting_preserves_escaped_unicode_and_ifs_whitespace() {
     check(&[
         (

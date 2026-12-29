@@ -3612,30 +3612,44 @@ fn vb_headers(
     _args: &[String],
     _state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
-    let vs = input.into_values()?;
-    if vs.is_empty() {
-        return Ok(PipelineData::Values(vec![]));
-    }
-    let header_row = match &vs[0] {
-        Value::List(xs) => xs.iter().map(|v| v.to_display_string()).collect::<Vec<_>>(),
+    let streaming = input.is_stream();
+    let mut rows = input.into_value_iter()?;
+    let first = rows.next();
+    crate::pipeline_data::check_stream_completion()?;
+    let names = match first {
+        None => return Ok(PipelineData::Values(Vec::new())),
+        Some(Value::List(xs)) => xs
+            .into_iter()
+            .map(|value| match value {
+                Value::String(name) => name,
+                other => other.to_display_string(),
+            })
+            .collect::<Vec<_>>(),
         _ => {
             eprintln!("headers: first row must be a list of column names");
             return Err(1);
         }
     };
-    let mut out = Vec::with_capacity(vs.len().saturating_sub(1));
-    for row in vs.into_iter().skip(1) {
-        let cells: Vec<Value> = match row {
-            Value::List(xs) => xs,
-            other => vec![other],
+    let records = rows.map(move |row| {
+        let (items, scalar) = match row {
+            Value::List(items) => (items, None),
+            other => (Vec::new(), Some(other)),
         };
-        let mut rec: IndexMap<String, Value> = IndexMap::new();
-        for (i, name) in header_row.iter().enumerate() {
-            rec.insert(name.clone(), cells.get(i).cloned().unwrap_or(Value::Null));
-        }
-        out.push(Value::Record(rec));
+        let mut cells = items.into_iter().chain(scalar);
+        Value::Record(
+            names
+                .iter()
+                .map(|name| (name.clone(), cells.next().unwrap_or(Value::Null)))
+                .collect(),
+        )
+    });
+    // Keep native table rendering, but let a following first/take/zip stop
+    // before reading unused rows from a streaming source.
+    if streaming {
+        Ok(PipelineData::DeferredValues(Box::new(records)))
+    } else {
+        Ok(PipelineData::Values(records.collect()))
     }
-    Ok(PipelineData::Values(out))
 }
 
 // ---------------------------------------------------------------------------

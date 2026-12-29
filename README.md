@@ -497,6 +497,12 @@ Field predicates (`where field op value`), `chunks N`, and
 only O(N) input rows, produce output on demand, and do not read the source when
 followed by `take 0`. Chunks include a final short group; windows contain only
 complete groups. Sizes and strides must be positive integers.
+
+`headers` consumes the first list for column names, then reads streamed rows
+on demand. For example, `range 0..10000000 | chunks 2 | headers | first 1`
+reads just two pairs. A short row gets nulls for missing cells. Errors in
+rows past the requested prefix are never evaluated.
+
 `any` and `all` stop at the first deciding result or predicate error;
 `is-empty` needs at most two input items to preserve its singleton-empty rules.
 
@@ -2123,6 +2129,14 @@ to the value benchmark. For the editor, `--case scrolled --case completion`
 exercises a command longer than the screen and a menu with 1,000 candidates.
 Use `--enter cr` or `--enter crlf` for a known terminal convention. The default
 keeps the editor's wait for a possible LF after CR.
+
+Use `--case history` with the editor benchmark to include the terminal round
+trip for Ctrl-R. To isolate the incremental matcher, run
+`python3 scripts/bench_history_search.py dc39c52 fddcaa6 HEAD --samples 63`
+in a checkout containing all three revisions. This compiles the private
+Rust matcher from each revision, rotates execution order and checks the
+aggregate score for 50,000 commands before reporting median microseconds.
+Use only trusted revisions. Replace `HEAD` with `worktree` for local changes.
 
 Add `--blocking-wait` to the pipeline benchmark to wait for each child
 with a separate 120-second alarm. This avoids polling on Python versions

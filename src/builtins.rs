@@ -2585,6 +2585,30 @@ impl<'a> ReadFields<'a> {
         }
     }
 
+    fn field_len(&self, text: &str) -> usize {
+        if self.ifs.is_empty() {
+            return text.len();
+        }
+        // Past the last escape, short ASCII separator sets can be searched
+        // as bytes: an ASCII match always lands on a UTF-8 boundary.
+        if text.len() >= 16 && self.at >= self.line.escaped.len() {
+            let bytes = text.as_bytes();
+            let sep = self.ifs.as_bytes();
+            if sep.len() <= 3 && sep.is_ascii() {
+                return match *sep {
+                    [a] => memchr::memchr(a, bytes),
+                    [a, b] => memchr::memchr2(a, b, bytes),
+                    [a, b, c] => memchr::memchr3(a, b, c, bytes),
+                    _ => None,
+                }
+                .unwrap_or(text.len());
+            }
+        }
+        text.char_indices()
+            .find(|&(offset, c)| self.ifs.contains(c) && !self.line.is_escaped(self.at + offset))
+            .map_or(text.len(), |(offset, _)| offset)
+    }
+
     /// The last name keeps inner separators but loses trailing IFS
     /// whitespace. A single field also loses its separator (`IFS=, read a`
     /// with input `x,` gives `x`).
@@ -2611,10 +2635,7 @@ impl<'a> Iterator for ReadFields<'a> {
         if text.is_empty() {
             return None;
         }
-        let end = text
-            .char_indices()
-            .find(|&(offset, c)| self.ifs.contains(c) && !self.line.is_escaped(self.at + offset))
-            .map_or(text.len(), |(offset, _)| offset);
+        let end = self.field_len(text);
         self.at += end;
         self.skip_whitespace();
         if let Some(c) = self.line.text[self.at..].chars().next() {

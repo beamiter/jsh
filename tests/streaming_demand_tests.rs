@@ -282,6 +282,68 @@ fn moving_and_selecting_columns_preserves_requested_order() {
 }
 
 #[test]
+fn headers_reads_only_the_schema_and_requested_rows() {
+    let mut state = ShellState::new(false);
+    for n in [0, 1, 2] {
+        let (source, count) = bounded_demand(2 * (n + 1));
+        let rows = apply("chunks", source, &["2"], &mut state).unwrap();
+        let records = apply("headers", rows, &[], &mut state).unwrap();
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+        let result = apply("first", records, &[&n.to_string()], &mut state).unwrap();
+        let expected = [json!({"0": 2, "1": 3}), json!({"0": 4, "1": 5})];
+        assert_eq!(json_values(result), json!(&expected[..n]));
+        assert_eq!(count.load(Ordering::Relaxed), 2 * (n + 1));
+    }
+}
+
+#[test]
+fn headers_reports_errors_only_for_consumed_rows() {
+    let run = |count| {
+        let script = format!(
+            "range 0..7 | each {{|n| 12 / (4 - $n)}} | chunks 2 | headers | first {count} | to-json"
+        );
+        Command::new(env!("CARGO_BIN_EXE_jsh"))
+            .args(["-c", &script])
+            .output()
+            .unwrap()
+    };
+    let prefix = run(1);
+    assert!(prefix.status.success());
+    assert_eq!(
+        serde_json::from_slice::<JsonValue>(&prefix.stdout).unwrap(),
+        json!([{"3": 6, "4": 12}])
+    );
+    let failure = run(2);
+    assert!(!failure.status.success());
+    assert!(failure.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("division by zero"));
+}
+
+#[test]
+fn headers_preserves_duplicate_names_scalar_rows_and_padding() {
+    let mut state = ShellState::new(false);
+    let rows = vec![
+        json!(["a", "b", "b"]),
+        json!([1, 2, {"nested": true}, 4]),
+        json!([5, 6]),
+        json!(7),
+    ]
+    .into_iter()
+    .map(Value::from_json)
+    .collect::<Vec<_>>();
+    for input in [counted(rows.clone()).0, PipelineData::Values(rows)] {
+        let result = apply("headers", input, &[], &mut state).unwrap();
+        assert_eq!(
+            json_values(result),
+            json!([{"a":1,"b":{"nested":true}},{"a":5,"b":null},{"a":7,"b":null}])
+        );
+    }
+    let (bad, count) = bounded_demand(1);
+    assert!(apply("headers", bad, &[], &mut state).is_err());
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn chunks_keep_partial_tail_and_move_rows_without_cloning_payloads() {
     let mut state = ShellState::new(false);
     let payload = Arc::new(ClosureData {

@@ -105,6 +105,12 @@ echo '[1e50, 1, 1e100, -1e50, -1e100]' | from-json | math sum
 | 每行一个 JSON 值 | `from-ndjson --strict events.jsonl \| count` | 读取到末尾，遇到错误会报告行号 |
 | 有表头的 CSV | `from-csv sales.csv \| summarize --by region sum amount` | 逐行累计，内存随分组数增长 |
 
+对由列表组成的数据流，`headers` 把首行作为列名，按需读取后续行。例如，下面的命令只读取两对数字，返回一条记录 `{"0": 2, "1": 3}`。缺少的单元格会填入 `null`，未读取的行不会触发错误。
+
+```sh
+jsh -c 'range 0..10000000 | chunks 2 | headers | first 1 | to-json'
+```
+
 完整文档与标准输入有 64 MiB 总量上限。更大的文件请直接给流式读取命令传文件名。单项记录也有大小限制。分组过多或选取很大的字段仍会占用较多内存。
 
 也可以用 `open` 按文件扩展名读取。下面的命令只需提取状态码和耗时，就能算出失败请求的总耗时为 40 毫秒。

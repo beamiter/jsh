@@ -1,3 +1,7 @@
+#[cfg(unix)]
+#[path = "support/signal.rs"]
+mod signal;
+
 use std::io::{Read, Write};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -921,13 +925,12 @@ fn term_interrupts_blocking_read_builtin() {
     use nix::sys::signal::{kill, Signal};
     use nix::unistd::Pid;
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_jsh"))
-        .args(["-c", "read value; echo SHOULD_NOT_RUN"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn jsh read builtin");
+    let mut child = signal::spawn_ready(
+        Command::new(env!("CARGO_BIN_EXE_jsh"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped()),
+        "read value; echo SHOULD_NOT_RUN",
+    );
     let input = child.stdin.take().expect("piped stdin");
     std::thread::sleep(Duration::from_millis(100));
     kill(Pid::from_raw(child.id() as i32), Signal::SIGTERM).expect("signal blocked read");
