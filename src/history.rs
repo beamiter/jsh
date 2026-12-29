@@ -218,12 +218,6 @@ impl HistorySearch {
             self.candidates.clone_from(&self.saved_candidates);
             self.saved_query.len()
         } else {
-            self.candidates.clear();
-            self.candidates.extend(
-                (0..history.len())
-                    .rev()
-                    .map(|i| (i, FuzzyProgress::default())),
-            );
             0
         };
         self.query = lower;
@@ -751,11 +745,23 @@ impl History {
         candidates: Option<&mut Vec<(usize, FuzzyProgress)>>,
     ) -> Vec<HistoryMatch> {
         let mut results: Vec<(i32, &HistoryEntry)> = Vec::with_capacity(MAX_FUZZY_RESULTS);
+        // For one new ASCII key, compute both cases once for all rows.
+        // Pasted suffixes and Unicode commands use the general matcher.
+        let key = match &query[prefix..] {
+            [ch] if ch.is_ascii() => Some((*ch as u8, ch.to_ascii_uppercase() as u8)),
+            _ => None,
+        };
         let mut consider = |index: usize, progress: &mut FuzzyProgress| {
             let entry = &self.entries[index].entry;
-            let Some(()) = progress.extend(query, prefix, &entry.command, |_| {}) else {
-                return false;
+            let matched = match key {
+                Some((lower, upper)) if progress.is_ascii_cursor(&entry.command) => {
+                    progress.advance_ascii_key(prefix, entry.command.as_bytes(), lower, upper)
+                }
+                _ => progress.extend(query, prefix, &entry.command, |_| {}),
             };
+            if matched.is_none() {
+                return false;
+            }
             let score = progress.score;
             if results.len() == MAX_FUZZY_RESULTS && results[MAX_FUZZY_RESULTS - 1].0 >= score {
                 return true;
@@ -776,7 +782,20 @@ impl History {
             true
         };
         if let Some(rows) = candidates {
-            rows.retain_mut(|(index, progress)| consider(*index, progress));
+            if prefix == 0 {
+                // Build the first list directly from hits. A miss never
+                // needs a candidate slot or an initialized cursor.
+                rows.clear();
+                rows.reserve(self.len());
+                for index in (0..self.len()).rev() {
+                    let mut progress = FuzzyProgress::default();
+                    if consider(index, &mut progress) {
+                        rows.push((index, progress));
+                    }
+                }
+            } else {
+                rows.retain_mut(|(index, progress)| consider(*index, progress));
+            }
         } else {
             for index in (0..self.len()).rev() {
                 consider(index, &mut FuzzyProgress::default());
@@ -1302,6 +1321,35 @@ struct FuzzyProgress {
 }
 
 impl FuzzyProgress {
+    // A nonzero ASCII cursor already implies the entire command was ASCII.
+    #[inline]
+    fn is_ascii_cursor(&self, command: &str) -> bool {
+        self.unicode_byte == 0 && (self.next != 0 || command.is_ascii())
+    }
+
+    #[inline]
+    fn advance_ascii_key(
+        &mut self,
+        prefix: usize,
+        bytes: &[u8],
+        lower: u8,
+        upper: u8,
+    ) -> Option<()> {
+        let index = self.next
+            + bytes[self.next..]
+                .iter()
+                .position(|&byte| byte == lower || byte == upper)?;
+        if prefix == 0 {
+            *self = Self::new(bytes.len());
+        }
+        self.record(
+            prefix,
+            index,
+            index == 0 || !bytes[index - 1].is_ascii_alphanumeric(),
+        );
+        Some(())
+    }
+
     // Update surviving candidates in place. A miss may leave partial
     // progress, which the caller discards along with the candidate.
     #[inline]
@@ -1312,7 +1360,7 @@ impl FuzzyProgress {
         command: &str,
         mut on_match: impl FnMut(usize),
     ) -> Option<()> {
-        if self.unicode_byte != 0 || (self.next == 0 && !command.is_ascii()) {
+        if !self.is_ascii_cursor(command) {
             *self = self.extend_unicode(query, prefix, command, on_match)?;
             return Some(());
         }
@@ -1710,6 +1758,39 @@ mod tests {
         }
         // Three word starts, two adjacent matches and two exact prefix matches.
         assert_eq!(progress.score, 100 - 15 + 3 * 3 + 2 * 5 + 2 * 2);
+    }
+
+    #[test]
+    fn ascii_key_matches_general_scan_for_printable_bytes_and_boundaries() {
+        // Punctuation must not alias characters that differ only by bit 5.
+        for ch in b' '..=b'~' {
+            let lower = ch.to_ascii_lowercase();
+            let upper = ch.to_ascii_uppercase();
+            for byte in b' '..=b'~' {
+                let command = format!("X{}-{}", char::from(byte), char::from(upper));
+                let query = ['x', char::from(lower)];
+                let mut key = FuzzyProgress::default();
+                for (prefix, needle) in [b'x', lower].into_iter().enumerate() {
+                    key.advance_ascii_key(
+                        prefix,
+                        command.as_bytes(),
+                        needle,
+                        needle.to_ascii_uppercase(),
+                    )
+                    .unwrap();
+                    let mut fresh = FuzzyProgress::default();
+                    fresh
+                        .extend(&query[..=prefix], 0, &command, |_| {})
+                        .unwrap();
+                    assert_eq!(
+                        (key.next, key.score),
+                        (fresh.next, fresh.score),
+                        "{command} {ch}"
+                    );
+                }
+                assert!(key.advance_ascii_key(2, command.as_bytes(), 0, 0).is_none());
+            }
+        }
     }
 
     #[test]
