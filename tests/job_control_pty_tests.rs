@@ -259,6 +259,39 @@ fn history_search_recall_pages_recent_results_and_waits_for_a_second_enter() {
 }
 
 #[test]
+fn completion_pages_and_search_edits_leave_submission_to_enter() {
+    let mut shell = TerminalShell::start_with_size(&[("JSH_TERMINAL_ENTER", "cr")], 10, 80);
+    for n in 0..16 {
+        File::create(shell.home.path().join(format!("demo_{n:02}"))).unwrap();
+    }
+    // A ten-row terminal has five candidates per page. End then PageUp
+    // previews item 10. Home then PageDown must preview item 05.
+    shell.send("echo demo_\t\x1b[F\x1b[5~");
+    shell.expect("11/16 matches");
+    shell.send("\x1b[H\x1b[6~");
+    shell.expect("6/16 matches");
+    shell.send("\r> chosen\r");
+    shell.expect(PROMPT_READY);
+    assert_eq!(
+        std::fs::read_to_string(shell.home.path().join("chosen")).unwrap(),
+        "demo_05\n"
+    );
+
+    shell.send("echo second\r");
+    shell.expect(PROMPT_READY);
+    shell.send("\x12missing");
+    shell.expect("[0/0]");
+    shell.send("\x15");
+    shell.expect("[1/2]");
+    shell.send("echo bogus\x17second\r > recalled\r");
+    shell.expect(PROMPT_READY);
+    assert_eq!(
+        std::fs::read_to_string(shell.home.path().join("recalled")).unwrap(),
+        "second\n"
+    );
+}
+
+#[test]
 fn history_search_reconsiders_candidates_after_paste_erase_and_case_change() {
     let mut shell = TerminalShell::start_with_env(&[("JSH_TERMINAL_ENTER", "cr")]);
     for text in ["git ΟΣΑ", "git ΟΣ", "git status"] {

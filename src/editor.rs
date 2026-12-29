@@ -797,6 +797,21 @@ impl Editor {
             return self.dispatch_key(key, state, history);
         }
 
+        // A page jump previews an entry in the filtered list. It must
+        // neither commit the old preview nor checkpoint the draft.
+        if let Some(menu) = &mut self.completion_menu {
+            if let Some(target) = page_selection(
+                key.code,
+                menu.selected,
+                menu.matches.len(),
+                menu.visible(self.terminal_height),
+            ) {
+                menu.selected = target;
+                self.step_completion_menu(0);
+                return Ok(KeyAction::Continue);
+            }
+        }
+
         // A menu preview changes only the displayed spelling. In particular,
         // do not drop earlier undo history when a draft exceeds the byte cap.
         if self.completion_menu.is_some()
@@ -1491,6 +1506,10 @@ impl Editor {
         let search = self.search_mode.as_mut().unwrap();
         let count = search.rich_results.len();
         let page = SearchMode::page_size(self.terminal_width, self.terminal_height);
+        if let Some(target) = page_selection(key.code, search.selected, count, page) {
+            search.selected = target;
+            return Ok(KeyAction::Continue);
+        }
         match (key.code, key.modifiers) {
             (KeyCode::Enter, _) => {
                 // A resize can hide all results. Never accept an invisible row.
@@ -1513,11 +1532,20 @@ impl Editor {
             (KeyCode::Down, _) | (KeyCode::Char('n'), KeyModifiers::CONTROL) => {
                 search.selected = (search.selected + 1).min(count.saturating_sub(1));
             }
-            (KeyCode::Home, _) => search.selected = 0,
-            (KeyCode::End, _) => search.selected = count.saturating_sub(1),
-            (KeyCode::PageUp, _) => search.selected = search.selected.saturating_sub(page),
-            (KeyCode::PageDown, _) => {
-                search.selected = (search.selected + page).min(count.saturating_sub(1));
+            (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
+                if !search.query.is_empty() {
+                    search.query.clear();
+                    search.refresh(history);
+                }
+            }
+            (KeyCode::Char('w'), KeyModifiers::CONTROL)
+            | (KeyCode::Backspace, KeyModifiers::ALT) => {
+                if !search.query.is_empty() {
+                    search
+                        .query
+                        .truncate(Self::previous_word_start(&search.query));
+                    search.refresh(history);
+                }
             }
             (KeyCode::Char('r'), KeyModifiers::CONTROL) => {
                 if count > 0 {
@@ -3168,10 +3196,13 @@ impl Editor {
         } else {
             self.next_grapheme_boundary()
         };
+        Self::previous_word_start(&self.buffer[..end])
+    }
+
+    fn previous_word_start(text: &str) -> usize {
         // A trailing slash belongs to the preceding path component.
         // Stopping just after it would make the next Ctrl-W a no-op.
-        self.buffer[..end]
-            .grapheme_indices(true)
+        text.grapheme_indices(true)
             .rev()
             .skip_while(|(_, g)| g.starts_with(char::is_whitespace))
             .skip_while(|(_, g)| g.starts_with('/'))
@@ -3646,6 +3677,17 @@ fn word_end(text: &str, gap: fn(char) -> bool) -> usize {
         .map_or(text.len(), |(index, _)| index)
 }
 
+fn page_selection(key: KeyCode, selected: usize, count: usize, page: usize) -> Option<usize> {
+    let last = count.saturating_sub(1);
+    match key {
+        KeyCode::Home => Some(0),
+        KeyCode::End => Some(last),
+        KeyCode::PageUp => Some(selected.saturating_sub(page)),
+        KeyCode::PageDown => Some((selected + page).min(last)),
+        _ => None,
+    }
+}
+
 fn pop_grapheme(text: &mut String) -> bool {
     let Some((start, _)) = text.grapheme_indices(true).next_back() else {
         return false;
@@ -3688,6 +3730,36 @@ fn history_panel_fragments(
 ) -> (Vec<(String, bool)>, usize) {
     use std::borrow::Cow;
     let mut fragments: Vec<(String, bool)> = Vec::new();
+    // The next printable byte after the last displayed ASCII character
+    // proves it isn't followed by a combining mark. Never scan more than
+    // a screenful just to decide how to render a long command.
+    let width = value.len().min(max_width);
+    if value.as_bytes()[..width]
+        .iter()
+        .all(|b| (b' '..=b'~').contains(b))
+    {
+        let truncated = width < value.len() && width > 0;
+        let end = width - usize::from(truncated);
+        let mut start = 0;
+        for &hit in matched_indices.iter().take_while(|&&i| i < end) {
+            if hit > start {
+                fragments.push((value[start..hit].to_owned(), false));
+            }
+            if let Some((run, true)) = fragments.last_mut() {
+                run.push(char::from(value.as_bytes()[hit]));
+            } else {
+                fragments.push((value[hit..hit + 1].to_owned(), true));
+            }
+            start = hit + 1;
+        }
+        if start < end {
+            fragments.push((value[start..end].to_owned(), false));
+        }
+        if truncated {
+            fragments.push(("…".to_owned(), false));
+        }
+        return (fragments, width);
+    }
     let mut width = 0;
     let mut index = 0;
 
@@ -5109,6 +5181,48 @@ mod tests {
     }
 
     #[test]
+    fn paging_filtered_completions_previews_without_editing_the_draft() {
+        use crate::environment::EditingMode;
+        for mode in [EditingMode::Emacs, EditingMode::Vi] {
+            let (_dir, mut editor, mut state, mut history) = vi_test_editor("git cx tail", 6);
+            state.editing_mode = mode;
+            editor.vi_mode = ViMode::Insert;
+            editor.terminal_height = 6;
+            let mut menu = menu_of(&["c0", "cx1", "cx2", "c3", "cx4", "cx5", "cx6"], "cx");
+            menu.refilter(false);
+            editor.completion_menu = Some(menu);
+            for (key, item) in [
+                (KeyCode::PageDown, "cx5"),
+                (KeyCode::PageDown, "cx6"),
+                (KeyCode::PageUp, "cx2"),
+                (KeyCode::PageUp, "cx1"),
+                (KeyCode::End, "cx6"),
+                (KeyCode::Home, "cx1"),
+            ] {
+                editor
+                    .handle_key(key.into(), &mut state, &mut history)
+                    .unwrap();
+                assert_eq!(editor.buffer, format!("git {item} tail"));
+                assert_eq!(editor.cursor, 4 + item.len());
+                assert!(editor.edits.undo.states.is_empty());
+            }
+            editor
+                .handle_key(KeyCode::Esc.into(), &mut state, &mut history)
+                .unwrap();
+            assert_eq!(editor.buffer, "git cx tail");
+            // Escape also returns Vi to normal mode on the last typed character.
+            assert_eq!(
+                editor.cursor,
+                if state.editing_mode == EditingMode::Vi {
+                    5
+                } else {
+                    6
+                }
+            );
+        }
+    }
+
+    #[test]
     fn readline_history_keys_scroll_the_open_completion_menu() {
         let (_dir, mut editor, mut state, mut history) = vi_test_editor("git ch", 6);
         editor.vi_mode = ViMode::Insert;
@@ -5354,6 +5468,50 @@ mod tests {
         editor.restore_edit(false, false);
         assert_eq!(editor.buffer, "草稿");
         assert_eq!(editor.cursor, "草".len());
+    }
+
+    #[test]
+    fn search_word_erase_and_clear_refresh_without_editing_the_draft() {
+        let (dir, mut editor, mut state, _) = vi_test_editor("draft", 2);
+        let mut history = History::new_for_test(10, dir.path().join("history"));
+        history.add("echo path/雪");
+        history.add("pwd");
+        editor.search_mode = Some(SearchMode::open(&history));
+        editor
+            .search_mode
+            .as_mut()
+            .unwrap()
+            .paste("echo path/👍🏽  ", &history);
+        for (key, query, count) in [
+            (
+                KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+                "echo path/",
+                1,
+            ),
+            (
+                KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT),
+                "echo ",
+                1,
+            ),
+            (
+                KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+                "",
+                2,
+            ),
+            (
+                KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+                "",
+                2,
+            ),
+        ] {
+            editor.handle_key(key, &mut state, &mut history).unwrap();
+            let panel = editor.search_mode.as_ref().unwrap();
+            assert_eq!(panel.query, query);
+            assert_eq!(panel.rich_results.len(), count);
+            assert_eq!(panel.selected, 0);
+            assert_eq!((editor.buffer.as_str(), editor.cursor), ("draft", 2));
+            assert!(editor.edits.undo.states.is_empty());
+        }
     }
 
     #[test]
@@ -6788,6 +6946,29 @@ mod tests {
         let output = "x".repeat(MAX_AI_EXECUTION_OUTPUT_BYTES);
 
         assert_eq!(bounded_ai_execution_output(output.clone()), output);
+    }
+
+    #[test]
+    fn history_panel_ascii_runs_stop_before_truncation_and_combining_marks() {
+        assert_eq!(
+            history_panel_fragments("deploy --east", &[0, 1, 3, 7, 12], 8),
+            (
+                vec![
+                    ("de".into(), true),
+                    ("p".into(), false),
+                    ("l".into(), true),
+                    ("oy ".into(), false),
+                    ("…".into(), false)
+                ],
+                8
+            )
+        );
+        assert_eq!(history_panel_text("echo", 0), (String::new(), 0));
+        assert_eq!(history_panel_text("echo", 1), ("…".into(), 1));
+        assert_eq!(
+            history_panel_text("ae\u{301}bc", 3),
+            ("ae\u{301}…".into(), 3)
+        );
     }
 
     #[test]

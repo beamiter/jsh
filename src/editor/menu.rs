@@ -55,7 +55,7 @@ impl CompletionMenu {
         });
     }
 
-    fn visible(&self, term_height: u16) -> usize {
+    pub(super) fn visible(&self, term_height: u16) -> usize {
         (usize::from(term_height) / 2).min(self.matches.len())
     }
 
