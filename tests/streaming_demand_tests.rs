@@ -225,6 +225,63 @@ fn finite_windows_match_slice_semantics_for_every_stride() {
 }
 
 #[test]
+fn window_retains_only_rows_needed_by_the_next_window() {
+    let mut state = ShellState::new(false);
+    for stride in [1, 2, 3, 5] {
+        let payload = Arc::new(ClosureData {
+            params: vec![],
+            body_src: String::new(),
+            captured: HashMap::new(),
+        });
+        let source = std::iter::repeat(Value::Closure(Arc::clone(&payload)));
+        let output = apply(
+            "window",
+            PipelineData::Stream(Box::new(source)),
+            &["3", "-s", &stride.to_string()],
+            &mut state,
+        )
+        .unwrap();
+        let mut windows = output.into_value_iter().unwrap();
+        for _ in 0..3 {
+            let window = windows.next().unwrap();
+            // One reference each in the test and source, three in the
+            // result, and only overlapping rows in the iterator.
+            assert_eq!(
+                Arc::strong_count(&payload),
+                5 + 3usize.saturating_sub(stride)
+            );
+            drop(window);
+        }
+    }
+}
+
+#[test]
+fn moving_and_selecting_columns_preserves_requested_order() {
+    let mut state = ShellState::new(false);
+    for (name, args, expected) in [
+        ("move", vec!["a", "--before", "a"], "abc"),
+        ("move", vec!["b", "--after", "b"], "abc"),
+        ("move", vec!["a", "--before", "c"], "bac"),
+        ("move", vec!["c", "--after", "a"], "acb"),
+        ("move", vec!["a", "--after", "missing"], "bca"),
+        ("select", vec!["c", "missing", "a", "c"], "ca"),
+    ] {
+        let row = Value::from_json(json!({"a": 1, "b": 2, "c": 3}));
+        let (input, count) = counted(vec![row]);
+        let output = apply(name, input, &args, &mut state).unwrap();
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        let rows = output.into_values().unwrap();
+        let [Value::Record(record)] = rows.as_slice() else {
+            panic!("expected a single record");
+        };
+        assert_eq!(
+            record.keys().map(String::as_str).collect::<String>(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn chunks_keep_partial_tail_and_move_rows_without_cloning_payloads() {
     let mut state = ShellState::new(false);
     let payload = Arc::new(ClosureData {

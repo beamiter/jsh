@@ -32,72 +32,41 @@ pub fn common_prefix(completions: &[Completion]) -> String {
     prefix.to_owned()
 }
 
-/// Fuzzy match score: higher is better
-/// 精确前缀匹配最高分，然后是首字母匹配，最后是子字符串匹配
+/// A prefix always outranks a fuzzy hit. Reserve zero for misses, even
+/// for a match near the end of a long path or command line.
 pub fn fuzzy_match_score(text: &str, pattern: &str) -> i32 {
-    fuzzy_match_score_lowered(text, &lowered(pattern))
+    const EXACT: i32 = 1000;
+    const MAX_FUZZY: i32 = 750;
+    if pattern.is_empty() {
+        return EXACT;
+    }
+    let mut count = 0;
+    let mut end = 0;
+    let mut score = 500_i64;
+    if !walk_matches(text, pattern, |pos, _| {
+        score += 10;
+        if pos == end && end != 0 {
+            score += 5; // contiguous run
+        }
+        score -= pos.saturating_sub(end.max(1)) as i64;
+        end = pos + 1;
+        count += 1;
+    }) {
+        return 0;
+    }
+    if end == count {
+        let suffix = text.len().saturating_sub(pattern.len());
+        return EXACT - suffix.min((EXACT - MAX_FUZZY - 1) as usize) as i32;
+    }
+    score.clamp(1, i64::from(MAX_FUZZY)) as i32
 }
 
-/// Lowercase only when something is actually uppercase. Candidate lists are
-/// mostly lowercase command, file and branch names, and this runs once per
-/// candidate per keystroke — the allocation is the cost, not the comparison.
+/// Borrow lowercase ASCII filenames during case-insensitive path fallback.
 pub(super) fn lowered(text: &str) -> std::borrow::Cow<'_, str> {
     if text.bytes().any(|byte| byte.is_ascii_uppercase()) || !text.is_ascii() {
         std::borrow::Cow::Owned(text.to_lowercase())
     } else {
         std::borrow::Cow::Borrowed(text)
-    }
-}
-
-/// [`fuzzy_match_score`] with the pattern already lowercased, so a ranking
-/// pass over many candidates lowercases it once rather than once per item.
-pub(super) fn fuzzy_match_score_lowered(text: &str, pattern_lower: &str) -> i32 {
-    if pattern_lower.is_empty() {
-        return 1000; // Empty pattern matches everything with high score
-    }
-
-    let text_lower = lowered(text);
-
-    // Exact prefix match: highest score
-    if text_lower.starts_with(pattern_lower) {
-        return 1000 - (text_lower.len() as i32 - pattern_lower.len() as i32).abs();
-    }
-
-    // Check if all characters of pattern exist in text in order
-    let mut pattern_chars = pattern_lower.chars().peekable();
-    let mut last_match_pos = 0;
-    let mut match_count = 0;
-    let mut gap_penalty = 0;
-    let mut previous_matched = false;
-
-    for (pos, text_char) in text_lower.chars().enumerate() {
-        let Some(&pattern_char) = pattern_chars.peek() else {
-            break;
-        };
-        if text_char != pattern_char {
-            previous_matched = false;
-            continue;
-        }
-        pattern_chars.next();
-        match_count += 1;
-
-        // Penalty for gaps between matches
-        gap_penalty += pos.saturating_sub(last_match_pos).saturating_sub(1) as i32;
-        last_match_pos = pos;
-
-        // Bonus for a run: this position matched and so did the one before,
-        // which is what makes `chk` prefer checkout over cherry-pick.
-        if previous_matched {
-            gap_penalty = gap_penalty.saturating_sub(5);
-        }
-        previous_matched = true;
-    }
-
-    if match_count == pattern_lower.chars().count() {
-        // All characters matched, score based on gaps and position
-        500 + (match_count as i32 * 10) - gap_penalty
-    } else {
-        0 // No match
     }
 }
 
@@ -140,7 +109,7 @@ pub(super) fn promote_accepted(completions: Vec<Completion>, cmd: &str) -> Vec<C
 /// no offsets rather than a partial run.
 pub fn match_positions(text: &str, pattern: &str) -> Vec<usize> {
     let mut positions = Vec::new();
-    if walk_matches(text, pattern, |offset| positions.push(offset)) {
+    if walk_matches(text, pattern, |_, offset| positions.push(offset)) {
         positions
     } else {
         Vec::new()
@@ -150,31 +119,42 @@ pub fn match_positions(text: &str, pattern: &str) -> Vec<usize> {
 /// Filter the menu without allocating highlight positions for offscreen
 /// candidates. An empty query restores all candidates from the original Tab.
 pub(crate) fn matches_subsequence(text: &str, pattern: &str) -> bool {
-    if text.is_ascii() && pattern.is_ascii() {
-        let mut bytes = text.bytes();
-        return pattern
-            .bytes()
-            .all(|wanted| bytes.any(|ch| ch.eq_ignore_ascii_case(&wanted)));
-    }
-    walk_matches(text, pattern, |_| {})
+    walk_matches(text, pattern, |_, _| {})
 }
 
-fn walk_matches(text: &str, pattern: &str, mut matched: impl FnMut(usize)) -> bool {
-    // Offsets must index the original text, and lowercasing can change a
-    // character's length, so the walk stays on the original and folds case
-    // one character at a time.
-    let fold = |ch: char| ch.to_lowercase().next().unwrap_or(ch);
-    let mut pattern_chars = pattern.chars().map(fold).peekable();
-    for (offset, ch) in text.char_indices() {
-        let Some(&wanted) = pattern_chars.peek() else {
-            break;
-        };
-        if fold(ch) == wanted {
-            pattern_chars.next();
-            matched(offset);
+/// Report both scalar positions for scoring and byte offsets for rendering.
+/// Fold one character at a time so a lowercase expansion (e.g. İ) cannot
+/// introduce a match that the editor has no corresponding glyph to mark.
+fn walk_matches(text: &str, pattern: &str, mut matched: impl FnMut(usize, usize)) -> bool {
+    if text.is_ascii() && pattern.is_ascii() {
+        if pattern.len() > text.len() {
+            return false;
         }
+        let mut bytes = text.bytes().enumerate();
+        return pattern.bytes().all(|wanted| {
+            let Some((pos, _)) = bytes.find(|(_, ch)| ch.eq_ignore_ascii_case(&wanted)) else {
+                return false;
+            };
+            matched(pos, pos);
+            true
+        });
     }
-    pattern_chars.peek().is_none()
+
+    let fold = |ch: char| {
+        if ch.is_ascii() {
+            ch.to_ascii_lowercase()
+        } else {
+            ch.to_lowercase().next().unwrap_or(ch)
+        }
+    };
+    let mut chars = text.char_indices().enumerate();
+    pattern.chars().map(fold).all(|wanted| {
+        let Some((pos, (offset, _))) = chars.find(|(_, (_, ch))| fold(*ch) == wanted) else {
+            return false;
+        };
+        matched(pos, offset);
+        true
+    })
 }
 
 /// Prefix matches in their source order when any exist; otherwise
@@ -196,11 +176,10 @@ pub(super) fn rank_prefix_then_fuzzy(
 
 /// Filter completions using fuzzy matching
 pub fn filter_completions(completions: Vec<Completion>, pattern: &str) -> Vec<Completion> {
-    let pattern_lower = lowered(pattern);
     let mut scored: Vec<(Completion, i32)> = completions
         .into_iter()
         .map(|c| {
-            let score = fuzzy_match_score_lowered(&c.text, &pattern_lower);
+            let score = fuzzy_match_score(&c.text, pattern);
             (c, score)
         })
         .filter(|(_, score)| *score > 0)
@@ -217,4 +196,35 @@ pub fn filter_completions(completions: Vec<Completion>, pattern: &str) -> Vec<Co
     });
 
     scored.into_iter().map(|(c, _)| c).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranking_and_menu_use_the_same_unicode_matches() {
+        for (text, pattern, expected) in [
+            ("İstanbul", "is", vec![0, 2]),
+            ("İ", "i\u{307}", vec![]),
+            ("istanbul", "İs", vec![0, 1]),
+            ("ΟΣ", "οσ", vec![0, 2]),
+            ("$HOME_DIR", "$hd", vec![0, 1, 6]),
+        ] {
+            assert_eq!(match_positions(text, pattern), expected);
+            assert_eq!(matches_subsequence(text, pattern), !expected.is_empty());
+            assert_eq!(fuzzy_match_score(text, pattern) > 0, !expected.is_empty());
+        }
+    }
+
+    #[test]
+    fn long_matches_survive_and_prefixes_outrank_subsequences() {
+        let padding = "x".repeat(2048);
+        let late = fuzzy_match_score(&format!("{padding}ab"), "ab");
+        let prefix = fuzzy_match_score(&format!("ab{padding}"), "ab");
+        assert!(late > 0 && late < prefix);
+        assert!(prefix > fuzzy_match_score("cab", "ab"));
+        assert!(fuzzy_match_score("cab", "ab") > fuzzy_match_score("acb", "ab"));
+        assert_eq!(fuzzy_match_score(&padding, "ab"), 0);
+    }
 }

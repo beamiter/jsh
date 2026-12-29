@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Interactive search, structured records and timed reads
+
+- Resume Ctrl-R searches in multilingual commands at the last matched
+  character. Preserve highlight positions when lowercase text expands.
+- Use the same character matching for completion scores and highlighting.
+  Keep long path matches visible and rank prefixes above subsequences.
+- Move rows out of `window` when later windows no longer need them.
+  Reuse record keys in `select` and keep field order when moving a column
+  relative to itself.
+- Use a positive `TMOUT` as the default for `read`. Explicit `-t` takes
+  precedence. Skip timeout polling on regular files for positive deadlines.
+
 ### 2026-12-27 — same-field reductions and Bash builtin queries
 
 - Batch integer records when `where` and `get` use the same field before

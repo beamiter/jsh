@@ -13,7 +13,7 @@ mod tables;
 
 pub(crate) use ranking::matches_subsequence;
 pub use ranking::{common_prefix, filter_completions, fuzzy_match_score, match_positions};
-use ranking::{fuzzy_match_score_lowered, lowered, promote_accepted, rank_prefix_then_fuzzy};
+use ranking::{lowered, promote_accepted, rank_prefix_then_fuzzy};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -4117,7 +4117,6 @@ fn complete_command(
         extra = complete_path(prefix, state);
     }
 
-    let pattern = lowered(prefix);
     let mut scored: Vec<(&Completion, i32)> = candidates
         .iter()
         .chain(extra.iter())
@@ -4127,12 +4126,7 @@ fn complete_command(
                     .is_none_or(|command| command.is_builtin())
                 || state.command_in_path(&candidate.text)
         })
-        .map(|candidate| {
-            (
-                candidate,
-                fuzzy_match_score_lowered(&candidate.text, &pattern),
-            )
-        })
+        .map(|candidate| (candidate, fuzzy_match_score(&candidate.text, prefix)))
         .filter(|(_, score)| *score > 0)
         .collect();
     scored.sort_by(|a, b| {
@@ -4667,15 +4661,9 @@ fn complete_variable(prefix: &str, state: &ShellState) -> Vec<Completion> {
         built
     });
 
-    let pattern = lowered(prefix);
     let mut scored: Vec<(&Completion, i32)> = candidates
         .iter()
-        .map(|candidate| {
-            (
-                candidate,
-                fuzzy_match_score_lowered(&candidate.text, &pattern),
-            )
-        })
+        .map(|candidate| (candidate, fuzzy_match_score(&candidate.text, prefix)))
         .filter(|(_, score)| *score > 0)
         .collect();
     scored.sort_by(|a, b| {

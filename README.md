@@ -921,8 +921,11 @@ jsh -c 'printf "%04d %.2f\n" 7 3.14159'
 The `read` builtin accepts fractional decimal timeouts, such as
 `read -t 0.5 value`. One deadline covers the whole read; timeout returns `142`
 and assigns any partial input already received. `read -t 0` only checks input
-readiness, without consuming data or changing variables. Invalid, negative,
-non-finite, and overflowing timeout values fail before reading. `-n` and `-N`
+readiness, without consuming data or changing variables. Without `-t`,
+a positive `TMOUT` supplies the default timeout in seconds. An invalid or zero
+`TMOUT` leaves the read untimed. Positive timeouts have no effect on regular
+files. Invalid, negative, non-finite, and overflowing `-t` values fail before
+reading. `-n` and `-N`
 count characters (UTF-8), not bytes: `-n` also stops at the delimiter, while
 `-N` waits for exactly the requested character count, EOF, or timeout and
 assigns what it read without field splitting. `-d DELIM` ends the input at

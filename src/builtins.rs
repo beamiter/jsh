@@ -2426,7 +2426,23 @@ fn builtin_read(args: &[String], state: &mut ShellState) -> i32 {
     if options.timeout == Some(std::time::Duration::ZERO) {
         return poll_read_fd(fd, 0).map_or_else(|status| status, |ready| if ready { 0 } else { 1 });
     }
-    let deadline = match options.timeout {
+    // Only an explicit -t 0 probes readiness. A zero or invalid TMOUT
+    // leaves read blocking, and any explicit -t overrides the variable.
+    let timeout = options.timeout.or_else(|| {
+        state
+            .get_var("TMOUT")
+            .and_then(parse_read_timeout)
+            .filter(|duration| !duration.is_zero())
+    });
+    // Like Bash, positive timeouts have no effect on regular files.
+    // This also keeps timed file reads on the buffered record path.
+    let timeout = timeout.filter(|_| {
+        // SAFETY: F_GETFD above validated fd, which remains open here.
+        let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+        !nix::sys::stat::fstat(fd)
+            .is_ok_and(|stat| stat.st_mode & nix::libc::S_IFMT == nix::libc::S_IFREG)
+    });
+    let deadline = match timeout {
         Some(timeout) => match std::time::Instant::now().checked_add(timeout) {
             Some(deadline) => Some(deadline),
             None => {

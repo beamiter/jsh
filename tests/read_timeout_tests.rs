@@ -67,6 +67,44 @@ fn counted_file_reads_preserve_character_and_descriptor_boundaries() {
     );
     check("-n 32 -d :", b"a\\:b:tail", "0:<a:b>tail");
     check("-rN 32", b"abc\xe9\x9b", "1:<abc�>");
+
+    // A positive timeout does not apply to regular files, even for a
+    // record long enough to outlast the timeout when read byte by byte.
+    let long = "x".repeat(65536);
+    check(
+        "-r -t 0.000001",
+        format!("{long}\ntail\n").as_bytes(),
+        &format!("0:<{long}>tail\n"),
+    );
+}
+
+#[test]
+fn tmout_supplies_a_default_but_explicit_timeouts_take_precedence() {
+    for (script, expected) in [
+        ("TMOUT=.05; read -r value", "142:<part>"),
+        ("TMOUT=10 read -N 8 -t .05 value", "142:<part>"),
+        ("TMOUT=.05 read -t 0 value", "0:<old>"),
+        ("TMOUT=0 read -n 4 value", "0:<part>"),
+        ("TMOUT=invalid read -n 4 value", "0:<part>"),
+    ] {
+        // Preload a partial record and hold the pipe open through the read.
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"part").unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_jsh"))
+            .args([
+                "--norc",
+                "-c",
+                &format!(r#"value=old; {script}; printf '%s:<%s>' "$?" "$value""#),
+            ])
+            .stdin(reader)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = finish_promptly(child);
+        assert_eq!(output.stdout, expected.as_bytes(), "{script}");
+        assert!(output.stderr.is_empty(), "{script}: {:?}", output.stderr);
+    }
 }
 
 #[test]

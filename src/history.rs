@@ -1272,11 +1272,16 @@ fn fuzzy_match_indices(query: &[char], command: &str) -> Vec<usize> {
 #[derive(Clone, Copy, Default)]
 struct FuzzyProgress {
     score: i32,
-    // One past the last matched ASCII byte. Zero requests a fresh scan.
+    // A nonzero byte cursor resumes a Unicode command. History records
+    // are capped at 1 MiB, so this fits alongside score without growing
+    // the per-candidate state.
+    unicode_byte: u32,
+    // One past the last matched lowercase scalar. Zero requests a fresh scan.
     next: usize,
 }
 
 impl FuzzyProgress {
+    #[inline]
     fn extend(
         self,
         query: &[char],
@@ -1284,7 +1289,7 @@ impl FuzzyProgress {
         command: &str,
         on_match: impl FnMut(usize),
     ) -> Option<Self> {
-        if self.next != 0 || command.is_ascii() {
+        if self.unicode_byte == 0 && (self.next != 0 || command.is_ascii()) {
             if command.len() < query.len() {
                 return None;
             }
@@ -1296,32 +1301,67 @@ impl FuzzyProgress {
             return progress.scan(
                 query,
                 matched,
-                command[self.next..]
-                    .bytes()
+                command.as_bytes()[self.next..]
+                    .iter()
+                    .copied()
                     .map(|b| char::from(b.to_ascii_lowercase())),
                 previous,
                 on_match,
             );
         }
-        // Whole-string lowercasing preserves context-sensitive forms such as
-        // ς. Its scalar offsets are not byte boundaries in the source.
-        let lowercase = command.to_lowercase();
-        let len = lowercase.chars().count();
-        if len < query.len() {
-            return None;
+        self.extend_unicode(query, prefix, command, on_match)
+    }
+
+    fn extend_unicode(
+        self,
+        query: &[char],
+        prefix: usize,
+        command: &str,
+        on_match: impl FnMut(usize),
+    ) -> Option<Self> {
+        // Σ needs whole-string context and İ expands to two scalars, so
+        // a match could end halfway through one source character. Rescan
+        // these uncommon cases using the standard string conversion.
+        if self.next == 0 && command.contains(['Σ', 'İ']) {
+            let lowercase = command.to_lowercase();
+            let len = lowercase.chars().count();
+            if len < query.len() {
+                return None;
+            }
+            let mut progress = Self::new(len).scan(query, 0, lowercase.chars(), ' ', on_match)?;
+            progress.next = 0;
+            return Some(progress);
         }
-        let mut progress = Self::new(len).scan(query, 0, lowercase.chars(), ' ', on_match)?;
-        progress.next = 0;
+
+        let mut byte = self.unicode_byte as usize;
+        let (progress, matched, previous) = if byte == 0 {
+            let len = command.chars().count();
+            if len < query.len() {
+                return None;
+            }
+            (Self::new(len), 0, ' ')
+        } else {
+            let previous = command[..byte].chars().next_back()?.to_lowercase().next()?;
+            (self, prefix, previous)
+        };
+        let remaining = command[byte..].chars().flat_map(|ch| {
+            byte += ch.len_utf8();
+            ch.to_lowercase()
+        });
+        let mut progress = progress.scan(query, matched, remaining, previous, on_match)?;
+        progress.unicode_byte = byte as u32;
         Some(progress)
     }
 
     fn new(len: usize) -> Self {
         Self {
             score: 100i32.saturating_sub(len as i32),
+            unicode_byte: 0,
             next: 0,
         }
     }
 
+    #[inline]
     fn scan(
         mut self,
         query: &[char],
@@ -1633,6 +1673,35 @@ mod tests {
         }
         // Three word starts, two adjacent matches and two exact prefix matches.
         assert_eq!(progress.score, 100 - 15 + 3 * 3 + 2 * 5 + 2 * 2);
+    }
+
+    #[test]
+    fn unicode_search_resumes_at_source_bytes_and_scores_lowercase_scalars() {
+        let command = "部署 Kit-Été 🦀";
+        let query: Vec<_> = "部署kit夏".chars().collect();
+        let mut progress = FuzzyProgress::default();
+        for (start, end, expected, consumed) in [
+            (0, 1, &[0usize][..], "部"),
+            (1, 3, &[1, 3][..], "部署 K"),
+            (3, 3, &[][..], "部署 K"),
+            (3, 5, &[4, 5][..], "部署 Kit"),
+        ] {
+            let mut added = Vec::new();
+            progress = progress
+                .extend(&query[..end], start, command, |i| added.push(i))
+                .unwrap();
+            assert_eq!(added, expected);
+            assert_eq!(progress.unicode_byte as usize, consumed.len());
+            let lower = command.to_lowercase();
+            let reference = FuzzyProgress::new(lower.chars().count())
+                .scan(&query[..end], 0, lower.chars(), ' ', |_| {})
+                .unwrap();
+            assert_eq!(
+                (progress.score, progress.next),
+                (reference.score, reference.next)
+            );
+        }
+        assert!(progress.extend(&query, 5, command, |_| {}).is_none());
     }
 
     #[test]

@@ -760,8 +760,8 @@ fn vb_select(
         Value::Record(mut map) => {
             let mut selected = IndexMap::new();
             for field in &fields {
-                if let Some(value) = map.swap_remove(field) {
-                    selected.insert(field.clone(), value);
+                if let Some((key, value)) = map.swap_remove_entry(field) {
+                    selected.insert(key, value);
                 }
             }
             Value::Record(selected)
@@ -2300,11 +2300,15 @@ fn vb_move(
     };
     input.map_values(move |mut v| {
         if let Value::Record(m) = &mut v {
-            if let Some((key, val)) = m.shift_remove_entry(&col) {
-                let position = m
-                    .get_index_of(&anchor)
-                    .map_or(m.len(), |i| i + usize::from(after));
-                m.shift_insert(position, key, val);
+            if let Some(from) = m.get_index_of(&col) {
+                // Account for the anchor shifting left if the source precedes
+                // it. A missing anchor still means the end of the record.
+                let to = match m.get_index_of(&anchor) {
+                    Some(i) if i == from => from,
+                    Some(i) => i - usize::from(from < i) + usize::from(after),
+                    None => m.len() - 1,
+                };
+                m.move_index(from, to);
             }
         }
         v
@@ -3027,7 +3031,6 @@ fn vb_window(
             return None;
         }
         if started {
-            buffer.drain(..stride.min(buffer.len()));
             // When windows do not overlap, skip the intervening input without
             // retaining it. Subtraction avoids overflowing start + size or
             // start + stride for user-supplied usize::MAX boundaries.
@@ -3048,10 +3051,12 @@ fn vb_window(
                 }
             }
         }
-        // The current window must own its values: overlapping windows may be
-        // retained downstream. The iterator itself keeps only one window and
-        // advances on the next request, never after yielding this one.
-        Some(Value::List(buffer.iter().cloned().collect()))
+        // Move rows that won't recur and clone only the shared suffix.
+        // The size is safe to allocate now that a full window has arrived.
+        let mut rows = Vec::with_capacity(size);
+        rows.extend(buffer.drain(..stride.min(size)));
+        rows.extend(buffer.iter().cloned());
+        Some(Value::List(rows))
     });
     if streaming {
         Ok(PipelineData::Stream(Box::new(windows)))
