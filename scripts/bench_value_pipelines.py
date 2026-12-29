@@ -980,6 +980,14 @@ def main() -> None:
         work = Path(root)
         workloads = fixtures(work, args.rows)
         if args.baseline:
+            if args.case and "merge_prefix" in args.case:
+                # Hold output size constant as the input grows. Verify both
+                # the original field and the broadcast value.
+                workloads["merge_prefix"] = Case(
+                    f"range 1..{args.rows} | wrap n"
+                    """ | merge '{"ok":true}' | first 1 | to-json""",
+                    pretty([{"n": 1, "ok": True}]),
+                )
             if args.case and "transpose_column" in args.case:
                 # Consume the whole stream and check both ends of the result
                 # without measuring serialization of a very wide record.

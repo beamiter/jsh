@@ -554,6 +554,36 @@ fn zip_consumes_only_values_that_have_a_partner_in_the_literal() {
 }
 
 #[test]
+fn forked_merge_limits_only_connected_table_inputs() {
+    for suffix in [
+        r#"builtin merge '[{"b":2}]'"#,
+        r#"merge '[{"b":2},{}]' | first 1"#,
+        r#"merge '[{},{}]' | merge '[{"b":2}]'"#,
+    ] {
+        let script = format!(
+            r#"set -o pipefail; printf '{{"a":1}}\ninvalid\n' | from-ndjson --strict | {suffix} | to-json"#
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&success(&script, b"")).unwrap(),
+            json!([{"a":1,"b":2}])
+        );
+    }
+    empty_raw_prefix(
+        r#"set -o pipefail; printf 'invalid\n' | from-ndjson --strict | builtin merge '[]' | to-json"#,
+        4,
+    );
+    for literal in ["[{},{}]", "{}"] {
+        let script = format!(
+            r#"set -o pipefail; printf '{{}}\ninvalid\n' | from-ndjson --strict | merge '{literal}' | to-json"#
+        );
+        let result = run(&script, b"");
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("from-ndjson: line 2"));
+    }
+}
+
+#[test]
 fn forked_zip_limits_producer_rows_for_a_known_literal() {
     {
         let (input, list, expected) = ("1\\ninvalid\\n", "[7]", json!([[1, 7]]));

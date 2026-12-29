@@ -344,6 +344,66 @@ fn headers_preserves_duplicate_names_scalar_rows_and_padding() {
 }
 
 #[test]
+fn merge_reads_only_the_requested_prefix_or_literal_length() {
+    let mut state = ShellState::new(false);
+    for (literal, take, expected) in [
+        (r#"{"ok":true}"#, 0, json!([])),
+        (
+            r#"{"ok":true}"#,
+            2,
+            json!([{"n":0,"ok":true},{"n":1,"ok":true}]),
+        ),
+        ("[]", 1, json!([])),
+        (r#"[{"n":42},{"x":[1]}]"#, 1, json!([{"n":42}])),
+        (
+            r#"[{"n":42},{"x":[1]}]"#,
+            3,
+            json!([{"n":42},{"n":1,"x":[1]}]),
+        ),
+    ] {
+        let limit = expected.as_array().unwrap().len();
+        let (source, count) = bounded_demand(limit);
+        let records = apply("wrap", source, &["n"], &mut state).unwrap();
+        let merged = apply("merge", records, &[literal], &mut state).unwrap();
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        let result = apply("take", merged, &[&take.to_string()], &mut state).unwrap();
+        assert_eq!(json_values(result), expected);
+        assert_eq!(count.load(Ordering::Relaxed), limit);
+    }
+}
+
+#[test]
+fn merge_reports_only_errors_in_consumed_rows() {
+    let run = |suffix: &str| {
+        let script =
+            format!("range 1..3 | each {{|n| 1 / (2 - $n)}} | wrap n | merge {suffix} | to-json");
+        Command::new(env!("CARGO_BIN_EXE_jsh"))
+            .args(["-c", &script])
+            .output()
+            .unwrap()
+    };
+    for suffix in [
+        r#"'{"b":2}' | first 1"#,
+        r#"'[{"b":2}]'"#,
+        r#"'{}' | merge '[{"b":2}]'"#,
+        r#"'{}' | merge '{"b":2}' | first 1"#,
+    ] {
+        let out = run(suffix);
+        assert!(out.status.success(), "{:?}", out.stderr);
+        assert_eq!(
+            serde_json::from_slice::<JsonValue>(&out.stdout).unwrap(),
+            json!([{"n":1,"b":2}])
+        );
+    }
+    for suffix in ["'{}'", "'[{},{}]' | take 2", "'{}' | merge '[{},{}]'"] {
+        let out = run(suffix);
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("division by zero"));
+    }
+}
+
+#[test]
 fn transpose_preserves_sparse_column_order_and_duplicate_labels() {
     let mut state = ShellState::new(false);
     let rows = vec![

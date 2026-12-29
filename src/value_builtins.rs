@@ -923,7 +923,7 @@ pub(crate) fn row_count(args: &[String]) -> Option<usize> {
 pub(crate) fn input_row_limit(name: &str, args: &[String]) -> Option<usize> {
     match (name, args) {
         ("first" | "take", _) => row_count(args),
-        ("zip", [list]) => Some(zip_list(list)?.len()),
+        ("zip" | "merge", [list]) => Some(zip_list(list)?.len()),
         _ => None,
     }
 }
@@ -2205,6 +2205,14 @@ fn vb_zip(
         eprintln!("zip: argument must be a JSON list");
         return Err(1);
     };
+    pair_literal_rows(input, other, |left, right| Value::List(vec![left, right]))
+}
+
+fn pair_literal_rows(
+    input: PipelineData,
+    other: Vec<serde_json::Value>,
+    pair: fn(Value, Value) -> Value,
+) -> Result<PipelineData, i32> {
     let streaming = matches!(
         &input,
         PipelineData::Stream(_) | PipelineData::DeferredValues(_)
@@ -2215,7 +2223,7 @@ fn vb_zip(
     let out = other
         .into_iter()
         .zip(values)
-        .map(|(right, left)| Value::List(vec![left, Value::from_json(right)]));
+        .map(move |(right, left)| pair(left, Value::from_json(right)));
     if streaming {
         Ok(PipelineData::DeferredValues(Box::new(out)))
     } else {
@@ -2336,32 +2344,32 @@ fn vb_merge(
             return Err(1);
         }
     };
-    let vs = input.into_values()?;
-    let merge_one = |a: Value, b: &Value| -> Value {
-        match (a, b) {
-            (Value::Record(mut ma), Value::Record(mb)) => {
-                for (k, v) in mb {
-                    ma.insert(k.clone(), v.clone());
-                }
-                Value::Record(ma)
+    if let serde_json::Value::Array(rows) = other_json {
+        return pair_literal_rows(input, rows, |mut left, right| {
+            if let (Value::Record(target), Value::Record(fields)) = (&mut left, right) {
+                target.extend(fields);
             }
-            (a, _) => a,
+            left
+        });
+    }
+
+    // Broadcast one record without materializing the input. Deferred values
+    // retain the native table rendering when there is no prefix consumer.
+    let other = Value::from_json(other_json);
+    let merge = move |mut row: Value| {
+        if let (Value::Record(target), Value::Record(fields)) = (&mut row, &other) {
+            for (key, value) in fields {
+                target.insert(key.clone(), value.clone());
+            }
         }
+        row
     };
-    let out: Vec<Value> = match other_json {
-        serde_json::Value::Array(arr) => {
-            let others: Vec<Value> = arr.into_iter().map(Value::from_json).collect();
-            vs.into_iter()
-                .zip(others)
-                .map(|(a, b)| merge_one(a, &b))
-                .collect()
+    match input {
+        PipelineData::Stream(rows) | PipelineData::DeferredValues(rows) => {
+            Ok(PipelineData::DeferredValues(Box::new(rows.map(merge))))
         }
-        other => {
-            let bv = Value::from_json(other);
-            vs.into_iter().map(|a| merge_one(a, &bv)).collect()
-        }
-    };
-    Ok(PipelineData::Values(out))
+        other => other.map_values(merge),
+    }
 }
 
 fn vb_compact(

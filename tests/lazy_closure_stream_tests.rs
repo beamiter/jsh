@@ -189,6 +189,41 @@ fn cli_zip_preserves_materialized_native_output() {
 }
 
 #[test]
+fn cli_merge_reads_only_the_requested_stdin_prefix() {
+    for suffix in [
+        r#"'[{"b":2}]'"#,
+        r#"'{"b":2}' | first 1"#,
+        r#"'{}' | merge '[{"b":2},{}]' | take 1"#,
+    ] {
+        let script = format!(
+            "from-ndjson --strict | merge {suffix} | to-json; IFS= read -r rest; echo \"$rest\""
+        );
+        let (out, err, code) = run(&script, "{\"a\":1}\ninvalid\n");
+        assert_eq!(code, 0, "{suffix}: {err}");
+        assert_eq!(err, "", "{suffix}");
+        let json = out.strip_suffix("invalid\n").expect("unread second line");
+        assert_eq!(
+            serde_json::from_str::<JsonValue>(json).unwrap(),
+            json!([{"a":1,"b":2}])
+        );
+    }
+}
+
+#[test]
+fn cli_merge_materializes_borrowed_stdin_before_dynamic_merge_arguments() {
+    let (out, err, code) = run(
+        r#"from-ndjson --strict | merge '[{}]' | merge "$(IFS= read -r rest; printf '%s' "$rest")" | to-json"#,
+        "{\"a\":1}\n{\"b\":2}\n",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(err, "");
+    assert_eq!(
+        serde_json::from_str::<JsonValue>(&out).unwrap(),
+        json!([{"a":1,"b":2}])
+    );
+}
+
+#[test]
 fn cli_zip_materializes_borrowed_stdin_before_a_command_substitution_reads() {
     let (out, err, code) = run(
         r#"from-ndjson --strict | zip '[7,8]' | take "$(IFS= read -r rest; printf '%s' "$rest")" | to-json"#,

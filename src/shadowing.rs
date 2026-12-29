@@ -445,21 +445,21 @@ pub(crate) fn stage_writes_only_bytes(cmd: &Command, state: &ShellState) -> bool
     )
 }
 
-/// A connected zip passes through one row for each pairing, so an adjacent
-/// prefix consumer can lower its demand. A redirected zip still needs its
-/// own full result when its stdout does not reach that consumer.
+/// A connected zip or table merge emits one row for each pairing, so an
+/// adjacent prefix consumer can lower its demand. Redirecting the paired
+/// output still requires the whole result.
 fn stage_row_limit(downstream: &[Command], state: &ShellState) -> Option<usize> {
     let (first, rest) = downstream.split_first()?;
-    let (mut count, mut follows_zip) = connected_row_limit(first, state)?;
+    let (mut count, mut follows_pair) = connected_row_limit(first, state)?;
     for cmd in rest {
-        if count == 0 || !follows_zip {
+        if count == 0 || !follows_pair {
             break;
         }
-        let Some((next_count, next_follows_zip)) = connected_row_limit(cmd, state) else {
+        let Some((next_count, next_follows_pair)) = connected_row_limit(cmd, state) else {
             break;
         };
         count = count.min(next_count);
-        follows_zip = next_follows_zip;
+        follows_pair = next_follows_pair;
     }
     Some(count)
 }
@@ -469,8 +469,8 @@ fn connected_row_limit(cmd: &Command, state: &ShellState) -> Option<(usize, bool
     if !keeps_demand_fd(&simple, 0, state) {
         return None;
     }
-    let (count, zip) = preview_row_limit(&simple, state)?;
-    Some((count, zip && keeps_demand_fd(&simple, 1, state)))
+    let (count, paired) = preview_row_limit(&simple, state)?;
+    Some((count, paired && keeps_demand_fd(&simple, 1, state)))
 }
 
 /// Anticipate an immediate receiver's private payload capacity without
@@ -484,7 +484,7 @@ fn preview_row_limit(simple: &SimpleCommand, state: &ShellState) -> Option<(usiz
     let (name, args, remaining) = preview_head(&simple.words, state)?;
     if !matches!(
         name.as_ref(),
-        "take" | "first" | "zip" | "builtin" | "command"
+        "take" | "first" | "zip" | "merge" | "builtin" | "command"
     ) || is_shell_function(&name, state)
         || !crate::builtins::is_enabled_builtin(&name, state)
     {
@@ -493,7 +493,7 @@ fn preview_row_limit(simple: &SimpleCommand, state: &ShellState) -> Option<(usiz
     let args = preview_args(args, remaining, state)?;
     let (adapter, args) = crate::builtins::resolved_value_adapter(&name, &args, state, false)?;
     let count = crate::value_builtins::input_row_limit(adapter, args)?;
-    Some((count, adapter == "zip"))
+    Some((count, matches!(adapter, "zip" | "merge")))
 }
 
 pub(crate) fn stage_prefix_demand(
@@ -836,7 +836,11 @@ fn pure_stage(cmd: &Command, state: &ShellState) -> Option<Stage> {
     }
     let args = preview_args(Vec::new(), words, state)?;
     Some(match name {
-        "take" | "first" | "zip" => {
+        // A broadcast record passes demand through, with no limit of its own.
+        "merge" if matches!(args.as_slice(), [other] if json_is(other, serde_json::Value::is_object)) => {
+            Stage::Transform
+        }
+        "take" | "first" | "zip" | "merge" => {
             crate::value_builtins::input_row_limit(name, &args)?;
             Stage::Consume(StreamDemand::Prefix)
         }

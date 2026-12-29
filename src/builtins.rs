@@ -651,7 +651,7 @@ fn run_value_builtin_in_fork(
         // reads it next (see value_builtins::ignores_input).
         let input = if !skip_stdin && !std::io::stdin().is_terminal() {
             let row_limit = crate::value_builtins::input_row_limit(name, args).map(|count| {
-                if name == "zip" {
+                if matches!(name, "zip" | "merge") {
                     if let Some(demand) = stage
                         .prefix_demand()
                         .filter(|demand| demand.transforms.is_empty())

@@ -1327,9 +1327,11 @@ fn prepare_deferred_for_next_stage(
         return Ok(output);
     }
     if let Some(Command::Simple(next)) = next {
+        // A table merge limits its input like zip. A record merge passes
+        // downstream demand through to the preceding deferred stage.
         let prefix_consumer = matches!(
             next.words.first().map(Vec::as_slice),
-            Some([WordPart::Literal(name)]) if matches!(name.as_str(), "take" | "first" | "zip")
+            Some([WordPart::Literal(name)]) if matches!(name.as_str(), "take" | "first" | "zip" | "merge")
         );
         // The inherited input iterator owns stdin until it is drained or
         // dropped. Materialize before a command substitution can read it.
