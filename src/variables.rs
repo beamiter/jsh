@@ -3911,7 +3911,7 @@ pub fn single_quote_value(text: &str) -> String {
 
 /// Bash's `sh_contains_shell_metas`, which decides whether an associative
 /// key is quoted in `declare -p` output.
-fn contains_shell_metas(text: &str) -> bool {
+pub(crate) fn contains_shell_metas(text: &str) -> bool {
     text.chars().enumerate().any(|(i, c)| match c {
         ' ' | '\t' | '\n' | '\'' | '"' | '\\' | '|' | '&' | ';' | '(' | ')' | '<' | '>' | '!'
         | '{' | '}' | '*' | '[' | '?' | ']' | '^' | '$' | '`' => true,

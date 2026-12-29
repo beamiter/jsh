@@ -405,7 +405,7 @@ pub(crate) fn run_builtin_in_pipeline(
         "let" => builtin_let(args, state),
         "exec" => builtin_exec(args, state, raw),
         "help" => builtin_help(args, state),
-        "history" => builtin_history(state),
+        "history" => builtin_history(args),
         "context" => crate::execution_context::run_args(args),
         "pushd" => builtin_pushd(args, state),
         "popd" => builtin_popd(args, state),
@@ -1288,16 +1288,19 @@ impl std::io::Write for StdoutFd {
 fn builtin_pwd(args: &[String], state: &ShellState) -> i32 {
     let mut physical = physical_by_default(state);
     for arg in args {
-        match arg.as_str() {
-            "-L" => physical = false,
-            "-P" => physical = true,
-            "--" => break,
-            other if other.starts_with('-') && other.len() > 1 => {
-                eprintln!("jsh: pwd: {other}: invalid option");
-                eprintln!("pwd: usage: pwd [-LP]");
-                return 2;
+        if arg == "--" || arg == "-" || !arg.starts_with('-') {
+            break;
+        }
+        for flag in arg[1..].chars() {
+            match flag {
+                'L' => physical = false,
+                'P' => physical = true,
+                _ => {
+                    eprintln!("jsh: pwd: -{flag}: invalid option");
+                    eprintln!("pwd: usage: pwd [-LP]");
+                    return 2;
+                }
             }
-            _ => break,
         }
     }
     if physical {
@@ -1763,6 +1766,20 @@ fn builtin_enable(args: &[String], state: &mut ShellState) -> i32 {
     status
 }
 
+/// Quote arguments for replaying a hash table with `hash -l`.
+fn hash_word(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.is_empty()
+        || crate::variables::contains_shell_metas(text)
+        || text.contains(":~")
+        || text.contains("=~")
+        || text.chars().any(char::is_control)
+    {
+        crate::variables::single_quote_value(text).into()
+    } else {
+        text.into()
+    }
+}
+
 /// `hash [-lrt] [-p path] [-d] [name ...]`: remember, list and forget command
 /// locations. jsh looks commands up on every run, so the table records what
 /// was asked for (`hash -t` and `hash -l` report it) without short-cutting
@@ -1772,7 +1789,7 @@ fn builtin_hash(args: &[String], state: &mut ShellState) -> i32 {
     let mut delete = false;
     let mut print_paths = false;
     let mut reusable = false;
-    let mut explicit_path: Option<String> = None;
+    let mut explicit_path = None;
     let mut index = 0;
     while let Some(arg) = args.get(index) {
         if arg == "--" {
@@ -1783,22 +1800,26 @@ fn builtin_hash(args: &[String], state: &mut ShellState) -> i32 {
             break;
         };
         index += 1;
-        for flag in flags.chars() {
+        for (at, flag) in flags.char_indices() {
             match flag {
                 'r' => clear = true,
                 'd' => delete = true,
                 't' => print_paths = true,
                 'l' => reusable = true,
-                'p' => match args.get(index) {
-                    Some(path) => {
-                        explicit_path = Some(path.clone());
+                'p' => {
+                    let attached = &flags[at + 1..];
+                    explicit_path = if !attached.is_empty() {
+                        Some(attached)
+                    } else if let Some(path) = args.get(index) {
                         index += 1;
-                    }
-                    None => {
+                        Some(path.as_str())
+                    } else {
                         eprintln!("jsh: hash: -p: option requires an argument");
-                        return 1;
-                    }
-                },
+                        eprintln!("hash: usage: hash [-lr] [-p pathname] [-dt] [name ...]");
+                        return 2;
+                    };
+                    break;
+                }
                 _ => {
                     eprintln!("jsh: hash: -{flag}: invalid option");
                     eprintln!("hash: usage: hash [-lr] [-p pathname] [-dt] [name ...]");
@@ -1819,7 +1840,7 @@ fn builtin_hash(args: &[String], state: &mut ShellState) -> i32 {
             );
             return 1;
         }
-        if clear || explicit_path.is_some() {
+        if clear {
             return 0;
         }
         let table = &state.builtin_state.hashed;
@@ -1834,7 +1855,7 @@ fn builtin_hash(args: &[String], state: &mut ShellState) -> i32 {
         }
         for (name, (path, hits)) in table {
             if reusable {
-                println!("builtin hash -p {path} {name}");
+                println!("builtin hash -p {} {}", hash_word(path), hash_word(name));
             } else {
                 println!("{hits:4}\t{path}");
             }
@@ -1843,17 +1864,14 @@ fn builtin_hash(args: &[String], state: &mut ShellState) -> i32 {
     }
     let mut status = 0;
     for name in names {
-        if delete {
-            if state.builtin_state.hashed.shift_remove(name).is_none() {
-                eprintln!("jsh: hash: {name}: not found");
-                status = 1;
-            }
-        } else if print_paths {
+        if print_paths {
             // Bash counts a `-t` lookup as a use of the entry.
             match state.builtin_state.hashed.get_mut(name) {
                 Some((path, hits)) => {
                     *hits += 1;
-                    if names.len() > 1 {
+                    if reusable {
+                        println!("builtin hash -p {path} {name}");
+                    } else if names.len() > 1 {
                         println!("{name}\t{path}");
                     } else {
                         println!("{path}");
@@ -1864,15 +1882,25 @@ fn builtin_hash(args: &[String], state: &mut ShellState) -> i32 {
                     status = 1;
                 }
             }
-        } else if let Some(path) = &explicit_path {
+        } else if name.contains('/') {
+            // A direct path never goes through command-name lookup.
+            continue;
+        } else if let Some(path) = explicit_path {
+            if Path::new(path).is_dir() {
+                eprintln!("jsh: hash: {path}: Is a directory");
+                status = 1;
+                continue;
+            }
             state
                 .builtin_state
                 .hashed
-                .insert(name.clone(), (path.clone(), 0));
-        } else if !name.contains('/')
-            && !state.functions.contains_key(name)
-            && !state.user_typed_fns.contains_key(name)
-        {
+                .insert(name.clone(), (path.to_owned(), 0));
+        } else if delete {
+            if state.builtin_state.hashed.shift_remove(name).is_none() {
+                eprintln!("jsh: hash: {name}: not found");
+                status = 1;
+            }
+        } else if !state.functions.contains_key(name) && !state.user_typed_fns.contains_key(name) {
             // Record the ordinary program a shadowing builtin gives way to.
             let builtin = is_enabled_builtin(name, state);
             let found = if builtin {
@@ -3201,7 +3229,7 @@ fn parse_test_binary(args: &[&str], idx: usize) -> (TestResult, usize) {
         "<" => TestResult::from_bool(left < right),
         ">" => TestResult::from_bool(left > right),
         "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
-            match (test_integer(left), test_integer(right)) {
+            match (decimal_integer(left), decimal_integer(right)) {
                 (Some(a), Some(b)) => TestResult::from_bool(compare_integers(op, a, b)),
                 (None, _) => {
                     TestResult::Error(Some(format!("{left}: integer expression expected")))
@@ -3219,10 +3247,10 @@ fn parse_test_binary(args: &[&str], idx: usize) -> (TestResult, usize) {
     (result, idx + 3)
 }
 
-/// `test`'s integer operand, as bash's `legal_number` reads it: optional
+/// Integer operand as Bash's `legal_number` reads it: optional
 /// blanks around an optionally signed decimal number that fits in 64 bits.
 /// `010` is ten here; only `[[ ]]` evaluates operands arithmetically.
-fn test_integer(text: &str) -> Option<i64> {
+fn decimal_integer(text: &str) -> Option<i64> {
     // strtoimax skips leading C whitespace. After the digits Bash only
     // skips horizontal blanks. A trailing newline is still an error.
     text.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c'])
@@ -3282,7 +3310,7 @@ fn plain_unary_test(op: &str, operand: &str) -> Option<bool> {
         "-N" => {
             metadata().is_some_and(|m| (m.mtime(), m.mtime_nsec()) > (m.atime(), m.atime_nsec()))
         }
-        "-t" => test_integer(operand)
+        "-t" => decimal_integer(operand)
             .and_then(|fd| i32::try_from(fd).ok())
             .is_some_and(|fd| {
                 // SAFETY: libc's isatty accepts any integer descriptor and
@@ -3686,12 +3714,45 @@ fn builtin_set(args: &[String], state: &mut ShellState) -> i32 {
     0
 }
 
-fn builtin_history(_state: &ShellState) -> i32 {
-    for (i, entry) in crate::history::History::load_default_entries(usize::MAX)
-        .iter()
-        .enumerate()
-    {
-        println!("{:5}  {}", i + 1, entry.command);
+fn builtin_history(args: &[String]) -> i32 {
+    let operands = match args.split_first() {
+        Some((flag, rest)) if flag == "--" => rest,
+        Some((flag, _)) if flag.starts_with('-') && flag != "-" => {
+            eprintln!("jsh: history: {flag}: invalid option");
+            eprintln!("history: usage: history [--] [N]");
+            return 2;
+        }
+        _ => args,
+    };
+    let count = match operands {
+        [] => usize::MAX,
+        [value] => match decimal_integer(value) {
+            Some(0) => return 0,
+            Some(n) => usize::try_from(n.unsigned_abs()).unwrap_or(usize::MAX),
+            None => {
+                eprintln!("jsh: history: {value}: numeric argument required");
+                return 1;
+            }
+        },
+        _ => {
+            eprintln!("jsh: history: too many arguments");
+            return 1;
+        }
+    };
+
+    // Keep the numbering of the full retained history, including when
+    // invalid records were skipped and a multiline command occupies one slot.
+    let history = crate::history::History::new(usize::MAX);
+    let start = history.len().saturating_sub(count);
+    let result = write_value_builtin_output(ValuePipeStage::default(), false, |out| {
+        for (i, entry) in history.iter().enumerate().skip(start) {
+            writeln!(out, "{:5}  {}", i + 1, entry.command)?;
+        }
+        Ok(())
+    });
+    if let Err(error) = result {
+        eprintln!("jsh: history: write error: {error}");
+        return 1;
     }
     0
 }

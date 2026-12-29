@@ -896,6 +896,33 @@ fn conditionals_match_bash() {
 }
 
 #[test]
+fn history_count_keeps_original_numbers_and_checks_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".jsh_history"), "first\nsecond\nthird\n").unwrap();
+    let all = "    1  first\n    2  second\n    3  third\n";
+    let pair = "    2  second\n    3  third\n";
+    for (args, expected, status) in [
+        ("", all, 0),
+        ("--", all, 0),
+        ("1", "    3  third\n", 0),
+        ("+2", pair, 0),
+        ("-- -2", pair, 0),
+        ("' 02 '", pair, 0),
+        ("99999999", all, 0),
+        ("0", "", 0),
+        ("-1", "", 2),
+        ("-x", "", 2),
+        ("one", "", 1),
+        ("1 2", "", 1),
+        ("9223372036854775808", "", 1),
+        ("1 >&-", "", 1),
+    ] {
+        let result = run_in(dir.path(), "/usr/bin:/bin", &format!("history {args}"));
+        assert_eq!(result, (expected.into(), status), "history {args}");
+    }
+}
+
+#[test]
 fn directories_match_bash() {
     check(&[
         // dirs_v
@@ -912,6 +939,8 @@ fn directories_match_bash() {
         ("cd /; pushd /tmp >/dev/null; pushd >/dev/null; pwd", "/\n", 0),
         // cd_dash_prints
         ("cd /tmp; cd /; cd -", "/tmp\n", 0),
+        ("mkdir real; ln -s real link; cd link; { pwd -LP; pwd -PL; pwd -PLP; pwd -LP -L; pwd -- -P; } | sed 's|.*/||'", "real\nlink\nreal\nlink\nlink\n", 0),
+        ("pwd -LZ", "", 2),
         // pwd_P
         ("mkdir -p real; ln -s real link; cd link; pwd | sed 's|.*/||'; pwd -P | sed 's|.*/||'", "link\nreal\n", 0),
         // dirs_full_sequence
@@ -1057,6 +1086,35 @@ fn type_and_command_search_path_like_bash() {
              mycmd is {first}/mycmd\nst=1\n"
         )
     );
+}
+
+#[test]
+fn hash_option_precedence_paths_and_reusable_output_match_bash() {
+    check(&[
+        (
+            r#"hash -rp"/a path/it's" "my cmd"; hash -l"#,
+            "builtin hash -p '/a path/it'\\''s' 'my cmd'\n",
+            0,
+        ),
+        (
+            r#"hash -p $'/a\nb' 'weird*'; hash -l"#,
+            "builtin hash -p $'/a\\nb' 'weird*'\n",
+            0,
+        ),
+        (
+            "hash -p /x a b; hash -lt a b; hash -dt a; hash -t a",
+            "builtin hash -p /x a\nbuiltin hash -p /x b\n/x\n/x\n",
+            0,
+        ),
+        (
+            "hash -p /x a; hash -p . a; echo $?; hash -t a",
+            "1\n/x\n",
+            0,
+        ),
+        ("hash -p /x ./a; hash -l; hash -d ./a", "", 0),
+        ("hash -p /x", "hash: hash table empty\n", 0),
+        ("hash -p", "", 2),
+    ]);
 }
 
 #[test]
