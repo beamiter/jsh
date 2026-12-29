@@ -241,6 +241,48 @@ impl Drop for Shell {
 }
 
 #[test]
+fn project_completion_passes_literal_script_names_and_make_goals() {
+    let fixture = Fixture::new();
+    let cwd = fixture.directory.path();
+    fs::write(
+        cwd.join("package.json"),
+        r#"{"scripts":{"test one":"ok","test two;$x":"ok","test three":"ok"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        cwd.join("Makefile"),
+        "build test:\ncheck&lint:\ndocs\\ notes docs-index:\n",
+    )
+    .unwrap();
+    for name in ["npm", "make"] {
+        let executable = cwd.join("bin").join(name);
+        fs::write(
+            &executable,
+            "#!/bin/sh\nprintf '%s\\0' \"$@\" > \"$JSH_CONTEXT_TEST_MARKER\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(executable, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let mut shell = Shell::start(&fixture, cwd, "project-completion");
+    // In a menu the first Enter accepts the filtered candidate. Shell::run
+    // supplies the second Enter to execute it. Compare actual argv boundaries.
+    for (keys, expected) in [
+        ("npm run test\\ \ttw\r", "run\0test two;$x\0"),
+        ("npm run \"test \ttw\x7fh\r", "run\0test three\0"),
+        ("npm run 'test tw\t", "run\0test two;$x\0"),
+        ("make build che\t", "build\0check&lint\0"),
+        ("make 'docs notes' do\t", "docs notes\0docs-index\0"),
+    ] {
+        let transcript = shell.run(keys);
+        let argv = fs::read(&fixture.marker)
+            .unwrap_or_else(|err| panic!("{keys:?}: {err}, PTY: {transcript:?}"));
+        assert_eq!(argv, expected.as_bytes(), "{keys:?}: {transcript:?}");
+        fs::remove_file(&fixture.marker).unwrap();
+    }
+    shell.finish();
+}
+
+#[test]
 fn tab_completes_options_and_columns_after_projection_rename_and_summary() {
     let fixture = Fixture::new();
     let cwd = fixture.directory.path();

@@ -12,14 +12,14 @@ mod syntax;
 mod tables;
 
 pub(crate) use ranking::matches_subsequence;
-pub use ranking::{common_prefix, filter_completions, fuzzy_match_score, match_positions};
+pub use ranking::{filter_completions, fuzzy_match_score, match_positions};
 use ranking::{lowered, promote_accepted, rank_prefix_then_fuzzy, top_matches};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 pub(crate) use syntax::active_command_segment;
-pub(crate) use syntax::escape_shell_word;
 pub use syntax::resolve_alias;
+pub(crate) use syntax::{escape_shell_word, unescape_shell_word};
 // `first_command` is exercised only by the tests below, which assert the
 // wrapper- and alias-skipping rules directly.
 #[cfg(test)]
@@ -28,7 +28,7 @@ use syntax::{
     active_command_segment_start, alias_expanded_segment, assignment_value_start, command_words,
     effective_command_index, extract_word_at, is_command_position, is_redirect_target,
     leading_path_expansion, open_quote_context, push_in_quote, push_shell_word, quote_aware_words,
-    resolve_transparent_alias, split_command_segments, trailing_quote_context, unescape_shell_word,
+    resolve_transparent_alias, split_command_segments, trailing_quote_context,
     without_line_continuations, wrapper_value_kind, WrapperValueKind,
 };
 use tables::{
@@ -195,6 +195,19 @@ fn record_source(source: &'static str) {
 /// The name of the source that answered the last completion, if any.
 pub fn last_source() -> Option<&'static str> {
     LAST_SOURCE.with(|cell| *cell.borrow())
+}
+
+/// Tab inserts the shared spelling directly into the command line. Avoid
+/// leaving an unfinished escape when the next characters differ.
+pub fn common_prefix(completions: &[Completion]) -> String {
+    let mut prefix = ranking::common_prefix(completions);
+    if completions.len() > 1 && prefix.ends_with('\\') {
+        let escapes = prefix.len() - prefix.trim_end_matches('\\').len();
+        if escapes % 2 == 1 && trailing_quote_context(&prefix) != Some('\'') {
+            prefix.pop();
+        }
+    }
+    prefix
 }
 
 pub fn complete(buffer: &str, cursor: usize, state: &mut ShellState) -> (usize, Vec<Completion>) {
@@ -1038,13 +1051,8 @@ fn subcommand_completions(
 
     // Project-native dynamic arguments. Keep flags delegated to JSON specs.
     if !prefix.starts_with('-') {
-        let node_run = matches!(cmd, "npm" | "pnpm" | "bun")
-            && words.get(1) == Some(&"run")
-            && word_count == 2;
-        let yarn_run =
-            cmd == "yarn" && (word_count == 1 || (words.get(1) == Some(&"run") && word_count == 2));
-        if node_run || yarn_run {
-            let results = rank_prefix_then_fuzzy(complete_npm_scripts(""), prefix);
+        if node_script_position(cmd, args) {
+            let results = rank_project_arguments(complete_npm_scripts(""), prefix);
             if !results.is_empty() {
                 return Some(results);
             }
@@ -1060,13 +1068,19 @@ fn subcommand_completions(
             ) | ("yarn", "remove" | "upgrade")
         );
         if node_uninstall && word_count >= 2 {
-            let results = rank_prefix_then_fuzzy(complete_npm_dependencies(""), prefix);
+            let results = rank_project_arguments(complete_npm_dependencies(""), prefix);
             if !results.is_empty() {
                 return Some(results);
             }
         }
-        if cmd == "make" && word_count == 1 {
-            let results = rank_prefix_then_fuzzy(complete_make_targets(""), prefix);
+        if cmd == "make" && args.iter().all(|arg| !arg.starts_with('-')) {
+            let mut targets = complete_make_targets("");
+            if !args.is_empty() {
+                let chosen: std::collections::HashSet<_> =
+                    args.iter().map(|arg| unescape_shell_word(arg)).collect();
+                targets.retain(|target| !chosen.contains(&target.text));
+            }
+            let results = rank_project_arguments(targets, prefix);
             if !results.is_empty() {
                 return Some(results);
             }
@@ -3150,7 +3164,10 @@ fn npm_dependencies_from_path(path: &std::path::Path, prefix: &str) -> Vec<Compl
             continue;
         };
         for (name, version) in deps {
-            if !name.starts_with(prefix) || !seen.insert(name.clone()) {
+            if !name.starts_with(prefix)
+                || !valid_project_argument(name)
+                || !seen.insert(name.clone())
+            {
                 continue;
             }
             let description = match version.as_str() {
@@ -4046,7 +4063,12 @@ fn complete_from_generator(name: &str, prefix: &str, state: &ShellState) -> Vec<
         },
         _ => Vec::new(),
     };
-    rank_prefix_then_fuzzy(candidates, prefix)
+    match name {
+        "npm_scripts" | "npm_dependencies" | "make_targets" => {
+            rank_project_arguments(candidates, prefix)
+        }
+        _ => rank_prefix_then_fuzzy(candidates, prefix),
+    }
 }
 
 thread_local! {
@@ -5033,6 +5055,59 @@ fn project_value_completion(text: String, description: impl Into<String>) -> Com
     }
 }
 
+/// Ignore only switches that cannot consume a script name as their value.
+/// Once a script is present, its own arguments belong to the script.
+fn node_script_position(cmd: &str, args: &[&str]) -> bool {
+    if !matches!(cmd, "npm" | "pnpm" | "bun" | "yarn") {
+        return false;
+    }
+    let mut words = args.iter().copied().filter(|word| {
+        !matches!(
+            *word,
+            "--silent" | "-s" | "--if-present" | "--ignore-scripts"
+        )
+    });
+    match words.next() {
+        Some("run") => words.next().is_none(),
+        Some("run-script") => cmd == "npm" && words.next().is_none(),
+        None => cmd == "yarn",
+        _ => false,
+    }
+}
+
+/// Project names are data, even in a suggestion that includes a whole
+/// command. Keep ordinary script and scoped package names readable.
+fn project_argument(name: &str) -> std::borrow::Cow<'_, str> {
+    let literal = |ch: char| ch.is_alphanumeric() || "_./-:@+".contains(ch);
+    if name.chars().all(literal) {
+        return std::borrow::Cow::Borrowed(name);
+    }
+    let mut escaped = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if !literal(ch) {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    std::borrow::Cow::Owned(escaped)
+}
+
+fn valid_project_argument(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('-') && valid_completion_text(name)
+}
+
+fn rank_project_arguments(candidates: Vec<Completion>, prefix: &str) -> Vec<Completion> {
+    // Truncating a manifest before matching loses exact hits late in the file.
+    let mut results = rank_prefix_then_fuzzy(candidates, &unescape_shell_word(prefix));
+    results.truncate(MAX_COMPLETION_ITEMS);
+    for item in &mut results {
+        if let std::borrow::Cow::Owned(escaped) = project_argument(&item.text) {
+            item.text = escaped;
+        }
+    }
+    results
+}
+
 fn complete_npm_scripts(prefix: &str) -> Vec<Completion> {
     let Some(path) = find_upwards("package.json") else {
         return Vec::new();
@@ -5052,21 +5127,18 @@ fn npm_scripts_from_path(path: &std::path::Path, prefix: &str) -> Vec<Completion
         .and_then(serde_json::Value::as_object)
         .into_iter()
         .flatten()
-        .filter(|(name, _)| name.starts_with(prefix))
-        .map(|(name, command)| {
-            project_value_completion(
-                name.clone(),
-                command.as_str().unwrap_or("package.json script"),
-            )
+        .filter(|(name, _)| name.starts_with(prefix) && valid_project_argument(name))
+        .filter_map(|(name, command)| {
+            Some(project_value_completion(name.clone(), command.as_str()?))
         })
         .collect()
 }
 
-fn node_script_command(package_json: &std::path::Path, script: &str) -> String {
+fn node_script_runner(package_json: &Path) -> &'static str {
     let root = package_json
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."));
-    let runner = if root.join("pnpm-lock.yaml").is_file() {
+    if root.join("pnpm-lock.yaml").is_file() {
         "pnpm run"
     } else if root.join("yarn.lock").is_file() {
         "yarn"
@@ -5074,8 +5146,7 @@ fn node_script_command(package_json: &std::path::Path, script: &str) -> String {
         "bun run"
     } else {
         "npm run"
-    };
-    format!("{} {}", runner, script)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -5272,16 +5343,28 @@ fn make_targets_from_path(path: &std::path::Path, prefix: &str) -> Vec<String> {
         let Some((names, remainder)) = line.split_once(':') else {
             continue;
         };
-        if remainder.trim_start().starts_with('=') {
+        if names.contains(['=', '#']) || remainder.trim_start().starts_with('=') {
             continue;
         }
-        for target in names.split_whitespace() {
+        // Make treats escaped spaces as part of a goal name. Keep each
+        // neighboring goal independent, including on a mixed rule.
+        let mut escaped = false;
+        for name in names.split(|ch: char| {
+            let separator = !escaped && ch.is_whitespace();
+            escaped = !escaped && ch == '\\';
+            separator
+        }) {
+            let target = if name.contains('\\') {
+                std::borrow::Cow::Owned(name.replace(r"\ ", " "))
+            } else {
+                std::borrow::Cow::Borrowed(name)
+            };
             if target.starts_with(prefix)
                 && !target.starts_with('.')
-                && !target.contains('%')
-                && !target.contains('=')
+                && !target.contains(['%', '$', '\\'])
+                && valid_project_argument(&target)
             {
-                targets.push(target.to_string());
+                targets.push(target.into_owned());
             }
         }
     }
@@ -5324,11 +5407,17 @@ pub fn complete_project_commands(prefix: &str) -> Vec<Completion> {
 
     // package.json → Node project
     if let Some(package_json) = find_upwards_from(&cwd, "package.json") {
-        for script in npm_scripts_from_path(&package_json, "") {
-            let cmd = node_script_command(&package_json, &script.text);
-            if prefix.is_empty() || cmd.starts_with(prefix) {
+        let runner = node_script_runner(&package_json);
+        let head = format!("{runner} ");
+        if head.starts_with(prefix) || prefix.starts_with(&head) {
+            let partial = prefix.strip_prefix(&head).unwrap_or("");
+            for script in npm_scripts_from_path(&package_json, partial)
+                .into_iter()
+                .take(MAX_COMPLETION_ITEMS)
+            {
+                let cmd = format!("{runner} {}", script.text);
                 completions.push(Completion {
-                    text: cmd.clone(),
+                    text: format!("{runner} {}", project_argument(&script.text)),
                     display: cmd,
                     description: script.description,
                     kind: CompletionKind::Command,
@@ -5347,7 +5436,7 @@ pub fn complete_project_commands(prefix: &str) -> Vec<Completion> {
             let cmd = format!("make {}", target);
             if prefix.is_empty() || cmd.starts_with(prefix) {
                 completions.push(Completion {
-                    text: cmd.clone(),
+                    text: format!("make {}", project_argument(&target)),
                     display: cmd,
                     description: Some("Makefile target".to_string()),
                     kind: CompletionKind::Command,
@@ -5607,10 +5696,104 @@ mod tests {
         );
 
         fs::write(tmp.path().join("pnpm-lock.yaml"), "lockfileVersion: 9").unwrap();
-        assert_eq!(node_script_command(&package, "build"), "pnpm run build");
+        assert_eq!(node_script_runner(&package), "pnpm run");
         fs::remove_file(tmp.path().join("pnpm-lock.yaml")).unwrap();
         fs::write(tmp.path().join("yarn.lock"), "").unwrap();
-        assert_eq!(node_script_command(&package, "build"), "yarn build");
+        assert_eq!(node_script_runner(&package), "yarn");
+    }
+
+    #[test]
+    fn script_name_positions_end_before_script_arguments() {
+        for (cmd, args) in [
+            ("npm", &["--silent", "run-script"][..]),
+            ("pnpm", &["run", "--if-present"]),
+            ("yarn", &[]),
+            ("bun", &["run"]),
+        ] {
+            assert!(node_script_position(cmd, args));
+        }
+        assert!(!node_script_position("npm", &["run", "test"]));
+        assert!(!node_script_position("npm", &["--workspace", "run"]));
+        assert!(!node_script_position("yarn", &["add"]));
+        assert!(!node_script_position("git", &["run"]));
+    }
+
+    #[test]
+    fn npm_script_limit_applies_after_matching() {
+        let tmp = tempfile::tempdir().unwrap();
+        let package = tmp.path().join("package.json");
+        let mut scripts = serde_json::Map::new();
+        for i in 0..MAX_COMPLETION_ITEMS {
+            scripts.insert(format!("test:{i}"), serde_json::json!("ok"));
+        }
+        scripts.insert("test:late".into(), serde_json::json!("ok"));
+        fs::write(
+            &package,
+            serde_json::json!({"scripts": scripts}).to_string(),
+        )
+        .unwrap();
+        let candidates = npm_scripts_from_path(&package, "");
+        let matches = rank_project_arguments(candidates.clone(), "test:late");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].text, "test:late");
+        assert_eq!(
+            rank_project_arguments(candidates, "test").len(),
+            MAX_COMPLETION_ITEMS
+        );
+    }
+
+    #[test]
+    fn common_prefix_stops_before_an_incomplete_shell_escape() {
+        let prefix = |names: [&str; 2]| {
+            let items = names
+                .into_iter()
+                .map(|name| project_value_completion(project_argument(name).into_owned(), "script"))
+                .collect::<Vec<_>>();
+            common_prefix(&items)
+        };
+        assert_eq!(prefix(["test space", "test;unit"]), "test");
+        assert_eq!(prefix(["test one", "test two"]), r"test\ ");
+        assert_eq!(prefix([r"test\one", r"test\two"]), r"test\\");
+    }
+
+    #[test]
+    fn make_rule_keeps_neighbors_of_a_goal_with_escaped_spaces() {
+        let tmp = tempfile::tempdir().unwrap();
+        let makefile = tmp.path().join("Makefile");
+        fs::write(&makefile, r"all docs\ notes clean:").unwrap();
+        assert_eq!(
+            make_targets_from_path(&makefile, ""),
+            ["all", "clean", "docs notes"]
+        );
+        assert_eq!(project_argument("docs notes"), r"docs\ notes");
+    }
+
+    #[test]
+    fn project_arguments_keep_names_literal_in_and_out_of_quotes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let package = tmp.path().join("package.json");
+        fs::write(&package, r#"{"scripts":{"test:unit":"ok","test space;$x":"ok","--flag":"skip","":"skip","invalid":42}}"#).unwrap();
+        let scripts = npm_scripts_from_path(&package, "");
+        assert_eq!(scripts.len(), 2);
+        let items = rank_project_arguments(scripts.clone(), r"test\ s");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text, r"test\ space\;\$x");
+        assert_eq!(items[0].display, "test space;$x");
+        let quoted = "'test s";
+        let items = requote_completions(rank_project_arguments(scripts, quoted), quoted);
+        assert_eq!(items[0].text, "'test space;$x'");
+        assert_eq!(project_argument("@scope/pkg"), "@scope/pkg");
+        assert_eq!(project_argument("test:unit"), "test:unit");
+        assert_eq!(project_argument("~"), r"\~");
+
+        let makefile = tmp.path().join("Makefile");
+        fs::write(
+            &makefile,
+            "URL = https://example.org\n$(TARGET):\n-f:\ncheck&lint:\n",
+        )
+        .unwrap();
+        assert_eq!(make_targets_from_path(&makefile, ""), ["check&lint"]);
+        assert_eq!(project_argument("check&lint"), r"check\&lint");
     }
 
     #[test]

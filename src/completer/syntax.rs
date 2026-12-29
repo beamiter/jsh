@@ -460,7 +460,7 @@ pub(super) fn without_line_continuations(text: &str) -> Cow<'_, str> {
     Cow::Owned(normalized)
 }
 
-pub(super) fn unescape_shell_word(word: &str) -> String {
+pub(crate) fn unescape_shell_word(word: &str) -> String {
     let mut result = String::with_capacity(word.len());
     let mut quote = None;
     let mut chars = word.chars().peekable();

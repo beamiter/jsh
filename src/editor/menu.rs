@@ -117,6 +117,12 @@ impl CompletionMenu {
         let name_width = items.iter().map(|(_, _, cells)| *cells).max().unwrap_or(0);
         let desc_limit = available.saturating_sub(name_width + 2);
 
+        // Project and file names can be displayed literally even though
+        // their insertion text is quoted. Decode once per visible menu.
+        let decoded = self
+            .original_word
+            .contains(['\\', '\'', '"'])
+            .then(|| completer::unescape_shell_word(&self.original_word));
         for (i, (comp, name, cells)) in items.into_iter().enumerate() {
             let selected = i + offset == self.selected;
             let (badge, kind) = match comp.kind {
@@ -149,7 +155,12 @@ impl CompletionMenu {
             if prefix == 4 {
                 out.queue(Print(format!(" {badge} ")))?;
             }
-            render_name(out, &name, &self.original_word)?;
+            let pattern = if comp.text != comp.display {
+                decoded.as_deref().unwrap_or(&self.original_word)
+            } else {
+                &self.original_word
+            };
+            render_name(out, &name, pattern)?;
             if selected || comp.is_dir {
                 out.queue(ResetColor)?;
                 out.queue(SetAttribute(Attribute::Reset))?;
@@ -223,6 +234,25 @@ fn render_name(out: &mut impl Write, name: &str, word: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_highlights_literal_names_for_escaped_and_quoted_input() {
+        for word in [r"test\ ", "'test ", "\"test "] {
+            let item = Completion {
+                text: r"test\ one".into(),
+                display: "test one".into(),
+                description: None,
+                kind: CompletionKind::Other,
+                is_dir: false,
+            };
+            let menu = CompletionMenu::new(vec![item], 0, word.into(), String::new());
+            let mut out = Vec::new();
+            menu.render(&mut out, 80, 24).unwrap();
+            let mut highlighted = Vec::new();
+            render_name(&mut highlighted, "test one", "test ").unwrap();
+            assert!(out.windows(highlighted.len()).any(|s| s == highlighted));
+        }
+    }
 
     #[test]
     fn prefix_highlight_preserves_case_and_whole_graphemes() {
