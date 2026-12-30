@@ -2499,7 +2499,7 @@ impl Editor {
                 } else {
                     tw.saturating_sub(time_str.len() + cwd_width + 8)
                 };
-                let (cmd_fragments, cmd_width) = history_panel_fragments(cmd, indices, cmd_max);
+                let (cmd_fragments, cmd_width) = history_result_fragments(cmd, indices, cmd_max);
 
                 if is_sel {
                     out.queue(SetAttribute(Attribute::Bold))?;
@@ -3720,6 +3720,67 @@ fn history_query_tail(query: &str, max_width: usize) -> (String, usize) {
     }
 }
 
+/// Scroll a long command just far enough to expose the last query hit.
+/// Keep the full text and source scalar positions untouched for recall.
+fn history_result_fragments(
+    value: &str,
+    hits: &[usize],
+    max_width: usize,
+) -> (Vec<(String, bool)>, usize) {
+    let prefix = || history_panel_fragments(value, hits, max_width);
+    let Some(&last) = hits.last() else {
+        return prefix();
+    };
+    // The usual short ASCII preview already includes every hit. Check
+    // the following byte too, in case the hit starts a wider cluster.
+    let probe = (last + 2).min(value.len());
+    if probe <= max_width
+        && value.as_bytes()[..probe]
+            .iter()
+            .all(|b| (b' '..=b'~').contains(b))
+    {
+        return prefix();
+    }
+
+    let byte = if value.as_bytes()[..last].is_ascii() {
+        last
+    } else {
+        value.char_indices().nth(last).unwrap().0
+    };
+    let end = GraphemeCursor::new(byte, value.len(), true)
+        .next_boundary(value, 0)
+        .expect("complete history entry")
+        .unwrap_or(value.len());
+    let mut width = usize::from(end < value.len()); // trailing ellipsis
+    let mut start = end;
+    let mut skipped = last + value[byte..end].chars().count();
+    for (offset, cluster) in value[..end].grapheme_indices(true).rev() {
+        width += if crate::terminal_text::is_safe_inline(cluster) {
+            grapheme_width(cluster)
+        } else {
+            display_width_raw(&crate::terminal_text::escape_inline(cluster, usize::MAX))
+        };
+        if width + usize::from(offset != 0) > max_width {
+            break;
+        }
+        // The forward renderer reserves a cell whenever more text follows,
+        // even for a standalone combining mark after a newline.
+        width = width.max(1);
+        start = offset;
+        skipped -= cluster.chars().count();
+    }
+    if start == 0 || start == end {
+        return prefix();
+    }
+    let visible: Vec<_> = hits[hits.partition_point(|&hit| hit < skipped)..]
+        .iter()
+        .map(|hit| hit - skipped)
+        .collect();
+    let (mut fragments, used) = history_panel_fragments(&value[start..], &visible, max_width - 1);
+    fragments.insert(0, ("…".to_owned(), false));
+    (fragments, used + 1)
+}
+
 /// Keep graphemes together when truncating and highlighting. The fuzzy
 /// search returns source scalar indices, even when a control character
 /// expands to a visible escape in the panel.
@@ -3734,7 +3795,7 @@ fn history_panel_fragments(
     // proves it isn't followed by a combining mark. Never scan more than
     // a screenful just to decide how to render a long command.
     let width = value.len().min(max_width);
-    if value.as_bytes()[..width]
+    if value.as_bytes()[..value.len().min(width.saturating_add(1))]
         .iter()
         .all(|b| (b' '..=b'~').contains(b))
     {
@@ -6946,6 +7007,60 @@ mod tests {
         let output = "x".repeat(MAX_AI_EXECUTION_OUTPUT_BYTES);
 
         assert_eq!(bounded_ai_execution_output(output.clone()), output);
+    }
+
+    #[test]
+    fn history_result_keeps_the_last_hit_visible_without_changing_short_previews() {
+        let command = "build abcdefghi";
+        for hits in [&[][..], &[0, 2, 3]] {
+            assert_eq!(
+                history_result_fragments(command, hits, 8),
+                history_panel_fragments(command, hits, 8)
+            );
+        }
+        assert_eq!(
+            history_result_fragments(command, &[0, 10, 11], 8),
+            (
+                vec![
+                    ("…".into(), false),
+                    ("abcd".into(), false),
+                    ("ef".into(), true),
+                    ("…".into(), false),
+                ],
+                8
+            )
+        );
+        assert_eq!(
+            history_result_fragments(command, &[12, 13, 14], 4),
+            (vec![("…".into(), false), ("ghi".into(), true)], 4)
+        );
+    }
+
+    #[test]
+    fn history_result_scrolls_by_source_scalar_and_measures_rendered_graphemes() {
+        assert_eq!(
+            history_result_fragments("abc\n\u{301}", &[4], 3),
+            (vec![("…".into(), false), ("\u{301}".into(), true)], 1)
+        );
+        for (command, hits, width, expected) in [
+            ("雪雪雪雪e\u{301}👍🏽", &[5, 7][..], 4, "e\u{301}👍🏽"),
+            ("abcdefghi👍🏽x", &[9], 4, "👍🏽"),
+            ("abcde\u{301}", &[3, 4], 3, "de\u{301}"),
+            ("abcdefgh\nz---", &[8, 9], 5, "\\nz"),
+            ("abcd雪雪雪", &[6], 3, "雪"),
+        ] {
+            let (fragments, used) = history_result_fragments(command, hits, width);
+            assert_eq!(used, width, "{command:?}");
+            assert_eq!(fragments[0], ("…".into(), false));
+            assert_eq!(fragments[1], (expected.into(), true));
+            for budget in 0..=32 {
+                let (fragments, used) = history_result_fragments(command, hits, budget);
+                let text: String = fragments.into_iter().map(|(s, _)| s).collect();
+                assert!(crate::terminal_text::is_safe_inline(&text));
+                assert!(used <= budget);
+                assert_eq!(used, display_width_raw(&text));
+            }
+        }
     }
 
     #[test]
