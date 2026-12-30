@@ -73,7 +73,7 @@ pub(crate) fn visit_json_array(bytes: &[u8], visit: impl FnMut(Value)) -> bool {
 
 /// In document mode a prefix must still validate the rest of the array.
 /// Keep only the requested rows. If a tail needs the general decoder,
-/// count first so we can skip directly to the rows we need to construct.
+/// count only the uncommitted suffix before constructing the result.
 pub(crate) fn json_slice(
     bytes: &mut [u8],
     limit: usize,
@@ -111,53 +111,51 @@ pub(crate) fn json_slice(
         }
     }
 
-    // Retain byte slices only for a small selection. Even a short prefix
-    // in document mode must validate all rows, including those after it.
-    if limit <= 4096 {
-        let mut selected = std::collections::VecDeque::new();
-        let parsed = plain::validated_array(bytes, |row| {
+    // Offsets stay valid while complete_array temporarily replaces the
+    // comma before the first row that needs the general decoder.
+    let mut selected = std::collections::VecDeque::new();
+    let parsed = if limit <= 4096 {
+        plain::validated_array(bytes, |range| {
             if tail && limit > 0 && selected.len() == limit {
                 selected.pop_front();
             }
             if selected.len() < limit {
-                selected.push_back(row);
+                selected.push_back(range);
             }
-        });
-        // For a prefix, already selected rows remain in order even if an
-        // escape or complex number needs serde later. For a tail the
-        // remaining rows could displace them, so count again on fallback.
-        if parsed.is_ok() || !tail {
-            for row in selected {
-                let Ok(JsonValueInput(value)) = serde_json::from_slice(row) else {
-                    return false;
-                };
-                rows.push(value);
-            }
-            return complete_array(bytes, parsed, |suffix| {
-                visit_array(
-                    suffix,
-                    Slice {
-                        skip: 0,
-                        limit,
-                        rows,
-                    },
-                )
-            });
-        }
-    }
+        })
+    } else {
+        Err(0)
+    };
 
-    let mut count = 0usize;
-    if tail && limit > 0 && !NumberProjection::Skip.visit(bytes, |_| count += 1) {
-        return false;
+    // A late escape or exponent can displace some or all of the retained
+    // tail. Count just those remaining rows and discard displaced ranges
+    // before decoding, even if those ranges contain very large records.
+    let mut suffix_count = 0usize;
+    if tail && limit > 0 && parsed.is_err() {
+        if !complete_array(bytes, parsed, |suffix| {
+            NumberProjection::Skip.visit(suffix, |_| suffix_count += 1)
+        }) {
+            return false;
+        }
+        let keep = limit.saturating_sub(suffix_count);
+        selected.drain(..selected.len().saturating_sub(keep));
     }
-    visit_array(
-        bytes,
-        Slice {
-            skip: count.saturating_sub(limit),
-            limit,
-            rows,
-        },
-    )
+    for range in selected {
+        let Ok(JsonValueInput(value)) = serde_json::from_slice(&bytes[range]) else {
+            return false;
+        };
+        rows.push(value);
+    }
+    complete_array(bytes, parsed, |suffix| {
+        visit_array(
+            suffix,
+            Slice {
+                skip: suffix_count.saturating_sub(limit),
+                limit,
+                rows,
+            },
+        )
+    })
 }
 
 /// The last member of a JSON array stays with the ordinary reader, which
@@ -777,6 +775,47 @@ mod tests {
             let bytes = doc.as_bytes();
             assert_eq!(plain::validated_array(bytes, |_| {}), Err(head.len()));
             check_count_and_slices(bytes, 5);
+        }
+    }
+
+    #[test]
+    fn tails_retain_only_the_rows_not_displaced_by_the_decoded_suffix() {
+        // Mix whitespace and repeated layouts so a range is always relative
+        // to the document, never to the first record or a trimmed slice.
+        let mut head = String::from("  \r\n[");
+        for i in 0..40 {
+            head.push_str(&format!(r#" {{"n":{i},"x":"行"}} "#));
+            if i != 39 {
+                head.push_str(",\n");
+            }
+        }
+        for following in 0..=7 {
+            let extra = ", 42".repeat(following);
+            for unsupported in [
+                r#"{"x":"a\tb","x":"\u0063"}"#,
+                r#"{"n":1e3}"#,
+                r#""\uD83D\uDE03""#,
+                "18446744073709551615",
+            ] {
+                let text = format!("{head}, \r\n{unsupported}{extra}]  ");
+                assert_eq!(
+                    plain::validated_array(text.as_bytes(), |_| {}),
+                    Err(head.len())
+                );
+                for limit in [0, 1, 5, 40, 4096, 4097] {
+                    check_count_and_slices(text.as_bytes(), limit);
+                }
+            }
+        }
+        for invalid in [
+            r#"1e2, 42,"#,
+            r#""\ud800""#,
+            "1e9999",
+            "1e2] []",
+            "1e2, [0,]",
+        ] {
+            let text = format!("{head}, {invalid}]");
+            check_count_and_slices(text.as_bytes(), 5);
         }
     }
 }

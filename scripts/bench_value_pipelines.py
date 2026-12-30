@@ -249,11 +249,12 @@ op show""",
     }
 
 
-def json_head_case(directory: Path, n: int, layout: str) -> Case:
-    # Match open_json_head's row count and query. Vary all three cells,
-    # move the changing integer, or change the decoder near the end.
+def json_slice_case(directory: Path, n: int, layout: str, *, tail: bool = False) -> Case:
+    # Keep the row count and selection size fixed. Exercise more than one
+    # layout and place a decoder change inside or before the selected tail.
     path = directory / f"head-{layout}.json"
-    first = []
+    expected = []
+    selected = range(n - 5, n) if tail else range(5)
     with path.open("wb") as out:
         out.write(b"[")
         for i in range(n):
@@ -268,15 +269,18 @@ def json_head_case(directory: Path, n: int, layout: str) -> Case:
                 row = b'{"v":true,"n":%d,"tag":"text"}' % i
             elif layout == "escaped" and i == n - 2:
                 row = br'{"n":%d,"v":true,"tag":"te\u0078t"}' % i
-            elif i == n - 2:
+            elif layout == "exponent" and i == n // 2:
+                row = b'{"n":%d,"v":true,"tag":1.25e-2}' % i
+            elif layout == "nested" and i == n - 2:
                 row = b'{"n":%d,"v":true,"tag":{"nested":[1,null]}}' % i
             else:
                 row = b'{"n":%d,"v":true,"tag":"text"}' % i
-            if i < 5:
-                first.append(json.loads(row))
+            if i in selected:
+                expected.append(json.loads(row))
             out.write((b"," if i else b"") + row)
         out.write(b"]\n")
-    return Case(f"open {path.name} | take 5 | to-json", pretty(first))
+    verb = "last" if tail else "take"
+    return Case(f"open {path.name} | {verb} 5 | to-json", pretty(expected))
 
 
 def wide_record_cases(directory: Path, n: int) -> dict[str, Case]:
@@ -1059,7 +1063,11 @@ def main() -> None:
             for layout in ("mixed", "variable", "nonfirst", "nested", "escaped"):
                 name = f"open_json_head_{layout}"
                 if args.case and name in args.case:
-                    workloads[name] = json_head_case(work, args.rows, layout)
+                    workloads[name] = json_slice_case(work, args.rows, layout)
+            for layout in ("escaped", "exponent"):
+                name = f"open_json_tail_{layout}"
+                if args.case and name in args.case:
+                    workloads[name] = json_slice_case(work, args.rows, layout, tail=True)
             if args.case and "open_json_tail" in args.case:
                 workloads["open_json_tail"] = Case(
                     "open events.json | last 5 | to-json", workloads["json_document_tail"].expected

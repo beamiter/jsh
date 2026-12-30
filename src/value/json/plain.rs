@@ -253,7 +253,7 @@ pub(super) fn array<'a>(
                 }
             })
         },
-        |sample, row| visit(row, sample.take()),
+        |sample, range| visit(&bytes[range], sample.take()),
     )
 }
 
@@ -277,9 +277,9 @@ const MAX_CONTAINERS: u8 = 8;
 /// byte ranges as numeric projections, with no integers to extract. A
 /// different layout or a short final window goes through the ordinary
 /// scanners. Array framing always checks the delimiter before visiting.
-pub(super) fn validated_array<'a>(
-    bytes: &'a [u8],
-    mut visit: impl FnMut(&'a [u8]),
+pub(super) fn validated_array(
+    bytes: &[u8],
+    mut visit: impl FnMut(std::ops::Range<usize>),
 ) -> Result<(), usize> {
     array_fields(
         bytes,
@@ -291,7 +291,7 @@ pub(super) fn validated_array<'a>(
             scan_object(row, |_, _| {})
                 .or_else(|| skip_value(row, MAX_CONTAINERS).map(|tail| row.len() - tail.len()))
         },
-        |_, row| visit(row),
+        |_, range| visit(range),
     )
 }
 
@@ -345,12 +345,14 @@ fn skip_container(input: &[u8], close: u8, remaining: u8) -> Option<&[u8]> {
 }
 
 /// Stage a row in scratch space until all its fields and its delimiter
-/// have been checked. A failed scan can leave a partial row in scratch.
+/// have been checked. Return ranges relative to the original document so
+/// the caller can retain them across a temporary reframe of the suffix.
+/// A failed scan can leave a partial row in scratch.
 pub(super) fn array_fields<'a, R>(
     bytes: &'a [u8],
     mut scratch: R,
     mut scan: impl FnMut(&mut R, &'a [u8]) -> Option<usize>,
-    mut visit: impl FnMut(&mut R, &'a [u8]),
+    mut visit: impl FnMut(&mut R, std::ops::Range<usize>),
 ) -> Result<(), usize> {
     let input = bytes.trim_ascii_end();
     let mut rest = input.trim_ascii_start().strip_prefix(b"[").ok_or(0usize)?;
@@ -358,14 +360,15 @@ pub(super) fn array_fields<'a, R>(
     loop {
         rest = skip_spaces(rest);
         let used = scan(&mut scratch, rest).ok_or(resume)?;
+        let start = input.len() - rest.len();
         match skip_spaces(&rest[used..]) {
             [b',', tail @ ..] => {
-                visit(&mut scratch, &rest[..used]);
+                visit(&mut scratch, start..start + used);
                 resume = input.len() - tail.len() - 1;
                 rest = tail;
             }
             [b']'] => {
-                visit(&mut scratch, &rest[..used]);
+                visit(&mut scratch, start..start + used);
                 return Ok(());
             }
             _ => return Err(resume),
