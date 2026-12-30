@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### First-row queries, directory stacks and interactive search
+
+- Read only the first available row for `columns` and `values` on lazy
+  streams. Validate complete JSON documents and retain just the requested
+  record for a direct `sort-by` followed by either command.
+- Resolve `select` and `reject` against CSV headers when the field list is
+  predictable. Validate all consumed fields and build only the requested cells.
+- Rename a field in place without rebuilding every other entry. On a name
+  collision, retain the first position and the last value.
+- Check that a directory exists before simplifying `dir/..`. Search
+  `CDPATH` in directory stack commands and look up numbered entries
+  directly. Cover logical and physical paths with Bash differential tests.
+- Follow literal Cargo `--manifest-path` arguments, include implicit optional
+  features and omit earlier selections across repeated feature flags.
+- Speed up Ctrl-R matching and highlighting in mixed-language commands.
+  Retain whole-string case conversion for context-sensitive Greek sigma
+  and expanding dotted capital I.
+
 ### History filtering, Make goals and positional parameters
 
 - Prepare both cases of a single ASCII search key once per Ctrl-R refresh.

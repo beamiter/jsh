@@ -1,0 +1,492 @@
+{
+  "baseline_ref": null,
+  "system": "Linux x86_64",
+  "cpu_affinity_count": 1,
+  "cpu_affinity": [
+    3
+  ],
+  "wait_method": "direct",
+  "method": "Alternate fresh processes. Direct launch, blocking wait in a new session with a 120-second alarm. Child CPU and counters from getrusage. No RSS. Verify SHA-256 after every run.",
+  "binary_sha256": {
+    "candidate": "3a578b3e02753191f90c87a812d264651dc2ff61c4e98cbe8da69038fdbb74a5"
+  },
+  "rows": 100000,
+  "warmups_per_binary": 2,
+  "samples_per_binary": 9,
+  "cases": {
+    "json_columns": {
+      "command": null,
+      "stdin": null,
+      "saved": null,
+      "candidate_command": "from-json events.json | columns | to-json",
+      "candidate_stdin": null,
+      "reference_argv": [
+        "nu",
+        "--no-config-file",
+        "-c",
+        "open --raw events.json | from json --strict | first | columns | to json --indent 2"
+      ],
+      "output_sha256": "6071090484cf38a16789de9abc46e107484673f1c3ea503c75856992871d445e",
+      "candidate": {
+        "median_ms": 10.169,
+        "p95_ms": 15.703,
+        "median_cpu_ms": 8.917,
+        "cpu_ms": [
+          8.369,
+          8.262,
+          8.373,
+          8.917,
+          8.505,
+          9.735,
+          9.966,
+          14.984,
+          11.571
+        ],
+        "ms": [
+          8.679,
+          10.169,
+          8.706,
+          9.409,
+          9.014,
+          10.336,
+          10.669,
+          15.703,
+          12.091
+        ],
+        "ru_nvcsw": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "ru_nivcsw": [
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2
+        ],
+        "ru_minflt": [
+          1319,
+          1319,
+          1318,
+          1315,
+          1318,
+          1319,
+          1319,
+          1318,
+          1321
+        ],
+        "ru_majflt": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "nu": {
+        "median_ms": 141.336,
+        "p95_ms": 199.17,
+        "median_cpu_ms": 134.708,
+        "cpu_ms": [
+          77.17,
+          86.442,
+          183.167,
+          134.708,
+          99.583,
+          88.548,
+          151.823,
+          146.8,
+          140.858
+        ],
+        "ms": [
+          77.567,
+          86.845,
+          199.17,
+          151.127,
+          99.971,
+          89.198,
+          152.221,
+          147.626,
+          141.336
+        ],
+        "ru_nvcsw": [
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2
+        ],
+        "ru_nivcsw": [
+          4,
+          4,
+          56,
+          16,
+          4,
+          3,
+          6,
+          4,
+          6
+        ],
+        "ru_minflt": [
+          15584,
+          15589,
+          15581,
+          15585,
+          15583,
+          15588,
+          15583,
+          15586,
+          15589
+        ],
+        "ru_majflt": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      }
+    },
+    "ndjson_values": {
+      "command": null,
+      "stdin": null,
+      "saved": null,
+      "candidate_command": "from-ndjson --strict events.ndjson | values | to-json",
+      "candidate_stdin": null,
+      "reference_argv": [
+        "nu",
+        "--no-config-file",
+        "-c",
+        "open --raw events.ndjson | from json --objects --strict | first | values | to json --indent 2"
+      ],
+      "output_sha256": "69c73dd8ab2d2cfd844203fa81a0b28aa8af5eb63f00b91dfc424e79267f16ff",
+      "candidate": {
+        "median_ms": 3.246,
+        "p95_ms": 7.235,
+        "median_cpu_ms": 2.845,
+        "cpu_ms": [
+          2.638,
+          2.635,
+          4.632,
+          6.539,
+          4.719,
+          2.737,
+          2.552,
+          2.845,
+          2.93
+        ],
+        "ms": [
+          3.072,
+          2.959,
+          4.951,
+          7.235,
+          5.426,
+          3.079,
+          2.838,
+          3.286,
+          3.246
+        ],
+        "ru_nvcsw": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "ru_nivcsw": [
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2
+        ],
+        "ru_minflt": [
+          505,
+          507,
+          508,
+          507,
+          507,
+          506,
+          506,
+          505,
+          508
+        ],
+        "ru_majflt": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "nu": {
+        "median_ms": 19.216,
+        "p95_ms": 22.63,
+        "median_cpu_ms": 18.846,
+        "cpu_ms": [
+          18.846,
+          19.456,
+          16.383,
+          16.659,
+          19.907,
+          20.458,
+          14.054,
+          14.427,
+          21.469
+        ],
+        "ms": [
+          19.216,
+          19.978,
+          17.689,
+          17.236,
+          20.244,
+          20.864,
+          14.651,
+          15.532,
+          22.63
+        ],
+        "ru_nvcsw": [
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2
+        ],
+        "ru_nivcsw": [
+          3,
+          3,
+          2,
+          2,
+          3,
+          3,
+          5,
+          4,
+          3
+        ],
+        "ru_minflt": [
+          1888,
+          1887,
+          1884,
+          1882,
+          1888,
+          1889,
+          1884,
+          1887,
+          1890
+        ],
+        "ru_majflt": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      }
+    },
+    "ndjson_sorted_values": {
+      "command": null,
+      "stdin": null,
+      "saved": null,
+      "candidate_command": "from-ndjson --strict events.ndjson | sort-by -r n | values | to-json",
+      "candidate_stdin": null,
+      "reference_argv": [
+        "nu",
+        "--no-config-file",
+        "-c",
+        "open --raw events.ndjson | from json --objects --strict | sort-by -r n | first | values | to json --indent 2"
+      ],
+      "output_sha256": "9fae186bbeb41c4af813de8e28f3c2918a38bba9818031d7ee2ff36017ed4d18",
+      "candidate": {
+        "median_ms": 31.61,
+        "p95_ms": 57.085,
+        "median_cpu_ms": 31.201,
+        "cpu_ms": [
+          18.916,
+          56.338,
+          19.653,
+          36.92,
+          23.794,
+          32.9,
+          34.994,
+          28.607,
+          31.201
+        ],
+        "ms": [
+          19.305,
+          57.085,
+          20.149,
+          37.266,
+          24.137,
+          34.223,
+          36.156,
+          29.54,
+          31.61
+        ],
+        "ru_nvcsw": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "ru_nivcsw": [
+          3,
+          1,
+          2,
+          2,
+          2,
+          1,
+          3,
+          2,
+          2
+        ],
+        "ru_minflt": [
+          510,
+          508,
+          509,
+          505,
+          508,
+          511,
+          511,
+          511,
+          509
+        ],
+        "ru_majflt": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "nu": {
+        "median_ms": 184.191,
+        "p95_ms": 211.598,
+        "median_cpu_ms": 173.069,
+        "cpu_ms": [
+          140.558,
+          182.649,
+          149.631,
+          210.735,
+          173.069,
+          196.536,
+          208.384,
+          149.694,
+          170.303
+        ],
+        "ms": [
+          140.99,
+          184.191,
+          199.136,
+          211.598,
+          173.919,
+          197.392,
+          209.004,
+          150.479,
+          170.753
+        ],
+        "ru_nvcsw": [
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2
+        ],
+        "ru_nivcsw": [
+          4,
+          5,
+          38,
+          6,
+          5,
+          2,
+          4,
+          3,
+          5
+        ],
+        "ru_minflt": [
+          16142,
+          16142,
+          16137,
+          16134,
+          16135,
+          16139,
+          16134,
+          16138,
+          16132
+        ],
+        "ru_majflt": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      }
+    }
+  },
+  "reference_tools": {
+    "nu": {
+      "version": "0.118.0",
+      "sha256": "427ff256aa45d262430ec7699b823828fa90052561c549e0c10ed740c47e40a4"
+    }
+  }
+}

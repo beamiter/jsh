@@ -514,6 +514,23 @@ and stops when either side ends. In forked pipelines, jsh can limit
 upstream reads for a known JSON array. Object merges and dynamic arguments
 may still read ahead and report errors.
 
+Use `from-ndjson --strict events.ndjson | columns` to inspect the first
+record's field names, or replace `columns` with `values` for its cells in
+the same order. Both commands stop after one row on a lazy input. An
+invalid first row still fails, but later unread rows are unchecked.
+`from-json events.json | columns` validates the entire JSON array.
+A preceding `sort-by` still reads every row to find the winning record.
+
+Immediately after `from-csv`, a predictable `select` or `reject` resolves
+its field positions against the header once. Jsh still checks quoting,
+UTF-8 and record width in discarded fields. It converts only retained cells
+to typed values. For example, `from-csv logs.csv | select path ms | take 10`
+keeps two cells per row and can stop after ten rows.
+
+`rename old new` keeps the field in place. If both names are present,
+the earlier field determines the position and the later field supplies
+the value.
+
 `any` and `all` stop at the first deciding result or predicate error;
 `is-empty` needs at most two input items to preserve its singleton-empty rules.
 
@@ -1945,7 +1962,10 @@ of text. Larger drafts cannot be saved as undo or redo steps.
   project. In `cargo test --test` and `cargo bench --bench`, Tab includes
   explicitly declared targets and respects the manifest's automatic
   discovery settings. In `cargo build -Fserde,js<TAB>` the editor completes
-  the last feature and skips `serde`. This also works with `--features=`.
+  the last feature and skips `serde`. A literal `--manifest-path` selects the
+  project. Suggestions include implicit optional features unless the manifest
+  uses `dep:` to hide them. Repeated `-F` and `--features` options and quoted
+  space-separated lists also exclude prior selections.
 - **Typed pipelines** can suggest fields and types from a JSON, NDJSON, YAML,
   TOML or CSV file. For example, `from-csv sales.csv | summarize --by region
   sum amount | sort-by -r su<TAB>` suggests `sum_amount`. Tab follows known
@@ -1997,6 +2017,11 @@ The same directory filter applies to `compgen -d`, which keeps case-sensitive
 matching and directory enumeration order. With a populated directory stack,
 type `+` or `-` after `cd`, `pushd`, `popd` or `dirs` and press Tab to
 preview numbered entries. A bare `cd -` shows the destination in `OLDPWD`.
+
+When changing directories, `pushd` and `popd` also search `CDPATH` for
+relative names. Use `./name` to select the local directory. A logical
+`cd link/..` can return to the parent of the link, but `cd missing/..`
+fails when the path does not exist.
 
 Docker, Git and systemd completion sources use fixed, trusted binaries under a
 timeout and an output cap, once per command line; other sources read files.
@@ -2112,7 +2137,9 @@ cargo bench --bench bench_streaming
 ```
 
 The streaming benchmark compares individual operations on identical generated
-inputs. The [file queries and shell report](docs/PERFORMANCE_SHELL_2026-12-27.md)
+inputs. The [first-row and directory lookup benchmarks](docs/PERFORMANCE_FIRST_ROW_2026-12-30.md)
+compare Jsh with jq, Nushell and Bash, and include the wide CSV follow-up.
+The [file queries and shell report](docs/PERFORMANCE_SHELL_2026-12-27.md)
 measures `open` on JSON and NDJSON, array basenames, Unicode slicing and
 directory completion. The [predicate, nested array and completion report](docs/PERFORMANCE_GUARDS_2026-12-26.md)
 covers single-command checks, large environments, streamed counts and
@@ -2188,7 +2215,14 @@ transpose a column and check its first and last cells. Use
 `--case merge_prefix --rows 100000` to merge one field into a streamed
 table and verify the first row. With `--case reject_wide --rows 5000`
 the benchmark drops alternating fields from 128 columns and verifies
-the entire CSV, including header order. For the editor,
+the entire CSV, including header order. Use `--case rename_wide` to rename
+a single field in the same input, or `--case select_wide` to retain three
+fields in a different order. For first-row queries, pass
+`--case json_columns --case ndjson_values --case ndjson_sorted_values`
+and add `--references` to compare against local jq. Use `--nushell` in
+place of `--baseline PATH --references` for the Nu comparison. Use
+`--case dirs_index --references` with two builds and Bash to measure 3,000
+indexed lookups in a directory stack with 256 saved entries. For the editor,
 `--case scrolled --case completion` exercises a command longer than the screen
 and a menu with 1,000 candidates.
 Use `--enter cr` or `--enter crlf` for a known terminal convention. The default
@@ -2328,6 +2362,7 @@ python3 scripts/check_read_fields.py --jsh target/debug/jsh --pipe
 python3 scripts/check_mapfile.py --jsh target/debug/jsh
 python3 scripts/check_startup_options.py --jsh target/debug/jsh
 python3 scripts/check_source_path.py --jsh target/debug/jsh
+python3 scripts/check_directories.py --jsh target/debug/jsh
 python3 scripts/bash_compat_gate.py --jsh target/debug/jsh
 ```
 

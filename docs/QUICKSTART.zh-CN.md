@@ -111,6 +111,12 @@ echo '[1e50, 1, 1e100, -1e50, -1e100]' | from-json | math sum
 jsh -c 'range 0..10000000 | chunks 2 | headers | first 1 | to-json'
 ```
 
+用 `from-ndjson --strict events.ndjson | columns` 查看首条记录的字段名，换成 `values` 则按同一顺序输出字段值。流式读取只消费首条记录，未读的行不会被校验。普通 `from-json events.json | columns` 仍会检查整个数组。若前面有 `sort-by`，排序仍需读完所有记录。参见[对比测试和复现命令](PERFORMANCE_FIRST_ROW_2026-12-30.md)。
+
+`rename old new` 就地改名。若两列原本都存在，合并后使用靠前列的位置和靠后列的值。
+
+`from-csv logs.csv | select path ms | take 10` 只为需要的两列构造类型化值。紧跟 `from-csv` 的静态 `select` 和 `reject` 只需按表头定位一次，仍会检查每个已读字段的引号、编码和整行宽度。
+
 用 `reject debug trace_id` 同时删除两列，其余字段保持原顺序。重复的列名和不存在的列名都会被忽略。对流式输入，后接 `take` 可以提前停止读取。
 
 给 `merge` 传入 JSON 对象可以为每条记录增加字段，重名字段会被覆盖。例如，`range 1..100000 | wrap n | merge '{"ok":true}' | first 1` 只读取第一条记录。传入 JSON 数组时，`merge` 按顺序逐行配对，任一侧结束就停止。跨进程管道可按已知的数组长度限制上游读取。使用对象或动态参数时，上游仍可能提前读取后续行并报错。
@@ -523,7 +529,7 @@ echo '{"items":[{"sku":"A7"}]}' | from-json | get items | flatten | select sku |
 - 试试 `~/`、`~+/`、`~-/`，分别补全主目录、当前目录、上一个目录。补全 `$DIR/` 时，路径含空格或通配符会自动为变量加引号。
 - 同一目录里有 `doc.txt` 和 `Documents/` 时，输入 `cd doc` 再按 Tab，可以补全到 `Documents/`。普通文件不占目录候选名额。`compgen -d` 仍按输入的大小写匹配。
 - `compgen -d dir/.` 会按目录顺序列出 `dir/.`、`dir/..` 和其他隐藏目录。`compgen -d dir/` 省略前两项。`compgen -df` 和 `compgen -fd` 都会先列出所有匹配路径，再列一次匹配的目录。
-- 用 `dirs -v` 查看目录栈。栈里已有保存的目录时，在 `cd`、`pushd`、`popd` 或 `dirs` 后输入空格和 `+` 或 `-`，再按 Tab 预览编号和路径。`+0` 从当前目录算起，`-0` 从最右侧算起。单独的 `cd -` 返回 `OLDPWD` 指向的目录。
+- 用 `dirs -v` 查看目录栈。栈里已有保存的目录时，在 `cd`、`pushd`、`popd` 或 `dirs` 后输入空格和 `+` 或 `-`，再按 Tab 预览编号和路径。`+0` 从当前目录算起，`-0` 从最右侧算起。单独的 `cd -` 返回 `OLDPWD` 指向的目录。用相对路径切换目录时，`pushd`、`popd` 也会搜索 `CDPATH`，可用 `./name` 指定本地目录。
 - 在 Emacs 或 Vi 插入模式下，Ctrl-U、Ctrl-K 分别剪切到行首、行尾。Ctrl-W 或 Alt-Backspace 剪切前一个词，Alt-D 从光标向右剪切到词尾。连续剪切的内容按原顺序合为一条。
 - 按 Ctrl-Y 粘贴，紧接着按 Alt-Y 可用更早的剪切内容替换刚粘贴的文字。连按 Alt-Y 可循环选择，按其他键或从终端粘贴会结束切换。整组操作只需撤销一次。下次按 Ctrl-Y 仍会粘贴选中的内容，直到再次剪切。
 - 剪切记录在新提示符下仍可使用。编辑器最多保留 10 条，合计不超过 1 MiB。如果最新一条超过 1 MiB，编辑器只保留这一条，内容完整。
@@ -539,7 +545,7 @@ echo '{"items":[{"sku":"A7"}]}' | from-json | get items | flatten | select sku |
 - 补全菜单中用 PageUp 和 PageDown 翻页，用 Home 和 End 跳到筛选结果的首尾。按 Enter 接受预览，按 Esc 恢复已输入的文字。
 - 在 Node 项目里，输入 `npm run --silent te` 或 `npm run-script te` 再按 Tab 补全脚本名。菜单显示原名，插入时自动转义空格和特殊符号。
 - 输入 `make -sj4 clean bu` 再按 Tab 可补全下一个目标，跳过已选的 `clean`。`gmake` 和 `--jobs=4` 也适用。指定 `-C` 或 `-f` 时，不会根据当前项目的 Makefile 猜测目标。
-- 在 Rust 项目里，`cargo test --test`、`cargo bench --bench` 后可按 Tab 选择目标。输入 `cargo build -Fserde,js` 再按 Tab 只补全最后一项，保留 `serde` 并跳过已选功能。
+- 在 Rust 项目里，`cargo test --test`、`cargo bench --bench` 后可按 Tab 选择目标。输入 `cargo build -Fserde,js` 再按 Tab 只补全最后一项，保留 `serde` 并跳过已选功能。可用 `--manifest-path` 指定项目。补全也会识别可选依赖隐式定义的功能、`dep:` 隐藏的名称、重复的 `-F` 和引号内用空格分隔的功能列表。
 - 输入内容超过一屏时，编辑器会跟随光标滚动。有足够空间时，补全菜单会为当前输入留出位置。在菜单中按退格键删除筛选字符，可以重新看到先前被过滤掉的候选项。
 - 在支持括号粘贴的终端中，Windows 换行会转为可编辑的多行文本。检查内容后再按 Enter。如果粘贴尚未结束就收到中断信号，编辑器会丢弃终端队列中已有的输入，包括已排队的按键。之后才到达的字节会作为新输入处理。
 - 连续按上下方向键经过短行时，编辑器会记住原来的显示列。搜索历史时，Emacs 和 Vi 插入模式按 Ctrl-R，Vi 普通模式按 `/`。空查询显示最近的 20 条不重复命令。输入关键词筛选，用 PageUp、PageDown 翻页，Home、End 跳到首尾。按一次 Enter 将选中命令放入编辑区，再按一次才执行。按 Esc 取消搜索。
