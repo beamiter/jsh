@@ -14,7 +14,7 @@ mod tables;
 pub(crate) use ranking::matches_subsequence;
 pub use ranking::{filter_completions, fuzzy_match_score, match_positions};
 use ranking::{lowered, promote_accepted, rank_prefix_then_fuzzy, top_matches};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 pub(crate) use syntax::active_command_segment;
@@ -1037,9 +1037,10 @@ fn subcommand_completions(
             _ => None,
         };
         if let Some(kind) = kind {
-            let mut results = complete_cargo_argument(value, kind);
-            if !results.is_empty() || (matches!(kind, CargoArgKind::Feature) && value.contains(','))
-            {
+            let mut results = complete_cargo_argument(value, kind, args);
+            // A feature name isn't a path. Don't substitute filenames when
+            // all matching features have already been selected.
+            if !results.is_empty() || matches!(kind, CargoArgKind::Feature) {
                 let flag = &prefix[..prefix.len() - value.len()];
                 for result in &mut results {
                     result.text.insert_str(0, flag);
@@ -4036,9 +4037,9 @@ fn complete_from_generator(name: &str, prefix: &str, state: &ShellState) -> Vec<
         "npm_scripts" => complete_npm_scripts(""),
         "npm_dependencies" => complete_npm_dependencies(""),
         "make_targets" => complete_make_targets(""),
-        "cargo_bins" => complete_cargo_argument("", CargoArgKind::Bin),
-        "cargo_features" => complete_cargo_argument("", CargoArgKind::Feature),
-        "cargo_packages" => complete_cargo_argument("", CargoArgKind::Package),
+        "cargo_bins" => complete_cargo_argument("", CargoArgKind::Bin, &[]),
+        "cargo_features" => complete_cargo_argument("", CargoArgKind::Feature, &[]),
+        "cargo_packages" => complete_cargo_argument("", CargoArgKind::Package, &[]),
         "environment_variables" => complete_variable_names("", state),
         "shell_functions" => {
             let mut names: Vec<&String> = state.functions.keys().collect();
@@ -5156,25 +5157,73 @@ enum CargoArgKind {
     Feature,
 }
 
-fn complete_cargo_argument(prefix: &str, kind: CargoArgKind) -> Vec<Completion> {
-    let Some(manifest) = find_upwards("Cargo.toml") else {
-        return Vec::new();
+fn complete_cargo_argument(prefix: &str, kind: CargoArgKind, args: &[&str]) -> Vec<Completion> {
+    // Read literal project files only. Neither Cargo nor a command embedded
+    // in a path is executed to discover the active manifest.
+    let mut path = None;
+    let mut chosen = HashSet::new();
+    let mut words = args.iter().copied();
+    while let Some(word) = words.next() {
+        let features = match word {
+            "--manifest-path" => {
+                path = words.next();
+                continue;
+            }
+            "--features" | "-F" => words.next(),
+            _ => {
+                if let Some(value) = word.strip_prefix("--manifest-path=") {
+                    path = Some(value);
+                    continue;
+                }
+                word.strip_prefix("--features=").or_else(|| {
+                    word.strip_prefix("-F")
+                        .map(|s| s.strip_prefix('=').unwrap_or(s))
+                })
+            }
+        };
+        if let (CargoArgKind::Feature, Some(list)) = (kind, features) {
+            remember_cargo_features(&mut chosen, list);
+        }
+    }
+    let manifest = match path {
+        Some(path) => PathBuf::from(unescape_shell_word(path)),
+        None => match find_upwards("Cargo.toml") {
+            Some(path) => path,
+            None => return Vec::new(),
+        },
     };
-    cargo_matches(&manifest, prefix, kind)
+    cargo_matches(&manifest, prefix, kind, chosen)
 }
 
-fn cargo_matches(manifest: &Path, prefix: &str, kind: CargoArgKind) -> Vec<Completion> {
-    // Only the last feature is being edited. Preserve earlier selections
-    // verbatim and exclude them from both prefix and fuzzy results.
+fn remember_cargo_features(chosen: &mut HashSet<String>, list: &str) {
+    let names = unescape_shell_word(list);
+    chosen.extend(
+        names
+            .split([',', ' '])
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    );
+}
+
+fn cargo_matches(
+    manifest: &Path,
+    prefix: &str,
+    kind: CargoArgKind,
+    mut chosen: HashSet<String>,
+) -> Vec<Completion> {
+    // Cargo accepts comma- and space-delimited lists. Preserve the user's
+    // spelling before the last item, including quotes and escaped spaces.
     let (base, partial) = if matches!(kind, CargoArgKind::Feature) {
-        prefix.split_at(prefix.rfind(',').map_or(0, |i| i + 1))
+        let end = prefix.rfind([',', ' ']).map_or(0, |i| i + 1);
+        let (base, partial) = prefix.split_at(end);
+        remember_cargo_features(&mut chosen, base);
+        (base, partial)
     } else {
         ("", prefix)
     };
-    let chosen: std::collections::HashSet<_> = base.split_terminator(',').collect();
     let candidates = cargo_values_from_manifest(manifest, kind)
         .into_iter()
-        .filter(|value| !chosen.contains(value.as_str()))
+        .filter(|value| valid_project_argument(value) && !chosen.contains(value.as_str()))
         .map(|value| {
             let description = match kind {
                 CargoArgKind::Package => "workspace package",
@@ -5187,11 +5236,22 @@ fn cargo_matches(manifest: &Path, prefix: &str, kind: CargoArgKind) -> Vec<Compl
             project_value_completion(value, description)
         })
         .collect();
-    let mut results = rank_prefix_then_fuzzy(candidates, partial);
+    let mut results = rank_prefix_then_fuzzy(candidates, &unescape_shell_word(partial));
+    results.truncate(MAX_COMPLETION_ITEMS);
+    let existing_quote = trailing_quote_context(base);
+    let quote = existing_quote.or_else(|| open_quote_context(partial).map(|(q, _)| q));
     for result in &mut results {
         result.text.clear();
         result.text.push_str(base);
-        push_shell_word(&mut result.text, &result.display);
+        if let Some(quote) = quote {
+            if existing_quote.is_none() {
+                result.text.push(quote);
+            }
+            push_in_quote(&mut result.text, &result.display, quote);
+            result.text.push(quote);
+        } else {
+            push_shell_word(&mut result.text, &result.display);
+        }
     }
     results
 }
@@ -5212,8 +5272,37 @@ fn cargo_values_from_manifest(manifest_path: &Path, kind: CargoArgKind) -> Vec<S
 
     match kind {
         CargoArgKind::Feature => {
+            // An optional dependency implicitly defines a feature under its
+            // local name unless some feature refers to it using dep:<name>.
+            let mut hidden = HashSet::new();
             if let Some(features) = manifest.get("features").and_then(toml::Value::as_table) {
                 values.extend(features.keys().cloned());
+                hidden.extend(
+                    features
+                        .values()
+                        .filter_map(toml::Value::as_array)
+                        .flatten()
+                        .filter_map(toml::Value::as_str)
+                        .filter_map(|s| s.strip_prefix("dep:")),
+                );
+            }
+            let targets = manifest
+                .get("target")
+                .and_then(toml::Value::as_table)
+                .into_iter()
+                .flat_map(|table| table.values());
+            for scope in std::iter::once(&manifest).chain(targets) {
+                for key in ["dependencies", "build-dependencies"] {
+                    if let Some(deps) = scope.get(key).and_then(toml::Value::as_table) {
+                        for (name, dep) in deps {
+                            if dep.get("optional").and_then(toml::Value::as_bool) == Some(true)
+                                && !hidden.contains(name.as_str())
+                            {
+                                values.push(name.clone());
+                            }
+                        }
+                    }
+                }
             }
         }
         CargoArgKind::Bin | CargoArgKind::Example | CargoArgKind::Test | CargoArgKind::Bench => {
@@ -5947,19 +6036,116 @@ mod tests {
             vec!["demo".to_string()]
         );
         assert_eq!(
-            cargo_matches(&manifest, "default,s", CargoArgKind::Feature)
-                .into_iter()
-                .map(|item| item.text)
-                .collect::<Vec<_>>(),
+            cargo_matches(
+                &manifest,
+                "default,s",
+                CargoArgKind::Feature,
+                HashSet::new()
+            )
+            .into_iter()
+            .map(|item| item.text)
+            .collect::<Vec<_>>(),
             vec!["default,serde".to_string()]
         );
         assert_eq!(
-            cargo_matches(&manifest, "h", CargoArgKind::Package)
+            cargo_matches(&manifest, "h", CargoArgKind::Package, HashSet::new())
                 .into_iter()
                 .map(|item| item.text)
                 .collect::<Vec<_>>(),
             vec!["helper".to_string()]
         );
+    }
+
+    #[test]
+    fn cargo_features_include_optional_dependencies_unless_namespaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = tmp.path().join("Cargo.toml");
+        fs::write(
+            &manifest,
+            r#"
+            [package]
+            name = "project"
+            version = "0.1.0"
+            edition = "2024"
+            [features]
+            default = ["show"]
+            show = ["dep:hidden"]
+            [dependencies]
+            alias = { package = "real", version = "1", optional = true }
+            hidden = { version = "1", optional = true }
+            ordinary = "1"
+            [build-dependencies]
+            codegen = { version = "1", optional = true }
+            [target.'cfg(unix)'.dependencies]
+            platform = { version = "1", optional = true }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            cargo_values_from_manifest(&manifest, CargoArgKind::Feature),
+            ["alias", "codegen", "default", "platform", "show"]
+        );
+    }
+
+    #[test]
+    fn cargo_honors_manifest_path_and_prior_feature_lists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("other project");
+        fs::create_dir(&project).unwrap();
+        let manifest = project.join("Cargo.toml");
+        fs::write(
+            &manifest,
+            r#"
+            [package]
+            name = "other"
+            version = "0.1.0"
+            [[bin]]
+            name = "helper"
+            [features]
+            alpha = []
+            beta = []
+            gamma = []
+            "#,
+        )
+        .unwrap();
+        let mut state = ShellState::new(false);
+        let path = format!("'{}'", manifest.display());
+        let mut candidates = |args: &str| {
+            let line = format!("cargo build --manifest-path{args}");
+            clear_cache();
+            complete(&line, line.len(), &mut state)
+                .1
+                .into_iter()
+                .map(|item| item.text)
+                .collect::<Vec<_>>()
+        };
+        for (args, expected) in [
+            (format!(" {path} --bin he"), "helper"),
+            (format!(" {path} --features='al"), "--features='alpha'"),
+            (
+                format!("={path} --features=alpha,beta,g"),
+                "--features=alpha,beta,gamma",
+            ),
+            (
+                format!(" {path} -Falpha --features 'beta g"),
+                "'beta gamma'",
+            ),
+            (
+                format!("={path} -F=alpha --features=\"beta,g"),
+                "--features=\"beta,gamma\"",
+            ),
+            (format!(" {path} --features 'alpha beta' -F "), "gamma"),
+            (format!(" {path} --features=alpha -Fbeta -Fg"), "-Fgamma"),
+            (
+                format!(" {path} -F alpha\\ beta\\ g"),
+                "alpha\\ beta\\ gamma",
+            ),
+        ] {
+            assert_eq!(candidates(&args), [expected], "{args}");
+        }
+        assert!(candidates(&format!(" {path} -Falpha,beta,gamma -F ")).is_empty());
+        assert!(candidates(&format!(" {path} --features default")).is_empty());
+        assert!(candidates("=missing/Cargo.toml --features ").is_empty());
     }
 
     #[test]
@@ -6004,8 +6190,8 @@ mod tests {
             ["explicit"]
         );
         fs::write(&manifest, "[invalid").unwrap();
-        assert!(cargo_matches(&manifest, "a,", CargoArgKind::Feature).is_empty());
-        assert!(cargo_matches(&manifest, "", CargoArgKind::Test).is_empty());
+        assert!(cargo_matches(&manifest, "a,", CargoArgKind::Feature, HashSet::new()).is_empty());
+        assert!(cargo_matches(&manifest, "", CargoArgKind::Test, HashSet::new()).is_empty());
     }
 
     #[test]
