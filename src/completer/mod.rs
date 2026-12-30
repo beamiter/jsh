@@ -988,6 +988,12 @@ fn subcommand_completions(
     let before = before.trim();
     let words: Vec<&str> = command_words(before).collect();
 
+    if let ["git", subcommand @ ("push" | "pull" | "fetch"), args @ ..] = words.as_slice() {
+        if !prefix.starts_with('-') || (*subcommand == "push" && prefix.starts_with("--repo=")) {
+            return Some(git_transport_targets(subcommand, args, prefix, state));
+        }
+    }
+
     // `--` ends the options. Everything after it is an operand however much
     // it looks like a flag, so `rm -- -f<TAB>` means the file named `-f`.
     if words.contains(&"--") {
@@ -2060,12 +2066,12 @@ fn subcommand_completions(
                     .into_iter()
                     .filter(|completion| Some(completion.text.as_str()) != current)
                     .collect();
-                return Some(rank_prefix_then_fuzzy(branches, prefix));
+                return Some(rank_project_arguments(branches, prefix));
             }
             "checkout" | "switch" | "merge" | "rebase" | "branch" | "diff" | "log" => {
                 // All refs, prefix matches first, fuzzy when nothing starts
                 // with the typed text (`git checkout rel21` → release-2.1).
-                return Some(rank_prefix_then_fuzzy(complete_git_refs(""), prefix));
+                return Some(rank_project_arguments(complete_git_refs(""), prefix));
             }
             "config" => {
                 // `--get`/`--unset` name a key that exists here; otherwise
@@ -2129,7 +2135,7 @@ fn subcommand_completions(
                     .skip(2)
                     .any(|word| matches!(*word, "-d" | "--delete" | "-v" | "--verify")) =>
             {
-                let results = rank_prefix_then_fuzzy(complete_git_tags(""), prefix);
+                let results = rank_project_arguments(complete_git_tags(""), prefix);
                 if !results.is_empty() {
                     return Some(results);
                 }
@@ -2142,7 +2148,7 @@ fn subcommand_completions(
             }
             "restore" => {
                 if matches!(words.last(), Some(&"--source" | &"-s")) {
-                    return Some(complete_git_refs(prefix));
+                    return Some(rank_project_arguments(complete_git_refs(""), prefix));
                 }
                 let context = if words
                     .iter()
@@ -2159,7 +2165,7 @@ fn subcommand_completions(
                 ));
             }
             "reset" => {
-                let mut results = complete_git_refs("");
+                let mut results = rank_project_arguments(complete_git_refs(""), "");
                 results.extend(complete_git_dirty_files("", "reset"));
                 return Some(rank_prefix_then_fuzzy(results, prefix));
             }
@@ -2221,21 +2227,7 @@ fn subcommand_completions(
                 return Some(rank_prefix_then_fuzzy(completions, prefix));
             }
             "remote" if word_count >= 3 => {
-                return Some(rank_prefix_then_fuzzy(complete_git_remotes(""), prefix));
-            }
-            "push" | "pull" | "fetch" if word_count == 2 => {
-                let mut results = complete_git_remotes(prefix);
-                if let Some(remote) = state.cached_git_remote.as_deref() {
-                    promote_git_context(&mut results, remote, prefix, "tracking remote");
-                }
-                return Some(results);
-            }
-            "push" | "pull" | "fetch" if word_count >= 3 => {
-                let mut results = complete_git_refs(prefix);
-                if let Some(branch) = state.cached_git_branch.as_deref() {
-                    promote_git_context(&mut results, branch, prefix, "current branch");
-                }
-                return Some(results);
+                return Some(rank_project_arguments(complete_git_remotes(""), prefix));
             }
             _ => {}
         }
@@ -3179,6 +3171,134 @@ fn npm_dependencies_from_path(path: &std::path::Path, prefix: &str) -> Vec<Compl
     results
 }
 
+/// Git permits switches before and after the repository. Only an operand
+/// (or push --repo) moves completion on to refspecs. Optional long-option
+/// values such as --rebase=merges never consume the following word.
+fn git_transport_targets(
+    subcommand: &str,
+    args: &[&str],
+    prefix: &str,
+    state: &ShellState,
+) -> Vec<Completion> {
+    const VALUE_OPTIONS: &[&str] = &[
+        "--depth",
+        "--deepen",
+        "--shallow-since",
+        "--shallow-exclude",
+        "--upload-pack",
+        "--receive-pack",
+        "--exec",
+        "--refmap",
+        "--filter",
+        "--negotiation-tip",
+        "--negotiation-include",
+        "--negotiation-restrict",
+        "--push-option",
+        "--server-option",
+        "--jobs",
+        "--strategy",
+        "--strategy-option",
+        "--cleanup",
+    ];
+    let push = subcommand == "push";
+    let mut options = true;
+    let mut multiple = false;
+    let mut all = false;
+    let mut repositories = Vec::new();
+    let mut words = args.iter().copied();
+    while let Some(word) = words.next() {
+        if !options || !word.starts_with('-') {
+            repositories.push(unescape_shell_word(word));
+            continue;
+        }
+        if let Some(flags) = word.strip_prefix('-').filter(|s| !s.starts_with('-')) {
+            // A value-taking switch ends a cluster. In -voNAME the rest
+            // of the word is the value, while -vo NAME uses the next word.
+            let mut flags = flags.chars();
+            while let Some(flag) = flags.next() {
+                match flag {
+                    'm' if subcommand == "fetch" => multiple = true,
+                    'o' | 'j' | 's' | 'X' => {
+                        if flags.as_str().is_empty() && words.next().is_none() {
+                            return Vec::new();
+                        }
+                        break;
+                    }
+                    // Optional attached values may also look like flags.
+                    'r' | 'S' if subcommand == "pull" => break,
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if push {
+            if let Some(repo) = word.strip_prefix("--repo=") {
+                repositories.push(unescape_shell_word(repo));
+                continue;
+            }
+        }
+        match word {
+            "--" => options = false,
+            "--multiple" if subcommand == "fetch" => multiple = true,
+            "--no-multiple" => multiple = false,
+            "--all" => all = true,
+            "--no-all" => all = false,
+            "--mirror" | "--branches" if push => all = true,
+            "--no-mirror" | "--no-branches" if push => all = false,
+            "--repo" if push => {
+                let Some(repo) = words.next() else {
+                    break;
+                };
+                repositories.push(unescape_shell_word(repo));
+            }
+            // Fetch and pull accept an optional mode with '=', but push
+            // requires a mode and accepts it as the following word.
+            _ if (VALUE_OPTIONS.contains(&word) || (push && word == "--recurse-submodules"))
+                && words.next().is_none() =>
+            {
+                return Vec::new()
+            }
+            _ => {}
+        }
+    }
+    if all && (!push || !repositories.is_empty()) {
+        return Vec::new();
+    }
+    let inline = options && push && prefix.starts_with("--repo=");
+    let value = if inline {
+        &prefix["--repo=".len()..]
+    } else {
+        prefix
+    };
+    let needle = unescape_shell_word(value);
+    let (mut items, preferred, description) = if inline || multiple || repositories.is_empty() {
+        (
+            complete_git_remotes(&needle),
+            state.cached_git_remote.as_deref(),
+            "tracking remote",
+        )
+    } else {
+        (
+            complete_git_refs(&needle),
+            state.cached_git_branch.as_deref(),
+            "current branch",
+        )
+    };
+    if let Some(name) = preferred {
+        promote_git_context(&mut items, name, &needle, description);
+    }
+    items.retain(|item| {
+        valid_project_argument(&item.text) && (!multiple || !repositories.contains(&item.text))
+    });
+    let mut items = rank_project_arguments(items, value);
+    if inline {
+        for item in &mut items {
+            item.text.insert_str(0, "--repo=");
+        }
+    }
+    items
+}
+
 fn promote_git_context(
     completions: &mut Vec<Completion>,
     value: &str,
@@ -4062,9 +4182,8 @@ fn complete_from_generator(name: &str, prefix: &str, state: &ShellState) -> Vec<
         _ => Vec::new(),
     };
     match name {
-        "npm_scripts" | "npm_dependencies" | "make_targets" => {
-            rank_project_arguments(candidates, prefix)
-        }
+        "npm_scripts" | "npm_dependencies" | "make_targets" | "git_refs" | "git_branches"
+        | "git_tags" | "git_remotes" => rank_project_arguments(candidates, prefix),
         _ => rank_prefix_then_fuzzy(candidates, prefix),
     }
 }
@@ -5743,6 +5862,132 @@ mod tests {
         let (_, completions) = complete(buffer, buffer.len(), &mut state);
         assert!(completions.iter().any(|item| item.text == "-b"));
         assert!(completions.iter().any(|item| item.text == "--track"));
+    }
+
+    #[test]
+    fn git_transfer_options_keep_the_remote_and_ref_positions_distinct() {
+        let mut state = ShellState::new(false);
+        state.aliases.insert("gp".into(), "git push -u".into());
+        state.cached_git_remote = Some("upstream".into());
+        state.cached_git_branch = Some("main".into());
+        clear_cache();
+        probe_text_once("git:remotes", || Some("origin\nupstream\n".into()));
+        probe_text_once("git:refs", || {
+            Some("refs/heads/dev\nrefs/heads/main\n".into())
+        });
+        let mut texts = |line: &str| {
+            complete(line, line.len(), &mut state)
+                .1
+                .into_iter()
+                .map(|c| c.text)
+                .collect::<Vec<_>>()
+        };
+        for line in [
+            "git push -u ",
+            "git push -vo ci.skip ",
+            "git push --recurse-submodules check ",
+            "git push --recurse-submodules=on-demand ",
+            "git pull --recurse-submodules ",
+            "git fetch --recurse-submodules ",
+            "git push --mirror ",
+            "git push --branches ",
+            "git fetch -pj 4 ",
+            "git push --force-with-lease -o ci.skip ",
+            "git push --push-option='build fast' --repo ",
+            "git pull --rebase -s ort -X theirs ",
+            "git fetch --depth 1 --filter=blob:none -j4 ",
+            "git fetch --prune -- ",
+            "gp ",
+        ] {
+            assert_eq!(texts(line), ["upstream", "origin"], "{line}");
+        }
+        for line in [
+            "git push -u origin ",
+            "git push -- origin ",
+            "git fetch -- --depth ",
+            "git push --repo origin ",
+            "git push --repo=origin --force-with-lease ",
+            "git pull --rebase=merges upstream ",
+            "git fetch origin --depth 1 ",
+            "gp 'origin' ",
+        ] {
+            assert_eq!(texts(line), ["main", "dev"], "{line}");
+        }
+        assert_eq!(texts("git push --repo=or"), ["--repo=origin"]);
+        assert_eq!(texts("git fetch --multiple 'upstream' "), ["origin"]);
+        assert_eq!(texts("git fetch -pm origin "), ["upstream"]);
+        for line in [
+            "git fetch --depth ",
+            "git push -o ",
+            "git fetch --all ",
+            "git push --all origin ",
+            "git push --branches origin ",
+            "git push --mirror origin ",
+            "git push --recurse-submodules ",
+            "git fetch --multiple upstream origin ",
+        ] {
+            assert!(texts(line).is_empty(), "{line}");
+        }
+        clear_cache();
+    }
+
+    #[test]
+    fn git_ref_and_remote_names_keep_their_literal_spelling() {
+        let mut state = ShellState::new(false);
+        state.cached_git_branch = Some("topic/$work;test".into());
+        state.cached_git_remote = Some("team$west".into());
+        clear_cache();
+        probe_text_once("git:refs", || {
+            Some("refs/heads/topic/$work;test\nrefs/heads/fix/it's$done\n".into())
+        });
+        probe_text_once("git:remotes", || Some("team$west\n".into()));
+        for (line, display, text) in [
+            ("git switch fix/", "fix/it's$done", r"fix/it\'s\$done"),
+            ("git switch 'fix/", "fix/it's$done", r"'fix/it'\''s$done'"),
+            (
+                r#"git switch "fix/"#,
+                "fix/it's$done",
+                r#""fix/it's\$done""#,
+            ),
+            ("git push -u team", "team$west", r"team\$west"),
+            ("git push --repo=te", "team$west", r"--repo=team\$west"),
+            (
+                "git push origin topic/",
+                "topic/$work;test",
+                r"topic/\$work\;test",
+            ),
+            (
+                r"git checkout topic/\$w",
+                "topic/$work;test",
+                r"topic/\$work\;test",
+            ),
+            (
+                "git switch 'topic/",
+                "topic/$work;test",
+                "'topic/$work;test'",
+            ),
+            (
+                "git push origin \"topic/",
+                "topic/$work;test",
+                r#""topic/\$work;test""#,
+            ),
+        ] {
+            let (_, items) = complete(line, line.len(), &mut state);
+            assert_eq!(items.len(), 1, "{line}: {items:?}");
+            assert_eq!(items[0].display, display, "{line}");
+            assert_eq!(
+                unescape_shell_word(
+                    items[0]
+                        .text
+                        .strip_prefix("--repo=")
+                        .unwrap_or(&items[0].text)
+                ),
+                display,
+                "{line}"
+            );
+            assert_eq!(items[0].text, text, "{line}");
+        }
+        clear_cache();
     }
 
     #[test]
