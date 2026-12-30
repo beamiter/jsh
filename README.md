@@ -972,10 +972,14 @@ readiness, without consuming data or changing variables. Without `-t`,
 a positive `TMOUT` supplies the default timeout in seconds. An invalid or zero
 `TMOUT` leaves the read untimed. Positive timeouts have no effect on regular
 files. Invalid, negative, non-finite, and overflowing `-t` values fail before
-reading. `-n` and `-N`
-count characters (UTF-8), not bytes: `-n` also stops at the delimiter, while
-`-N` waits for exactly the requested character count, EOF, or timeout and
-assigns what it read without field splitting. `-d DELIM` ends the input at
+reading. In a UTF-8 locale, `-n` and `-N` count characters. With `C` or
+`POSIX` they count bytes, `-d` uses the first delimiter byte and each byte
+of `IFS` can separate fields. For example, `LC_ALL=C read -rN1 byte` reads
+one byte even if it starts a multibyte character. Plain scalar variables
+retain the bytes for `printf '%s' "$byte"`. Arrays still store text.
+`-n` also stops at the delimiter, while `-N` waits for the requested
+count, EOF or timeout and assigns the input without field splitting.
+`-d DELIM` ends the input at
 `DELIM` instead of a newline (`-d ''` at a NUL byte), `-a NAME` assigns the
 fields to an indexed array, and `-u FD` reads another descriptor. Fields are
 split as in bash: leading and trailing IFS whitespace is trimmed, IFS
@@ -1873,8 +1877,10 @@ Search history with Ctrl-R in Emacs or Vi insert mode and `/` in Vi
 normal mode. An empty query lists up to 20 recent commands, newest first
 with duplicates removed. Type or paste a single line to filter. Use
 PageUp and PageDown to move a page, Home and End to jump to the first
-or last match, or Ctrl-R to cycle. Enter brings the selected command
-into the editor. Press Enter again to run it. Esc cancels the search.
+or last match, or Ctrl-R to cycle. A long preview scrolls to show the
+last matching character, keeping combining marks and emoji together.
+Enter brings the complete command into the editor. Press Enter again to
+run it. Esc cancels the search.
 In the search panel, Ctrl-W or Alt-Backspace removes the previous word
 or path component. Ctrl-U clears the query and restores the recent list.
 These edits leave the draft and the cut buffer alone.
@@ -1946,7 +1952,10 @@ of text. Larger drafts cannot be saved as undo or redo steps.
   `<&` take descriptors.
 - **Repository state**: branches, tags, remotes, stashes, recent commits,
   modified files (`git add`), worktrees, and `git config` keys. `git branch -d`
-  offers only branches Git would let you delete.
+  offers only branches Git would let you delete. After `git push -u`,
+  `git pull --rebase` or `git fetch --depth 1`, Tab completes a remote.
+  After the remote, Tab offers refs. With `git fetch --multiple` it
+  continues offering unused remotes. Insertion quotes shell punctuation.
 - **The machine's own state**: users and groups, jobs and signals, processes
   for `kill`, systemd units, Docker containers and images, ssh hosts from
   `~/.ssh/config` (following `Include`) and `known_hosts`, kubeconfig contexts
@@ -2137,7 +2146,9 @@ cargo bench --bench bench_streaming
 ```
 
 The streaming benchmark compares individual operations on identical generated
-inputs. The [JSON prefix follow-up](docs/PERFORMANCE_JSON_HEAD_2026-12-30.md)
+inputs. The [JSON tail and prefix results](docs/PERFORMANCE_JSON_TAIL_2026-12-30.md)
+compare `last 5` and `take 5` when a record requires a different decoder.
+The [JSON prefix follow-up](docs/PERFORMANCE_JSON_HEAD_2026-12-30.md)
 measures `open events.json | take 5` with full document validation, including
 variable-width rows and a late change in the data.
 The [first-row and directory lookup benchmarks](docs/PERFORMANCE_FIRST_ROW_2026-12-30.md)

@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### JSON tails, shell reads and interactive editing
+
+- Resume JSON tail selection at the first unsupported record. Count only
+  the remaining rows and decode just the retained records. After a prefix
+  fills, validate runs of similar objects together.
+- In C and POSIX locales, count bytes for `read -n` and `read -N`, split
+  on delimiter and IFS bytes, and retain partial characters in scalars.
+- Complete Git remotes and refs after transport options and quote shell
+  punctuation in inserted names. Skip selected remotes in `fetch --multiple`.
+- Scroll long Ctrl-R previews to the final query hit while preserving
+  graphemes, highlights and the complete command for recall.
+
 ### JSON document prefixes and counts
 
 - Validate repeated JSON records in fixed-size windows for `take`, `first`,

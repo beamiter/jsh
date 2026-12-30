@@ -462,7 +462,7 @@ done < examples/pipelines/requests.jsonl
 printf '%s\n' "$count"
 ```
 
-`read -n` 和 `read -N` 都按字符计数，后一次指定的数量生效。用过 `-N` 后，再用 `-n` 仍会跨过分隔符继续读取，直到读够指定数量、超时或遇到文件末尾。非法数量会在读取前报错，读取已关闭的描述符也会保留目标变量的旧值。
+在 UTF-8 环境下，`read -n` 和 `read -N` 按字符计数。在 C 或 POSIX 环境下，两者按字节计数，`-d` 使用分隔符的首个字节，`IFS` 也按字节分隔。比如 `LC_ALL=C read -rN1 byte` 可以只读一个字节，再用 `printf '%s' "$byte"` 原样输出。数组仍按文本存储。多次指定数量时，以最后一次为准。用过 `-N` 后，再用 `-n` 仍会跨过分隔符继续读取，直到读够指定数量、超时或遇到文件末尾。非法数量会在读取前报错，读取已关闭的描述符也会保留目标变量的旧值。
 
 在终端里，`read -n 1 key` 读到一个字符就返回，无需再按回车。用 `read -s -n 1 -t 5 key` 可以关闭按键回显并最多等待 5 秒，超时时返回 142。
 
@@ -545,11 +545,12 @@ echo '{"items":[{"sku":"A7"}]}' | from-json | get items | flatten | select sku |
 - 用 Alt-B、Alt-F 按词移动。光标在输入末尾且有建议时，Alt-F 接受建议中的下一个词。
 - `history 10` 只显示最后十条已保存的命令，保留原编号。Ctrl-R 面板中用 Ctrl-W 或 Alt-Backspace 删除前一个词或路径分段，用 Ctrl-U 清空查询并返回最近命令列表。
 - 补全菜单中用 PageUp 和 PageDown 翻页，用 Home 和 End 跳到筛选结果的首尾。按 Enter 接受预览，按 Esc 恢复已输入的文字。
+- 在 `git push -u`、`git pull --rebase` 或 `git fetch --depth 1` 后按空格再按 Tab 补全远端名。选定远端后，Tab 会补全分支等引用。`git fetch --multiple` 会继续补全尚未选过的远端名。
 - 在 Node 项目里，输入 `npm run --silent te` 或 `npm run-script te` 再按 Tab 补全脚本名。菜单显示原名，插入时自动转义空格和特殊符号。
 - 输入 `make -sj4 clean bu` 再按 Tab 可补全下一个目标，跳过已选的 `clean`。`gmake` 和 `--jobs=4` 也适用。指定 `-C` 或 `-f` 时，不会根据当前项目的 Makefile 猜测目标。
 - 在 Rust 项目里，`cargo test --test`、`cargo bench --bench` 后可按 Tab 选择目标。输入 `cargo build -Fserde,js` 再按 Tab 只补全最后一项，保留 `serde` 并跳过已选功能。可用 `--manifest-path` 指定项目。补全也会识别可选依赖隐式定义的功能、`dep:` 隐藏的名称、重复的 `-F` 和引号内用空格分隔的功能列表。
 - 输入内容超过一屏时，编辑器会跟随光标滚动。有足够空间时，补全菜单会为当前输入留出位置。在菜单中按退格键删除筛选字符，可以重新看到先前被过滤掉的候选项。
 - 在支持括号粘贴的终端中，Windows 换行会转为可编辑的多行文本。检查内容后再按 Enter。如果粘贴尚未结束就收到中断信号，编辑器会丢弃终端队列中已有的输入，包括已排队的按键。之后才到达的字节会作为新输入处理。
-- 连续按上下方向键经过短行时，编辑器会记住原来的显示列。搜索历史时，Emacs 和 Vi 插入模式按 Ctrl-R，Vi 普通模式按 `/`。空查询显示最近的 20 条不重复命令。输入关键词筛选，用 PageUp、PageDown 翻页，Home、End 跳到首尾。按一次 Enter 将选中命令放入编辑区，再按一次才执行。按 Esc 取消搜索。
+- 连续按上下方向键经过短行时，编辑器会记住原来的显示列。搜索历史时，Emacs 和 Vi 插入模式按 Ctrl-R，Vi 普通模式按 `/`。空查询显示最近的 20 条不重复命令。长命令的预览会滚动到最后一个匹配字符，保留完整的组合字符和表情。输入关键词筛选，用 PageUp、PageDown 翻页，Home、End 跳到首尾。按一次 Enter 将选中命令放入编辑区，再按一次才执行。按 Esc 取消搜索。
 - 在 Jsh 输入 `range 1..100 | par-each -t 4 {|n| $n * 2 + 1} | math sum`，结果为 `10200`。`-t 4` 设定线程上限，简单算术可以直接逐行计算。
 - 用 `help math`、`help summarize` 或 `help where` 查看帮助。输入 `exit` 退出。

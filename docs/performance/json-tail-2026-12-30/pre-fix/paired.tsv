@@ -1,0 +1,2 @@
+baseline_sha256	candidate_sha256	rows	wait	case	metric	reports	pairs	median_speedup	p025	p975
+45c22e352bbb96ec33bd5c69f2bd870fc079851475016ef4d42f33b8b2974d2e	3b3ac541627a5743765f7541dd9503e2606862ce1044e5aec67e4cbe8e2ed787	100000	direct	open_json_head	ms	2	96	1.50320	1.38874	1.61375
