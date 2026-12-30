@@ -493,9 +493,22 @@ fn read_bounded(
     source: &str,
 ) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
+    let initial_capacity = initial_capacity.min(max_bytes);
     bytes
         .try_reserve_exact(initial_capacity)
         .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+    if initial_capacity > 8192 {
+        // A regular file's observed size lets Read fill the allocation
+        // directly. Leave one byte free so read_to_end cannot double a
+        // full buffer while probing EOF. The bounded tail below handles
+        // that byte, file growth and the usual exact-limit check.
+        let prefix = initial_capacity - 1;
+        (&mut reader).take(prefix as u64).read_to_end(&mut bytes)?;
+        if bytes.len() < prefix {
+            // The file shrank and the reader already reported EOF.
+            return Ok(bytes);
+        }
+    }
     read_prefix(&mut reader, &mut bytes, max_bytes)?;
     if bytes.len() == max_bytes {
         match reader.read_exact(&mut [0]) {
@@ -1140,6 +1153,64 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert_eq!(reader.position(), (limit + 1) as u64);
         assert_eq!(read_to_end_bounded(&[][..], 0).unwrap(), b"");
+    }
+
+    #[test]
+    fn file_size_hints_neither_truncate_growth_nor_relax_the_limit() {
+        let limit = 3 * 8192 + 17;
+        let input: Vec<_> = (0..limit + 16).map(|i| i as u8).collect();
+        for hint in [0, 8192, 8193, limit - 1, limit, usize::MAX] {
+            for length in [0, 8191, 8192, 8193, limit - 1, limit, input.len()] {
+                let mut reader = io::Cursor::new(&input[..length]);
+                let result = read_bounded(&mut reader, limit, hint, "file");
+                if length > limit {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                    assert_eq!(
+                        error.to_string(),
+                        format!("file exceeds the {limit} byte limit")
+                    );
+                } else {
+                    assert_eq!(result.unwrap(), input[..length]);
+                }
+                assert_eq!(reader.position(), length.min(limit + 1) as u64);
+            }
+        }
+    }
+
+    #[test]
+    fn hinted_reads_handle_interrupts_short_reads_and_early_eof() {
+        struct ShortReader {
+            remaining: usize,
+            interrupted: bool,
+            eof: bool,
+        }
+        impl Read for ShortReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                assert!(!self.eof, "unexpected second EOF probe");
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let n = buf.len().min(127).min(self.remaining);
+                buf[..n].fill(42);
+                self.remaining -= n;
+                self.eof = n == 0;
+                Ok(n)
+            }
+        }
+        for length in [128, 9999, 10000, 10001, 12000] {
+            let mut reader = ShortReader {
+                remaining: length,
+                interrupted: false,
+                eof: false,
+            };
+            assert_eq!(
+                read_bounded(&mut reader, 12000, 10000, "file").unwrap(),
+                vec![42; length]
+            );
+            assert!(reader.eof);
+        }
     }
 
     #[test]
