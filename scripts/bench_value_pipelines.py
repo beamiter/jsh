@@ -249,6 +249,36 @@ op show""",
     }
 
 
+def json_head_case(directory: Path, n: int, layout: str) -> Case:
+    # Match open_json_head's row count and query. Vary all three cells,
+    # move the changing integer, or change the decoder near the end.
+    path = directory / f"head-{layout}.json"
+    first = []
+    with path.open("wb") as out:
+        out.write(b"[")
+        for i in range(n):
+            if layout == "mixed":
+                row = b'{"n":%d,"v":%s,"tag":"%04d"}' % (
+                    i, b"false" if i % 2 else b"true", (i * 7919) % 10_000
+                )
+            elif layout == "variable":
+                # More widths than the layout cache can retain.
+                row = b'{"n":%d,"v":true,"tag":"%s"}' % (i, "行".encode() * (1 + i * 7 % 17))
+            elif layout == "nonfirst":
+                row = b'{"v":true,"n":%d,"tag":"text"}' % i
+            elif layout == "escaped" and i == n - 2:
+                row = br'{"n":%d,"v":true,"tag":"te\u0078t"}' % i
+            elif i == n - 2:
+                row = b'{"n":%d,"v":true,"tag":{"nested":[1,null]}}' % i
+            else:
+                row = b'{"n":%d,"v":true,"tag":"text"}' % i
+            if i < 5:
+                first.append(json.loads(row))
+            out.write((b"," if i else b"") + row)
+        out.write(b"]\n")
+    return Case(f"open {path.name} | take 5 | to-json", pretty(first))
+
+
 def wide_record_cases(directory: Path, n: int) -> dict[str, Case]:
     # Drop alternating columns. Check both surviving values and header order.
     columns = [f"f{i}" for i in range(128)]
@@ -645,6 +675,7 @@ def references(cases: dict[str, Case], n: int) -> dict[str, list[str]]:
         "json_filtered_sum": [
             "jq", f"reduce (.[] | select(.n > {n // 3})) as $r (0; . + $r.n)"
         ],
+        "open_json_head": ["jq", ".[:5]", "events.json"],
         "json_columns": ["jq", ".[0] | keys_unsorted", "events.json"],
         "ndjson_values": ["jq", "-n", "input | [.[]]", "events.ndjson"],
         "ndjson_sorted_values": [
@@ -688,6 +719,7 @@ def nushell_cases(cases: dict[str, Case], n: int) -> tuple[dict[str, Case], dict
         "ndjson_filtered_sum": f"{ndjson} | where n > {n // 3} | get n | math sum",
         "json_filtered_sum": f"from json --strict | where n > {n // 3} | get n | math sum",
         "csv_filtered_sum": f"from csv | where n > {n // 3} | get n | math sum",
+        "open_json_head": f"open --raw events.json | from json --strict | first 5 | {pretty_json}",
         "json_columns": f"open --raw events.json | from json --strict | first | columns | {pretty_json}",
         "ndjson_values": f"open --raw events.ndjson | {ndjson} | first | values | {pretty_json}",
         "ndjson_sorted_values": (
@@ -1024,6 +1056,16 @@ def main() -> None:
         work = Path(root)
         workloads = fixtures(work, args.rows)
         if args.baseline:
+            for layout in ("mixed", "variable", "nonfirst", "nested", "escaped"):
+                name = f"open_json_head_{layout}"
+                if args.case and name in args.case:
+                    workloads[name] = json_head_case(work, args.rows, layout)
+            if args.case and "open_json_tail" in args.case:
+                workloads["open_json_tail"] = Case(
+                    "open events.json | last 5 | to-json", workloads["json_document_tail"].expected
+                )
+            if args.case and "open_json_count" in args.case:
+                workloads["open_json_count"] = Case("open events.json | count", number(args.rows))
             if args.case and {"reject_wide", "rename_wide", "select_wide"}.intersection(args.case):
                 workloads.update(wide_record_cases(work, args.rows))
             if args.case and "merge_prefix" in args.case:
