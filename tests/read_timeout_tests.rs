@@ -46,6 +46,7 @@ fn counted_file_reads_preserve_character_and_descriptor_boundaries() {
             format!(r#"IFS= read {options} value; printf '%s:<%s>' "$?" "$value"; /usr/bin/cat"#);
         let output = Command::new(env!("CARGO_BIN_EXE_jsh"))
             .args(["--norc", "-c", &script])
+            .env("LC_ALL", "C.UTF-8")
             .stdin(file)
             .output()
             .unwrap();
@@ -348,6 +349,7 @@ fn terminal_read_accepts_keys_without_enter_and_restores_mode() {
                 "-c",
                 &format!(r#"read {options} -p ready -t 0.5 v; printf '%s:<%s>' "$?" "$v""#),
             ])
+            .env("LC_ALL", "C.UTF-8")
             .stdin(pty.slave.try_clone().unwrap())
             .stderr(Stdio::piped())
             .stdout(Stdio::piped())

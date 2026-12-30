@@ -4,6 +4,7 @@ use std::process::{Command, Output, Stdio};
 fn run_with_input(command: &str, input: &[u8]) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_jsh"))
         .args(["-c", command])
+        .env("LC_ALL", "C.UTF-8")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -88,6 +89,7 @@ fn read_preserves_record_boundaries_on_both_files_and_pipes() {
         file.rewind().unwrap();
         let regular = Command::new(env!("CARGO_BIN_EXE_jsh"))
             .args(["--norc", "-c", &command])
+            .env("LC_ALL", "C.UTF-8")
             .stdin(file)
             .output()
             .unwrap();

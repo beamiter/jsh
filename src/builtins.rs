@@ -2331,6 +2331,7 @@ const READ_USAGE: &str = "read: usage: read [-Eers] [-a array] [-d delim] [-i te
 
 /// Parsed `read` options.
 struct ReadOptions {
+    byte_locale: bool,
     raw: bool,
     silent: bool,
     prompt: Option<String>,
@@ -2364,6 +2365,7 @@ fn parse_read_count(value: &str) -> Option<u32> {
 /// the index of the first name, or the exit status for a usage error.
 fn parse_read_options(args: &[String], state: &ShellState) -> Result<(ReadOptions, usize), i32> {
     let mut options = ReadOptions {
+        byte_locale: crate::printf::byte_locale(|name| state.get_var(name)),
         raw: false,
         silent: false,
         prompt: None,
@@ -2410,6 +2412,9 @@ fn parse_read_options(args: &[String], state: &ShellState) -> Result<(ReadOption
                     };
                     match flag {
                         'a' => options.array = Some(value.to_owned()),
+                        'd' if options.byte_locale => {
+                            options.delimiter = char::from(value.bytes().next().unwrap_or(0))
+                        }
                         'd' => options.delimiter = value.chars().next().unwrap_or('\0'),
                         'i' => {}
                         'p' => options.prompt = Some(value.to_owned()),
@@ -2600,7 +2605,7 @@ fn builtin_read(args: &[String], state: &mut ShellState) -> i32 {
 
     if names.is_empty() && options.array.is_none() {
         // REPLY gets the line as read: escapes removed, nothing trimmed.
-        return if state.assign_scalar("REPLY", &input.text, false) {
+        return if assign_read_field("REPLY", &input.text, state) {
             status
         } else {
             1
@@ -2619,19 +2624,22 @@ fn builtin_read(args: &[String], state: &mut ShellState) -> i32 {
             Ok(array) => array,
             Err(status) => return status,
         };
-        let fields = input.fields(&ifs).map(str::to_owned).collect();
+        let fields = input
+            .fields(&ifs, options.byte_locale)
+            .map(|field| String::from_utf8_lossy(field).into_owned())
+            .collect();
         state.set_array(&array, fields);
     } else if let Some((last, leading)) = names.split_last() {
         let assigned = if ifs.is_empty() && leading.is_empty() {
-            assign_target(last, &input.text, state)
+            assign_read_field(last, &input.text, state)
         } else {
-            let mut fields = input.fields(&ifs);
+            let mut fields = input.fields(&ifs, options.byte_locale);
             for name in leading {
-                if !assign_target(name, fields.next().unwrap_or_default(), state) {
+                if !assign_read_field(name, fields.next().unwrap_or_default(), state) {
                     return 1;
                 }
             }
-            assign_target(last, fields.remainder(), state)
+            assign_read_field(last, fields.remainder(), state)
         };
         if !assigned {
             return 1;
@@ -2640,19 +2648,42 @@ fn builtin_read(args: &[String], state: &mut ShellState) -> i32 {
     status
 }
 
-/// Store UTF-8 directly. An escaped character is never a separator. Allocate
-/// the byte-indexed escape flags only as far as the last escape in the line.
+/// In a byte locale a counted read or field split may stop inside UTF-8.
+/// As for printf -v, retain the original bytes on plain scalar bindings.
+fn assign_read_field(name: &str, field: &[u8], state: &mut ShellState) -> bool {
+    let text = String::from_utf8_lossy(field);
+    if !assign_target(name, &text, state) {
+        return false;
+    }
+    if matches!(text, std::borrow::Cow::Owned(_)) && !name.contains('[') {
+        state.preserve_printf_bytes(name, &text, field);
+    }
+    true
+}
+
+/// A backslash-escaped character cannot separate fields. The escape
+/// flags are indexed by byte and stop after the last escape.
 #[derive(Default)]
 struct ReadLine {
-    text: String,
+    text: Vec<u8>,
     escaped: Vec<bool>,
 }
 
 impl ReadLine {
-    fn fields<'a>(&'a self, ifs: &'a str) -> ReadFields<'a> {
+    fn push(&mut self, c: char, byte_locale: bool) {
+        if byte_locale || c.is_ascii() {
+            self.text.push(c as u8);
+        } else {
+            self.text
+                .extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+    }
+
+    fn fields<'a>(&'a self, ifs: &'a str, byte_locale: bool) -> ReadFields<'a> {
         let mut fields = ReadFields {
             line: self,
             ifs,
+            byte_locale,
             at: 0,
         };
         fields.skip_whitespace();
@@ -2667,51 +2698,67 @@ impl ReadLine {
 struct ReadFields<'a> {
     line: &'a ReadLine,
     ifs: &'a str,
+    byte_locale: bool,
     at: usize,
 }
 
 impl<'a> ReadFields<'a> {
-    fn is_whitespace(&self, at: usize, c: char) -> bool {
-        matches!(c, ' ' | '\t' | '\n') && self.ifs.contains(c) && !self.line.is_escaped(at)
+    fn is_whitespace(&self, c: u8) -> bool {
+        matches!(c, b' ' | b'\t' | b'\n') && self.ifs.as_bytes().contains(&c)
     }
 
     fn skip_whitespace(&mut self) {
-        while let Some(c) = self.line.text[self.at..].chars().next() {
-            if !self.is_whitespace(self.at, c) {
+        while let Some(&c) = self.line.text.get(self.at) {
+            if !self.is_whitespace(c) || self.line.is_escaped(self.at) {
                 break;
             }
             self.at += 1;
         }
     }
 
-    fn field_len(&self, text: &str) -> usize {
+    fn separator_width(&self, at: usize) -> Option<usize> {
+        let rest = &self.line.text[at..];
+        let &first = rest.first()?;
+        if self.line.is_escaped(at) {
+            return None;
+        }
+        if self.byte_locale || first.is_ascii() || self.ifs.is_ascii() {
+            return self.ifs.as_bytes().contains(&first).then_some(1);
+        }
+        self.ifs.chars().find_map(|c| {
+            let mut buffer = [0; 4];
+            let encoded = c.encode_utf8(&mut buffer);
+            rest.starts_with(encoded.as_bytes())
+                .then_some(encoded.len())
+        })
+    }
+
+    fn field_len(&self, text: &[u8]) -> usize {
         if self.ifs.is_empty() {
             return text.len();
         }
-        // Past the last escape, short ASCII separator sets can be searched
-        // as bytes: an ASCII match always lands on a UTF-8 boundary.
+        // Past the last escape we can search short separator sets directly.
         if text.len() >= 16 && self.at >= self.line.escaped.len() {
-            let bytes = text.as_bytes();
             let sep = self.ifs.as_bytes();
-            if sep.len() <= 3 && sep.is_ascii() {
+            if sep.len() <= 3 && (self.byte_locale || sep.is_ascii()) {
                 return match *sep {
-                    [a] => memchr::memchr(a, bytes),
-                    [a, b] => memchr::memchr2(a, b, bytes),
-                    [a, b, c] => memchr::memchr3(a, b, c, bytes),
+                    [a] => memchr::memchr(a, text),
+                    [a, b] => memchr::memchr2(a, b, text),
+                    [a, b, c] => memchr::memchr3(a, b, c, text),
                     _ => None,
                 }
                 .unwrap_or(text.len());
             }
         }
-        text.char_indices()
-            .find(|&(offset, c)| self.ifs.contains(c) && !self.line.is_escaped(self.at + offset))
-            .map_or(text.len(), |(offset, _)| offset)
+        (0..text.len())
+            .find(|offset| self.separator_width(self.at + offset).is_some())
+            .unwrap_or(text.len())
     }
 
     /// The last name keeps inner separators but loses trailing IFS
     /// whitespace. A single field also loses its separator (`IFS=, read a`
     /// with input `x,` gives `x`).
-    fn remainder(mut self) -> &'a str {
+    fn remainder(mut self) -> &'a [u8] {
         let start = self.at;
         let field = self.next().unwrap_or_default();
         if self.at == self.line.text.len() {
@@ -2719,13 +2766,16 @@ impl<'a> ReadFields<'a> {
         }
         // When the last name spans multiple fields Bash trims IFS
         // whitespace after dequoting, even a final backslash-escaped space.
-        self.line.text[start..]
-            .trim_end_matches(|c| matches!(c, ' ' | '\t' | '\n') && self.ifs.contains(c))
+        let mut rest = &self.line.text[start..];
+        while rest.last().is_some_and(|&byte| self.is_whitespace(byte)) {
+            rest = &rest[..rest.len() - 1];
+        }
+        rest
     }
 }
 
 impl<'a> Iterator for ReadFields<'a> {
-    type Item = &'a str;
+    type Item = &'a [u8];
 
     /// Bash's get_word_from_string consumes a field, surrounding IFS
     /// whitespace and at most one non-whitespace separator.
@@ -2737,11 +2787,9 @@ impl<'a> Iterator for ReadFields<'a> {
         let end = self.field_len(text);
         self.at += end;
         self.skip_whitespace();
-        if let Some(c) = self.line.text[self.at..].chars().next() {
-            if self.ifs.contains(c) && !self.line.is_escaped(self.at) {
-                self.at += c.len_utf8();
-                self.skip_whitespace();
-            }
+        if let Some(width) = self.separator_width(self.at) {
+            self.at += width;
+            self.skip_whitespace();
         }
         Some(&text[..end])
     }
@@ -2773,12 +2821,19 @@ fn read_input(
         // SAFETY: builtin_read validated the descriptor for this call.
         let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(options.fd) };
         if let Some(mut reader) = crate::stream::RecordReader::for_read(fd) {
-            let (input, status) =
-                if options.count.is_none() && options.raw && options.delimiter.is_ascii() {
-                    read_raw_record(&mut reader, options.delimiter as u8, MAX_READ_BYTES)?
-                } else {
-                    read_chars(options, || reader.next_byte())?
-                };
+            let (input, status) = if options.count.is_none()
+                && options.raw
+                && (options.byte_locale || options.delimiter.is_ascii())
+            {
+                read_raw_record(
+                    &mut reader,
+                    options.delimiter as u8,
+                    MAX_READ_BYTES,
+                    options.byte_locale,
+                )?
+            } else {
+                read_chars(options, || reader.next_byte())?
+            };
             return Ok((input, crate::signal::pending_status().unwrap_or(status)));
         }
     }
@@ -2795,11 +2850,16 @@ fn read_raw_record(
     reader: &mut crate::stream::RecordReader,
     delimiter: u8,
     limit: usize,
+    byte_locale: bool,
 ) -> std::io::Result<(ReadLine, i32)> {
     let decode = |bytes: &[u8]| {
-        let mut text = String::from_utf8_lossy(bytes).into_owned();
+        let mut text = if byte_locale {
+            bytes.to_vec()
+        } else {
+            String::from_utf8_lossy(bytes).into_owned().into_bytes()
+        };
         if delimiter != 0 && memchr::memchr(0, bytes).is_some() {
-            text.retain(|c| c != '\0');
+            text.retain(|&c| c != 0);
         }
         ReadLine {
             text,
@@ -2843,10 +2903,10 @@ fn raw_read_over_limit_consumes_the_overflow_byte_once() {
     file.write_all(b"abcXtail\n").unwrap();
     file.rewind().unwrap();
     let mut reader = crate::stream::RecordReader::for_read(file.as_fd()).unwrap();
-    let (line, status) = read_raw_record(&mut reader, b'\n', 3).unwrap();
-    assert_eq!((line.text.as_str(), status), ("abc", 1));
-    let (line, status) = read_raw_record(&mut reader, b'\n', 5).unwrap();
-    assert_eq!((line.text.as_str(), status), ("tail", 0));
+    let (line, status) = read_raw_record(&mut reader, b'\n', 3, false).unwrap();
+    assert_eq!((line.text.as_slice(), status), (b"abc".as_slice(), 1));
+    let (line, status) = read_raw_record(&mut reader, b'\n', 5, false).unwrap();
+    assert_eq!((line.text.as_slice(), status), (b"tail".as_slice(), 0));
 }
 
 fn read_chars(
@@ -2862,7 +2922,12 @@ fn read_chars(
         if options.count == Some(count) {
             break 0;
         }
-        let c = match read_char(&mut next, &mut pending_byte) {
+        let input = if options.byte_locale {
+            next().map(|byte| byte.map(|b| (char::from(b), 1)))
+        } else {
+            read_char(&mut next, &mut pending_byte)
+        };
+        let c = match input {
             Ok(Some((c, width))) => {
                 bytes_read += width;
                 c
@@ -2882,7 +2947,7 @@ fn read_chars(
             if c != '\n' {
                 line.escaped.resize(line.text.len(), false);
                 line.escaped.push(true);
-                line.text.push(c);
+                line.push(c, options.byte_locale);
                 count += 1;
             }
             continue;
@@ -2897,14 +2962,14 @@ fn read_chars(
         // Unescaped NULs neither enter shell variables nor consume
         // character counts. -d '' already stopped at the delimiter above.
         if c != '\0' {
-            line.text.push(c);
+            line.push(c, options.byte_locale);
             count += 1;
         }
     };
     if !line.escaped.is_empty() {
         // A backslash-quoted NUL counts as a character but terminates the
         // shell string. The remaining input was consumed normally.
-        if let Some(end) = memchr::memchr(0, line.text.as_bytes()) {
+        if let Some(end) = memchr::memchr(0, &line.text) {
             line.text.truncate(end);
         }
     }
