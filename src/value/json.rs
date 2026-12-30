@@ -72,33 +72,14 @@ pub(crate) fn visit_json_array(bytes: &[u8], visit: impl FnMut(Value)) -> bool {
 }
 
 /// In document mode a prefix must still validate the rest of the array.
-/// A small tail gets a validation/count pass to locate its first row,
-/// avoiding the construction and destruction of all preceding records.
-pub(crate) fn json_slice(bytes: &[u8], limit: usize, tail: bool, rows: &mut Vec<Value>) -> bool {
-    // Retain byte slices only for a small selection. Even a short prefix
-    // in document mode must validate all rows, including those after it.
-    if limit <= 4096 {
-        let mut selected = std::collections::VecDeque::new();
-        if plain::array(bytes, None, |row, _| {
-            if tail && limit > 0 && selected.len() == limit {
-                selected.pop_front();
-            }
-            if selected.len() < limit {
-                selected.push_back(row);
-            }
-        })
-        .is_ok()
-        {
-            for row in selected {
-                let Ok(JsonValueInput(value)) = serde_json::from_slice(row) else {
-                    return false;
-                };
-                rows.push(value);
-            }
-            return true;
-        }
-    }
-
+/// Keep only the requested rows. If a tail needs the general decoder,
+/// count first so we can skip directly to the rows we need to construct.
+pub(crate) fn json_slice(
+    bytes: &mut [u8],
+    limit: usize,
+    tail: bool,
+    rows: &mut Vec<Value>,
+) -> bool {
     struct Slice<'a> {
         skip: usize,
         limit: usize,
@@ -127,6 +108,41 @@ pub(crate) fn json_slice(bytes: &[u8], limit: usize, tail: bool, rows: &mut Vec<
             }
             while seq.next_element_seed(skip())?.is_some() {}
             Ok(())
+        }
+    }
+
+    // Retain byte slices only for a small selection. Even a short prefix
+    // in document mode must validate all rows, including those after it.
+    if limit <= 4096 {
+        let mut selected = std::collections::VecDeque::new();
+        let parsed = plain::validated_array(bytes, |row| {
+            if tail && limit > 0 && selected.len() == limit {
+                selected.pop_front();
+            }
+            if selected.len() < limit {
+                selected.push_back(row);
+            }
+        });
+        // For a prefix, already selected rows remain in order even if an
+        // escape or complex number needs serde later. For a tail the
+        // remaining rows could displace them, so count again on fallback.
+        if parsed.is_ok() || !tail {
+            for row in selected {
+                let Ok(JsonValueInput(value)) = serde_json::from_slice(row) else {
+                    return false;
+                };
+                rows.push(value);
+            }
+            return complete_array(bytes, parsed, |suffix| {
+                visit_array(
+                    suffix,
+                    Slice {
+                        skip: 0,
+                        limit,
+                        rows,
+                    },
+                )
+            });
         }
     }
 
@@ -189,6 +205,10 @@ impl NumberProjection<'_> {
         bytes: &mut [u8],
         mut visit: impl FnMut(Option<NumericValue>),
     ) -> bool {
+        if matches!(self, Self::Skip) {
+            let parsed = plain::validated_array(bytes, |_| visit(None));
+            return complete_array(bytes, parsed, |suffix| visit_rows(suffix, self, visit));
+        }
         if self.field().is_none() {
             return project_rows(bytes, self, None, |_| None, visit);
         }
@@ -688,6 +708,75 @@ mod tests {
                 valid,
                 "depth={depth}"
             );
+        }
+    }
+
+    // Decode all rows with serde as a reference for the compact scanner.
+    // A failed probe must leave the original document intact for NDJSON retry.
+    fn check_count_and_slices(input: &[u8], limit: usize) {
+        let mut expected = Vec::new();
+        let valid = visit_json_array(input, |row| expected.push(row));
+        let mut bytes = input.to_vec();
+        assert_eq!(
+            json_count(&mut bytes),
+            valid.then_some(expected.len()),
+            "{input:?}"
+        );
+        assert_eq!(bytes, input);
+        for tail in [false, true] {
+            let mut rows = Vec::new();
+            assert_eq!(
+                json_slice(&mut bytes, limit, tail, &mut rows),
+                valid,
+                "tail={tail}, {input:?}"
+            );
+            assert_eq!(bytes, input);
+            if valid {
+                let len = limit.min(expected.len());
+                let start = if tail { expected.len() - len } else { 0 };
+                assert_eq!(
+                    rows,
+                    &expected[start..start + len],
+                    "tail={tail}, {input:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn validated_arrays_recheck_every_byte_in_a_repeated_layout() {
+        // Exercise the second half of the 128-byte window, including the
+        // final field, closing brace, array delimiter and following space.
+        let row =
+            r#"{"n":123,"label":"西a?1","ok":true,"other":"0123456789abcdefgh","end":-987}, "#;
+        let mut bytes = format!("[{}null]", row.repeat(9)).into_bytes();
+        let start = 1 + 6 * row.len();
+        // The head excludes the changed row, the tail includes it. Two more
+        // whole records follow it so the scanner still has full lookahead.
+        check_count_and_slices(&bytes, 4);
+        for (i, original) in row.bytes().enumerate() {
+            for replacement in [0xff, 0, b'0', b'9', b'"', b'\\', b',', b']', b' '] {
+                bytes[start + i] = replacement;
+                check_count_and_slices(&bytes, 4);
+            }
+            bytes[start + i] = original;
+        }
+    }
+
+    #[test]
+    fn partial_json_heads_resume_at_the_comma_and_restore_it_on_error_or_success() {
+        let head = r#"  [{"n":1},{"n":2}"#;
+        for suffix in [
+            r#"{"n":3,"\u006e":4}"#,
+            r#"{"n":1.5e2}"#,
+            r#"{"n":"\uD800"}"#,
+            r#"{"n":1e999}"#,
+            r#"{"n":1e2},[1,]"#,
+        ] {
+            let doc = format!("{head}, \r\n{suffix},null,42,0]");
+            let bytes = doc.as_bytes();
+            assert_eq!(plain::validated_array(bytes, |_| {}), Err(head.len()));
+            check_count_and_slices(bytes, 5);
         }
     }
 }

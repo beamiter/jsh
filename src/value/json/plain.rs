@@ -148,7 +148,7 @@ pub(super) fn scan_prefixed<'a, K>(
         let (value, tail) = plain_cell(input)?;
         field(key, value, start..bytes.len() - tail.len());
         let tail = horizontal(tail);
-        if tail.starts_with(b"}") {
+        if tail.first() == Some(&b'}') {
             return Some(bytes.len() - tail.len() + 1);
         }
         rest = tail;
@@ -269,13 +269,36 @@ pub(super) fn skip_spaces(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
+// Bound recursion well below serde_json's nesting limit. Each level
+// consumes one array or object, including the member itself.
+const MAX_CONTAINERS: u8 = 8;
+
+/// A slice or count needs validated row boundaries only. Use the same
+/// byte ranges as numeric projections, with no integers to extract. A
+/// different layout or a short final window goes through the ordinary
+/// scanners. Array framing always checks the delimiter before visiting.
+pub(super) fn validated_array<'a>(
+    bytes: &'a [u8],
+    mut visit: impl FnMut(&'a [u8]),
+) -> Result<(), usize> {
+    array_fields(
+        bytes,
+        super::numeric::IntegerRows::<0>::default(),
+        |layouts, row| {
+            if let Some(([], used)) = layouts.project(row, || []) {
+                return Some(used);
+            }
+            scan_object(row, |_, _| {})
+                .or_else(|| skip_value(row, MAX_CONTAINERS).map(|tail| row.len() - tail.len()))
+        },
+        |_, row| visit(row),
+    )
+}
+
 /// Count has no selected cells. Validate a run without constructing rows,
 /// leaving the last member and closing bracket to the stream reader. A
 /// split, unsupported or invalid member stays intact for normal decoding.
 pub(super) fn count_prefix(mut input: &[u8], mut visit: impl FnMut() -> bool) -> &[u8] {
-    // Bound recursion well below serde_json's nesting limit. Each level
-    // consumes one array or object, including the member itself.
-    const MAX_CONTAINERS: u8 = 8;
     while let Some(end) = skip_value(input, MAX_CONTAINERS) {
         let Some(next) = skip_spaces(end).strip_prefix(b",") else {
             break;
@@ -430,7 +453,7 @@ fn long_string(text: &[u8], mut start: usize) -> Option<(&[u8], &[u8])> {
 /// accumulation and streamed records avoid a call per integer.
 #[inline(always)]
 fn plain_integer(bytes: &[u8]) -> Option<(i64, &[u8])> {
-    if let Some(tail) = bytes.strip_prefix(b"0") {
+    if let [b'0', tail @ ..] = bytes {
         return Some((0, tail));
     }
     let negative = *bytes.first()? == b'-';

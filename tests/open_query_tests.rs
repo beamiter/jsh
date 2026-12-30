@@ -130,3 +130,74 @@ fn opened_json_sum_fits_without_building_a_table_of_records() {
     assert_eq!(out, "2800000\n", "{err}");
     assert!(err.is_empty(), "{err}");
 }
+
+#[test]
+fn short_json_prefix_validates_late_changes_to_a_long_run_of_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("events.json");
+    let query = r#"open events.json | take 5 | to-ndjson; echo "$?" "${PIPESTATUS[*]}""#;
+    let mut document = vec![b'['];
+    let mut expected = String::new();
+    for i in 0..4096 {
+        let row = format!(r#"{{"n":{i},"v":true,"tag":"text"}}"#);
+        document.extend_from_slice(row.as_bytes());
+        document.push(b',');
+        if i < 5 {
+            expected.push_str(&row);
+            expected.push('\n');
+        }
+    }
+    // Switching decoder after the requested rows must neither duplicate
+    // the prefix nor skip validation of the rest of the array.
+    let offset = document.len();
+    document.extend_from_slice(br#"{"tag":"a\"]},","v":[1e-3,{"n":null}]},false,[]]"#);
+    fs::write(&file, &document).unwrap();
+    let (out, err) = run(dir.path(), query);
+    assert_eq!(out, format!("{expected}0 0 0 0\n"), "{err}");
+    assert!(err.is_empty(), "{err}");
+
+    for (tail, diagnostic) in [
+        (
+            &b"{\"n\":4096,\"v\":true,\"tag\":\"te\xfft\"}]"[..],
+            "invalid UTF-8",
+        ),
+        (br#"{"n":4096,"v":true,"tag":"te\uD800"}]"#, "escape"),
+        (br#"{"n":0001,"v":true,"tag":"text"}]"#, "invalid number"),
+        (
+            br#"{"n":1e400,"v":true,"tag":"text"}]"#,
+            "number out of range",
+        ),
+        (br#"{"n":4096,"v":true,"tag":"text"]}]"#, "expected"),
+        (br#"{"n":4096,"v":[{"x":[1,]}]}]"#, "trailing comma"),
+        (b" \r\n]", "trailing comma"),
+        (b"null] garbage", "trailing characters"),
+        (b"null]\r\ntrue\r\ninvalid", "record on line 3"),
+    ] {
+        document.truncate(offset);
+        document.extend_from_slice(tail);
+        fs::write(&file, &document).unwrap();
+        let (out, err) = run(dir.path(), query);
+        assert_eq!(out, "1 1 1 1\n", "{diagnostic}: {err}");
+        assert!(err.contains(diagnostic), "{diagnostic}: {err}");
+    }
+}
+
+#[test]
+fn short_json_prefix_restarts_at_the_first_record_on_ndjson_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    // Enough array members for take 5, but the second line makes that
+    // entire array a single record. Keep the first spelling of a duplicate
+    // key in position and its last value in the retained record.
+    let first = r#"[{"z":0,"a":null,"z":9007199254740993},1,2,3,4,5]"#;
+    fs::write(
+        dir.path().join("events.json"),
+        format!("{first}\r\ntrue\r\n\r\n[6,7]\r\n8\r\nnull\r\n9\r\n"),
+    )
+    .unwrap();
+    let (out, err) = run(dir.path(), "open events.json | take 5 | to-ndjson");
+    assert!(err.is_empty(), "{err}");
+    assert_eq!(
+        out,
+        "[{\"z\":9007199254740993,\"a\":null},1,2,3,4,5]\ntrue\n[6,7]\n8\nnull\n"
+    );
+}
