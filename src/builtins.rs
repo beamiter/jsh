@@ -804,18 +804,37 @@ fn write_value_builtin_output(
 /// Lexically resolve `.` and `..` in an absolute path, as bash's logical
 /// `cd` does: `..` removes the previous component even if that component is
 /// a symbolic link.
-fn normalize_logical_path(path: &str) -> String {
-    let mut parts: Vec<&str> = Vec::new();
+fn normalize_logical_path(path: &str) -> std::io::Result<String> {
+    let mut logical = String::with_capacity(path.len());
+    // POSIX permits a distinct root for exactly two leading slashes.
+    logical.push_str(if double_slash_root(path) { "//" } else { "/" });
+    let root_len = logical.len();
     for component in path.split('/') {
         match component {
             "" | "." => {}
+            ".." if logical.len() == root_len => {}
             ".." => {
-                parts.pop();
+                // Only a directory can be cancelled by `..`. Resolving the
+                // entire original path first would instead follow symlinks
+                // into their physical parents, even in logical mode.
+                if !std::fs::metadata(&logical)?.is_dir() {
+                    return Err(std::io::Error::from_raw_os_error(nix::libc::ENOTDIR));
+                }
+                logical.truncate(logical.rfind('/').unwrap().max(root_len));
             }
-            other => parts.push(other),
+            other => {
+                if logical.len() > root_len {
+                    logical.push('/');
+                }
+                logical.push_str(other);
+            }
         }
     }
-    format!("/{}", parts.join("/"))
+    Ok(logical)
+}
+
+fn double_slash_root(path: &str) -> bool {
+    path.starts_with("//") && !path.starts_with("///")
 }
 
 /// The shell's logical working directory: `$PWD` when it is an absolute,
@@ -864,31 +883,36 @@ fn physical_by_default(state: &ShellState) -> bool {
 /// Change directory and return the new logical directory. The logical form
 /// (`$PWD` + target, with `..` resolved lexically) is tried first, as bash
 /// does without `-P`; the physical path is the fallback and the `-P` answer.
-fn change_directory(target: &str, physical: bool, state: &ShellState) -> std::io::Result<String> {
+fn change_directory(
+    target: &str,
+    physical: bool,
+    old: &str,
+    posix: bool,
+) -> std::io::Result<String> {
+    let absolute = if target.starts_with('/') {
+        target.to_string()
+    } else {
+        let separator = if old.ends_with('/') { "" } else { "/" };
+        format!("{old}{separator}{target}")
+    };
     if !physical {
-        let absolute = if target.starts_with('/') {
-            target.to_string()
-        } else {
-            format!("{}/{}", logical_cwd(state), target)
-        };
-        let logical = normalize_logical_path(&absolute);
-        if env::set_current_dir(&logical).is_ok() {
-            return Ok(logical);
+        let attempt = normalize_logical_path(&absolute).and_then(|logical| {
+            env::set_current_dir(&logical)?;
+            Ok(logical)
+        });
+        if attempt.is_ok() || posix {
+            return attempt;
         }
     }
     env::set_current_dir(target)?;
-    Ok(env::current_dir()?.to_string_lossy().into_owned())
+    physical_cwd(&absolute)
 }
 
-/// Change to `target` and update `PWD`/`OLDPWD` (and run the chpwd hooks).
-fn enter_directory(
-    target: &str,
-    physical: bool,
-    state: &mut ShellState,
-) -> std::io::Result<String> {
-    let old = logical_cwd(state);
-    let new = change_directory(target, physical, state)?;
-    update_directory_vars(Some(Path::new(&old)), Path::new(&new), state);
+fn physical_cwd(logical: &str) -> std::io::Result<String> {
+    let mut new = env::current_dir()?.to_string_lossy().into_owned();
+    if double_slash_root(logical) && !new.starts_with("//") {
+        new.insert(0, '/');
+    }
     Ok(new)
 }
 
@@ -923,79 +947,77 @@ fn builtin_cd(args: &[String], state: &mut ShellState) -> i32 {
         eprintln!("jsh: cd: too many arguments");
         return 1;
     }
-    let mut print = false;
-    let target = match operands.first().map(String::as_str) {
-        None => match typed_home(state) {
-            Some(home) => home,
-            None => {
-                eprintln!("jsh: cd: HOME not set");
+    let operand = operands.first().map(String::as_str);
+    // Only cd has the jsh +N/-N extension. A saved pushd -n entry can
+    // literally be named "+1" and must not recursively select the stack.
+    if let Some((spec, index)) = operand.and_then(|arg| stack_index(arg).map(|index| (arg, index)))
+    {
+        let Some(position) = resolve_stack_index(index, state.dir_stack.len() + 1) else {
+            eprintln!("jsh: cd: {spec}: directory stack index out of range");
+            return 1;
+        };
+        let target = stack_entry(state, position).into_owned();
+        return cd_to("cd", Some(&target), physical, state);
+    }
+    cd_to("cd", operand, physical, state)
+}
+
+/// Apply the same OLDPWD, CDPATH and logical-directory rules when pushd
+/// or popd changes directories as when the user invokes cd directly.
+fn cd_to(name: &str, operand: Option<&str>, physical: bool, state: &mut ShellState) -> i32 {
+    let home;
+    let target = match operand {
+        None => {
+            let Some(dir) = typed_home(state) else {
+                eprintln!("jsh: {name}: HOME not set");
                 return 1;
-            }
-        },
+            };
+            home = dir;
+            &home
+        }
         Some("-") => match state.get_var("OLDPWD") {
-            Some(dir) => {
-                print = true;
-                dir.to_string()
-            }
+            Some(dir) => dir,
             None => {
-                eprintln!("jsh: cd: OLDPWD not set");
+                eprintln!("jsh: {name}: OLDPWD not set");
                 return 1;
             }
         },
-        // jsh extension: `cd +N` / `cd -N` jump to a directory-stack entry.
-        Some(spec) if stack_index(spec).is_some() => {
-            let entries = stack_entries(state);
-            match stack_index(spec).and_then(|index| resolve_stack_index(index, entries.len())) {
-                Some(position) => entries[position].clone(),
-                None => {
-                    eprintln!("jsh: cd: {spec}: directory stack index out of range");
-                    return 1;
-                }
-            }
-        }
-        Some(dir) => dir.to_string(),
+        Some(dir) => dir,
     };
-    // `cd ''` stays where it is, as in bash.
-    if target.is_empty() {
-        return 0;
-    }
-
-    // CDPATH applies to relative names that do not start with `.` or `..`.
-    let searches_cdpath = !target.starts_with('/')
-        && !matches!(target.as_str(), "." | "..")
-        && !target.starts_with("./")
-        && !target.starts_with("../");
-    if searches_cdpath {
-        if let Some(cdpath) = state.get_var("CDPATH").map(str::to_string) {
-            for entry in cdpath.split(':') {
-                let candidate = if entry.is_empty() {
-                    target.clone()
-                } else {
-                    format!("{}/{}", entry.trim_end_matches('/'), target)
-                };
-                if !Path::new(&candidate).is_dir() {
-                    continue;
+    let old = logical_cwd(state);
+    let posix = shell_option_enabled(state, "posix");
+    // HOME and OLDPWD are direct destinations even if set to relative paths.
+    let search = operand.is_some_and(|dir| dir != "-")
+        && !target.starts_with('/')
+        && !matches!(target.split('/').next(), Some("." | ".."));
+    // An empty CDPATH disables search, but an empty component of a
+    // nonempty CDPATH tries "./" silently, even for `cd -P ''`.
+    if let Some(cdpath) = state
+        .get_var("CDPATH")
+        .filter(|path| search && !path.is_empty())
+    {
+        let mut candidate = String::new();
+        for entry in cdpath.split(':') {
+            search_path_candidate(&mut candidate, entry, target, true, state);
+            if let Ok(new) = change_directory(&candidate, physical, &old, posix) {
+                if !entry.is_empty() {
+                    println!("{}", if physical { &candidate } else { &new });
                 }
-                if let Ok(new) = enter_directory(&candidate, physical, state) {
-                    // A directory found through a CDPATH entry is announced.
-                    if print || !entry.is_empty() {
-                        println!("{new}");
-                    }
-                    return 0;
-                }
+                update_directory_vars(Some(Path::new(&old)), Path::new(&new), state);
+                return 0;
             }
         }
     }
-
-    match enter_directory(&target, physical, state) {
+    match change_directory(target, physical, &old, posix) {
         Ok(new) => {
-            if print {
-                println!("{new}");
+            if operand == Some("-") {
+                println!("{target}");
             }
+            update_directory_vars(Some(Path::new(&old)), Path::new(&new), state);
             0
         }
         Err(error) => {
-            eprintln!("jsh: cd: {target}: {}", os_error_text(&error));
+            eprintln!("jsh: {name}: {target}: {}", os_error_text(&error));
             1
         }
     }
@@ -1304,9 +1326,9 @@ fn builtin_pwd(args: &[String], state: &ShellState) -> i32 {
         }
     }
     if physical {
-        match env::current_dir() {
+        match physical_cwd(state.get_var("PWD").unwrap_or_default()) {
             Ok(dir) => {
-                println!("{}", dir.display());
+                println!("{dir}");
                 0
             }
             Err(error) => {
@@ -2081,6 +2103,33 @@ builtin exit "$1"
     }
 }
 
+fn search_path_candidate(
+    candidate: &mut String,
+    dir: &str,
+    filename: &str,
+    expand_tilde: bool,
+    state: &ShellState,
+) {
+    candidate.clear();
+    // A quoted PATH or CDPATH can still contain a literal tilde prefix.
+    let (head, suffix) = dir.split_at(dir.find('/').unwrap_or(dir.len()));
+    let expanded = match head {
+        "~" if expand_tilde => typed_home(state),
+        "~+" if expand_tilde => state.get_var("PWD").map(str::to_owned),
+        "~-" if expand_tilde => state.get_var("OLDPWD").map(str::to_owned),
+        _ => None,
+    };
+    candidate.push_str(expanded.as_deref().unwrap_or(head));
+    candidate.push_str(suffix);
+    if candidate.is_empty() {
+        candidate.push('.');
+    }
+    if !candidate.ends_with('/') {
+        candidate.push('/');
+    }
+    candidate.push_str(filename);
+}
+
 /// A sourced file needs read permission, not the execute bit. Search the
 /// shell's PATH (including unexported changes) before trying a bare name
 /// in the current directory. Keep the selected spelling for BASH_SOURCE.
@@ -2124,24 +2173,7 @@ fn source_path<'a>(
         };
         let mut candidate = String::new();
         for dir in path.split(':') {
-            candidate.clear();
-            // A quoted PATH can still contain a literal tilde prefix.
-            let (head, suffix) = dir.split_at(dir.find('/').unwrap_or(dir.len()));
-            let expanded = match head {
-                "~" if !posix => typed_home(state),
-                "~+" if !posix => state.get_var("PWD").map(str::to_owned),
-                "~-" if !posix => state.get_var("OLDPWD").map(str::to_owned),
-                _ => None,
-            };
-            candidate.push_str(expanded.as_deref().unwrap_or(head));
-            candidate.push_str(suffix);
-            if candidate.is_empty() {
-                candidate.push('.');
-            }
-            if !candidate.ends_with('/') {
-                candidate.push('/');
-            }
-            candidate.push_str(filename);
+            search_path_candidate(&mut candidate, dir, filename, !posix, state);
             if Path::new(&candidate).is_file() && is_readable(&candidate) {
                 return Some(Cow::Owned(candidate));
             }
@@ -4426,27 +4458,13 @@ fn builtin_exec(args: &[String], state: &mut ShellState, raw: &crate::expand::By
 // saved entries with the most recent LAST, so stack entry i >= 1 lives at
 // `dir_stack[len - i]`.
 
-/// The whole stack, entry 0 first.
-fn stack_entries(state: &ShellState) -> Vec<String> {
-    let mut entries = vec![logical_cwd(state)];
-    entries.extend(
-        state
-            .dir_stack
-            .iter()
-            .rev()
-            .map(|dir| dir.to_string_lossy().into_owned()),
-    );
-    entries
-}
-
-/// Store entries 1.. back into `dir_stack` (entry 0 is the cwd itself).
-fn store_stack(state: &mut ShellState, entries: &[String]) {
-    state.dir_stack = entries
-        .iter()
-        .skip(1)
-        .rev()
-        .map(std::path::PathBuf::from)
-        .collect();
+/// Fetch one resolved index without copying the rest of a deep stack.
+fn stack_entry(state: &ShellState, position: usize) -> std::borrow::Cow<'_, str> {
+    if position == 0 {
+        std::borrow::Cow::Owned(logical_cwd(state))
+    } else {
+        state.dir_stack[state.dir_stack.len() - position].to_string_lossy()
+    }
 }
 
 /// `+N` (from the left, 0 = current directory) or `-N` (from the right).
@@ -4476,222 +4494,209 @@ fn resolve_stack_index(index: StackIndex, len: usize) -> Option<usize> {
     }
 }
 
-/// `~` for `$HOME`, as `dirs` shows directories unless given `-l`.
-fn abbreviate_home(dir: &str, state: &ShellState) -> String {
-    match typed_home(state).filter(|home| !home.is_empty() && home != "/") {
-        Some(home) if dir == home => "~".to_string(),
-        Some(home) => match dir.strip_prefix(home.as_str()) {
-            Some(rest) if rest.starts_with('/') => format!("~{rest}"),
-            _ => dir.to_string(),
-        },
-        None => dir.to_string(),
-    }
-}
-
-fn print_stack(state: &ShellState) {
-    let entries: Vec<String> = stack_entries(state)
-        .iter()
-        .map(|dir| abbreviate_home(dir, state))
-        .collect();
-    println!("{}", entries.join(" "));
-}
-
-/// Parse `[-n] [+N | -N | dir]` for pushd/popd: returns (no_cd, operand).
-fn stack_command_args<'a>(name: &str, args: &'a [String]) -> Result<(bool, Option<&'a str>), i32> {
-    let mut no_change = false;
-    let mut operand = None;
-    for arg in args {
-        if arg == "-n" {
-            no_change = true;
-        } else if arg == "--" {
-            continue;
-        } else if operand.is_none() {
-            operand = Some(arg.as_str());
-        } else {
-            eprintln!("jsh: {name}: too many arguments");
-            return Err(1);
-        }
-    }
-    Ok((no_change, operand))
-}
-
-fn builtin_pushd(args: &[String], state: &mut ShellState) -> i32 {
-    let (no_change, operand) = match stack_command_args("pushd", args) {
-        Ok(parsed) => parsed,
-        Err(status) => return status,
+fn invalid_stack_arg(name: &str, arg: &str) -> i32 {
+    let reason = if arg.starts_with(['+', '-']) {
+        "invalid number"
+    } else if name == "dirs" {
+        "invalid option"
+    } else {
+        "invalid argument"
     };
-    let mut entries = stack_entries(state);
-    let physical = physical_by_default(state);
-    match operand {
-        // No operand: exchange the top two entries.
-        None => {
-            if entries.len() < 2 {
-                eprintln!("jsh: pushd: no other directory");
-                return 1;
+    eprintln!("jsh: {name}: {arg}: {reason}");
+    let usage = match name {
+        "pushd" => "[-n] [+N | -N | dir]",
+        "popd" => "[-n] [+N | -N]",
+        _ => "[-clpv] [+N] [-N]",
+    };
+    eprintln!("{name}: usage: {name} {usage}");
+    2
+}
+
+fn builtin_pushd(mut args: &[String], state: &mut ShellState) -> i32 {
+    let mut no_change = false;
+    let mut rotate = None;
+    while let [arg, rest @ ..] = args {
+        match arg.as_str() {
+            "--" => {
+                args = rest;
+                break;
             }
-            entries.swap(0, 1);
-            if !no_change {
-                if let Err(error) = enter_directory(&entries[0], physical, state) {
-                    eprintln!("jsh: pushd: {}: {}", entries[0], os_error_text(&error));
+            "--help" => {
+                builtin_help(&["pushd".to_string()], state);
+                return 2;
+            }
+            "-n" => no_change = true,
+            "-" => break,
+            spec if spec.starts_with(['+', '-']) => {
+                let Some(index) = stack_index(spec) else {
+                    return invalid_stack_arg("pushd", spec);
+                };
+                let Some(position) = resolve_stack_index(index, state.dir_stack.len() + 1) else {
+                    eprintln!("jsh: pushd: {spec}: directory stack index out of range");
                     return 1;
-                }
-                entries[0] = logical_cwd(state);
+                };
+                rotate = Some(position);
             }
-            store_stack(state, &entries);
+            _ => break,
         }
-        // `+N`/`-N`: rotate the stack so that entry becomes the top.
-        Some(spec) if stack_index(spec).is_some() => {
-            let Some(position) =
-                stack_index(spec).and_then(|index| resolve_stack_index(index, entries.len()))
-            else {
-                eprintln!("jsh: pushd: {spec}: directory stack index out of range");
-                return 1;
-            };
-            entries.rotate_left(position);
-            if !no_change {
-                if let Err(error) = enter_directory(&entries[0], physical, state) {
-                    eprintln!("jsh: pushd: {}: {}", entries[0], os_error_text(&error));
-                    return 1;
-                }
-                entries[0] = logical_cwd(state);
-            }
-            store_stack(state, &entries);
-        }
-        Some(dir) => {
-            if no_change {
-                // -n DIR adds DIR below the current directory.
-                entries.insert(1, dir.to_string());
-            } else {
-                match enter_directory(dir, physical, state) {
-                    Ok(new) => entries.insert(0, new),
-                    Err(error) => {
-                        eprintln!("jsh: pushd: {dir}: {}", os_error_text(&error));
-                        return 1;
-                    }
-                }
-            }
-            store_stack(state, &entries);
-        }
+        args = rest;
     }
-    print_stack(state);
-    0
+    let physical = physical_by_default(state);
+    // The saved stack is stored in reverse display order. Bash commits
+    // swaps and rotations before cd, but saves a new directory only after
+    // a successful cd. These differ if a saved directory disappeared.
+    let destination = if let Some(position) = rotate {
+        let old = logical_cwd(state);
+        state.dir_stack.push(old.into());
+        state.dir_stack.rotate_right(position);
+        state.dir_stack.pop().unwrap()
+    } else if let Some(dir) = args.first() {
+        if no_change {
+            state.dir_stack.push(dir.into());
+        } else {
+            if args.len() > 1 {
+                eprintln!("jsh: pushd: too many arguments");
+                return 1;
+            }
+            let old = logical_cwd(state);
+            let status = cd_to("pushd", Some(dir), physical, state);
+            if status != 0 {
+                return status;
+            }
+            state.dir_stack.push(old.into());
+        }
+        return builtin_dirs(&[], state);
+    } else {
+        if no_change {
+            return 0;
+        }
+        let old = logical_cwd(state);
+        let Some(top) = state.dir_stack.last_mut() else {
+            eprintln!("jsh: pushd: no other directory");
+            return 1;
+        };
+        std::mem::replace(top, old.into())
+    };
+    if no_change {
+        return 0;
+    }
+    let status = cd_to(
+        "pushd",
+        Some(&destination.to_string_lossy()),
+        physical,
+        state,
+    );
+    if status != 0 {
+        return status;
+    }
+    builtin_dirs(&[], state)
 }
 
 fn builtin_popd(args: &[String], state: &mut ShellState) -> i32 {
-    let (no_change, operand) = match stack_command_args("popd", args) {
-        Ok(parsed) => parsed,
-        Err(status) => return status,
-    };
-    let mut entries = stack_entries(state);
-    if entries.len() < 2 {
+    let mut no_change = false;
+    let mut select = None;
+    for arg in args {
+        match arg.as_str() {
+            "--" => break,
+            "--help" => {
+                builtin_help(&["popd".to_string()], state);
+                return 2;
+            }
+            "-n" => no_change = true,
+            spec => match stack_index(spec) {
+                Some(index) => select = Some((spec, index)),
+                None => return invalid_stack_arg("popd", spec),
+            },
+        }
+    }
+    let len = state.dir_stack.len();
+    if len == 0 {
         eprintln!("jsh: popd: directory stack empty");
         return 1;
     }
-    let position = match operand {
-        // Plain popd removes the top and changes to the new top; with -n it
-        // removes the entry below the top instead.
-        None => usize::from(no_change),
-        Some(spec) => {
-            match stack_index(spec).and_then(|index| resolve_stack_index(index, entries.len())) {
-                Some(position) => position,
-                None if stack_index(spec).is_some() => {
-                    eprintln!("jsh: popd: {spec}: directory stack index out of range");
-                    return 1;
-                }
-                None => {
-                    eprintln!("jsh: popd: {spec}: invalid argument");
-                    eprintln!("popd: usage: popd [-n] [+N | -N]");
-                    return 2;
-                }
-            }
-        }
-    };
-    entries.remove(position);
-    if position == 0 && !no_change {
-        let physical = physical_by_default(state);
-        if let Err(error) = enter_directory(&entries[0], physical, state) {
-            eprintln!("jsh: popd: {}: {}", entries[0], os_error_text(&error));
+    let mut position = 0;
+    if let Some((spec, index)) = select {
+        let Some(resolved) = resolve_stack_index(index, len + 1) else {
+            eprintln!("jsh: popd: {spec}: directory stack index out of range");
             return 1;
-        }
-        entries[0] = logical_cwd(state);
+        };
+        position = resolved;
     }
-    store_stack(state, &entries);
-    print_stack(state);
-    0
+    if position == 0 && !no_change {
+        let target = state.dir_stack[len - 1].to_string_lossy().into_owned();
+        let status = cd_to("popd", Some(&target), physical_by_default(state), state);
+        if status != 0 {
+            return status;
+        }
+        state.dir_stack.pop();
+    } else {
+        state.dir_stack.remove(len - position.max(1));
+    }
+    builtin_dirs(&[], state)
 }
 
 fn builtin_dirs(args: &[String], state: &mut ShellState) -> i32 {
     let mut long = false;
     let mut per_line = false;
     let mut numbered = false;
-    let mut select: Option<&str> = None;
+    let mut clear = false;
+    let mut select = None;
     for arg in args {
-        if stack_index(arg).is_some() {
-            select = Some(arg);
-            continue;
-        }
-        let Some(flags) = arg.strip_prefix('-').filter(|flags| !flags.is_empty()) else {
-            eprintln!("jsh: dirs: {arg}: invalid argument");
-            eprintln!("dirs: usage: dirs [-clpv] [+N] [-N]");
-            return 2;
-        };
-        for flag in flags.chars() {
-            match flag {
-                // `dirs -c` clears the stack and prints nothing.
-                'c' => {
-                    state.dir_stack.clear();
-                    return 0;
-                }
-                'l' => long = true,
-                'p' => per_line = true,
-                'v' => {
-                    per_line = true;
-                    numbered = true;
-                }
-                _ => {
-                    eprintln!("jsh: dirs: -{flag}: invalid option");
-                    eprintln!("dirs: usage: dirs [-clpv] [+N] [-N]");
-                    return 2;
-                }
+        match arg.as_str() {
+            "--" => break,
+            "--help" => {
+                builtin_help(&["dirs".to_string()], state);
+                return 2;
             }
+            "-c" => clear = true,
+            "-l" => long = true,
+            "-p" => per_line = true,
+            "-v" => numbered = true,
+            spec => match stack_index(spec) {
+                Some(index) => select = Some((spec, index)),
+                None => return invalid_stack_arg("dirs", spec),
+            },
         }
     }
-    let entries: Vec<String> = stack_entries(state)
-        .into_iter()
-        .map(|dir| {
-            if long {
-                dir
-            } else {
-                abbreviate_home(&dir, state)
-            }
-        })
-        .collect();
-    if let Some(spec) = select {
-        return match stack_index(spec).and_then(|index| resolve_stack_index(index, entries.len())) {
-            Some(position) => {
-                println!("{}", entries[position]);
-                0
-            }
-            None => {
-                eprintln!(
-                    "jsh: dirs: {}: directory stack index out of range",
-                    &spec[1..]
-                );
-                1
-            }
-        };
+    if clear {
+        state.dir_stack.clear();
+        return 0;
     }
-    if numbered {
-        for (position, dir) in entries.iter().enumerate() {
-            println!("{position:2}  {dir}");
-        }
-    } else if per_line {
-        for dir in &entries {
-            println!("{dir}");
-        }
+    let len = state.dir_stack.len();
+    let positions = if let Some((spec, index)) = select {
+        let Some(position) = resolve_stack_index(index, len + 1) else {
+            eprintln!(
+                "jsh: dirs: {}: directory stack index out of range",
+                &spec[1..]
+            );
+            return 1;
+        };
+        position..=position
     } else {
-        println!("{}", entries.join(" "));
+        0..=len
+    };
+    let home = typed_home(state).filter(|home| !long && !home.is_empty() && home != "/");
+    let mut output = String::new();
+    for position in positions {
+        use std::fmt::Write;
+        let dir = stack_entry(state, position);
+        if numbered {
+            write!(output, "{position:2}  ").unwrap();
+        }
+        let suffix = home
+            .as_deref()
+            .and_then(|home| dir.strip_prefix(home))
+            .filter(|rest| rest.is_empty() || rest.starts_with('/'));
+        if let Some(rest) = suffix {
+            output.push('~');
+            output.push_str(rest);
+        } else {
+            output.push_str(&dir);
+        }
+        output.push(if numbered || per_line { '\n' } else { ' ' });
     }
+    output.pop();
+    println!("{output}");
     0
 }
 

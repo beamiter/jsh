@@ -961,6 +961,114 @@ fn directories_match_bash() {
 }
 
 #[test]
+fn logical_cd_validates_cancelled_components_and_follows_bash_fallback_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("real/sub")).unwrap();
+    std::fs::create_dir(root.join("real/peer")).unwrap();
+    std::fs::write(root.join("file"), "").unwrap();
+    std::os::unix::fs::symlink("missing", root.join("broken")).unwrap();
+    std::os::unix::fs::symlink("real/sub", root.join("link")).unwrap();
+    let cases = [
+        ("cd missing/..", "1:.:keep"),
+        ("cd file/../real", "1:.:keep"),
+        ("cd broken/..", "1:.:keep"),
+        ("cd link/..", "0:.:."),
+        ("cd -P link/..", "0:./real:."),
+        ("cd link/../peer", "0:./real/peer:."),
+        ("set -o posix; cd link/../peer", "1:.:keep"),
+        ("set -o posix; cd -P link/../peer", "0:./real/peer:."),
+        ("cd ''", "0:.:."),
+        ("cd -P ''", "1:.:keep"),
+    ];
+    for (command, expected) in cases {
+        let script = format!(r#"OLDPWD=keep; {command}; echo "$?:$PWD:$OLDPWD""#);
+        let (stdout, status) = run_in(&root, "/usr/bin:/bin", &script);
+        assert_eq!(status, 0);
+        assert_eq!(
+            stdout.trim_end().replace(root.to_str().unwrap(), "."),
+            expected,
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn cdpath_is_shared_by_directory_stack_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("search/target")).unwrap();
+    std::fs::create_dir_all(root.join("real/sub")).unwrap();
+    std::os::unix::fs::symlink("../real/sub", root.join("search/link")).unwrap();
+    let cases = [
+        (
+            "cd link/../target",
+            "./search/target\n0:./search/target\n~/search/target\n",
+        ),
+        ("cd -P link", "search/link\n0:./real/sub\n~/real/sub\n"),
+        (
+            "CDPATH='~/search'; cd target",
+            "./search/target\n0:./search/target\n~/search/target\n",
+        ),
+        ("cd ./target", "1:.\n~\n"),
+        ("CDPATH=; cd -P ''", "1:.\n~\n"),
+        ("CDPATH=:search; cd -P ''", "0:.\n~\n"),
+        ("CDPATH=missing:; cd -P ''", "0:.\n~\n"),
+        ("HOME=target; cd", "1:.\n.\n"),
+        ("OLDPWD=target; cd -", "1:.\n~\n"),
+        (
+            "pushd target",
+            "./search/target\n~/search/target ~\n0:./search/target\n~/search/target ~\n",
+        ),
+        (
+            "pushd -n target; popd",
+            "~ target\n./search/target\n~/search/target\n0:./search/target\n~/search/target\n",
+        ),
+        (
+            "OLDPWD=real; pushd -",
+            "real\n~/real ~\n0:./real\n~/real ~\n",
+        ),
+    ];
+    for (command, expected) in cases {
+        let script = format!(r#"CDPATH=search; {command}; echo "$?:$PWD"; dirs"#);
+        let (stdout, status) = run_in(&root, "/usr/bin:/bin", &script);
+        assert_eq!(status, 0);
+        assert_eq!(
+            stdout.replace(root.to_str().unwrap(), "."),
+            expected,
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn stack_options_select_the_displayed_index_and_respect_double_dash() {
+    check(&[
+        (
+            "pushd -n; pushd -n -- +1; pushd -n -- -n; dirs -v +1; dirs -v -0; dirs -- +1",
+            "~ +1\n~ -n +1\n 1  -n\n 2  +1\n~ -n +1\n",
+            0,
+        ),
+        (
+            "pushd -n a; pushd -n b; pushd -n; dirs; pushd -n +1; dirs; popd -n +0",
+            "~ a\n~ b a\n~ b a\n~ a ~\n~ ~\n",
+            0,
+        ),
+        (
+            "pushd -n gone; popd; echo $?; dirs; pushd; echo $?; dirs",
+            "~ gone\n1\n~ gone\n1\n~ ~\n",
+            0,
+        ),
+        (
+            "pushd -n a; dirs -c bad; echo $?; dirs; pushd -x; echo $?; popd bad; echo $?; dirs",
+            "~ a\n2\n~ a\n2\n2\n~ a\n",
+            0,
+        ),
+        ("cd //; pwd -P; cd ..; pwd; cd ///; pwd", "//\n//\n/\n", 0),
+    ]);
+}
+
+#[test]
 fn jobs_signals_match_bash() {
     check(&[
         // wait_n
