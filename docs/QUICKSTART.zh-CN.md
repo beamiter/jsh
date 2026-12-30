@@ -113,6 +113,8 @@ jsh -c 'range 0..10000000 | chunks 2 | headers | first 1 | to-json'
 
 用 `from-ndjson --strict events.ndjson | columns` 查看首条记录的字段名，换成 `values` 则按同一顺序输出字段值。流式读取只消费首条记录，未读的行不会被校验。普通 `from-json events.json | columns` 仍会检查整个数组。若前面有 `sort-by`，排序仍需读完所有记录。参见[对比测试和复现命令](PERFORMANCE_FIRST_ROW_2026-12-30.md)。
 
+`open events.json | take 5` 只返回前五行，但仍会检查整个 JSON 文档。即使最后一行才出现格式错误，命令也会报错。参见[不同记录格式下的性能复测](PERFORMANCE_JSON_HEAD_2026-12-30.md)。
+
 `rename old new` 就地改名。若两列原本都存在，合并后使用靠前列的位置和靠后列的值。
 
 `from-csv logs.csv | select path ms | take 10` 只为需要的两列构造类型化值。紧跟 `from-csv` 的静态 `select` 和 `reject` 只需按表头定位一次，仍会检查每个已读字段的引号、编码和整行宽度。

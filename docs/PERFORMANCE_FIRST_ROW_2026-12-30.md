@@ -38,6 +38,10 @@ selection support conclusions about these specific commands only.
 
 ## Slower control
 
+The [JSON prefix follow-up](PERFORMANCE_JSON_HEAD_2026-12-30.md) revisits
+this result with the same binaries and measures the subsequent fix against
+both versions. The measurements below describe the original run.
+
 `open events.json | take 5 | to-json` was slower in the final build.
 A 48-pair [repeat on CPU 3](performance/first-row-2026-12-30/controls.json)
 went from 12.152 to 13.275 ms (+9.2%). A second 48-pair

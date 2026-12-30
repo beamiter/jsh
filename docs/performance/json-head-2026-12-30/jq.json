@@ -1,0 +1,69 @@
+{
+  "baseline_ref": "64ab396",
+  "system": "Linux x86_64",
+  "cpu_affinity_count": 1,
+  "cpu_affinity": [3],
+  "wait_method": "direct",
+  "method": "Alternate fresh processes. Direct launch, blocking wait in a new session with a 120-second alarm. Child CPU and counters from getrusage. No RSS. Verify SHA-256 after every run.",
+  "binary_sha256": {
+    "baseline": "45c22e352bbb96ec33bd5c69f2bd870fc079851475016ef4d42f33b8b2974d2e",
+    "candidate": "8ad88c365cff1dc153f1c6c4cae696e5b6d3fe0f20535b52f354f1b888510086"
+  },
+  "rows": 100000,
+  "warmups_per_binary": 2,
+  "samples_per_binary": 12,
+  "cases": {
+    "open_json_head": {
+      "command": "open events.json | take 5 | to-json",
+      "stdin": null,
+      "saved": null,
+      "candidate_command": "open events.json | take 5 | to-json",
+      "candidate_stdin": null,
+      "reference_argv": [
+        "jq",
+        ".[:5]",
+        "events.json"
+      ],
+      "output_sha256": "74774c41b994d317a5cbdb757f8622efbed9a9857a39eab9bca89d88f11f7ae5",
+      "baseline": {
+        "median_ms": 14.2,
+        "p95_ms": 375.036,
+        "median_cpu_ms": 13.631,
+        "cpu_ms": [8.128, 16.17, 7.949, 25.345, 272.181, 10.601, 13.551, 12.629, 13.732, 19.239, 10.639, 13.71],
+        "ms": [8.477, 16.61, 8.305, 29.414, 375.036, 10.961, 14.02, 13.235, 15.137, 20.2, 12.526, 14.38],
+        "ru_nvcsw": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        "ru_nivcsw": [2, 3, 2, 10, 113, 2, 3, 2, 1, 3, 2, 2],
+        "ru_minflt": [1235, 1232, 1226, 1229, 1227, 1228, 1230, 1226, 1232, 1230, 1234, 1231],
+        "ru_majflt": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+      },
+      "candidate": {
+        "median_ms": 7.198,
+        "p95_ms": 72.352,
+        "median_cpu_ms": 6.809,
+        "cpu_ms": [6.342, 5.126, 6.925, 6.394, 46.122, 7.153, 6.558, 8.942, 6.962, 5.357, 7.433, 6.694],
+        "ms": [6.681, 5.62, 7.268, 6.8, 72.352, 7.843, 7.06, 9.756, 9.201, 6.111, 9.337, 7.128],
+        "ru_nvcsw": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        "ru_nivcsw": [2, 2, 2, 2, 14, 1, 2, 2, 3, 2, 2, 2],
+        "ru_minflt": [1232, 1228, 1222, 1221, 1227, 1226, 1223, 1225, 1225, 1233, 1224, 1226],
+        "ru_majflt": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+      },
+      "jq": {
+        "median_ms": 175.301,
+        "p95_ms": 267.664,
+        "median_cpu_ms": 174.697,
+        "cpu_ms": [166.781, 127.055, 157.528, 196.403, 252.932, 167.335, 160.026, 177.497, 171.897, 189.311, 185.319, 191.811],
+        "ms": [167.641, 128.146, 157.878, 267.664, 264.856, 167.751, 160.457, 177.933, 172.669, 190.67, 186.724, 192.528],
+        "ru_nvcsw": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        "ru_nivcsw": [3, 2, 3, 4, 6, 2, 3, 4, 2, 4, 4, 3],
+        "ru_minflt": [16231, 16232, 16232, 16231, 16231, 16232, 16232, 16232, 16231, 16232, 16232, 16232],
+        "ru_majflt": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+      }
+    }
+  },
+  "reference_tools": {
+    "jq": {
+      "version": "jq-1.7",
+      "sha256": "b0b41584d8c82894b00e6963b1ec25ee8a22645993796eb373fea831c34a30be"
+    }
+  }
+}

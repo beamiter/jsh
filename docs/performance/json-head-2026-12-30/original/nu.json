@@ -1,0 +1,58 @@
+{
+  "baseline_ref": null,
+  "system": "Linux x86_64",
+  "cpu_affinity_count": 1,
+  "cpu_affinity": [3],
+  "wait_method": "direct",
+  "method": "Alternate fresh processes. Direct launch, blocking wait in a new session with a 120-second alarm. Child CPU and counters from getrusage. No RSS. Verify SHA-256 after every run.",
+  "binary_sha256": {
+    "candidate": "8ad88c365cff1dc153f1c6c4cae696e5b6d3fe0f20535b52f354f1b888510086"
+  },
+  "rows": 100000,
+  "warmups_per_binary": 2,
+  "samples_per_binary": 12,
+  "cases": {
+    "open_json_head": {
+      "command": null,
+      "stdin": null,
+      "saved": null,
+      "candidate_command": "open events.json | take 5 | to-json",
+      "candidate_stdin": null,
+      "reference_argv": [
+        "nu",
+        "--no-config-file",
+        "-c",
+        "open --raw events.json | from json --strict | first 5 | to json --indent 2"
+      ],
+      "output_sha256": "74774c41b994d317a5cbdb757f8622efbed9a9857a39eab9bca89d88f11f7ae5",
+      "candidate": {
+        "median_ms": 7.751,
+        "p95_ms": 10.221,
+        "median_cpu_ms": 7.335,
+        "cpu_ms": [8.562, 9.479, 5.007, 6.548, 6.381, 7.446, 6.545, 5.745, 7.225, 8.358, 7.547, 7.835],
+        "ms": [8.868, 10.221, 5.325, 6.878, 6.769, 7.856, 6.823, 6.101, 7.646, 8.686, 7.883, 8.142],
+        "ru_nvcsw": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        "ru_nivcsw": [2, 1, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2],
+        "ru_minflt": [1275, 1276, 1281, 1279, 1277, 1275, 1278, 1277, 1278, 1281, 1280, 1275],
+        "ru_majflt": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+      },
+      "nu": {
+        "median_ms": 114.328,
+        "p95_ms": 168.897,
+        "median_cpu_ms": 112.787,
+        "cpu_ms": [146.028, 111.939, 155.416, 101.753, 101.097, 113.635, 107.516, 115.336, 109.496, 120.467, 111.231, 137.427],
+        "ms": [146.884, 112.538, 155.917, 102.393, 101.454, 168.897, 107.909, 116.119, 110.029, 120.908, 111.802, 137.958],
+        "ru_nvcsw": [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2],
+        "ru_nivcsw": [4, 5, 5, 4, 5, 5, 5, 3, 4, 2, 4, 4],
+        "ru_minflt": [15583, 15583, 15583, 15582, 15586, 15583, 15583, 15587, 15583, 15581, 15587, 15586],
+        "ru_majflt": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+      }
+    }
+  },
+  "reference_tools": {
+    "nu": {
+      "version": "0.118.0",
+      "sha256": "427ff256aa45d262430ec7699b823828fa90052561c549e0c10ed740c47e40a4"
+    }
+  }
+}

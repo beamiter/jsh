@@ -1,0 +1,51 @@
+{
+  "baseline_ref": "64ab396",
+  "system": "Linux x86_64",
+  "cpu_affinity_count": 1,
+  "cpu_affinity": [3],
+  "wait_method": "direct",
+  "method": "Alternate warmups, then randomize first build in balanced blocks of four pairs. Direct launch, blocking wait in a new session with a 120-second alarm. Child CPU and counters from getrusage. No RSS. Verify SHA-256 after every run.",
+  "binary_sha256": {
+    "baseline": "45c22e352bbb96ec33bd5c69f2bd870fc079851475016ef4d42f33b8b2974d2e",
+    "candidate": "8ad88c365cff1dc153f1c6c4cae696e5b6d3fe0f20535b52f354f1b888510086"
+  },
+  "rows": 1000000,
+  "warmups_per_binary": 4,
+  "samples_per_binary": 24,
+  "cases": {
+    "open_json_head": {
+      "command": "open events.json | take 5 | to-json",
+      "stdin": null,
+      "saved": null,
+      "candidate_command": "open events.json | take 5 | to-json",
+      "candidate_stdin": null,
+      "reference_argv": null,
+      "output_sha256": "74774c41b994d317a5cbdb757f8622efbed9a9857a39eab9bca89d88f11f7ae5",
+      "baseline": {
+        "median_ms": 86.501,
+        "p95_ms": 109.278,
+        "median_cpu_ms": 86.084,
+        "cpu_ms": [84.246, 77.451, 80.357, 75.29, 82.544, 89.467, 89.797, 116.458, 79.442, 85.895, 66.955, 92.753, 87.052, 85.38, 108.871, 103.162, 86.274, 83.225, 92.49, 82.335, 93.507, 69.586, 98.685, 91.53],
+        "ms": [84.689, 78.168, 80.686, 76.409, 83.117, 89.845, 90.218, 116.984, 79.982, 86.31, 67.557, 94.658, 87.573, 85.997, 109.278, 103.586, 86.693, 83.652, 93.311, 83.221, 94.328, 70.1, 99.157, 91.961],
+        "ru_nvcsw": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        "ru_nivcsw": [2, 3, 2, 2, 2, 2, 5, 2, 2, 4, 2, 1, 2, 2, 3, 2, 4, 2, 3, 5, 2, 2, 3, 3],
+        "ru_minflt": [8944, 8949, 8961, 8943, 8947, 8945, 8961, 8953, 8951, 8962, 8947, 8947, 8944, 8949, 8945, 8945, 8945, 8948, 8945, 8946, 8961, 8945, 8947, 8950],
+        "ru_majflt": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+      },
+      "candidate": {
+        "median_ms": 50.475,
+        "p95_ms": 70.844,
+        "median_cpu_ms": 49.795,
+        "cpu_ms": [43.765, 43.369, 38.339, 49.092, 50.113, 46.484, 56.108, 43.334, 121.16, 45.776, 63.196, 39.74, 49.559, 46.194, 70.471, 64.478, 58.448, 56.781, 48.941, 50.032, 68.947, 51.068, 47.125, 52.154],
+        "ms": [44.082, 43.743, 39.313, 49.469, 51.042, 46.834, 56.465, 43.988, 121.898, 46.202, 63.563, 40.45, 49.993, 47.12, 70.844, 65.581, 58.779, 57.505, 49.368, 50.958, 69.641, 51.414, 47.591, 52.519],
+        "ru_nvcsw": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        "ru_nivcsw": [2, 2, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2],
+        "ru_minflt": [8967, 8972, 8964, 8973, 8968, 8973, 8965, 8971, 8971, 8969, 8968, 8969, 8969, 8964, 8969, 8966, 8965, 8967, 8973, 8968, 8964, 8969, 8968, 8968],
+        "ru_majflt": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+      },
+      "first_build": ["candidate", "baseline", "baseline", "candidate", "baseline", "candidate", "candidate", "baseline", "candidate", "candidate", "baseline", "baseline", "baseline", "candidate", "baseline", "candidate", "baseline", "candidate", "baseline", "candidate", "baseline", "candidate", "candidate", "baseline"]
+    }
+  },
+  "order_seed": 92173,
+  "reference_tools": {}
+}

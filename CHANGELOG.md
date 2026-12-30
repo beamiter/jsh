@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### JSON document prefixes and counts
+
+- Validate repeated JSON records in fixed-size windows for `take`, `first`,
+  `last`, `columns`, `values` and `count`. If a prefix query encounters an
+  escape or complex number, resume full decoding at that row. Invalid
+  data after the requested rows still fails the command.
+- Read most of a large regular file directly into its reserved buffer.
+  Retain file size limits even when the file grows after the size check.
+
 ### First-row queries, directory stacks and interactive search
 
 - Read only the first available row for `columns` and `values` on lazy

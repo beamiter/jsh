@@ -2137,7 +2137,10 @@ cargo bench --bench bench_streaming
 ```
 
 The streaming benchmark compares individual operations on identical generated
-inputs. The [first-row and directory lookup benchmarks](docs/PERFORMANCE_FIRST_ROW_2026-12-30.md)
+inputs. The [JSON prefix follow-up](docs/PERFORMANCE_JSON_HEAD_2026-12-30.md)
+measures `open events.json | take 5` with full document validation, including
+variable-width rows and a late change in the data.
+The [first-row and directory lookup benchmarks](docs/PERFORMANCE_FIRST_ROW_2026-12-30.md)
 compare Jsh with jq, Nushell and Bash, and include the wide CSV follow-up.
 The [file queries and shell report](docs/PERFORMANCE_SHELL_2026-12-27.md)
 measures `open` on JSON and NDJSON, array basenames, Unicode slicing and
@@ -2218,7 +2221,7 @@ the benchmark drops alternating fields from 128 columns and verifies
 the entire CSV, including header order. Use `--case rename_wide` to rename
 a single field in the same input, or `--case select_wide` to retain three
 fields in a different order. For first-row queries, pass
-`--case json_columns --case ndjson_values --case ndjson_sorted_values`
+`--case open_json_head --case json_columns --case ndjson_values --case ndjson_sorted_values`
 and add `--references` to compare against local jq. Use `--nushell` in
 place of `--baseline PATH --references` for the Nu comparison. Use
 `--case dirs_index --references` with two builds and Bash to measure 3,000
