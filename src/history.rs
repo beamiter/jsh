@@ -1281,8 +1281,10 @@ fn set_private_open_file_permissions(file: &File) -> io::Result<()> {
 
 fn fuzzy_match_indices(query: &[char], command: &str) -> Vec<usize> {
     let mut indices = Vec::new();
-    let _ = FuzzyProgress::default().extend(query, 0, command, |index| indices.push(index));
-    if command.is_ascii() {
+    let mut progress = FuzzyProgress::default();
+    let _ = progress.extend(query, 0, command, |index| indices.push(index));
+    // A resumable match already uses one position per source scalar.
+    if progress.next != 0 || indices.is_empty() {
         return indices;
     }
 
@@ -1393,6 +1395,8 @@ impl FuzzyProgress {
         None
     }
 
+    // Keep Unicode case handling out of the tight ASCII candidate loop.
+    #[inline(never)]
     fn extend_unicode(
         self,
         query: &[char],
@@ -1403,7 +1407,7 @@ impl FuzzyProgress {
         // Σ needs whole-string context and İ expands to two scalars, so
         // a match could end halfway through one source character. Rescan
         // these uncommon cases using the standard string conversion.
-        if self.next == 0 && command.contains(['Σ', 'İ']) {
+        if self.next == 0 && (command.contains('Σ') || command.contains('İ')) {
             let lowercase = command.to_lowercase();
             let len = lowercase.chars().count();
             if len < query.len() {
@@ -1422,13 +1426,11 @@ impl FuzzyProgress {
             }
             (Self::new(len), 0, ' ')
         } else {
-            let previous = command[..byte].chars().next_back()?.to_lowercase().next()?;
-            (self, prefix, previous)
+            // The previous source scalar matched the last lowercased key.
+            // Reuse it for boundary scoring without decoding backwards.
+            (self, prefix, query[prefix - 1])
         };
-        let remaining = command[byte..].chars().flat_map(|ch| {
-            byte += ch.len_utf8();
-            ch.to_lowercase()
-        });
+        let remaining = command[byte..].chars().inspect(|ch| byte += ch.len_utf8());
         let mut progress = progress.scan(query, matched, remaining, previous, on_match)?;
         progress.unicode_byte = byte as u32;
         Some(progress)
@@ -1469,7 +1471,17 @@ impl FuzzyProgress {
             return Some(self);
         }
         for (index, character) in (self.next..).zip(candidate) {
-            if character == query[matched] {
+            // The caller has already normalized commands with Σ or İ.
+            // Other scalars lowercase one-to-one. Skip the Unicode lookup
+            // entirely on exact matches and ASCII runs in mixed commands.
+            let lower = if character == query[matched] {
+                character
+            } else if character.is_ascii() {
+                character.to_ascii_lowercase()
+            } else {
+                character.to_lowercase().next()?
+            };
+            if lower == query[matched] {
                 self.record(matched, index, !previous.is_alphanumeric());
                 on_match(index);
                 matched += 1;
@@ -1477,7 +1489,7 @@ impl FuzzyProgress {
                     return Some(self);
                 }
             }
-            previous = character;
+            previous = lower;
         }
         None
     }
@@ -1862,6 +1874,46 @@ mod tests {
             );
         }
         assert!(progress.extend(&query, 5, command, |_| {}).is_none());
+    }
+
+    #[test]
+    fn mixed_search_matches_whole_string_lowercase_at_every_split() {
+        for (command, query, highlights) in [
+            ("集成 Test-KΩ", "集tkω", &[0, 3, 8, 9][..]),
+            ("🦀ǅ-ÅﬂX", "🦀ǆåx", &[0, 1, 3, 5]),
+            ("Kit /部署Z", "kit部署z", &[0, 1, 2, 5, 6, 7]),
+            ("ΟΣ ΣΑİX", "οςσi\u{307}x", &[0, 1, 3, 5, 6]),
+            ("İ⚙İ", "i\u{307}⚙i", &[0, 1, 2]),
+        ] {
+            let query: Vec<_> = query.chars().collect();
+            let lower: Vec<_> = command.to_lowercase().chars().collect();
+            let mut expected = FuzzyProgress::new(lower.len());
+            for (matched, needle) in query.iter().enumerate() {
+                let index = expected.next
+                    + lower[expected.next..]
+                        .iter()
+                        .position(|ch| ch == needle)
+                        .unwrap();
+                expected.record(
+                    matched,
+                    index,
+                    index == 0 || !lower[index - 1].is_alphanumeric(),
+                );
+            }
+            assert_eq!(
+                fuzzy_match_indices(&query, command),
+                highlights,
+                "{command}"
+            );
+            for split in 0..=query.len() {
+                let mut progress = FuzzyProgress::default();
+                progress
+                    .extend(&query[..split], 0, command, |_| {})
+                    .unwrap();
+                progress.extend(&query, split, command, |_| {}).unwrap();
+                assert_eq!(progress.score, expected.score, "{command} at {split}");
+            }
+        }
     }
 
     #[test]
