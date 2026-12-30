@@ -273,26 +273,53 @@ pub(super) fn skip_spaces(mut bytes: &[u8]) -> &[u8] {
 // consumes one array or object, including the member itself.
 const MAX_CONTAINERS: u8 = 8;
 
-/// A slice or count needs validated row boundaries only. Use the same
-/// byte ranges as numeric projections, with no integers to extract. A
-/// different layout or a short final window goes through the ordinary
-/// scanners. Array framing always checks the delimiter before visiting.
+/// Returning false from visit stops delivery, never validation. A count or
+/// tail needs every boundary. Once a prefix is full, validate whole runs
+/// without extracting cells or reporting individual records.
 pub(super) fn validated_array(
     bytes: &[u8],
-    mut visit: impl FnMut(std::ops::Range<usize>),
+    mut visit: impl FnMut(std::ops::Range<usize>) -> bool,
 ) -> Result<(), usize> {
+    enum Mode {
+        Collect,
+        DiscardRuns,
+        DiscardRows,
+    }
+    let mut layouts = super::numeric::IntegerRows::<0>::default();
     array_fields(
         bytes,
-        super::numeric::IntegerRows::<0>::default(),
-        |layouts, row| {
+        Mode::Collect,
+        |mode, row| {
+            if matches!(mode, Mode::DiscardRuns) {
+                if let Some(used) = discard_run(row) {
+                    return Some(used);
+                }
+                // Irregular records should not pay to learn a fresh
+                // validation window at every subsequent row.
+                *mode = Mode::DiscardRows;
+            }
             if let Some(([], used)) = layouts.project(row, || []) {
                 return Some(used);
             }
             scan_object(row, |_, _| {})
                 .or_else(|| skip_value(row, MAX_CONTAINERS).map(|tail| row.len() - tail.len()))
         },
-        |_, range| visit(range),
+        |mode, range| {
+            if matches!(mode, Mode::Collect) && !visit(range) {
+                *mode = Mode::DiscardRuns;
+            }
+        },
     )
+}
+
+/// The streaming validator consumes the final comma and possibly some
+/// following whitespace. Leave that comma for array_fields so it records
+/// the correct restart offset and still requires another array member.
+fn discard_run(row: &[u8]) -> Option<usize> {
+    let tail =
+        super::NumberProjection::Skip.integer_rows(row, super::JsonRecordEnd::Comma, |_| true);
+    let checked = &row[..row.len() - tail.len()];
+    Some(checked.trim_ascii_end().strip_suffix(b",")?.len())
 }
 
 /// Count has no selected cells. Validate a run without constructing rows,

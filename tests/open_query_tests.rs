@@ -201,3 +201,46 @@ fn short_json_prefix_restarts_at_the_first_record_on_ndjson_fallback() {
         "[{\"z\":9007199254740993,\"a\":null},1,2,3,4,5]\ntrue\n[6,7]\n8\nnull\n"
     );
 }
+
+#[test]
+fn short_json_prefix_checks_middle_rows_and_delimiters_with_full_lookahead() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("events.json");
+    let query = r#"open events.json | take 2 | to-ndjson; echo "$?" "${PIPESTATUS[*]}""#;
+    // Alternate layouts across both digit-width changes. Leave many more
+    // records after the damaged one so it cannot fall in a short final read.
+    let rows: Vec<_> = (9..137)
+        .map(|n| {
+            if n % 2 == 0 {
+                format!(r#"{{"n":{n},"ignored":true}}"#)
+            } else {
+                format!(r#"{{"tag":"ok","n":{n}}}"#)
+            }
+        })
+        .collect();
+    let before = rows[..55].join(",");
+    let after = rows[56..].join(",");
+    let middle = rows[55].as_str();
+    for (separator, row, end, diagnostic) in [
+        (",", middle, "]", ""),
+        (" \t\r\n,\r\n\t ", middle, "]", ""),
+        (",", r#"{"n":64,"ignored":truX}"#, "]", "expected"),
+        (",", r#"{"n":64,"ignored":true]"#, "]", "expected"),
+        (" ,\t, ", middle, "]", "expected"),
+        ("\t, ", middle, "\r\n, \t\n]", "trailing comma"),
+    ] {
+        let doc = format!("  [{before}{separator}{row}{separator}{after}{end}");
+        fs::write(&file, doc).unwrap();
+        let (out, err) = run(dir.path(), query);
+        if diagnostic.is_empty() {
+            assert!(err.is_empty(), "{err}");
+            assert_eq!(
+                out,
+                "{\"tag\":\"ok\",\"n\":9}\n{\"n\":10,\"ignored\":true}\n0 0 0 0\n"
+            );
+        } else {
+            assert_eq!(out, "1 1 1 1\n", "{row} {separator:?}: {err}");
+            assert!(err.contains(diagnostic), "{diagnostic}: {err}");
+        }
+    }
+}

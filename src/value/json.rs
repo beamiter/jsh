@@ -122,6 +122,7 @@ pub(crate) fn json_slice(
             if selected.len() < limit {
                 selected.push_back(range);
             }
+            tail || selected.len() < limit
         })
     } else {
         Err(0)
@@ -204,7 +205,10 @@ impl NumberProjection<'_> {
         mut visit: impl FnMut(Option<NumericValue>),
     ) -> bool {
         if matches!(self, Self::Skip) {
-            let parsed = plain::validated_array(bytes, |_| visit(None));
+            let parsed = plain::validated_array(bytes, |_| {
+                visit(None);
+                true
+            });
             return complete_array(bytes, parsed, |suffix| visit_rows(suffix, self, visit));
         }
         if self.field().is_none() {
@@ -773,7 +777,7 @@ mod tests {
         ] {
             let doc = format!("{head}, \r\n{suffix},null,42,0]");
             let bytes = doc.as_bytes();
-            assert_eq!(plain::validated_array(bytes, |_| {}), Err(head.len()));
+            assert_eq!(plain::validated_array(bytes, |_| true), Err(head.len()));
             check_count_and_slices(bytes, 5);
         }
     }
@@ -799,7 +803,7 @@ mod tests {
             ] {
                 let text = format!("{head}, \r\n{unsupported}{extra}]  ");
                 assert_eq!(
-                    plain::validated_array(text.as_bytes(), |_| {}),
+                    plain::validated_array(text.as_bytes(), |_| true),
                     Err(head.len())
                 );
                 for limit in [0, 1, 5, 40, 4096, 4097] {
@@ -816,6 +820,28 @@ mod tests {
         ] {
             let text = format!("{head}, {invalid}]");
             check_count_and_slices(text.as_bytes(), 5);
+        }
+    }
+
+    #[test]
+    fn discarded_runs_leave_the_last_comma_for_the_suffix_decoder() {
+        let mut prefix = String::from(" \n[");
+        prefix.push_str("{\"n\":42,\"tag\":\"x\"} \r\n,\t ".repeat(40).as_str());
+        let comma = prefix.rfind(',').unwrap();
+        prefix.push_str(&" ".repeat(256));
+        for suffix in ["1e2]", "]", "\x0c1]", r#"{"n":01}]"#, r#"{"v":"a\nb"}]"#] {
+            let text = format!("{prefix}{suffix}");
+            let mut seen = 0;
+            let parsed = plain::validated_array(text.as_bytes(), |range| {
+                assert_eq!(&text[range], r#"{"n":42,"tag":"x"}"#);
+                seen += 1;
+                seen < 5
+            });
+            assert_eq!(seen, 5);
+            assert_eq!(parsed, Err(comma));
+            for limit in [0, 1, 5] {
+                check_count_and_slices(text.as_bytes(), limit);
+            }
         }
     }
 }
