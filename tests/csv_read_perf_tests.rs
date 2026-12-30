@@ -138,3 +138,48 @@ fn csv_wide_records_validate_skipped_cells_and_trailing_separators() {
         );
     }
 }
+
+#[test]
+fn csv_table_projections_resolve_header_order_and_pad_short_rows() {
+    let data = b"z,\"a,a\",b,x\r\n1,\"keep\r\nthis\",9007199254740993,tail\r\n\r\n2\r\n";
+    for (stage, expected) in [
+        ("select b 'a,a' b missing z", "{\"b\":9007199254740993,\"a,a\":\"keep\\r\\nthis\",\"z\":1}\n{\"b\":\"\",\"a,a\":\"\",\"z\":2}\n"),
+        ("reject x missing x 'a,a'", "{\"z\":1,\"b\":9007199254740993}\n{\"z\":2,\"b\":\"\"}\n"),
+        ("select absent", "{}\n{}\n"),
+        ("reject z 'a,a' b x", "{}\n{}\n"),
+        ("select \"$(printf z)\"", "{\"z\":1}\n{\"z\":2}\n"),
+    ] {
+        check(data, &format!("{stage} | to-ndjson"), &format!("{expected}status 0 0 0 0\n"), "");
+    }
+}
+
+#[test]
+fn csv_table_projections_validate_discarded_cells_and_respect_prefixes() {
+    let data = b"a,b\n1,first\n2,\"bad\"oops\n";
+    for stage in ["select a", "reject b"] {
+        check(
+            data,
+            &format!("{stage} | count"),
+            "status 1 1 1 1\n",
+            "jsh: from-csv: record 3: expected a delimiter after the closing quote\n",
+        );
+        check(
+            data,
+            &format!("{stage} | values | to-ndjson"),
+            "1\nstatus 0 0 0 0 0\n",
+            "",
+        );
+        check(
+            b"a,a\n1,2\n",
+            &format!("{stage} | count"),
+            "status 1 1 1 1\n",
+            "jsh: from-csv: record 1: duplicate column \"a\"\n",
+        );
+        check(
+            b"a,b\n1,\xff\n",
+            &format!("{stage} | count"),
+            "status 1 1 1 1\n",
+            "jsh: from-csv: invalid UTF-8 at byte 3 of record\n",
+        );
+    }
+}

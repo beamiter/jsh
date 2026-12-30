@@ -253,6 +253,7 @@ def wide_record_cases(directory: Path, n: int) -> dict[str, Case]:
     # Drop alternating columns. Check both surviving values and header order.
     columns = [f"f{i}" for i in range(128)]
     expected = hashlib.sha256((",".join(columns[1::2]) + "\n").encode())
+    selected = hashlib.sha256(b"f127,f1,f64\n")
     renamed = columns.copy()
     renamed[64] = "updated"
     rename_digest = hashlib.sha256((",".join(renamed) + "\n").encode())
@@ -261,11 +262,13 @@ def wide_record_cases(directory: Path, n: int) -> dict[str, Case]:
         for i in range(min(n, 10_000)):
             row = [str(i + j) for j in range(len(columns))]
             stream.write(",".join(row) + "\n")
+            selected.update(f"{row[127]},{row[1]},{row[64]}\n".encode())
             rename_digest.update((",".join(row) + "\n").encode())
             expected.update((",".join(row[1::2]) + "\n").encode())
     args = " ".join(columns[::2])
     return {
         "reject_wide": Case(f"from-csv reject.csv | reject {args} | to-csv", expected.hexdigest()),
+        "select_wide": Case("from-csv reject.csv | select f127 f1 f64 | to-csv", selected.hexdigest()),
         "rename_wide": Case("from-csv reject.csv | rename f64 updated | to-csv", rename_digest.hexdigest()),
     }
 
@@ -624,7 +627,7 @@ def references(cases: dict[str, Case], n: int) -> dict[str, list[str]]:
                 "mapfile_lines", "mapfile_verbatim", "mapfile_verbatim_unterminated",
                 "mapfile_load", "mapfile_counted", "mapfile_skip",
                 "mapfile_index", "mapfile_distributed", "mapfile_nul_output",
-                "array_basenames", "unicode_slice", "compgen_directories",
+                "array_basenames", "unicode_slice", "compgen_directories", "dirs_index",
             )
             if name in cases
         },
@@ -1021,7 +1024,7 @@ def main() -> None:
         work = Path(root)
         workloads = fixtures(work, args.rows)
         if args.baseline:
-            if args.case and {"reject_wide", "rename_wide"}.intersection(args.case):
+            if args.case and {"reject_wide", "rename_wide", "select_wide"}.intersection(args.case):
                 workloads.update(wide_record_cases(work, args.rows))
             if args.case and "merge_prefix" in args.case:
                 # Hold output size constant as the input grows. Verify both
@@ -1055,6 +1058,13 @@ def main() -> None:
                 workloads["unicode_slice"] = Case(
                     'v=$(<unicode.txt); for ((i=0;i<20;i++)); do echo "${v: -3:2}"; done',
                     digest("雪a\n".encode() * 20),
+                )
+            if args.case and "dirs_index" in args.case:
+                # Include stack setup and verify each lookup against a known entry.
+                workloads["dirs_index"] = Case(
+                    "for ((i=0;i<256;i++)); do pushd -n row$i >/dev/null; done; "
+                    "for ((i=0;i<3000;i++)); do dirs +125; done",
+                    digest(b"row131\n" * 3000),
                 )
             if args.case and "compgen_directories" in args.case:
                 # Stay under the 4096-result budget on both versions.

@@ -406,11 +406,12 @@ pub(crate) fn projected_stream<T: ReadTarget>(
         }
         StreamInput::Csv(Some(path)) => target.accept(csv_members(
             file_reader("from-csv", path)?,
-            Some(projection),
+            CsvPlan::Project(projection),
         )),
-        StreamInput::Csv(None) => {
-            target.accept(csv_members(stdin_reader(read_ahead), Some(projection)))
-        }
+        StreamInput::Csv(None) => target.accept(csv_members(
+            stdin_reader(read_ahead),
+            CsvPlan::Project(projection),
+        )),
         StreamInput::Array(Some(path)) => {
             target.accept_array(file_reader("from-json", path)?, projection)
         }
@@ -1449,8 +1450,57 @@ fn sorted_csv(reader: impl BufRead + Send + 'static, mut order: RecordOrder) -> 
     PipelineData::Stream(Box::new(rows.flatten()))
 }
 
+pub(crate) enum CsvFields {
+    Select(Vec<String>),
+    Reject(Vec<String>),
+}
+
+impl CsvFields {
+    /// Resolve names once after the reader has validated the full header.
+    /// A selected name appears at most once, at its first requested position.
+    fn resolve(self, header: crate::structured::CsvRecord<'_>) -> Vec<(usize, String)> {
+        match self {
+            Self::Select(names) => {
+                let mut indices: std::collections::HashMap<_, _> = header
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, key)| (key.as_ref(), i))
+                    .collect();
+                names
+                    .into_iter()
+                    .filter_map(|key| indices.remove(key.as_str()).map(|i| (i, key)))
+                    .collect()
+            }
+            Self::Reject(names) => {
+                let rejected: std::collections::HashSet<_> = names.into_iter().collect();
+                header
+                    .fields
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, key)| !rejected.contains(key.as_ref()))
+                    .map(|(i, key)| (i, key.into_owned()))
+                    .collect()
+            }
+        }
+    }
+
+    pub(crate) fn read(self, path: Option<&str>, read_ahead: bool) -> Result<PipelineData, i32> {
+        Ok(match path {
+            Some(path) => csv_rows(file_reader("from-csv", path)?, Some(self)),
+            None => csv_rows(stdin_reader(read_ahead), Some(self)),
+        })
+    }
+}
+
+enum CsvPlan {
+    Table(Option<CsvFields>),
+    Project(RowProjection),
+}
+
 enum CsvColumns {
     Records(Vec<String>),
+    Subset(Vec<(usize, String)>),
     Columns(CsvProjection),
     // A count, a missing field or a scalar fold over records needs no
     // numeric cell. Emit null once per nonblank row in all three cases.
@@ -1458,21 +1508,15 @@ enum CsvColumns {
     Filtered(Option<usize>, Box<super::FieldComparison>),
 }
 
-fn csv_rows(
-    reader: impl BufRead + Send + 'static,
-    projection: Option<RowProjection>,
-) -> PipelineData {
-    PipelineData::Stream(Box::new(csv_members(reader, projection)))
+fn csv_rows(reader: impl BufRead + Send + 'static, fields: Option<CsvFields>) -> PipelineData {
+    PipelineData::Stream(Box::new(csv_members(reader, CsvPlan::Table(fields))))
 }
 
-fn csv_members(
-    reader: impl BufRead,
-    projection: Option<RowProjection>,
-) -> impl Iterator<Item = Value> {
+fn csv_members(reader: impl BufRead, plan: CsvPlan) -> impl Iterator<Item = Value> {
     let mut schema = crate::structured::CsvSchema::default();
     let mut input = CsvInput::new(reader);
     let mut columns = None;
-    let mut projection = projection;
+    let mut plan = Some(plan);
     let mut parse = move |bytes: &[u8], has_quotes: bool| -> io::Result<Option<Value>> {
         if !has_quotes && matches!(columns, Some(CsvColumns::Projected(None))) {
             if let Some(nonblank) = schema.count_ascii_record(bytes)? {
@@ -1487,19 +1531,20 @@ fn csv_members(
             None => {
                 let (header, rest) = schema.parse(text)?;
                 debug_assert!(rest.is_empty());
-                columns = Some(match projection.take() {
-                    None => CsvColumns::Records(csv_headers(header)),
-                    Some(RowProjection::Columns(plan)) => {
+                columns = Some(match plan.take().expect("first CSV header") {
+                    CsvPlan::Table(None) => CsvColumns::Records(csv_headers(header)),
+                    CsvPlan::Table(Some(fields)) => CsvColumns::Subset(fields.resolve(header)),
+                    CsvPlan::Project(RowProjection::Columns(plan)) => {
                         CsvColumns::Columns(CsvProjection::new(plan, header))
                     }
-                    Some(RowProjection::Filter(test)) => CsvColumns::Filtered(
+                    CsvPlan::Project(RowProjection::Filter(test)) => CsvColumns::Filtered(
                         header.fields.iter().position(|field| field == &test.field),
                         test,
                     ),
-                    Some(RowProjection::Reduce(StreamProjection::Field(name))) => {
+                    CsvPlan::Project(RowProjection::Reduce(StreamProjection::Field(name))) => {
                         CsvColumns::Projected(header.fields.iter().position(|field| field == &name))
                     }
-                    Some(_) => CsvColumns::Projected(None),
+                    CsvPlan::Project(_) => CsvColumns::Projected(None),
                 });
             }
             Some(CsvColumns::Columns(fields)) => return fields.parse(&mut schema, text),
@@ -1508,6 +1553,24 @@ fn csv_members(
                 debug_assert!(rest.is_empty());
                 if !row.blank {
                     return Ok(Some(csv_value(headers, row)));
+                }
+            }
+            Some(CsvColumns::Subset(fields)) => {
+                // Parse the whole row before selecting any cells so extra fields
+                // and bad quoting in discarded columns keep their diagnostics.
+                let (mut row, rest) = schema.parse(text)?;
+                debug_assert!(rest.is_empty());
+                if !row.blank {
+                    let mut record = IndexMap::with_capacity(fields.len());
+                    for (i, key) in fields {
+                        let cell = row
+                            .fields
+                            .get_mut(*i)
+                            .map(std::mem::take)
+                            .unwrap_or_default();
+                        record.insert(key.clone(), csv_cell(cell));
+                    }
+                    return Ok(Some(Value::Record(record)));
                 }
             }
             Some(CsvColumns::Filtered(column, test)) => {

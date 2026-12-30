@@ -143,6 +143,15 @@ impl<'a> ValuePlan<'a> {
                 }
             }
             Some(vb::QueryInput::Stream(source)) if source.is_file() || stdin => {
+                if let vb::StreamInput::Csv(path) = source {
+                    if let Some(fields) = downstream
+                        .first()
+                        .and_then(|next| shadowing::csv_fields(next, state))
+                    {
+                        self.next = Some(Prepared::Pass(None));
+                        return fields.read(path, read_ahead);
+                    }
+                }
                 if let Some(query) = Query::preview(downstream, state) {
                     if let Some((result, next)) = query.stream(source, index, read_ahead)? {
                         self.next = Some(next);

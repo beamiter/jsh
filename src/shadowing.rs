@@ -537,6 +537,25 @@ pub(crate) fn stage_prefix_demand(
     None
 }
 
+/// Preserve expansion and validation at the real command. Unpredictable
+/// arguments must still see the complete records from the ordinary reader.
+pub(crate) fn csv_fields(
+    next: &Command,
+    state: &ShellState,
+) -> Option<crate::value_builtins::CsvFields> {
+    use crate::value_builtins::CsvFields;
+    let Command::Simple(simple) = next else {
+        return None;
+    };
+    let plan = match literal_head(simple)? {
+        "select" => CsvFields::Select,
+        "reject" => CsvFields::Reject,
+        _ => return None,
+    };
+    let names = preview_args(Vec::new(), &simple.words[1..], state)?;
+    (!names.is_empty()).then(|| plan(names))
+}
+
 pub(crate) fn projected_column(
     downstream: &[Command],
     state: &ShellState,

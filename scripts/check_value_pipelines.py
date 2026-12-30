@@ -151,11 +151,14 @@ def randomized(exe: Path, work: Path, trials: int, seed: int) -> None:
         writer = csv.DictWriter(buf, fieldnames=["id", "n"])
         writer.writeheader()
         writer.writerows(events)
+        csv_bytes = buf.getvalue().encode()
+        assert decode("from-csv | reject id missing id", csv_bytes) == [{"n": n} for n in scores]
+        assert decode("from-csv | select n id n | columns", csv_bytes) == ["n", "id"]
         for reader, source in (
             ("from-ndjson", events_ndjson),
             ("from-json", events_json),
             ("from-json --stream", events_json),
-            ("from-csv", buf.getvalue().encode()),
+            ("from-csv", csv_bytes),
             ("open events.json", b""),
             ("open events.jsonl", b""),
         ):

@@ -33,7 +33,8 @@ pub(crate) use order::{sort, SortLimit, SortPlan, SortSource};
 use order::{vb_sort, vb_sort_by};
 pub(crate) use readers::{
     document_input, ignores_input_with_args, projected_stream, reader_args, stream_from_stdin,
-    streams_stdin, QueryInput, ReadReduction, ReduceRows, RowProjection, StreamInput, StreamRows,
+    streams_stdin, CsvFields, QueryInput, ReadReduction, ReduceRows, RowProjection, StreamInput,
+    StreamRows,
 };
 use readers::{read_document, vb_from_csv, vb_from_json, vb_from_ndjson, vb_lines};
 use text::{vb_fill, vb_format, vb_parse, vb_split, vb_str};
