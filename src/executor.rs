@@ -1331,7 +1331,7 @@ fn prepare_deferred_for_next_stage(
         // downstream demand through to the preceding deferred stage.
         let prefix_consumer = matches!(
             next.words.first().map(Vec::as_slice),
-            Some([WordPart::Literal(name)]) if matches!(name.as_str(), "take" | "first" | "zip" | "merge")
+            Some([WordPart::Literal(name)]) if crate::value_builtins::accepts_prefix(name)
         );
         // The inherited input iterator owns stdin until it is drained or
         // dropped. Materialize before a command substitution can read it.

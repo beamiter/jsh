@@ -186,6 +186,14 @@ op show""",
         "open_ndjson_filtered_sum": Case(
             f"open events.ndjson | where n -gt {threshold} | get n | math sum", filtered
         ),
+        "json_columns": Case("from-json events.json | columns | to-json", pretty(list(first[0]))),
+        "ndjson_values": Case(
+            "from-ndjson --strict events.ndjson | values | to-json", pretty(list(first[0].values()))
+        ),
+        "ndjson_sorted_values": Case(
+            "from-ndjson --strict events.ndjson | sort-by -r n | values | to-json",
+            pretty(list(last[0].values())),
+        ),
         "open_json_head": Case("open events.json | take 5 | to-json", pretty(first)),
         "json_stream_count": Case("from-json --stream events.json | count", number(n)),
         "ndjson_save_json": Case(
@@ -241,18 +249,25 @@ op show""",
     }
 
 
-def reject_wide(directory: Path, n: int) -> Case:
+def wide_record_cases(directory: Path, n: int) -> dict[str, Case]:
     # Drop alternating columns. Check both surviving values and header order.
     columns = [f"f{i}" for i in range(128)]
     expected = hashlib.sha256((",".join(columns[1::2]) + "\n").encode())
+    renamed = columns.copy()
+    renamed[64] = "updated"
+    rename_digest = hashlib.sha256((",".join(renamed) + "\n").encode())
     with (directory / "reject.csv").open("w", encoding="ascii") as stream:
         stream.write(",".join(columns) + "\n")
         for i in range(min(n, 10_000)):
             row = [str(i + j) for j in range(len(columns))]
             stream.write(",".join(row) + "\n")
+            rename_digest.update((",".join(row) + "\n").encode())
             expected.update((",".join(row[1::2]) + "\n").encode())
     args = " ".join(columns[::2])
-    return Case(f"from-csv reject.csv | reject {args} | to-csv", expected.hexdigest())
+    return {
+        "reject_wide": Case(f"from-csv reject.csv | reject {args} | to-csv", expected.hexdigest()),
+        "rename_wide": Case("from-csv reject.csv | rename f64 updated | to-csv", rename_digest.hexdigest()),
+    }
 
 
 def wide_csv_export(directory: Path, n: int) -> Case:
@@ -627,6 +642,13 @@ def references(cases: dict[str, Case], n: int) -> dict[str, list[str]]:
         "json_filtered_sum": [
             "jq", f"reduce (.[] | select(.n > {n // 3})) as $r (0; . + $r.n)"
         ],
+        "json_columns": ["jq", ".[0] | keys_unsorted", "events.json"],
+        "ndjson_values": ["jq", "-n", "input | [.[]]", "events.ndjson"],
+        "ndjson_sorted_values": [
+            "jq", "-n",
+            "reduce inputs as $r (null; if . == null or $r.n > .n then $r else . end) | [.[]]",
+            "events.ndjson",
+        ],
         "ndjson_top_five": ["jq", "-s", "sort_by(.n) | reverse | .[:5]"],
         "json_document_sum": ["jq", "reduce .[] as $r (0; . + $r.n)"],
         "grouped_summary": [
@@ -663,6 +685,11 @@ def nushell_cases(cases: dict[str, Case], n: int) -> tuple[dict[str, Case], dict
         "ndjson_filtered_sum": f"{ndjson} | where n > {n // 3} | get n | math sum",
         "json_filtered_sum": f"from json --strict | where n > {n // 3} | get n | math sum",
         "csv_filtered_sum": f"from csv | where n > {n // 3} | get n | math sum",
+        "json_columns": f"open --raw events.json | from json --strict | first | columns | {pretty_json}",
+        "ndjson_values": f"open --raw events.ndjson | {ndjson} | first | values | {pretty_json}",
+        "ndjson_sorted_values": (
+            f"open --raw events.ndjson | {ndjson} | sort-by -r n | first | values | {pretty_json}"
+        ),
         "ndjson_top_five": f"{ndjson} | sort-by -r n | first 5 | {pretty_json}",
         "ndjson_to_csv": f"{ndjson} | to csv",
         "json_document_sum": "from json --strict | get n | math sum",
@@ -994,8 +1021,8 @@ def main() -> None:
         work = Path(root)
         workloads = fixtures(work, args.rows)
         if args.baseline:
-            if args.case and "reject_wide" in args.case:
-                workloads["reject_wide"] = reject_wide(work, args.rows)
+            if args.case and {"reject_wide", "rename_wide"}.intersection(args.case):
+                workloads.update(wide_record_cases(work, args.rows))
             if args.case and "merge_prefix" in args.case:
                 # Hold output size constant as the input grows. Verify both
                 # the original field and the broadcast value.

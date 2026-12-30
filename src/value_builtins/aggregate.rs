@@ -230,6 +230,7 @@ enum Reduction {
         rows: Vec<Value>,
         limit: usize,
         tail: bool,
+        project: Option<fn(Value) -> Vec<Value>>,
     },
 }
 
@@ -392,6 +393,17 @@ impl JsonReduction {
                 rows: Vec::new(),
                 limit: super::row_count(args)?,
                 tail: name == "last",
+                project: None,
+            },
+            ("columns" | "values", []) => Reduction::Slice {
+                rows: Vec::new(),
+                limit: 1,
+                tail: false,
+                project: Some(if name == "columns" {
+                    super::row_columns
+                } else {
+                    super::row_values
+                }),
             },
             _ => return None,
         };
@@ -424,7 +436,9 @@ impl JsonReduction {
             Reduction::Groups(_) | Reduction::Histogram(..) => {
                 unreachable!("handled by the column decoder")
             }
-            Reduction::Slice { rows, limit, tail } => {
+            Reduction::Slice {
+                rows, limit, tail, ..
+            } => {
                 // Counting before decoding helps small tails. For large
                 // requests or short documents the extra scan can cost
                 // more than just keeping the requested rows in one pass.
@@ -555,7 +569,14 @@ impl JsonReduction {
             Reduction::Numeric(numeric) => numeric.finish(state),
             Reduction::Groups(groups) => groups.finish(state),
             Reduction::Histogram(_, histogram) => Ok(histogram.finish()),
-            Reduction::Slice { rows, .. } => Ok(PipelineData::Values(rows)),
+            Reduction::Slice {
+                mut rows, project, ..
+            } => {
+                if let Some(project) = project {
+                    rows = project(rows.pop().unwrap_or(Value::Null));
+                }
+                Ok(PipelineData::Values(rows))
+            }
         }
     }
 }

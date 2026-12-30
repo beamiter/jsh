@@ -809,3 +809,43 @@ fn par_each_rejects_bad_options_before_pulling_rows() {
         ));
     }
 }
+
+#[test]
+fn first_row_projections_never_probe_a_second_row() {
+    let mut state = ShellState::new(false);
+    for (name, expected) in [("columns", json!(["n"])), ("values", json!([0]))] {
+        let (source, count) = bounded_demand(1);
+        let records = apply("wrap", source, &["n"], &mut state).unwrap();
+        let deferred = apply("merge", records, &["[{},{}]"], &mut state).unwrap();
+        let output = apply(name, deferred, &[], &mut state).unwrap();
+        assert_eq!(json_values(output), expected);
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
+fn rename_preserves_the_first_position_and_last_value_on_collisions() {
+    let mut state = ShellState::new(false);
+    let rows = vec![
+        json!({"a":1, "k":2, "b":3, "end":4}),
+        json!({"b":5, "k":6, "a":[7], "end":8}),
+        json!({"k":9, "a":null, "end":10}),
+        json!({"b":false}),
+        json!(42),
+    ];
+    let expected = json!([
+        {"b":3, "k":2, "end":4},
+        {"b":[7], "k":6, "end":8},
+        {"k":9, "b":null, "end":10},
+        {"b":false},
+        42
+    ]);
+    for (target, expected) in [("b", expected), ("a", json!(rows))] {
+        let values = rows.iter().cloned().map(Value::from_json).collect();
+        let (input, count) = counted(values);
+        let result = apply("rename", input, &["a", target], &mut state).unwrap();
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        // JSON object equality alone would ignore field order.
+        assert_eq!(json_values(result).to_string(), expected.to_string());
+    }
+}

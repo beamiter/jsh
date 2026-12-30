@@ -208,6 +208,9 @@ def randomized(exe: Path, work: Path, trials: int, seed: int) -> None:
             reverse = trial % 2 == 0
             ordered = sorted(events, key=lambda row: row["n"], reverse=reverse)
             stage = "sort-by -r n" if reverse else "sort-by n"
+            assert decode(f"{reader} | columns", source) == list(events[0])
+            assert decode(f"{reader} | values", source) == list(events[0].values())
+            assert decode(f"{reader} | {stage} | values", source) == list(ordered[0].values())
             tail = trial % 4 < 2
             window = f"last {width}" if tail else f"take {width}"
             expected_rows = ordered[-width:] if tail else ordered[:width]

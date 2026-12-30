@@ -421,3 +421,69 @@ fn cli_from_ndjson_rejects_unknown_options() {
     assert!(err.contains("unknown option"), "{err}");
     assert_eq!(code, 2);
 }
+
+#[test]
+fn first_row_projections_leave_unread_stdin_and_keep_errors_at_the_source() {
+    for (stage, expected) in [
+        ("columns", json!(["z", "a"])),
+        ("values", json!([2, null])),
+        ("merge '[{},{}]' | columns", json!(["z", "a"])),
+        ("zip '[3,4]' | values", json!([{"z":2, "a":null}, 3])),
+    ] {
+        let script =
+            format!(r#"from-ndjson --strict | {stage} | to-json; IFS= read -r rest; echo "$rest""#);
+        let (out, err, code) = run(&script, "{\"z\":2,\"a\":null}\ninvalid\n");
+        assert_eq!((err.as_str(), code), ("", 0), "{script}");
+        let result = out.strip_suffix("invalid\n").expect("unread second row");
+        assert_eq!(serde_json::from_str::<JsonValue>(result).unwrap(), expected);
+    }
+
+    for stage in ["columns", "values"] {
+        let script =
+            format!(r#"from-ndjson --strict | {stage} | to-json; echo "${{PIPESTATUS[@]}}""#);
+        let (out, err, _) = run(&script, "invalid\n");
+        assert!(err.contains("from-ndjson: line 1"), "{stage}: {err}");
+        assert_eq!(out, "1 1 1\n", "{stage}");
+    }
+}
+
+#[test]
+fn first_row_projections_keep_document_validation_and_row_shapes() {
+    for (doc, stage, expected) in [
+        ("[]", "columns", json!([])),
+        ("[]", "values", json!([null])),
+        ("[42,7]", "values", json!([42])),
+        ("[[3,null],[]]", "values", json!([3, null])),
+        (
+            r#"[{"z":1,"a":null,"z":[2]},{}]"#,
+            "values",
+            json!([[2], null]),
+        ),
+        (
+            r#"[{"z":1,"a":null,"z":[2]},{}]"#,
+            "columns",
+            json!(["z", "a"]),
+        ),
+        (
+            r#"[{"n":1},{"n":3,"b":2},{"n":3}]"#,
+            "sort-by -r n | values",
+            json!([3, 2]),
+        ),
+        (
+            r#"[{"n":1},{"n":3,"b":2},{"n":3}]"#,
+            "sort-by n | skip 1 | columns",
+            json!(["n", "b"]),
+        ),
+    ] {
+        let script = format!("from-json | {stage} | to-json");
+        let (out, err, code) = run(&script, doc);
+        assert_eq!((err.as_str(), code), ("", 0), "{script}");
+        assert_eq!(serde_json::from_str::<JsonValue>(&out).unwrap(), expected);
+    }
+    for stage in ["columns", "values"] {
+        let script = format!("from-json | {stage} | to-json");
+        let (out, err, code) = run(&script, r#"[{"a":1}, invalid]"#);
+        assert_eq!(code, 1);
+        assert!(out.is_empty() && !err.is_empty(), "{stage}: {out} {err}");
+    }
+}

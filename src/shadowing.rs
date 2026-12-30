@@ -482,10 +482,9 @@ pub(crate) fn stage_payload_row_limit(cmd: &Command, state: &ShellState) -> Opti
 
 fn preview_row_limit(simple: &SimpleCommand, state: &ShellState) -> Option<(usize, bool)> {
     let (name, args, remaining) = preview_head(&simple.words, state)?;
-    if !matches!(
-        name.as_ref(),
-        "take" | "first" | "zip" | "merge" | "builtin" | "command"
-    ) || is_shell_function(&name, state)
+    if !(crate::value_builtins::accepts_prefix(&name)
+        || matches!(name.as_ref(), "builtin" | "command"))
+        || is_shell_function(&name, state)
         || !crate::builtins::is_enabled_builtin(&name, state)
     {
         return None;
@@ -639,7 +638,16 @@ pub(crate) fn json_reduction(
     let name = literal_head(simple)?;
     if !matches!(
         name,
-        "math" | "count" | "length" | "summarize" | "histogram" | "take" | "first" | "last"
+        "math"
+            | "count"
+            | "length"
+            | "summarize"
+            | "histogram"
+            | "take"
+            | "first"
+            | "last"
+            | "columns"
+            | "values"
     ) {
         return None;
     }
@@ -756,6 +764,7 @@ pub(crate) fn sort_limit(
                 (offset.checked_add(usize::from(*i >= 0))?, *i < 0)
             }
             "take" | "first" | "last" => (row_count(&args)?, name == "last"),
+            "columns" | "values" if args.is_empty() => (1, false),
             _ => return None,
         };
         // Dropping a prefix would change row numbers and the effect of
@@ -840,7 +849,7 @@ fn pure_stage(cmd: &Command, state: &ShellState) -> Option<Stage> {
         "merge" if matches!(args.as_slice(), [other] if json_is(other, serde_json::Value::is_object)) => {
             Stage::Transform
         }
-        "take" | "first" | "zip" | "merge" => {
+        name if crate::value_builtins::accepts_prefix(name) => {
             crate::value_builtins::input_row_limit(name, &args)?;
             Stage::Consume(StreamDemand::Prefix)
         }

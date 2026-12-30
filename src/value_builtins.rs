@@ -919,10 +919,20 @@ pub(crate) fn row_count(args: &[String]) -> Option<usize> {
     }
 }
 
+/// Stages that can receive a deferred collection without draining it first.
+/// A record merge passes demand through instead of supplying its own limit.
+pub(crate) fn accepts_prefix(name: &str) -> bool {
+    matches!(
+        name,
+        "take" | "first" | "columns" | "values" | "zip" | "merge"
+    )
+}
+
 /// Upper bound on rows observed by a resolved value adapter.
 pub(crate) fn input_row_limit(name: &str, args: &[String]) -> Option<usize> {
     match (name, args) {
         ("first" | "take", _) => row_count(args),
+        ("columns" | "values", []) => Some(1),
         ("zip" | "merge", [list]) => Some(zip_list(list)?.len()),
         _ => None,
     }
@@ -2254,19 +2264,35 @@ fn pair_literal_rows(
 // Phase 7b — record/table shaping
 // ---------------------------------------------------------------------------
 
+// A missing first row behaves like null. A failed read must never be
+// reported as a successful empty projection, even for deferred zip/merge.
+fn first_row(input: PipelineData) -> Result<Value, i32> {
+    let first = input.into_prefix_iter()?.next();
+    crate::pipeline_data::check_stream_completion()?;
+    Ok(first.unwrap_or(Value::Null))
+}
+
+fn row_columns(first: Value) -> Vec<Value> {
+    match first {
+        Value::Record(m) => m.into_keys().map(Value::String).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn row_values(first: Value) -> Vec<Value> {
+    match first {
+        Value::Record(m) => m.into_values().collect(),
+        Value::List(xs) => xs,
+        other => vec![other],
+    }
+}
+
 fn vb_columns(
     input: PipelineData,
     _args: &[String],
     _state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
-    let vs = input.into_values()?;
-    // Use first record (or only value) as the column source.
-    let first = vs.into_iter().next().unwrap_or(Value::Null);
-    let cols: Vec<Value> = match first {
-        Value::Record(m) => m.into_iter().map(|(k, _)| Value::String(k)).collect(),
-        _ => Vec::new(),
-    };
-    Ok(PipelineData::Values(cols))
+    Ok(PipelineData::Values(row_columns(first_row(input)?)))
 }
 
 fn vb_values(
@@ -2274,14 +2300,7 @@ fn vb_values(
     _args: &[String],
     _state: &mut ShellState,
 ) -> Result<PipelineData, i32> {
-    let vs = input.into_values()?;
-    let first = vs.into_iter().next().unwrap_or(Value::Null);
-    let out: Vec<Value> = match first {
-        Value::Record(m) => m.into_iter().map(|(_, v)| v).collect(),
-        Value::List(xs) => xs,
-        other => vec![other],
-    };
-    Ok(PipelineData::Values(out))
+    Ok(PipelineData::Values(row_values(first_row(input)?)))
 }
 
 fn vb_rename(
@@ -2295,13 +2314,22 @@ fn vb_rename(
     }
     let old = args[0].clone();
     let new = args[1].clone();
-    input.map_values(move |v| match v {
-        Value::Record(m) if m.contains_key(&old) => Value::Record(
-            m.into_iter()
-                .map(|(k, val)| (if k == old { new.clone() } else { k }, val))
-                .collect(),
-        ),
-        other => other,
+    input.map_values(move |mut row| {
+        if let Value::Record(fields) = &mut row {
+            if let Some(from) = fields.get_index_of(&old) {
+                if let Err((to, _)) = fields.replace_index(from, new.clone()) {
+                    // Preserve the original collect semantics on a collision:
+                    // the first occurrence sets the position, the last the value.
+                    let (_, value) = fields.shift_remove_index(from).unwrap();
+                    if from < to {
+                        fields.move_index(to - 1, from);
+                    } else {
+                        fields[to] = value;
+                    }
+                }
+            }
+        }
+        row
     })
 }
 

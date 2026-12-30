@@ -1155,3 +1155,19 @@ fn nounset_applies_to_typed_stage_arguments_but_not_to_closure_bindings() {
     assert_eq!(output.stdout, b"127\n");
     assert!(String::from_utf8_lossy(&output.stderr).contains("jsh_unbound: unbound variable"));
 }
+
+#[test]
+fn forked_first_row_projections_limit_connected_streams() {
+    for (stage, expected) in [
+        ("builtin columns", json!(["n", "x"])),
+        ("command values", json!([2, true])),
+        ("merge '[{},{}]' | columns", json!(["n", "x"])),
+        ("zip '[1,2]' | values", json!([{"n":2,"x":true},1])),
+    ] {
+        let script = format!(
+            r#"set -o pipefail; printf '{{"n":2,"x":true}}\ninvalid\n' | from-ndjson --strict | {stage} | to-json"#
+        );
+        let output = success(&script, b"");
+        assert_eq!(serde_json::from_slice::<Value>(&output).unwrap(), expected);
+    }
+}
