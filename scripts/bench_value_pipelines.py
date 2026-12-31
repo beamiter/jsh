@@ -287,6 +287,9 @@ def json_slice_case(directory: Path, n: int, layout: str, *, tail: bool = False)
             elif (
                 (layout == "escaped" and i == n - 2)
                 or (layout == "early" and i == 3)
+                # The sixth row starts validation after the prefix fills.
+                or (layout == "sixth" and i == 5)
+                or (layout == "intermittent" and i % 4096 == 5)
                 or layout == "dense"
             ):
                 row = br'{"n":%d,"v":true,"tag":"te\u0078t"}' % i
@@ -1104,11 +1107,21 @@ def main() -> None:
                 )
             for layout in (
                 "mixed", "variable", "nonfirst", "nested", "escaped", "exponent",
-                "early", "dense", "labels", "irregular",
+                "early", "dense", "labels", "irregular", "sixth", "intermittent",
             ):
                 name = f"open_json_head_{layout}"
                 if args.case and name in args.case:
                     workloads[name] = json_slice_case(work, args.rows, layout)
+            # The first discarded row is the last of its integer width.
+            for suffix, limit in (("nine", 9), ("ninetynine", 99)):
+                name = f"open_json_head_{suffix}"
+                if args.case and name in args.case:
+                    expected = [
+                        {"n": i, "v": True, "tag": "text"} for i in range(min(limit, args.rows))
+                    ]
+                    workloads[name] = Case(
+                        f"open events.json | take {limit} | to-json", pretty(expected)
+                    )
             for layout in ("escaped", "exponent", "early", "dense", "labels"):
                 name = f"open_json_tail_{layout}"
                 if args.case and name in args.case:
