@@ -87,6 +87,9 @@ def fixtures(directory: Path, n: int) -> dict[str, Case]:
     top = [{"score": value} for value in scores]
     first = [{"n": i, "v": True, "tag": "text"} for i in range(5)]
     last = [{"n": i, "v": True, "tag": "text"} for i in range(n - 1, n - 6, -1)]
+    middle = n // 2
+    after = [{"n": i, "v": True, "tag": "text"} for i in range(middle, min(n, middle + 5))]
+    before = [{"n": i, "v": True, "tag": "text"} for i in range(max(0, middle - 5), middle)]
     regex_rows = min(n, 20000)
     total = n * (n - 1) // 2
     threshold = n // 3
@@ -195,6 +198,12 @@ op show""",
             pretty(list(last[0].values())),
         ),
         "open_json_head": Case("open events.json | take 5 | to-json", pretty(first)),
+        "open_json_filtered_head": Case(
+            f"open events.json | where n -ge {middle} | take 5 | to-json", pretty(after)
+        ),
+        "open_json_filtered_tail": Case(
+            f"open events.json | where n -lt {middle} | last 5 | to-json", pretty(before)
+        ),
         "json_stream_count": Case("from-json --stream events.json | count", number(n)),
         "ndjson_save_json": Case(
             "from-ndjson | save saved.json", full_json.hexdigest(), "events.ndjson", "saved.json"
@@ -692,6 +701,12 @@ def references(cases: dict[str, Case], n: int) -> dict[str, list[str]]:
             "jq", f"reduce (.[] | select(.n > {n // 3})) as $r (0; . + $r.n)"
         ],
         "open_json_head": ["jq", ".[:5]", "events.json"],
+        "open_json_filtered_head": [
+            "jq", f"[limit(5; .[] | select(.n >= {n // 2}))]", "events.json",
+        ],
+        "open_json_filtered_tail": [
+            "jq", f"[limit(5; reverse[] | select(.n < {n // 2}))] | reverse", "events.json",
+        ],
         "json_columns": ["jq", ".[0] | keys_unsorted", "events.json"],
         "ndjson_values": ["jq", "-n", "input | [.[]]", "events.ndjson"],
         "ndjson_sorted_values": [
@@ -736,6 +751,12 @@ def nushell_cases(cases: dict[str, Case], n: int) -> tuple[dict[str, Case], dict
         "json_filtered_sum": f"from json --strict | where n > {n // 3} | get n | math sum",
         "csv_filtered_sum": f"from csv | where n > {n // 3} | get n | math sum",
         "open_json_head": f"open --raw events.json | from json --strict | first 5 | {pretty_json}",
+        "open_json_filtered_head": (
+            f"open --raw events.json | from json --strict | where n >= {n // 2} | first 5 | {pretty_json}"
+        ),
+        "open_json_filtered_tail": (
+            f"open --raw events.json | from json --strict | where n < {n // 2} | last 5 | {pretty_json}"
+        ),
         "json_columns": f"open --raw events.json | from json --strict | first | columns | {pretty_json}",
         "ndjson_values": f"open --raw events.ndjson | {ndjson} | first | values | {pretty_json}",
         "ndjson_sorted_values": (
@@ -1072,6 +1093,15 @@ def main() -> None:
         work = Path(root)
         workloads = fixtures(work, args.rows)
         if args.baseline:
+            if args.case and "open_json_filtered_early" in args.case:
+                workloads["open_json_filtered_early"] = Case(
+                    "open events.json | where n -ge 0 | first 5 | to-json",
+                    workloads["open_json_head"].expected,
+                )
+            if args.case and "open_json_filtered_empty" in args.case:
+                workloads["open_json_filtered_empty"] = Case(
+                    "open events.json | where tag = missing | take 5 | to-json", pretty([])
+                )
             for layout in (
                 "mixed", "variable", "nonfirst", "nested", "escaped", "exponent",
                 "early", "dense", "labels", "irregular",
