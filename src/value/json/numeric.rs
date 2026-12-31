@@ -746,8 +746,12 @@ const INITIAL_BUDGET: usize = 4 * LEARN_COST + 1;
 #[derive(Default)]
 pub(super) struct DocumentRows {
     adjacent: IntegerRows<0>,
-    widths: Vec<Option<IntegerRow<0>>>,
-    misses_left: u8,
+    // One length can fit several distinct UTF-8 layouts. Keep indices
+    // newest first, with u8::MAX marking the end of a partial bucket.
+    widths: Vec<[u8; 4]>,
+    rows: Vec<IntegerRow<0>>,
+    next: usize,
+    misses_left: usize,
 }
 
 impl DocumentRows {
@@ -768,22 +772,38 @@ impl DocumentRows {
             if bytes.len() < 32 * 1024 || self.adjacent.slots[1].is_none() {
                 return None;
             }
-            self.widths.resize_with(WINDOW, || None);
-            self.misses_left = 64;
+            self.widths.resize(WINDOW, [u8::MAX; 4]);
+            self.rows.reserve_exact(WINDOW);
+            self.misses_left = WINDOW;
         }
         if self.misses_left == 0 || bytes.len() < WINDOW {
             return None;
         }
         self.misses_left -= 1;
         let end = memchr::memchr(b'}', &bytes[..WINDOW])?;
-        let slot = &mut self.widths[end];
-        if let Some(([], used)) = slot.as_ref().and_then(|row| row.scan(bytes)) {
-            self.misses_left = (self.misses_left + 2).min(64);
-            return Some(used);
+        let candidates = &mut self.widths[end];
+        for &index in candidates.iter() {
+            let Some(row) = self.rows.get(usize::from(index)) else {
+                break;
+            };
+            if let Some(([], used)) = row.scan(bytes) {
+                self.misses_left = (self.misses_left + 2).min(WINDOW);
+                return Some(used);
+            }
         }
         let row = IntegerRow::learn(bytes, [])?;
         let used = usize::from(row.used);
-        *slot = Some(row);
+        // Keep a few layouts per width, backed by one fixed-size pool.
+        // Replacing a slot can leave stale hints in other buckets. They
+        // are safe because scan checks the full record at every hit.
+        candidates.rotate_right(1);
+        candidates[0] = self.next as u8;
+        if self.rows.len() < WINDOW {
+            self.rows.push(row);
+        } else {
+            self.rows[self.next] = row;
+        }
+        self.next = (self.next + 1) % WINDOW;
         Some(used)
     }
 }
@@ -877,8 +897,8 @@ mod tests {
                 assert_eq!(used, Some(text.len()));
             }
         }
-        assert_eq!(rows.widths.iter().flatten().count(), 17);
-        assert_eq!(rows.misses_left, 64);
+        assert_eq!(rows.rows.len(), 17);
+        assert_eq!(rows.misses_left, WINDOW);
         // The first closing brace can be quoted data. Its offset cannot
         // prove where the record ends, even on a cache hit.
         let text = br#"{"n":25,"name":"}"}"#;
@@ -887,11 +907,46 @@ mod tests {
             assert_eq!(rows.scan(&input), Some(text.len()));
         }
         input[text.len() - 1] = b']';
-        for _ in 0..64 {
+        for _ in 0..WINDOW {
             assert_eq!(rows.scan(&input), None);
         }
         assert_eq!(rows.misses_left, 0);
         input[..text.len()].copy_from_slice(text);
+        assert_eq!(rows.scan(&input), None);
+    }
+
+    #[test]
+    fn equal_byte_widths_share_the_pool_and_revalidate_recycled_slots() {
+        let mut rows = DocumentRows::default();
+        let mut input = vec![0xff; 65536];
+        for label in [
+            "a".repeat(12),
+            "é".repeat(6),
+            "雪".repeat(4),
+            "👍".repeat(3),
+        ]
+        .iter()
+        .cycle()
+        .take(512)
+        {
+            let text = format!(r#"{{"s":"{label}"}}"#);
+            input[..text.len()].copy_from_slice(text.as_bytes());
+            rows.scan(&input);
+        }
+        assert_eq!(rows.rows.len(), 4);
+        assert_eq!(rows.misses_left, WINDOW);
+        // Cycle the entire pool on another width. The first bucket still
+        // points into this pool but no longer names the original layouts.
+        for i in 0..WINDOW {
+            let text = format!(r#"{{"key{i:03}":42}}"#);
+            input[..text.len()].copy_from_slice(text.as_bytes());
+            for _ in 0..2 {
+                assert_eq!(rows.scan(&input), Some(text.len()));
+            }
+        }
+        assert_eq!(rows.rows.len(), WINDOW);
+        let invalid = br#"{"s"!"aaaaaaaaaaaa"}"#;
+        input[..invalid.len()].copy_from_slice(invalid);
         assert_eq!(rows.scan(&input), None);
     }
 
