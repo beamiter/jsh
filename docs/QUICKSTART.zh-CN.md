@@ -115,6 +115,8 @@ jsh -c 'range 0..10000000 | chunks 2 | headers | first 1 | to-json'
 
 `open events.json | take 5` 只返回前五行，但仍会检查整个 JSON 文档。即使最后一行才出现格式错误，命令也会报错。参见[不同记录格式下的性能复测](PERFORMANCE_JSON_HEAD_2026-12-30.md)。
 
+`open orders.json | where total -gt 100 | take 5` 返回前五条金额超过 100 的完整记录。改用 `last 5` 可以查看最后五条，顺序与文件一致。简单的字段比较也可以接 `first`、`columns` 或 `values`。这些查询仍然会校验整个 JSON 文档，缺少目标字段的记录不会命中。
+
 `rename old new` 就地改名。若两列原本都存在，合并后使用靠前列的位置和靠后列的值。
 
 `from-csv logs.csv | select path ms | take 10` 只为需要的两列构造类型化值。紧跟 `from-csv` 的静态 `select` 和 `reject` 只需按表头定位一次，仍会检查每个已读字段的引号、编码和整行宽度。
@@ -534,6 +536,7 @@ echo '{"items":[{"sku":"A7"}]}' | from-json | get items | flatten | select sku |
 - 同一目录里有 `doc.txt` 和 `Documents/` 时，输入 `cd doc` 再按 Tab，可以补全到 `Documents/`。普通文件不占目录候选名额。`compgen -d` 仍按输入的大小写匹配。
 - `compgen -d dir/.` 会按目录顺序列出 `dir/.`、`dir/..` 和其他隐藏目录。`compgen -d dir/` 省略前两项。`compgen -df` 和 `compgen -fd` 都会先列出所有匹配路径，再列一次匹配的目录。
 - 用 `dirs -v` 查看目录栈。栈里已有保存的目录时，在 `cd`、`pushd`、`popd` 或 `dirs` 后输入空格和 `+` 或 `-`，再按 Tab 预览编号和路径。`+0` 从当前目录算起，`-0` 从最右侧算起。单独的 `cd -` 返回 `OLDPWD` 指向的目录。用相对路径切换目录时，`pushd`、`popd` 也会搜索 `CDPATH`，可用 `./name` 指定本地目录。
+- 执行 `shopt -s cdable_vars` 或用 `jsh -O cdable_vars` 启动后，`cd PROJECT` 会先查找目录。如果通过 `CDPATH` 和直接查找都找不到，就把变量 `PROJECT` 的值当作一条完整路径，成功后打印该路径。
 - 在 Emacs 或 Vi 插入模式下，Ctrl-U、Ctrl-K 分别剪切到行首、行尾。Ctrl-W 或 Alt-Backspace 剪切前一个词，Alt-D 从光标向右剪切到词尾。连续剪切的内容按原顺序合为一条。
 - 按 Ctrl-Y 粘贴，紧接着按 Alt-Y 可用更早的剪切内容替换刚粘贴的文字。连按 Alt-Y 可循环选择，按其他键或从终端粘贴会结束切换。整组操作只需撤销一次。下次按 Ctrl-Y 仍会粘贴选中的内容，直到再次剪切。
 - 剪切记录在新提示符下仍可使用。编辑器最多保留 10 条，合计不超过 1 MiB。如果最新一条超过 1 MiB，编辑器只保留这一条，内容完整。
@@ -546,9 +549,11 @@ echo '{"items":[{"sku":"A7"}]}' | from-json | get items | flatten | select sku |
 - 终端开启括号粘贴时，超过 64 MiB 或含无效 UTF-8 的粘贴会整段丢弃，正在编辑的草稿会保留。
 - 用 Alt-B、Alt-F 按词移动。光标在输入末尾且有建议时，Alt-F 接受建议中的下一个词。
 - `history 10` 只显示最后十条已保存的命令，保留原编号。Ctrl-R 面板中用 Ctrl-W 或 Alt-Backspace 删除前一个词或路径分段，用 Ctrl-U 清空查询并返回最近命令列表。
+- 在 Emacs 或 Vi 插入模式中，输入 `git switch ` 后按 PageUp，逐条查看以这段文字开头的历史命令。前缀取自光标之前的文字，区分大小写，空前缀匹配全部。PageDown 向前浏览，越过最新匹配时恢复草稿、光标和撤销记录。
 - 补全菜单中用 PageUp 和 PageDown 翻页，用 Home 和 End 跳到筛选结果的首尾。按 Enter 接受预览，按 Esc 恢复已输入的文字。
 - 在 `git push -u`、`git pull --rebase` 或 `git fetch --depth 1` 后按空格再按 Tab 补全远端名。选定远端后，Tab 会补全分支等引用。`git fetch --multiple` 会继续补全尚未选过的远端名。
 - 输入 `git checkout origin/ma` 再按 Tab，可以补全 `origin/main`。Git 引用会先按输入内容筛选，再截取最多 4,096 项显示。Git 输出大小仍限制在 8 MiB。
+- 输入 `git -C project switch fe` 后按 Tab，可以在 `project` 仓库里查找分支。连续使用 `-C` 时，后面的相对路径基于上一个目录。带 `-C` 的文件补全直接列出目录，`git add` 也会显示未修改的文件。
 - 在 Node 项目里，输入 `npm run --silent te` 或 `npm run-script te` 再按 Tab 补全脚本名。菜单显示原名，插入时自动转义空格和特殊符号。
 - 输入 `make -sj4 clean bu` 再按 Tab 可补全下一个目标，跳过已选的 `clean`。`gmake` 和 `--jobs=4` 也适用。指定 `-C` 或 `-f` 时，不会根据当前项目的 Makefile 猜测目标。
 - 在 Rust 项目里，`cargo test --test`、`cargo bench --bench` 后可按 Tab 选择目标。输入 `cargo build -Fserde,js` 再按 Tab 只补全最后一项，保留 `serde` 并跳过已选功能。可用 `--manifest-path` 指定项目。补全也会识别可选依赖隐式定义的功能、`dep:` 隐藏的名称、重复的 `-F` 和引号内用空格分隔的功能列表。

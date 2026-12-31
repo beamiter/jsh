@@ -231,6 +231,10 @@ in-process command has predictable arguments and is one of the following.
   Even `take 0` validates the entire input in document mode. Small tails
   can use a counting pass over the buffered input to avoid constructing
   earlier records. Large tails use a single pass with a rolling buffer.
+- A simple field comparison can precede `take`, `first`, `last`, `columns`
+  or `values`. For example, `open orders.json | where total -gt 100 | take 5`
+  keeps the first five qualifying records and validates the rest of the
+  document. A missing field never matches, even with `!=`.
 - `get FIELD` can extract a single column and feed a numeric reduction
   directly. A strict `get` on a single record still reports a missing key
   and suggests a similar name when one is available.
@@ -1876,6 +1880,12 @@ file and counts each multiline command once.
 
 History Up/Down preserves the current draft and cursor position, including
 empty and multiline drafts, in both Emacs and Vi editing modes.
+In Emacs or Vi insert mode, type a command prefix such as `git switch `
+and press PageUp to find an older match. The prefix is the literal text
+before the cursor, including spaces and case. PageDown moves forward.
+Passing the newest match restores your draft, cursor and undo history.
+An empty prefix matches every entry.
+
 Search history with Ctrl-R in Emacs or Vi insert mode and `/` in Vi
 normal mode. An empty query lists up to 20 recent commands, newest first
 with duplicates removed. Type or paste a single line to filter. Use
@@ -1966,6 +1976,11 @@ of text. Larger drafts cannot be saved as undo or redo steps.
   branch. Jsh filters Git's output before applying the 4,096-item menu
   limit, so a narrow prefix can find a late tag or branch in a large
   repository. The Git probe still has an 8 MiB output limit.
+  For `git -C project switch fe`, Tab looks up branches in `project`.
+  Each relative `-C` starts in the previous directory. With `-C`, file
+  suggestions come from the directory listing, so `git add` can include
+  unchanged files. Completion skips command-line configuration supplied
+  by `-c` and declines to guess a repository for `--git-dir` or `--work-tree`.
 - **The machine's own state**: users and groups, jobs and signals, processes
   for `kill`, systemd units, Docker containers and images, ssh hosts from
   `~/.ssh/config` (following `Include`) and `known_hosts`, kubeconfig contexts
@@ -2041,6 +2056,11 @@ When changing directories, `pushd` and `popd` also search `CDPATH` for
 relative names. Use `./name` to select the local directory. A logical
 `cd link/..` can return to the parent of the link, but `cd missing/..`
 fails when the path does not exist.
+
+With `shopt -s cdable_vars` or `jsh -O cdable_vars`, `cd PROJECT` tries
+the value of `PROJECT` if both `CDPATH` and the direct lookup fail.
+It treats the value as one path, including spaces, and prints that path on
+success. Use `shopt -u cdable_vars` to turn this off.
 
 Docker, Git and systemd completion sources use fixed, trusted binaries under a
 timeout and an output cap, once per command line; other sources read files.

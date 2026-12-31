@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Filtered JSON queries and shell navigation
+
+- Read the first or last matches of a field comparison without building
+  the full table. Validate the complete JSON document even when the first
+  few records fill the result.
+- Use PageUp and PageDown in Emacs or Vi insert mode to revisit commands
+  starting with the text before the cursor. Return to the draft with its
+  cursor and undo history intact.
+- Complete refs, remotes and paths in the repository selected by Git's
+  `-C`, including repeated relative directory changes.
+- Enable Bash-style directory variables with `shopt -s cdable_vars` or
+  `jsh -O cdable_vars`. Ordinary directory lookups still take precedence.
+
 ### JSON validation, Git completion and shell editing
 
 - Keep scanning JSON documents after isolated escapes, exponents or
