@@ -415,6 +415,21 @@ impl JsonReduction {
         bytes: &mut [u8],
         filter: Option<super::FieldComparison>,
     ) -> Option<Self> {
+        if let (
+            Some(test),
+            Reduction::Slice {
+                rows, limit, tail, ..
+            },
+        ) = (&filter, &mut self.0)
+        {
+            *rows = crate::value::JsonColumn(&test.field).filtered_slice(
+                bytes,
+                *limit,
+                *tail,
+                |cell| test.matches_cell(cell),
+            )?;
+            return Some(self);
+        }
         if filter.is_some() || matches!(self.0, Reduction::Groups(_) | Reduction::Histogram(..)) {
             return self.decode_columns(bytes, filter);
         }

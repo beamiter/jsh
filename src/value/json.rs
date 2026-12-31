@@ -249,7 +249,7 @@ fn project_rows<T>(
 fn complete_array(
     bytes: &mut [u8],
     parsed: Result<(), usize>,
-    fallback: impl FnOnce(&[u8]) -> bool,
+    fallback: impl FnOnce(&mut [u8]) -> bool,
 ) -> bool {
     match parsed {
         Ok(()) => true,
@@ -261,7 +261,7 @@ fn complete_array(
                 return false;
             }
             bytes[offset] = b'[';
-            let valid = fallback(&bytes[offset..]);
+            let valid = fallback(&mut bytes[offset..]);
             bytes[offset] = b',';
             valid
         }

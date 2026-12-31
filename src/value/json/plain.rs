@@ -301,7 +301,7 @@ pub(super) fn validated_array(
             if let Some(used) = layouts.scan(row) {
                 return Some(used);
             }
-            skip_value::<true>(row, MAX_CONTAINERS).map(|tail| row.len() - tail.len())
+            document_length(row)
         },
         |mode, range| {
             if matches!(mode, Mode::Collect) && !visit(range) {
@@ -309,6 +309,11 @@ pub(super) fn validated_array(
             }
         },
     )
+}
+
+/// Validate a single member with the document scanner's nesting budget.
+pub(super) fn document_length(row: &[u8]) -> Option<usize> {
+    skip_value::<true>(row, MAX_CONTAINERS).map(|tail| row.len() - tail.len())
 }
 
 /// The streaming validator consumes the final comma and possibly some

@@ -585,7 +585,7 @@ pub(crate) fn projected_column(
     crate::value_builtins::GetColumn::new(&args, test)
 }
 
-/// A field predicate can feed a numeric or grouped fold. A following get
+/// A field predicate can feed a slice or fold. A following get
 /// keeps its own missing-path rules and must not be bypassed here.
 pub(crate) fn filtered_reduction(
     downstream: &[Command],
@@ -594,15 +594,10 @@ pub(crate) fn filtered_reduction(
     crate::value_builtins::FieldComparison,
     crate::value_builtins::JsonReduction,
 )> {
-    let [Command::Simple(filter), next @ Command::Simple(consumer), ..] = downstream else {
+    let [Command::Simple(filter), next, ..] = downstream else {
         return None;
     };
-    if literal_head(filter)? != "where"
-        || !matches!(
-            literal_head(consumer)?,
-            "math" | "count" | "length" | "summarize" | "histogram"
-        )
-    {
+    if literal_head(filter)? != "where" {
         return None;
     }
     let args = preview_args(Vec::new(), &filter.words[1..], state)?;

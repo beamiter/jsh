@@ -286,3 +286,99 @@ fn json_width_changes_recheck_unicode_and_escapes_beyond_the_selected_rows() {
         }
     }
 }
+
+#[test]
+fn filtered_slices_keep_original_records_and_missing_field_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("rows.json"),
+        r#"[{"n":0,"n":9007199254740993,"id":1},{"n":"01","id":2},
+            {"id":3},{"n":null,"id":4},{"n":"1","id":5},{"n":1.5e1,"id":6},
+            {"n":-1,"id":7},{"\u006e":9,"id":8,"nested":[1,2]}]"#,
+    )
+    .unwrap();
+    let (out, err) = run(
+        dir.path(),
+        r#"open rows.json | where n -gt 9007199254740992 | take 1 | to-ndjson
+           open rows.json | where n '!=' '' | last 2 | to-ndjson
+           open rows.json | where n = '' | first | to-ndjson
+           open rows.json | where n = 01 | columns | to-ndjson
+           open rows.json | where n = 01 | values | to-ndjson
+           open rows.json | where n = missing | values | to-ndjson
+           open rows.json | where n -gt 0 | first 0 | count
+           echo "$?" "${PIPESTATUS[*]}""#,
+    );
+    assert!(err.is_empty(), "{err}");
+    assert_eq!(
+        out,
+        concat!(
+            "{\"n\":9007199254740993,\"id\":1}\n",
+            "{\"n\":-1,\"id\":7}\n",
+            "{\"n\":9,\"id\":8,\"nested\":[1,2]}\n",
+            "{\"n\":null,\"id\":4}\n",
+            "\"n\"\n\"id\"\n\"01\"\n2\nnull\n0\n0 0 0 0 0\n"
+        )
+    );
+}
+
+#[test]
+fn filtered_slices_validate_documents_preserve_line_laziness_and_expand_once() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("bad.json"), r#"[{"n":2},{"n":3},]"#).unwrap();
+    fs::write(dir.path().join("bad.jsonl"), "{\"n\":2}\ninvalid\n").unwrap();
+    fs::write(
+        dir.path().join("lines.json"),
+        "[{\"n\":2},{\"n\":4}]\n{\"n\":3}\n",
+    )
+    .unwrap();
+    let (out, err) = run(
+        dir.path(),
+        r#"open bad.json | where n -gt 1 | take 1 | to-ndjson
+           echo "$?" "${PIPESTATUS[*]}"
+           open bad.json | where n -gt 1 | last 0
+           echo "$?" "${PIPESTATUS[*]}"
+           open bad.jsonl | where n -gt 1 | first | to-ndjson
+           open lines.json | where n -gt 1 | take 1 | to-ndjson
+           open lines.json | where n -gt 0 | take "$(echo called >> calls; echo 1)" | to-ndjson"#,
+    );
+    assert_eq!(
+        out, "1 1 1 1 1\n1 1 1 1\n{\"n\":2}\n{\"n\":3}\n{\"n\":3}\n",
+        "{err}"
+    );
+    assert_eq!(err.matches("trailing comma").count(), 2, "{err}");
+    assert_eq!(fs::read(dir.path().join("calls")).unwrap(), b"called\n");
+}
+
+#[test]
+fn filtered_tail_keeps_order_across_the_general_decoder_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested = format!("{}0{}", "[".repeat(12), "]".repeat(12));
+    let rows = format!(r#"[{{"n":1}},{{"n":2}},{{"n":3,"a":{nested}}},{{"n":0}},{{"n":4}}]"#);
+    fs::write(dir.path().join("rows.json"), rows).unwrap();
+    let (out, err) = run(
+        dir.path(),
+        "open rows.json | where n -gt 0 | last 3 | get n | to-ndjson",
+    );
+    assert_eq!(out, "2\n3\n4\n", "{err}");
+    assert!(err.is_empty(), "{err}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn filtered_json_windows_fit_without_materializing_all_matching_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let rows = r#"{"n":7,"tag":"text"},"#.repeat(249_999);
+    fs::write(
+        dir.path().join("rows.json"),
+        format!(r#"[{rows}{{"n":9}}]"#),
+    )
+    .unwrap();
+    let (out, err) = run(
+        dir.path(),
+        r#"ulimit -v 131072 || exit 99
+           open rows.json | where n -gt 7 | take 5 | math sum n
+           open rows.json | where n -gt 0 | last 5 | math sum n"#,
+    );
+    assert_eq!(out, "9\n37\n", "{err}");
+    assert!(err.is_empty(), "{err}");
+}
