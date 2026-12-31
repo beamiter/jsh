@@ -334,6 +334,25 @@ fn history_search_reconsiders_candidates_after_paste_erase_and_case_change() {
 }
 
 #[test]
+fn history_search_corrects_a_pasted_prefix_without_leaving_the_panel() {
+    let mut shell = TerminalShell::start_with_size(&[("JSH_TERMINAL_ENTER", "cr")], 8, 26);
+    shell.send("echo 雪👍🏽e\u{301}x\r");
+    shell.expect(PROMPT_READY);
+    shell.send("echo draft\x12\x1b[200~bad👍🏽e\u{301}x\x1b[201~");
+    shell.expect("[0/0]");
+    // Cross x, the accented e and the emoji in three keystrokes.
+    // A cursor key that closes the panel would edit the draft instead.
+    shell.send("\x1b[D\x02\x1b[D\x7f\x7f\x7f\x1b[200~雪\x1b[201~");
+    shell.expect("雪👍🏽e\u{301}x");
+    shell.send("\r > chosen\r");
+    shell.expect(PROMPT_READY);
+    assert_eq!(
+        std::fs::read_to_string(shell.home.path().join("chosen")).unwrap(),
+        "雪👍🏽e\u{301}x\n"
+    );
+}
+
+#[test]
 fn readline_history_navigation_and_transpose_keep_unicode_edits_local() {
     let mut shell = TerminalShell::start_with_env(&[("JSH_TERMINAL_ENTER", "cr")]);
     shell.send("echo previous\\ value\r");

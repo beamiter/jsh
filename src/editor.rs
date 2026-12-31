@@ -308,6 +308,8 @@ struct CompletionMenu {
 #[derive(Default)]
 struct SearchMode {
     query: String,
+    // Byte offset at a grapheme boundary, independent of the draft caret.
+    cursor: usize,
     filter: HistorySearch,
     rich_results: Vec<HistoryMatch>,
     selected: usize,
@@ -335,10 +337,44 @@ impl SearchMode {
         self.selected = 0;
     }
 
+    fn left(&self) -> usize {
+        self.query[..self.cursor]
+            .grapheme_indices(true)
+            .next_back()
+            .map_or(0, |(offset, _)| offset)
+    }
+
+    fn right(&self) -> usize {
+        self.cursor
+            + self.query[self.cursor..]
+                .graphemes(true)
+                .next()
+                .map_or(0, str::len)
+    }
+
+    fn replace(&mut self, range: std::ops::Range<usize>, text: &str, history: &History) {
+        if range.is_empty() && text.is_empty() {
+            return;
+        }
+        self.cursor = range.start + text.len();
+        self.query.replace_range(range, text);
+        // Inserting a base before a combining mark or deleting the gap
+        // between two regional indicators can join clusters across the edit.
+        if self.cursor < self.query.len() {
+            let mut cursor = GraphemeCursor::new(self.cursor, self.query.len(), true);
+            if !cursor.is_boundary(&self.query, 0).expect("complete query") {
+                self.cursor = cursor
+                    .next_boundary(&self.query, 0)
+                    .expect("complete query")
+                    .unwrap_or(self.query.len());
+            }
+        }
+        self.refresh(history);
+    }
+
     fn paste(&mut self, text: &str, history: &History) {
         if crate::terminal_text::is_safe_inline(text) {
-            self.query.push_str(text);
-            self.refresh(history);
+            self.replace(self.cursor..self.cursor, text, history);
         }
     }
 }
@@ -783,10 +819,13 @@ impl Editor {
             return self.dispatch_key(key, state, history);
         }
         // Typing a search or a workflow parameter edits the panel, not
-        // the draft. Enter can accept a command, and Ctrl-D can delete.
+        // the draft. Enter can accept a command. Ctrl-D in the search
+        // panel deletes only from the query, even for oversized drafts.
         if panel
             && key.code != KeyCode::Enter
-            && !(key.code == KeyCode::Char('d') && key.modifiers.contains(KeyModifiers::CONTROL))
+            && !(self.workflow_mode.is_some()
+                && key.code == KeyCode::Char('d')
+                && key.modifiers.contains(KeyModifiers::CONTROL))
         {
             return self.dispatch_key(key, state, history);
         }
@@ -1532,20 +1571,27 @@ impl Editor {
             (KeyCode::Down, _) | (KeyCode::Char('n'), KeyModifiers::CONTROL) => {
                 search.selected = (search.selected + 1).min(count.saturating_sub(1));
             }
+            (KeyCode::Left, _) | (KeyCode::Char('b'), KeyModifiers::CONTROL) => {
+                search.cursor = search.left();
+            }
+            (KeyCode::Right, _) | (KeyCode::Char('f'), KeyModifiers::CONTROL) => {
+                search.cursor = search.right();
+            }
+            (KeyCode::Char('a'), KeyModifiers::CONTROL) => search.cursor = 0,
+            (KeyCode::Char('e'), KeyModifiers::CONTROL) => search.cursor = search.query.len(),
+            (KeyCode::Delete, _) | (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
+                search.replace(search.cursor..search.right(), "", history);
+            }
+            (KeyCode::Char('k'), KeyModifiers::CONTROL) => {
+                search.replace(search.cursor..search.query.len(), "", history);
+            }
             (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
-                if !search.query.is_empty() {
-                    search.query.clear();
-                    search.refresh(history);
-                }
+                search.replace(0..search.query.len(), "", history);
             }
             (KeyCode::Char('w'), KeyModifiers::CONTROL)
             | (KeyCode::Backspace, KeyModifiers::ALT) => {
-                if !search.query.is_empty() {
-                    search
-                        .query
-                        .truncate(Self::previous_word_start(&search.query));
-                    search.refresh(history);
-                }
+                let start = Self::previous_word_start(&search.query[..search.cursor]);
+                search.replace(start..search.cursor, "", history);
             }
             (KeyCode::Char('r'), KeyModifiers::CONTROL) => {
                 if count > 0 {
@@ -1553,15 +1599,10 @@ impl Editor {
                 }
             }
             (KeyCode::Backspace, _) => {
-                if pop_grapheme(&mut search.query) {
-                    search.refresh(history);
-                }
+                search.replace(search.left()..search.cursor, "", history);
             }
             (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
-                if !crate::terminal_text::is_terminal_ambiguous(c) {
-                    search.query.push(c);
-                    search.refresh(history);
-                }
+                search.paste(c.encode_utf8(&mut [0; 4]), history);
             }
             _ => self.search_mode = None,
         }
@@ -2449,9 +2490,10 @@ impl Editor {
                 out.queue(Print("❯ "))?;
                 available -= 2;
             }
-            let (query_display, query_width) = history_query_tail(&search.query, available);
+            let (query_display, query_caret) =
+                history_query_window(&search.query, search.cursor, available);
             out.queue(Print(query_display))?;
-            cursor_col = (tw.saturating_sub(1) - available + query_width) as u16;
+            cursor_col = (tw.saturating_sub(1) - available + query_caret) as u16;
             cursor_row = 0;
 
             // Start each row explicitly, without scrolling the query off a
@@ -3696,8 +3738,32 @@ fn pop_grapheme(text: &mut String) -> bool {
     true
 }
 
-/// Search only edits the end of the query. Keep the latest input and
-/// caret together, even when the entire query no longer fits on one row.
+/// Return the visible query and the caret's column within it. Reserve
+/// room on both sides when clipped, giving spare space back to the other
+/// side near either end. The caret never counts bytes in place of cells.
+fn history_query_window(query: &str, cursor: usize, max_width: usize) -> (String, usize) {
+    if cursor == query.len() || max_width == 0 {
+        return history_query_tail(query, max_width);
+    }
+    let suffix = &query[cursor..];
+    let mut reserve = 0;
+    for cluster in suffix.graphemes(true) {
+        let width = grapheme_width(cluster);
+        if reserve > 0 && reserve + width >= max_width.div_ceil(2) {
+            reserve += 1; // trailing ellipsis
+            break;
+        }
+        reserve += width;
+    }
+    let left = max_width
+        .saturating_sub(reserve)
+        .max(usize::from(cursor > 0));
+    let (mut display, caret) = history_query_tail(&query[..cursor], left);
+    display.push_str(&history_panel_text(suffix, max_width - caret).0);
+    (display, caret)
+}
+
+/// Clip the text before the query caret at a grapheme boundary.
 fn history_query_tail(query: &str, max_width: usize) -> (String, usize) {
     if max_width == 0 {
         return (String::new(), 0);
@@ -5576,6 +5642,111 @@ mod tests {
     }
 
     #[test]
+    fn history_search_edits_in_place_without_accepting_or_modifying_the_draft() {
+        let (dir, mut editor, mut state, _) = vi_test_editor("draft", 2);
+        let mut history = History::new_for_test(8, dir.path().join("history"));
+        history.add("echo path/雪");
+        history.add("echo path/雪山");
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        editor.search_mode = Some(SearchMode::open(&history));
+        editor
+            .search_mode
+            .as_mut()
+            .unwrap()
+            .paste("path/雪", &history);
+        for key in [
+            KeyCode::Down.into(),
+            KeyCode::Left.into(),
+            ctrl('a'),
+            ctrl('f'),
+            ctrl('e'),
+            ctrl('b'),
+        ] {
+            editor.handle_key(key, &mut state, &mut history).unwrap();
+            assert_eq!(editor.search_mode.as_ref().unwrap().selected, 1);
+        }
+        let panel = editor.search_mode.as_mut().unwrap();
+        assert_eq!(panel.cursor, "path/".len());
+        panel.paste("bad/", &history);
+        assert_eq!(panel.query, "path/bad/雪");
+        assert!(panel.rich_results.is_empty());
+        for (key, query, before) in [
+            (ctrl('w'), "path/雪", "path/"),
+            (KeyCode::Right.into(), "path/雪", "path/雪"),
+            (ctrl('d'), "path/雪", "path/雪"),
+            (KeyCode::Left.into(), "path/雪", "path/"),
+            (KeyCode::Char('x').into(), "path/x雪", "path/x"),
+            (KeyCode::Backspace.into(), "path/雪", "path/"),
+            (ctrl('k'), "path/", "path/"),
+            (ctrl('a'), "path/", ""),
+            (KeyCode::Delete.into(), "ath/", ""),
+            (ctrl('d'), "th/", ""),
+            (ctrl('u'), "", ""),
+        ] {
+            editor.handle_key(key, &mut state, &mut history).unwrap();
+            let panel = editor.search_mode.as_ref().unwrap();
+            assert_eq!(panel.query, query);
+            assert_eq!(&panel.query[..panel.cursor], before);
+            assert_eq!(panel.selected, 0);
+            if !query.is_empty() {
+                assert_eq!(panel.rich_results, history.search_fuzzy_rich(query));
+            }
+            assert_eq!((editor.buffer.as_str(), editor.cursor), ("draft", 2));
+            assert!(editor.edits.undo.states.is_empty());
+        }
+    }
+
+    #[test]
+    fn history_search_edits_keep_joined_graphemes_whole() {
+        let (_dir, mut editor, _, history) = vi_test_editor("draft", 2);
+        for cluster in ["e\u{301}", "👍🏽", "🇨🇳", "ﾊﾟ"] {
+            editor.search_mode = Some(SearchMode::open(&history));
+            let panel = editor.search_mode.as_mut().unwrap();
+            panel.paste(&format!("a{cluster}z"), &history);
+            for key in [
+                KeyCode::Left,
+                KeyCode::Left,
+                KeyCode::Right,
+                KeyCode::Backspace,
+            ] {
+                editor.handle_search_key(key.into(), &history).unwrap();
+            }
+            let panel = editor.search_mode.as_ref().unwrap();
+            assert_eq!((panel.query.as_str(), panel.cursor), ("az", 1));
+        }
+        let mut panel = SearchMode::open(&history);
+        panel.paste("🇨x🇳!", &history);
+        panel.replace("🇨".len().."🇨x".len(), "", &history);
+        assert_eq!(panel.cursor, "🇨🇳".len());
+        assert_eq!(panel.left(), 0);
+        panel.replace(0..panel.cursor, "\u{301}", &history);
+        panel.cursor = 0;
+        panel.paste("a", &history);
+        assert_eq!(
+            (panel.query.as_str(), panel.cursor),
+            ("a\u{301}!", "a\u{301}".len())
+        );
+    }
+
+    #[test]
+    fn history_search_window_tracks_the_caret_in_display_columns() {
+        let query = "abcdef雪👍🏽e\u{301}";
+        assert_eq!(history_query_window(query, 0, 4), ("abc…".into(), 0));
+        assert_eq!(history_query_window(query, 6, 6), ("…ef雪…".into(), 3));
+        for (offset, _) in query.grapheme_indices(true) {
+            for budget in 0..=16 {
+                let (display, caret) = history_query_window(query, offset, budget);
+                let width = display_width_raw(&display);
+                assert!(caret <= width && width <= budget);
+                if budget >= display_width_raw(query) {
+                    assert_eq!(display, query);
+                    assert_eq!(caret, display_width_raw(&query[..offset]));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn history_search_short_terminals_keep_the_query_and_decline_hidden_results() {
         let dir = tempfile::tempdir().unwrap();
         let mut history = History::new_for_test(10, dir.path().join("history"));
@@ -6492,7 +6663,7 @@ mod tests {
         ] {
             state.editing_mode = mode;
             editor.handle_key(search, &mut state, &mut history).unwrap();
-            editor.search_mode.as_mut().unwrap().query = "a👍🏽".into();
+            editor.search_mode.as_mut().unwrap().paste("a👍🏽", &history);
             editor.handle_key(erase, &mut state, &mut history).unwrap();
             assert_eq!(editor.search_mode.take().unwrap().query, "a");
             assert_eq!(editor.buffer, "draft");
