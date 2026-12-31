@@ -353,6 +353,31 @@ fn history_search_corrects_a_pasted_prefix_without_leaving_the_panel() {
 }
 
 #[test]
+fn prefix_history_pages_recall_matching_commands_and_restore_the_draft_caret() {
+    let mut shell = TerminalShell::start_with_env(&[("JSH_TERMINAL_ENTER", "cr")]);
+    for text in ["雪_one", "unrelated", "雪_two", "other"] {
+        shell.send(&format!("echo {text}\r"));
+        shell.expect(PROMPT_READY);
+    }
+    // PageUp twice skips unrelated commands. PageDown returns the newer
+    // match. Appending the redirect also verifies that paging did not submit.
+    shell.send("echo 雪_\x1b[5~\x1b[5~\x1b[6~ > chosen\r");
+    shell.expect(PROMPT_READY);
+    assert_eq!(
+        std::fs::read_to_string(shell.home.path().join("chosen")).unwrap(),
+        "雪_two\n"
+    );
+
+    // The suffix after the caret is neither part of the prefix nor lost.
+    shell.send("echo 雪_👍🏽\x02\x1b[5~\x1b[6~draft\x05 > restored\r");
+    shell.expect(PROMPT_READY);
+    assert_eq!(
+        std::fs::read_to_string(shell.home.path().join("restored")).unwrap(),
+        "雪_draft👍🏽\n"
+    );
+}
+
+#[test]
 fn readline_history_navigation_and_transpose_keep_unicode_edits_local() {
     let mut shell = TerminalShell::start_with_env(&[("JSH_TERMINAL_ENTER", "cr")]);
     shell.send("echo previous\\ value\r");

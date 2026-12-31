@@ -236,6 +236,9 @@ pub struct Editor {
     last_was_kill: bool,
     edits: Edits,
     history_draft: Option<(String, usize, Edits)>,
+    // Consecutive PageUp/Down presses keep the original prefix, even
+    // though each match moves the caret to the end of the command.
+    history_prefix_len: Option<usize>,
     argument_recall: Option<ArgumentRecall>,
     suggestion: Option<String>,
     terminal_width: u16,
@@ -402,6 +405,7 @@ impl Editor {
             last_was_kill: false,
             edits: Edits::default(),
             history_draft: None,
+            history_prefix_len: None,
             argument_recall: None,
             suggestion: None,
             terminal_width: w,
@@ -449,6 +453,7 @@ impl Editor {
         self.suggestion = None;
         self.edits = Edits::default();
         self.history_draft = None;
+        self.history_prefix_len = None;
         self.argument_recall = None;
         self.completion_menu = None;
         self.search_mode = None;
@@ -667,6 +672,7 @@ impl Editor {
     fn paste_command(&mut self, mut text: String) {
         self.last_yank = None;
         self.argument_recall = None;
+        self.history_prefix_len = None;
         if text.is_empty() {
             return;
         }
@@ -756,6 +762,16 @@ impl Editor {
             && self.vi_mode == ViMode::Normal;
         let panel = self.search_mode.is_some() || self.workflow_mode.is_some();
         let was_typing = std::mem::take(&mut self.edits.typing);
+        if !vi_normal
+            && !panel
+            && self.completion_menu.is_none()
+            && key.modifiers.is_empty()
+            && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+        {
+            self.history_prefix_len.get_or_insert(self.cursor);
+        } else {
+            self.history_prefix_len = None;
+        }
         // Repeated yank-pop replaces only the preceding yank. Keep the
         // original undo checkpoint, even when cycling through large cuts.
         if !vi_normal
@@ -868,6 +884,7 @@ impl Editor {
         // paste. A pending replacement and accepting a ghost can edit it.
         if self.completion_menu.is_none() && self.vi_pending.is_none() {
             let navigation = match (key.code, key.modifiers) {
+                (KeyCode::PageUp | KeyCode::PageDown, _) => true,
                 (KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Home | KeyCode::End, _) => {
                     true
                 }
@@ -1168,8 +1185,11 @@ impl Editor {
             }
             // Readline history keys navigate whole entries even when an
             // arrow would still move within a multiline draft.
-            (KeyCode::Char('p'), KeyModifiers::CONTROL) => self.previous_history(history),
-            (KeyCode::Char('n'), KeyModifiers::CONTROL) => self.next_history(history),
+            (KeyCode::Char('p'), KeyModifiers::CONTROL) | (KeyCode::PageUp, KeyModifiers::NONE) => {
+                self.previous_history(history)
+            }
+            (KeyCode::Char('n'), KeyModifiers::CONTROL)
+            | (KeyCode::PageDown, KeyModifiers::NONE) => self.next_history(history),
             (KeyCode::Up, _) => {
                 // Multiline: move cursor up within buffer if not on first line
                 let before_cursor = &self.buffer[..self.cursor];
@@ -3126,7 +3146,8 @@ impl Editor {
     }
 
     fn previous_history(&mut self, history: &mut History) {
-        if let Some(entry) = history.prev() {
+        let prefix = &self.buffer[..self.history_prefix_len.unwrap_or(0)];
+        if let Some(entry) = history.prev_prefix(prefix) {
             self.vertical_goal = None;
             // An empty draft is still a draft. Save it exactly once, before
             // replacing the buffer, even when the caret is in its middle.
@@ -3145,11 +3166,13 @@ impl Editor {
             return;
         }
         self.vertical_goal = None;
-        if let Some(entry) = history.next() {
+        let prefix = &self.buffer[..self.history_prefix_len.unwrap_or(0)];
+        if let Some(entry) = history.next_prefix(prefix) {
             self.edits = Edits::default();
             self.buffer = entry.to_string();
             self.cursor = self.buffer.len();
         } else if let Some((buffer, cursor, edits)) = self.history_draft.take() {
+            self.history_prefix_len = None;
             self.edits = edits;
             self.buffer = buffer;
             self.cursor = cursor;
@@ -5305,6 +5328,80 @@ mod tests {
             assert_eq!(press('n'), ("a\n雪".into(), 2));
             assert_eq!(press('_'), ("a\n雪".into(), 2));
         }
+    }
+
+    #[test]
+    fn prefix_history_pages_preserve_the_draft_caret_and_edit_stacks() {
+        use crate::environment::EditingMode;
+        for mode in [EditingMode::Emacs, EditingMode::Vi] {
+            let prefix = "echo 雪\ne";
+            let (dir, mut editor, mut state, _) = vi_test_editor(prefix, prefix.len());
+            editor.vi_mode = ViMode::Insert;
+            state.editing_mode = mode;
+            let mut history = History::new_for_test(10, dir.path().join("history"));
+            let old = "echo 雪\ne\u{301}cho old";
+            let new = "echo 雪\nexit";
+            for command in ["other", old, "echo 雪\nEcho", new, "test"] {
+                history.add(command);
+            }
+            editor.paste_command("👍🏽".into());
+            editor.paste_command("!".into());
+            let undo = KeyEvent::new(KeyCode::Char('_'), KeyModifiers::CONTROL);
+            let redo = KeyEvent::new(KeyCode::Char('_'), KeyModifiers::ALT);
+            let mut press = |key| {
+                let action = editor.handle_key(key, &mut state, &mut history).unwrap();
+                assert!(matches!(action, KeyAction::Continue));
+                (editor.buffer.clone(), editor.cursor)
+            };
+            press(undo);
+            press(KeyCode::Left.into());
+            for (key, text) in [
+                (KeyCode::PageUp, new),
+                (KeyCode::PageUp, old),
+                (KeyCode::PageUp, old), // no older match
+                (KeyCode::PageDown, new),
+            ] {
+                assert_eq!(press(key.into()), (text.to_owned(), text.len()));
+            }
+            assert_eq!(
+                press(KeyCode::PageDown.into()),
+                (format!("{prefix}👍🏽"), prefix.len())
+            );
+            assert_eq!(press(redo).0, format!("{prefix}👍🏽!"));
+            press(undo);
+            assert_eq!(press(undo), (prefix.to_owned(), prefix.len()));
+        }
+    }
+
+    #[test]
+    fn prefix_history_uses_a_fresh_prefix_after_paste_and_plain_navigation() {
+        let (dir, mut editor, mut state, _) = vi_test_editor("missing", 7);
+        editor.vi_mode = ViMode::Insert;
+        let mut history = History::new_for_test(10, dir.path().join("history"));
+        for command in ["git status", "git diff", "git", "other"] {
+            history.add(command);
+        }
+        let mut press = |editor: &mut Editor, key: KeyCode| {
+            editor
+                .handle_key(key.into(), &mut state, &mut history)
+                .unwrap();
+        };
+        press(&mut editor, KeyCode::PageUp);
+        assert_eq!(editor.buffer, "missing");
+        assert!(editor.history_draft.is_none());
+        press(&mut editor, KeyCode::Home);
+        press(&mut editor, KeyCode::PageUp);
+        assert_eq!(editor.buffer, "other");
+        press(&mut editor, KeyCode::PageUp);
+        assert_eq!(editor.buffer, "git");
+        editor.paste_command(" s".into());
+        press(&mut editor, KeyCode::PageUp);
+        assert_eq!(editor.buffer, "git status");
+        press(&mut editor, KeyCode::Down);
+        assert_eq!(editor.buffer, "git diff");
+        press(&mut editor, KeyCode::PageDown);
+        assert_eq!(editor.buffer, "missing");
+        assert_eq!(editor.cursor, 0);
     }
 
     #[test]

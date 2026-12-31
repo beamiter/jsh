@@ -625,23 +625,30 @@ impl History {
     }
 
     pub fn prev(&mut self) -> Option<&str> {
-        if self.position > 0 {
-            self.position -= 1;
-            self.get(self.position)
-        } else {
-            None
-        }
+        self.prev_prefix("")
+    }
+
+    // A miss leaves the position on the current entry, even if we
+    // skipped unrelated commands on the way to the oldest record.
+    pub(crate) fn prev_prefix(&mut self, prefix: &str) -> Option<&str> {
+        self.position = self
+            .entries
+            .range(..self.position)
+            .rposition(|stored| stored.entry.command.starts_with(prefix))?;
+        self.get(self.position)
     }
 
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<&str> {
-        if !self.entries.is_empty() && self.position + 1 < self.entries.len() {
-            self.position += 1;
-            self.get(self.position)
-        } else {
-            self.position = self.entries.len();
-            None
-        }
+        self.next_prefix("")
+    }
+
+    // Moving past the newest match returns to the saved draft.
+    pub(crate) fn next_prefix(&mut self, prefix: &str) -> Option<&str> {
+        self.position = (self.position + 1..self.entries.len())
+            .find(|&i| self.entries[i].entry.command.starts_with(prefix))
+            .unwrap_or(self.entries.len());
+        self.get(self.position)
     }
 
     pub fn reset_position(&mut self) {
