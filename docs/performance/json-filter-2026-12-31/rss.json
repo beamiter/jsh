@@ -1,0 +1,103 @@
+{
+  "method": "Linux wait4 ru_maxrss in KiB. Largest single-process peak across jsh, waited descendants and subreaped orphans. A small C launcher forks the measured binary after exec.",
+  "kernel": "6.18.64",
+  "cpu_affinity": [2],
+  "sha256": {
+    "old": "60bff173992fb7f0e66bf10d0e8a61795d32850f47a1dd7a3628f2d225d1c281",
+    "new": "1123af052f0f02182635d128b85e437cfe728d4e7a1190712090bff3c2880e81"
+  },
+  "rows": 100000,
+  "fixture_sha256": "3bd74667b37f70980381c7e33aa46f179524e35156df7eb9e7dbaf1a6e89a101",
+  "fixture_bytes": 3388892,
+  "launcher_control_bin_true_kib": [640, 640, 640],
+  "descendant_check_kib_and_adopted": {
+    "waited": [16512, 0],
+    "orphaned": [16512, 1]
+  },
+  "samples_per_binary": 3,
+  "checks": "exit 0, stderr empty and expected stdout SHA-256 for every run",
+  "flags": [
+    "--norc",
+    "-c"
+  ],
+  "cases": {
+    "where_take": {
+      "command": "open events.json | where n -ge 50000 | take 5 | to-json",
+      "stdout_sha256": "1fff839a58fd999fa9d5ac18de87a694c3cfd5ebe0270431f945e46f02357085",
+      "order": [
+        [
+          "old",
+          "new"
+        ],
+        [
+          "new",
+          "old"
+        ],
+        [
+          "old",
+          "new"
+        ]
+      ],
+      "peak_rss_kib": {
+        "old": [69348, 70020, 69956],
+        "new": [12756, 12752, 13108]
+      },
+      "median_peak_rss_kib": {
+        "old": 69956,
+        "new": 12756
+      }
+    },
+    "where_last": {
+      "command": "open events.json | where n -lt 50000 | last 5 | to-json",
+      "stdout_sha256": "f6f8576574eed16be91851c8ffa59c400f37c73cec3318a3ea4821edb5a98a3d",
+      "order": [
+        [
+          "new",
+          "old"
+        ],
+        [
+          "old",
+          "new"
+        ],
+        [
+          "new",
+          "old"
+        ]
+      ],
+      "peak_rss_kib": {
+        "old": [69252, 69312, 69092],
+        "new": [12744, 13068, 12728]
+      },
+      "median_peak_rss_kib": {
+        "old": 69252,
+        "new": 12744
+      }
+    },
+    "take": {
+      "command": "open events.json | take 5 | to-json",
+      "stdout_sha256": "74774c41b994d317a5cbdb757f8622efbed9a9857a39eab9bca89d88f11f7ae5",
+      "order": [
+        [
+          "old",
+          "new"
+        ],
+        [
+          "new",
+          "old"
+        ],
+        [
+          "old",
+          "new"
+        ]
+      ],
+      "peak_rss_kib": {
+        "old": [12248, 12468, 12252],
+        "new": [12940, 12888, 12912]
+      },
+      "median_peak_rss_kib": {
+        "old": 12252,
+        "new": 12912
+      }
+    }
+  }
+}

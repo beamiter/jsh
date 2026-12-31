@@ -2176,7 +2176,10 @@ cargo bench --bench bench_streaming
 ```
 
 The streaming benchmark compares individual operations on identical generated
-inputs. The [JSON layout measurements](docs/PERFORMANCE_JSON_LAYOUTS_2026-12-31.md)
+inputs. The [filtered JSON benchmarks](docs/PERFORMANCE_JSON_FILTER_2026-12-31.md)
+compare `where` followed by `take` or `last` across two jsh releases, jq
+and Nushell, with a separate check on unfiltered prefixes.
+The [JSON layout measurements](docs/PERFORMANCE_JSON_LAYOUTS_2026-12-31.md)
 cover changing UTF-8 strings, early escapes and exponents.
 The [JSON tail and prefix results](docs/PERFORMANCE_JSON_TAIL_2026-12-30.md)
 compare `last 5` and `take 5` when a record requires a different decoder.

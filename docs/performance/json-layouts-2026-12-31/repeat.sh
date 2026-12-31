@@ -19,7 +19,7 @@ for cpu in 3 2; do
     driver=(taskset -c "$cpu" python3 scripts/bench_value_pipelines.py
             --candidate "$stage/new" --direct-wait --rows 100000 --warmups 4
             --order-seed 64127 --case open_json_head)
-    "${driver[@]}" --baseline "$stage/old" --baseline-ref 70b49f7 \
+    "${driver[@]}" --baseline "$stage/old" --baseline-ref "${BASELINE_REF:-70b49f7}" \
         --case startup --samples 160 --output "$out/cpu$cpu.json"
     "${driver[@]}" --baseline "$stage/pre" --baseline-ref 64ab396 \
         --samples 96 --output "$out/pre$cpu.json"
