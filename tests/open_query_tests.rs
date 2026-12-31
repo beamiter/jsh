@@ -183,6 +183,68 @@ fn short_json_prefix_validates_late_changes_to_a_long_run_of_records() {
 }
 
 #[test]
+fn short_json_prefix_checks_each_restart_after_an_escaped_sixth_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("events.json");
+    let query = r#"open events.json | take 5 | to-ndjson; echo "$?" "${PIPESTATUS[*]}""#;
+    let mut bytes = br#"[{"n":0},{"n":1},{"n":2},{"n":3},{"n":4}"#.to_vec();
+    let regular = br#"{"n":1234,"tag":"text"}"#;
+    let mut seams = Vec::new();
+    // The very first discarded row needs the escape decoder. Separate
+    // later exceptions by runs long enough to resume batch validation.
+    for exceptional in [
+        r#"{"n":1234,"tag":"te\u0078t"}"#,
+        r#"{"n":1.25e3,"tag":"text"}"#,
+        r#"{"n":12345,"tag":"雪"}"#,
+        r#"{"n":1234,"tag":"a\"],b"}"#,
+    ] {
+        bytes.push(b',');
+        bytes.extend_from_slice(exceptional.as_bytes());
+        seams.push(bytes.len());
+        for _ in 0..512 {
+            bytes.push(b',');
+            bytes.extend_from_slice(regular);
+        }
+    }
+    let last = bytes.len() - regular.len();
+    bytes.push(b']');
+    fs::write(&file, &bytes).unwrap();
+    let (out, err) = run(dir.path(), query);
+    assert!(err.is_empty(), "{err}");
+    assert_eq!(
+        out,
+        "{\"n\":0}\n{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n{\"n\":4}\n0 0 0 0\n"
+    );
+
+    // Check the delimiter and first regular record at each handoff, then
+    // the last record where there is no full validation window left.
+    let number = br#"{"n":"#.len();
+    let text = br#"{"n":1234,"tag":""#.len();
+    let mut damage = vec![
+        (last - 1, b';', "expected"),
+        (last + number, b'0', "invalid number"),
+        (last + text, 0xff, "invalid UTF-8"),
+    ];
+    for comma in seams {
+        damage.push((comma, b';', "expected"));
+        damage.push((comma + 1 + number, b'0', "invalid number"));
+        damage.push((
+            comma + 1 + 256 * (regular.len() + 1) + text,
+            0xff,
+            "invalid UTF-8",
+        ));
+    }
+    for (at, byte, diagnostic) in damage {
+        let mut invalid = bytes.clone();
+        invalid[at] = byte;
+        fs::write(&file, invalid).unwrap();
+        let (out, err) = run(dir.path(), query);
+        assert_eq!(out, "1 1 1 1\n", "byte {at}: {err}");
+        assert!(err.contains(diagnostic), "byte {at}: {diagnostic}: {err}");
+    }
+}
+
+#[test]
 fn short_json_prefix_restarts_at_the_first_record_on_ndjson_fallback() {
     let dir = tempfile::tempdir().unwrap();
     // Enough array members for take 5, but the second line makes that
