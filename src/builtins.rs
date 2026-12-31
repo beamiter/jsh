@@ -382,7 +382,7 @@ pub(crate) fn run_builtin_in_pipeline(
         "exit" => builtin_exit(args, state),
         "export" => builtin_export(args, state),
         "unset" => builtin_unset(args, state),
-        "echo" => builtin_echo(args, raw),
+        "echo" => builtin_echo(args, raw, Some(state)),
         "printf" => builtin_printf(args, state, raw),
         "pwd" => builtin_pwd(args, state),
         "alias" => builtin_alias(args, state),
@@ -1200,7 +1200,7 @@ pub(crate) fn standalone_builtin(
         "true" | ":" => Some(0),
         "false" => Some(1),
         "test" | "[" => run_test(name, args, None),
-        "echo" => Some(builtin_echo(args, &crate::expand::EMPTY_BYTE_ARGS)),
+        "echo" => Some(builtin_echo(args, &crate::expand::EMPTY_BYTE_ARGS, None)),
         "printf" => {
             let (format, values) = args.split_first()?;
             standalone_printf(format, values, start)
@@ -1220,27 +1220,37 @@ pub(crate) fn standalone_printf(
     Some(printf_stdout(format, values, printf_context(start, None)))
 }
 
-fn builtin_echo(args: &[String], raw: &crate::expand::ByteArgs) -> i32 {
+fn builtin_echo(args: &[String], raw: &crate::expand::ByteArgs, state: Option<&ShellState>) -> i32 {
     use std::io::Write;
     let mut newline = true;
-    let mut interpret_escapes = false;
+    // xpg_echo defaults to escape processing. Only in POSIX mode does it
+    // also make every argument (including -n, -e and -E) literal data.
+    let xpg_echo = state.is_some_and(|s| s.shell_opts.shopt_opts.get("xpg_echo") == Some(&true));
+    let mut interpret_escapes = xpg_echo;
     let mut start = 0;
-    for (i, arg) in args.iter().enumerate() {
-        let Some(flags) = arg.strip_prefix('-').filter(|flags| {
-            !flags.is_empty() && flags.chars().all(|c| matches!(c, 'n' | 'e' | 'E'))
-        }) else {
-            break;
-        };
-        for flag in flags.chars() {
-            match flag {
-                'n' => newline = false,
-                'e' => interpret_escapes = true,
-                'E' => interpret_escapes = false,
-                _ => unreachable!(),
+    if !(xpg_echo && state.is_some_and(|s| shell_option_enabled(s, "posix"))) {
+        for (i, arg) in args.iter().enumerate() {
+            let Some(flags) = arg.strip_prefix('-').filter(|flags| {
+                !flags.is_empty() && flags.chars().all(|c| matches!(c, 'n' | 'e' | 'E'))
+            }) else {
+                break;
+            };
+            for flag in flags.chars() {
+                match flag {
+                    'n' => newline = false,
+                    'e' => interpret_escapes = true,
+                    'E' => interpret_escapes = false,
+                    _ => unreachable!(),
+                }
             }
+            start = i + 1;
         }
-        start = i + 1;
     }
+    let byte_locale = interpret_escapes
+        && match state {
+            Some(state) => crate::printf::byte_locale(|name| state.get_var(name)),
+            None => crate::printf::byte_locale(|name| std::env::var(name).ok()),
+        };
 
     // Write to descriptor 1 itself: Rust's `Stdout` silently discards output
     // when the descriptor is closed, but `echo x >&-` must fail like bash's.
@@ -1258,7 +1268,7 @@ fn builtin_echo(args: &[String], raw: &crate::expand::ByteArgs) -> i32 {
                 stopped = crate::printf::escaped_bytes(
                     &mut output,
                     bytes,
-                    crate::printf::EscapeMode::Echo,
+                    crate::printf::EscapeMode::Echo { byte_locale },
                 )?;
                 if stopped {
                     break;

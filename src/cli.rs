@@ -127,7 +127,7 @@ impl StartupOptions {
             "dotglob" | "execfail" | "extdebug" | "extglob" | "failglob" | "globskipdots"
             | "globstar" | "inherit_errexit" | "lastpipe" | "localvar_inherit"
             | "localvar_unset" | "nocaseglob" | "nocasematch" | "nullglob"
-            | "patsub_replacement" | "sourcepath" => {
+            | "patsub_replacement" | "sourcepath" | "xpg_echo" => {
                 self.shopt_changes.push((name, enable));
                 Ok(())
             }

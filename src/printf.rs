@@ -580,11 +580,11 @@ fn numeric(
 pub(crate) enum EscapeMode {
     Format,
     Argument,
-    Echo,
+    Echo { byte_locale: bool },
 }
 
-/// Locale and diagnostics apply to printf, including %b arguments. Echo
-/// and predecoded literal segments do not report missing digit warnings.
+/// printf needs both a locale and a diagnostic sink, including for %b.
+/// Echo and predecoded literal segments never report missing digits.
 struct EscapeSettings<'a, 'b> {
     context: &'a mut Context<'b>,
     diagnostic: &'a mut dyn FnMut(String),
@@ -632,7 +632,7 @@ fn escape(
     };
     if let Some(byte) = byte {
         output.write_all(&[byte])?;
-    } else if ch == '0' || (mode != EscapeMode::Echo && matches!(ch, '1'..='7')) {
+    } else if ch == '0' || (!matches!(mode, EscapeMode::Echo { .. }) && matches!(ch, '1'..='7')) {
         let mut value = ch.to_digit(8).unwrap();
         let remaining = if ch == '0' && mode != EscapeMode::Format {
             3
@@ -679,7 +679,9 @@ fn escape(
             output.write_all(&[b'\\', ch as u8])?;
         } else if ch == 'x' || value <= 0x7f {
             output.write_all(&[value as u8])?;
-        } else if settings.is_some_and(|s| s.context.byte_locale()) {
+        } else if matches!(mode, EscapeMode::Echo { byte_locale: true })
+            || settings.is_some_and(|s| s.context.byte_locale())
+        {
             // The C and POSIX locales cannot render non-ASCII characters.
             // Bash preserves their code points as canonical ASCII escapes.
             if value <= 0xffff {
