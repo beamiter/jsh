@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### JSON validation, Git completion and shell editing
+
+- Keep scanning JSON documents after isolated escapes, exponents or
+  long numbers. Reuse validated layouts across varying UTF-8 labels
+  when selecting the first or last records or counting rows.
+- Search Git references before limiting the Tab menu to 4,096 entries.
+  Complete remote-qualified revisions such as `origin/main` and keep
+  literal branch and tag names when both share the same name.
+- Edit a Ctrl-R query at the cursor, including paste, forward deletion
+  and movement across emoji and combining characters.
+- Honor `xpg_echo` at startup and in the shell, including its interaction
+  with POSIX mode. Match Bash's Unicode escapes in C and POSIX locales.
+
 ### JSON tails, shell reads and interactive editing
 
 - Resume JSON tail selection at the first unsupported record. Count only

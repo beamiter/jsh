@@ -1,0 +1,51 @@
+{
+  "git_version": "git version 2.47.3",
+  "rows": 6002,
+  "packed_tags": 6000,
+  "packed_refs_sha256": "8b8eb11dcb0ef5587cb0b6b9227521e96662a80100aec394dc25d2bbef7a4c4e",
+  "binary_sha256": {
+    "baseline": "3b3ac541627a5743765f7541dd9503e2606862ce1044e5aec67e4cbe8e2ed787",
+    "candidate": "60bff173992fb7f0e66bf10d0e8a61795d32850f47a1dd7a3628f2d225d1c281"
+  },
+  "cpu_affinity": [2],
+  "cpu_affinity_count": 1,
+  "wait_method": "direct",
+  "warmups_per_binary": 4,
+  "samples_per_binary": 48,
+  "order_seed": 92173,
+  "checks": {
+    "tag-005999": {
+      "baseline": [],
+      "candidate": [
+        "tag-005999  — tag"
+      ]
+    },
+    "origin/ma": {
+      "baseline": [],
+      "candidate": [
+        "origin/main  — remote (origin)"
+      ]
+    }
+  },
+  "cases": {
+    "git_checkout_tag": {
+      "command": "debug-completion 'git checkout tag-000001'",
+      "candidate_command": "debug-completion 'git checkout tag-000001'",
+      "output_sha256": "c81d61cb9a4b3c26c20d4cc9d606311284702804fc5d486e11c3b96f5c6616e1",
+      "output": "line:   git checkout tag-000001\nword:   \"tag-000001\" (from byte 13)\nsource: command argument\ncount:  1\n  tag-000001  — tag\n",
+      "first_build": ["candidate", "baseline", "candidate", "baseline", "baseline", "candidate", "candidate", "baseline", "baseline", "candidate", "candidate", "baseline", "candidate", "candidate", "baseline", "baseline", "baseline", "baseline", "candidate", "candidate", "candidate", "candidate", "baseline", "baseline", "candidate", "baseline", "candidate", "baseline", "baseline", "baseline", "candidate", "candidate", "candidate", "baseline", "baseline", "candidate", "candidate", "baseline", "baseline", "candidate", "candidate", "candidate", "baseline", "baseline", "baseline", "candidate", "baseline", "candidate"],
+      "baseline": {
+        "ms": [68.857, 58.146, 52.392, 49.173, 67.663, 66.134, 88.036, 65.808, 65.777, 85.176, 56.103, 43.421, 186.738, 59.099, 53.475, 47.221, 48.003, 41.556, 54.961, 67.374, 48.926, 56.953, 57.039, 45.199, 53.594, 63.601, 40.872, 41.261, 47.784, 44.971, 53.602, 48.578, 52.186, 52.004, 53.655, 50.832, 47.381, 80.775, 44.006, 53.598, 54.694, 58.378, 67.254, 80.413, 73.944, 191.328, 65.04, 41.811],
+        "cpu_ms": [68.416, 57.57, 51.753, 47.557, 66.85, 65.424, 85.578, 63.767, 64.096, 83.43, 54.429, 41.948, 135.238, 47.65, 50.931, 45.619, 46.59, 40.897, 53.896, 66.385, 48.141, 56.331, 55.441, 44.498, 53.031, 61.691, 40.219, 40.809, 47.174, 44.47, 52.588, 47.873, 51.741, 51.406, 53.062, 50.175, 46.477, 72.013, 42.976, 52.852, 53.855, 56.29, 66.456, 71.749, 67.034, 131.584, 57.952, 40.416],
+        "median_ms": 54.1745,
+        "median_cpu_ms": 53.0465
+      },
+      "candidate": {
+        "ms": [10.255, 13.095, 16.76, 13.027, 20.467, 16.139, 20.748, 27.037, 13.196, 28.94, 17.699, 29.221, 106.286, 83.312, 13.39, 13.195, 11.156, 11.007, 11.0, 12.205, 23.023, 12.576, 14.111, 12.1, 10.572, 11.536, 12.223, 15.936, 10.736, 18.366, 25.477, 15.957, 10.077, 13.185, 11.11, 19.028, 16.308, 10.683, 14.612, 14.589, 13.896, 15.618, 18.116, 26.609, 30.526, 56.129, 20.059, 16.048],
+        "cpu_ms": [9.737, 11.274, 16.285, 12.407, 19.838, 14.482, 19.588, 26.041, 12.657, 28.132, 15.286, 23.694, 71.78, 28.246, 12.871, 12.132, 10.27, 10.581, 9.387, 11.09, 22.559, 11.781, 12.003, 10.035, 10.033, 9.848, 10.571, 14.999, 9.968, 17.6, 23.942, 15.007, 9.638, 12.518, 10.067, 18.459, 15.358, 9.791, 13.935, 13.93, 13.3, 13.83, 17.31, 16.504, 22.342, 39.002, 18.804, 15.356],
+        "median_ms": 15.115,
+        "median_cpu_ms": 13.9325
+      }
+    }
+  }
+}

@@ -958,8 +958,11 @@ or its first byte if decoding fails. Arrays, complex expansions and
 other text operations
 can still replace invalid bytes. Use a pipe or file for arbitrary binary
 data. Output is streamed, and write failures return a failure status.
-`echo -e` shares
-hexadecimal, octal and Unicode escapes and `\c` handling.
+`echo -e` shares hexadecimal, octal and Unicode escapes and `\c` handling.
+In C and POSIX locales, non-ASCII Unicode escapes stay in escaped form.
+`shopt -s xpg_echo` or `jsh -O xpg_echo` enables escape processing by
+default. With both `xpg_echo` and `set -o posix`, `echo` treats options
+such as `-n` and `-E` as text and still interprets escapes.
 
 ```sh
 jsh -c 'printf "%04d %.2f\n" 7 3.14159'
@@ -1881,8 +1884,11 @@ or last match, or Ctrl-R to cycle. A long preview scrolls to show the
 last matching character, keeping combining marks and emoji together.
 Enter brings the complete command into the editor. Press Enter again to
 run it. Esc cancels the search.
-In the search panel, Ctrl-W or Alt-Backspace removes the previous word
-or path component. Ctrl-U clears the query and restores the recent list.
+In the search panel, move through the query with Left/Right or Ctrl-B/F.
+Ctrl-A and Ctrl-E jump to its start and end. Typing and pasting insert
+at the cursor. Delete or Ctrl-D removes the next grapheme, Ctrl-K removes
+the rest of the query, and Ctrl-W or Alt-Backspace removes the previous
+word or path component. Ctrl-U clears the query and restores the recent list.
 These edits leave the draft and the cut buffer alone.
 Backspace removes a full grapheme in search, completion and workflow input.
 
@@ -1956,6 +1962,10 @@ of text. Larger drafts cannot be saved as undo or redo steps.
   `git pull --rebase` or `git fetch --depth 1`, Tab completes a remote.
   After the remote, Tab offers refs. With `git fetch --multiple` it
   continues offering unused remotes. Insertion quotes shell punctuation.
+  Type `git checkout origin/ma` and press Tab to complete a remote-tracking
+  branch. Jsh filters Git's output before applying the 4,096-item menu
+  limit, so a narrow prefix can find a late tag or branch in a large
+  repository. The Git probe still has an 8 MiB output limit.
 - **The machine's own state**: users and groups, jobs and signals, processes
   for `kill`, systemd units, Docker containers and images, ssh hosts from
   `~/.ssh/config` (following `Include`) and `known_hosts`, kubeconfig contexts
@@ -2146,7 +2156,9 @@ cargo bench --bench bench_streaming
 ```
 
 The streaming benchmark compares individual operations on identical generated
-inputs. The [JSON tail and prefix results](docs/PERFORMANCE_JSON_TAIL_2026-12-30.md)
+inputs. The [JSON layout measurements](docs/PERFORMANCE_JSON_LAYOUTS_2026-12-31.md)
+cover changing UTF-8 strings, early escapes and exponents.
+The [JSON tail and prefix results](docs/PERFORMANCE_JSON_TAIL_2026-12-30.md)
 compare `last 5` and `take 5` when a record requires a different decoder.
 The [JSON prefix follow-up](docs/PERFORMANCE_JSON_HEAD_2026-12-30.md)
 measures `open events.json | take 5` with full document validation, including
@@ -2413,6 +2425,7 @@ release. The script startup comparison requires that reference and
 also checks redirection effects.
 
 ```sh
+python3 scripts/check_echo.py --jsh target/release/jsh --bash /bin/bash
 python3 scripts/check_printf.py --jsh target/release/jsh --byte-cases --version-cases --format-cases --float-cases --printf-compat 5.2
 python3 scripts/check_background_signals.py --jsh target/release/jsh
 python3 scripts/check_background_signals.py --jsh target/release/jsh --bash /path/to/bash-5.3
