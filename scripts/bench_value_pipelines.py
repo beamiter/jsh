@@ -705,7 +705,7 @@ def references(cases: dict[str, Case], n: int) -> dict[str, list[str]]:
             "jq", f"[limit(5; .[] | select(.n >= {n // 2}))]", "events.json",
         ],
         "open_json_filtered_tail": [
-            "jq", f"[limit(5; reverse[] | select(.n < {n // 2}))] | reverse", "events.json",
+            "jq", f"map(select(.n < {n // 2})) | .[-5:]", "events.json",
         ],
         "json_columns": ["jq", ".[0] | keys_unsorted", "events.json"],
         "ndjson_values": ["jq", "-n", "input | [.[]]", "events.ndjson"],
