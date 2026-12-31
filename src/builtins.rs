@@ -1008,7 +1008,19 @@ fn cd_to(name: &str, operand: Option<&str>, physical: bool, state: &mut ShellSta
             }
         }
     }
-    match change_directory(target, physical, &old, posix) {
+    let changed = change_directory(target, physical, &old, posix).or_else(|error| {
+        // cdable_vars is a last resort for an explicit name. Treat its
+        // value as one literal path, without another CDPATH or variable
+        // lookup. On failure Bash still diagnoses the original operand.
+        if !search || state.shell_opts.shopt_opts.get("cdable_vars") != Some(&true) {
+            return Err(error);
+        }
+        let dir = state.var_value(target).ok_or(error)?;
+        let new = change_directory(&dir, physical, &old, posix)?;
+        println!("{dir}");
+        Ok(new)
+    });
+    match changed {
         Ok(new) => {
             if operand == Some("-") {
                 println!("{target}");
