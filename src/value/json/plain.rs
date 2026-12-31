@@ -282,21 +282,31 @@ pub(super) fn validated_array(
 ) -> Result<(), usize> {
     enum Mode {
         Collect,
-        DiscardRuns,
-        DiscardRows,
+        Discard { remaining: u16, interval: u16 },
     }
+    const FIRST_RETRY: u16 = 8;
     let mut layouts = super::numeric::DocumentRows::default();
     array_fields(
         bytes,
         Mode::Collect,
         |mode, row| {
-            if matches!(mode, Mode::DiscardRuns) {
-                if let Some(used) = discard_run(row) {
-                    return Some(used);
+            if let Mode::Discard {
+                remaining,
+                interval,
+            } = mode
+            {
+                if *remaining == 0 {
+                    if let Some(used) = discard_run(row) {
+                        *interval = FIRST_RETRY;
+                        return Some(used);
+                    }
+                    // An escape or digit-width change at the start of a
+                    // run can be isolated. Retry after 8, 64, 512, then
+                    // 4096 individually validated rows on irregular input.
+                    *remaining = *interval;
+                    *interval = (*interval * 8).min(4096);
                 }
-                // Irregular records should not pay to learn a fresh
-                // validation window at every subsequent row.
-                *mode = Mode::DiscardRows;
+                *remaining -= 1;
             }
             if let Some(used) = layouts.scan(row) {
                 return Some(used);
@@ -305,7 +315,10 @@ pub(super) fn validated_array(
         },
         |mode, range| {
             if matches!(mode, Mode::Collect) && !visit(range) {
-                *mode = Mode::DiscardRuns;
+                *mode = Mode::Discard {
+                    remaining: 0,
+                    interval: FIRST_RETRY,
+                };
             }
         },
     )
