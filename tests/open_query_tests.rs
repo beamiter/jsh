@@ -244,3 +244,45 @@ fn short_json_prefix_checks_middle_rows_and_delimiters_with_full_lookahead() {
         }
     }
 }
+
+#[test]
+fn json_width_changes_recheck_unicode_and_escapes_beyond_the_selected_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("rows.json");
+    // Let the width table fill, then change a record far from either end.
+    // The first and last records also require the scalar decoder.
+    let mut bytes = br#"[{"a":0,"\u0061":"\u96ea"},"#.to_vec();
+    let mut middle = 0;
+    for n in 1000..3000 {
+        let label = if n % 2 == 0 { "林" } else { "森" }.repeat(1 + n % 19);
+        if n == 2000 {
+            middle = bytes.len();
+        }
+        bytes.extend_from_slice(format!(r#"{{"n":{n},"label":"{label}"}}, "#).as_bytes());
+    }
+    bytes.extend_from_slice(br#"{"n":1.25e1}]"#);
+    fs::write(&file, &bytes).unwrap();
+    let (out, err) = run(
+        dir.path(),
+        "open rows.json | take 1 | to-ndjson; open rows.json | last 1 | to-ndjson; open rows.json | count",
+    );
+    assert_eq!(out, "{\"a\":\"雪\"}\n{\"n\":12.5}\n2002\n", "{err}");
+    assert!(err.is_empty(), "{err}");
+
+    let label = middle + br#"{"n":2000,"label":""#.len();
+    for (at, replacement, diagnostic) in [
+        (label + 1, b"\xff".as_slice(), "invalid UTF-8"),
+        (label, b"\xed\xa0\x80", "invalid UTF-8"),
+        (middle + 5, b"0", "invalid number"),
+    ] {
+        let mut invalid = bytes.clone();
+        invalid[at..at + replacement.len()].copy_from_slice(replacement);
+        fs::write(&file, invalid).unwrap();
+        for stage in ["take 1", "last 1", "count"] {
+            let query = format!(r#"open rows.json | {stage}; echo "$?" "${{PIPESTATUS[*]}}""#);
+            let (out, err) = run(dir.path(), &query);
+            assert_eq!(out, "1 1 1\n", "{stage}: {err}");
+            assert!(err.contains(diagnostic), "{stage}: {err}");
+        }
+    }
+}

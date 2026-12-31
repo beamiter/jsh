@@ -585,13 +585,21 @@ impl<const N: usize> IntegerRow<N> {
                     }
                 }
                 plain::Cell::Text(_) => {
-                    // Only vary ASCII bytes that cannot open an escape
-                    // or end the string. Preserve UTF-8 sequences exactly.
+                    // Vary bytes only within the same UTF-8 validation
+                    // class. E0, ED, F0 and F4 have restricted second
+                    // bytes, so keep those pairs exact. Never vary keys.
                     for i in span.start + 1..span.end - 1 {
                         let (min, max) = match input[i] {
                             b' '..=b'!' => (b' ', b'!'),
                             b'#'..=b'[' => (b'#', b'['),
                             b']'..=127 => (b']', 127),
+                            0x80..=0xbf if !matches!(input[i - 1], 0xe0 | 0xed | 0xf0 | 0xf4) => {
+                                (0x80, 0xbf)
+                            }
+                            0xc2..=0xdf => (0xc2, 0xdf),
+                            0xe1..=0xec => (0xe1, 0xec),
+                            0xee..=0xef => (0xee, 0xef),
+                            0xf1..=0xf3 => (0xf1, 0xf3),
                             _ => continue,
                         };
                         lower[i] = min;
@@ -731,6 +739,55 @@ const LEARN_COST: usize = 32;
 // Zero disables predictions. Keep the fourth observation usable until a miss.
 const INITIAL_BUDGET: usize = 4 * LEARN_COST + 1;
 
+/// Slices and counts need only a validated object boundary. Prefer the
+/// two adjacent layouts. If short objects keep changing width, index a
+/// second set by the first possible closing brace. A brace in a string
+/// can select the wrong slot, but only a complete validation can hit.
+#[derive(Default)]
+pub(super) struct DocumentRows {
+    adjacent: IntegerRows<0>,
+    widths: Vec<Option<IntegerRow<0>>>,
+    misses_left: u8,
+}
+
+impl DocumentRows {
+    #[inline]
+    pub(super) fn scan(&mut self, bytes: &[u8]) -> Option<usize> {
+        if self.adjacent.budget != 0 {
+            return self.adjacent.project(bytes, || []).map(|(_, used)| used);
+        }
+        self.by_width(bytes)
+    }
+
+    #[inline(never)]
+    fn by_width(&mut self, bytes: &[u8]) -> Option<usize> {
+        if self.widths.is_empty() {
+            // Only allocate the table for large documents with evidence
+            // of multiple learnable layouts. Long or nested rows stay on
+            // the ordinary scanner.
+            if bytes.len() < 32 * 1024 || self.adjacent.slots[1].is_none() {
+                return None;
+            }
+            self.widths.resize_with(WINDOW, || None);
+            self.misses_left = 64;
+        }
+        if self.misses_left == 0 || bytes.len() < WINDOW {
+            return None;
+        }
+        self.misses_left -= 1;
+        let end = memchr::memchr(b'}', &bytes[..WINDOW])?;
+        let slot = &mut self.widths[end];
+        if let Some(([], used)) = slot.as_ref().and_then(|row| row.scan(bytes)) {
+            self.misses_left = (self.misses_left + 2).min(64);
+            return Some(used);
+        }
+        let row = IntegerRow::learn(bytes, [])?;
+        let used = usize::from(row.used);
+        *slot = Some(row);
+        Some(used)
+    }
+}
+
 pub(super) struct IntegerRows<const N: usize> {
     slots: [Option<IntegerRow<N>>; 2],
     next: usize,
@@ -805,6 +862,61 @@ mod tests {
         let mut bytes = [0xff; WINDOW];
         bytes[..input.len()].copy_from_slice(input);
         bytes
+    }
+
+    #[test]
+    fn document_width_hints_require_a_complete_object_and_stop_on_churn() {
+        let mut rows = DocumentRows::default();
+        let mut input = vec![0xff; 65536];
+        for i in 0..100 {
+            let label = if i % 2 == 0 { "京" } else { "深" }.repeat(i % 17 + 1);
+            let text = format!(r#"{{"n":24,"name":"{label}"}}"#);
+            input[..text.len()].copy_from_slice(text.as_bytes());
+            let used = rows.scan(&input);
+            if i >= 5 {
+                assert_eq!(used, Some(text.len()));
+            }
+        }
+        assert_eq!(rows.widths.iter().flatten().count(), 17);
+        assert_eq!(rows.misses_left, 64);
+        // The first closing brace can be quoted data. Its offset cannot
+        // prove where the record ends, even on a cache hit.
+        let text = br#"{"n":25,"name":"}"}"#;
+        input[..text.len()].copy_from_slice(text);
+        for _ in 0..2 {
+            assert_eq!(rows.scan(&input), Some(text.len()));
+        }
+        input[text.len() - 1] = b']';
+        for _ in 0..64 {
+            assert_eq!(rows.scan(&input), None);
+        }
+        assert_eq!(rows.misses_left, 0);
+        input[..text.len()].copy_from_slice(text);
+        assert_eq!(rows.scan(&input), None);
+    }
+
+    #[test]
+    fn utf8_windows_preserve_valid_sequences_and_exact_keys() {
+        let label = "é华\u{800}\u{d7ff}\u{e000}😀\u{40000}\u{10ffff}";
+        let text = format!(r#"{{"名":123,"s":"{label}"}}"#);
+        let mut bytes = padded(text.as_bytes());
+        let row = IntegerRow::learn(&bytes, ["名"]).unwrap();
+        for pos in 0..text.len() {
+            let old = bytes[pos];
+            for byte in 0..=255 {
+                bytes[pos] = byte;
+                if let Some(([value], len)) = row.scan(&bytes) {
+                    let decoded: serde_json::Value = serde_json::from_slice(&bytes[..len]).unwrap();
+                    assert_eq!(decoded["名"], value);
+                }
+            }
+            bytes[pos] = old;
+        }
+        let next = text.replace("é华", "Ω森");
+        assert_eq!(
+            row.scan(&padded(next.as_bytes())),
+            Some(([123], next.len()))
+        );
     }
 
     #[test]
@@ -1016,6 +1128,12 @@ mod tests {
                         1 => (b'#'..=b'[').contains(&byte),
                         _ => (b']'..=127).contains(&byte),
                     }
+                } else if i == tag + 6 {
+                    // 华 starts with E5. Accept any unrestricted lead of
+                    // the same class and keep both continuations valid.
+                    (0xe1..=0xec).contains(&byte)
+                } else if (tag + 7..tag + 9).contains(&i) {
+                    (0x80..=0xbf).contains(&byte)
                 } else if i == number {
                     (b'1'..=b'9').contains(&byte)
                 } else if i == number + 1 {

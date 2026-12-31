@@ -766,14 +766,40 @@ mod tests {
     }
 
     #[test]
-    fn partial_json_heads_resume_at_the_comma_and_restore_it_on_error_or_success() {
+    fn scalar_exceptions_leave_the_rest_of_the_document_on_the_compact_path() {
         let head = r#"  [{"n":1},{"n":2}"#;
-        for suffix in [
+        for value in [
             r#"{"n":3,"\u006e":4}"#,
             r#"{"n":1.5e2}"#,
+            r#""\uD83D\uDE03""#,
+            r#"{"\u006b":[{"\u0066":[-0,1E+2,12345678901234567890123456789]}]}"#,
+            r#"{"m":"line\n\t\"},] ", "n":5e-324}"#,
+            r#"0.12345678901234567890123456789"#,
+        ] {
+            let doc = format!("{head}, \r\n{value},null,42,0]");
+            let mut ranges = Vec::new();
+            let parsed = plain::validated_array(doc.as_bytes(), |range| {
+                ranges.push(range);
+                true
+            });
+            assert_eq!(parsed, Ok(()), "{doc}");
+            assert_eq!(ranges.len(), 6);
+            assert_eq!(&doc[ranges[2].clone()], value);
+            for limit in [1, 3, 5] {
+                check_count_and_slices(doc.as_bytes(), limit);
+            }
+        }
+    }
+
+    #[test]
+    fn partial_json_heads_resume_at_the_comma_and_restore_it_on_error_or_success() {
+        let head = r#"  [{"n":1},{"n":2},{"n":1e2}"#;
+        for suffix in [
+            "[[[[[[[[[1e2]]]]]]]]]",
             r#"{"n":"\uD800"}"#,
+            r#"{"\uDC00":0}"#,
             r#"{"n":1e999}"#,
-            r#"{"n":1e2},[1,]"#,
+            "[1,]",
         ] {
             let doc = format!("{head}, \r\n{suffix},null,42,0]");
             let bytes = doc.as_bytes();
@@ -795,16 +821,21 @@ mod tests {
         }
         for following in 0..=7 {
             let extra = ", 42".repeat(following);
-            for unsupported in [
+            for value in [
                 r#"{"x":"a\tb","x":"\u0063"}"#,
                 r#"{"n":1e3}"#,
                 r#""\uD83D\uDE03""#,
                 "18446744073709551615",
+                "[[[[[[[[[1e3]]]]]]]]]",
             ] {
-                let text = format!("{head}, \r\n{unsupported}{extra}]  ");
+                let text = format!("{head}, \r\n{value}{extra}]  ");
                 assert_eq!(
                     plain::validated_array(text.as_bytes(), |_| true),
-                    Err(head.len())
+                    if value.starts_with('[') {
+                        Err(head.len())
+                    } else {
+                        Ok(())
+                    }
                 );
                 for limit in [0, 1, 5, 40, 4096, 4097] {
                     check_count_and_slices(text.as_bytes(), limit);
@@ -829,7 +860,13 @@ mod tests {
         prefix.push_str("{\"n\":42,\"tag\":\"x\"} \r\n,\t ".repeat(40).as_str());
         let comma = prefix.rfind(',').unwrap();
         prefix.push_str(&" ".repeat(256));
-        for suffix in ["1e2]", "]", "\x0c1]", r#"{"n":01}]"#, r#"{"v":"a\nb"}]"#] {
+        for suffix in [
+            "[[[[[[[[[1e2]]]]]]]]]]",
+            "]",
+            "\x0c1]",
+            r#"{"n":01}]"#,
+            r#"{"v":"a\uD800b"}]"#,
+        ] {
             let text = format!("{prefix}{suffix}");
             let mut seen = 0;
             let parsed = plain::validated_array(text.as_bytes(), |range| {

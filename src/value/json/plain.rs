@@ -285,7 +285,7 @@ pub(super) fn validated_array(
         DiscardRuns,
         DiscardRows,
     }
-    let mut layouts = super::numeric::IntegerRows::<0>::default();
+    let mut layouts = super::numeric::DocumentRows::default();
     array_fields(
         bytes,
         Mode::Collect,
@@ -298,11 +298,10 @@ pub(super) fn validated_array(
                 // validation window at every subsequent row.
                 *mode = Mode::DiscardRows;
             }
-            if let Some(([], used)) = layouts.project(row, || []) {
+            if let Some(used) = layouts.scan(row) {
                 return Some(used);
             }
-            scan_object(row, |_, _| {})
-                .or_else(|| skip_value(row, MAX_CONTAINERS).map(|tail| row.len() - tail.len()))
+            skip_value::<true>(row, MAX_CONTAINERS).map(|tail| row.len() - tail.len())
         },
         |mode, range| {
             if matches!(mode, Mode::Collect) && !visit(range) {
@@ -326,7 +325,7 @@ fn discard_run(row: &[u8]) -> Option<usize> {
 /// leaving the last member and closing bracket to the stream reader. A
 /// split, unsupported or invalid member stays intact for normal decoding.
 pub(super) fn count_prefix(mut input: &[u8], mut visit: impl FnMut() -> bool) -> &[u8] {
-    while let Some(end) = skip_value(input, MAX_CONTAINERS) {
+    while let Some(end) = skip_value::<false>(input, MAX_CONTAINERS) {
         let Some(next) = skip_spaces(end).strip_prefix(b",") else {
             break;
         };
@@ -338,26 +337,56 @@ pub(super) fn count_prefix(mut input: &[u8], mut visit: impl FnMut() -> bool) ->
     input
 }
 
+/// In a complete document, use serde for one exceptional scalar and
+/// return to the compact scanner at its exact end. Never reframe a
+/// container here: doing so would reset the array's nesting limit.
+/// For a partial streaming buffer, leave the value for the stream reader.
+fn skip_scalar(input: &[u8]) -> Option<&[u8]> {
+    struct Scalar;
+    impl<'de> serde::Deserialize<'de> for Scalar {
+        fn deserialize<D: serde::Deserializer<'de>>(parser: D) -> Result<Self, D::Error> {
+            parser.deserialize_any(super::NumberProjection::Skip)?;
+            Ok(Self)
+        }
+    }
+    if !matches!(input.first(), Some(b'"' | b'-' | b'0'..=b'9')) {
+        return None;
+    }
+    let mut parser = serde_json::Deserializer::from_slice(input).into_iter::<Scalar>();
+    parser.next()?.ok()?;
+    Some(&input[parser.byte_offset()..])
+}
+
 #[inline]
-fn skip_value(input: &[u8], remaining: u8) -> Option<&[u8]> {
+fn skip_value<const DOCUMENT: bool>(input: &[u8], remaining: u8) -> Option<&[u8]> {
     match input {
-        [b'{', rest @ ..] => skip_container(rest, b'}', remaining.checked_sub(1)?),
-        [b'[', rest @ ..] => skip_container(rest, b']', remaining.checked_sub(1)?),
-        _ => plain_cell(input).map(|(_, tail)| tail),
+        [b'{', rest @ ..] => skip_container::<DOCUMENT>(rest, b'}', remaining.checked_sub(1)?),
+        [b'[', rest @ ..] => skip_container::<DOCUMENT>(rest, b']', remaining.checked_sub(1)?),
+        _ => match plain_cell(input) {
+            Some((_, tail)) if !DOCUMENT || !matches!(tail.first(), Some(b'e' | b'E')) => {
+                Some(tail)
+            }
+            _ if DOCUMENT => skip_scalar(input),
+            _ => None,
+        },
     }
 }
 
-fn skip_container(input: &[u8], close: u8, remaining: u8) -> Option<&[u8]> {
+fn skip_container<const DOCUMENT: bool>(input: &[u8], close: u8, remaining: u8) -> Option<&[u8]> {
     let mut rest = skip_spaces(input);
     if rest.first() == Some(&close) {
         return Some(&rest[1..]);
     }
     loop {
         if close == b'}' {
-            let (_, after_key) = plain_string(rest.strip_prefix(b"\"")?)?;
+            let after_key = match plain_string(rest.strip_prefix(b"\"")?) {
+                Some((_, tail)) => tail,
+                None if DOCUMENT => skip_scalar(rest)?,
+                None => return None,
+            };
             rest = skip_spaces(skip_spaces(after_key).strip_prefix(b":")?);
         }
-        let end = skip_value(rest, remaining)?;
+        let end = skip_value::<DOCUMENT>(rest, remaining)?;
         let (&delimiter, tail) = skip_spaces(end).split_first()?;
         if delimiter == close {
             return Some(tail);
