@@ -7,6 +7,7 @@ mod fields;
 use fields::pipeline_field_completions;
 #[cfg(test)]
 use fields::structured_fields;
+mod git;
 mod ranking;
 mod syntax;
 mod tables;
@@ -986,12 +987,36 @@ fn subcommand_completions(
     state: &mut ShellState,
 ) -> Option<Vec<Completion>> {
     let before = before.trim();
-    let words: Vec<&str> = command_words(before).collect();
+    let mut words: Vec<&str> = command_words(before).collect();
+    let global = cmd == "git" && words.get(1).is_some_and(|arg| arg.starts_with('-'));
+    let git_dir = if global {
+        match git::globals(&mut words, prefix, state) {
+            git::Context::Here => None,
+            git::Context::In(dir) => Some(dir),
+            git::Context::Menu(items) => return Some(items),
+        }
+    } else {
+        None
+    };
+    let git_dir = git_dir.as_deref();
 
     if let ["git", subcommand @ ("push" | "pull" | "fetch"), args @ ..] = words.as_slice() {
         if !prefix.starts_with('-') || (*subcommand == "push" && prefix.starts_with("--repo=")) {
-            return Some(git_transport_targets(subcommand, args, prefix, state));
+            return Some(git_transport_targets(
+                subcommand, args, prefix, state, git_dir,
+            ));
         }
+    }
+
+    if global && prefix.starts_with('-') && !words.contains(&"--") {
+        let menu = state
+            .spec_registry
+            .resolve_context("git", &words)
+            .and_then(|ctx| spec_menu(&ctx, prefix));
+        return Some(menu.unwrap_or_default());
+    }
+    if let (Some(dir), ["git", subcmd, args @ ..]) = (git_dir, words.as_slice()) {
+        return Some(git::arguments(dir, subcmd, args, prefix, state));
     }
 
     // `--` ends the options. Everything after it is an operand however much
@@ -2036,7 +2061,7 @@ fn subcommand_completions(
 
         // A Git alias is a subcommand this repository defines, so it belongs
         // in the same list, described by what it stands for.
-        if cmd == "git" {
+        if cmd == "git" && git_dir.is_none() {
             for alias in complete_git_aliases("") {
                 if !completions.iter().any(|item| item.text == alias.text) {
                     completions.push(alias);
@@ -3183,6 +3208,7 @@ fn git_transport_targets(
     args: &[&str],
     prefix: &str,
     state: &ShellState,
+    dir: Option<&Path>,
 ) -> Vec<Completion> {
     const VALUE_OPTIONS: &[&str] = &[
         "--depth",
@@ -3277,18 +3303,18 @@ fn git_transport_targets(
     let needle = unescape_shell_word(value);
     let (mut items, preferred, description) = if inline || multiple || repositories.is_empty() {
         (
-            complete_git_remotes(&needle),
+            complete_git_remotes_at(dir, &needle),
             state.cached_git_remote.as_deref(),
             "tracking remote",
         )
     } else {
         (
-            complete_git_refs(value, GitRefMode::Transfer),
+            complete_git_refs_at(dir, value, GitRefMode::Transfer),
             state.cached_git_branch.as_deref(),
             "current branch",
         )
     };
-    if let Some(name) = preferred {
+    if let Some(name) = preferred.filter(|_| dir.is_none()) {
         promote_git_context(&mut items, name, &needle, description);
     }
     items.retain(|item| {
@@ -3374,20 +3400,21 @@ fn git_name_matches<'a, D>(
 }
 
 fn complete_git_refs(prefix: &str, mode: GitRefMode) -> Vec<Completion> {
-    if let Some(output) = probe_text_once("git:refs", || {
-        crate::prompt::bounded_git_stdout(
-            Path::new("."),
-            &[
-                "for-each-ref",
-                "--format=%(refname)",
-                "refs/heads",
-                "refs/remotes",
-                "refs/tags",
-            ],
-            MAX_GIT_COMPLETION_BYTES,
-        )
-        .map(|output| String::from_utf8_lossy(&output).into_owned())
-    }) {
+    complete_git_refs_at(None, prefix, mode)
+}
+
+fn complete_git_refs_at(dir: Option<&Path>, prefix: &str, mode: GitRefMode) -> Vec<Completion> {
+    if let Some(output) = git::probe(
+        dir,
+        "git:refs",
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/heads",
+            "refs/remotes",
+            "refs/tags",
+        ],
+    ) {
         return parse_git_refs(&output, &unescape_shell_word(prefix), mode);
     }
     Vec::new()
@@ -3751,11 +3778,12 @@ fn complete_git_recent_commits(prefix: &str) -> Vec<Completion> {
 }
 
 fn complete_git_remotes(prefix: &str) -> Vec<Completion> {
+    complete_git_remotes_at(None, prefix)
+}
+
+fn complete_git_remotes_at(dir: Option<&Path>, prefix: &str) -> Vec<Completion> {
     let mut completions = Vec::new();
-    if let Some(stdout) = probe_text_once("git:remotes", || {
-        crate::prompt::bounded_git_stdout(Path::new("."), &["remote"], MAX_GIT_COMPLETION_BYTES)
-            .map(|output| String::from_utf8_lossy(&output).into_owned())
-    }) {
+    if let Some(stdout) = git::probe(dir, "git:remotes", &["remote"]) {
         for remote in stdout.lines() {
             if completions.len() >= MAX_COMPLETION_ITEMS {
                 break;
@@ -3781,8 +3809,6 @@ fn complete_from_spec(
     segment: &str,
     state: &ShellState,
 ) -> Option<Vec<Completion>> {
-    use crate::completion_spec::SpecCompletionKind;
-
     let words: Vec<&str> = command_words(segment).collect();
     let ctx = state.spec_registry.resolve_context(cmd, &words)?;
 
@@ -3824,6 +3850,14 @@ fn complete_from_spec(
         }
     }
 
+    spec_menu(&ctx, prefix)
+}
+
+fn spec_menu(
+    ctx: &crate::completion_spec::CompletionContext<'_>,
+    prefix: &str,
+) -> Option<Vec<Completion>> {
+    use crate::completion_spec::SpecCompletionKind;
     let results = ctx.complete_prefix(prefix);
     if results.is_empty() {
         return None;
@@ -4475,13 +4509,13 @@ fn directory_stack_indices(prefix: &str, state: &ShellState) -> Vec<Completion> 
 }
 
 fn complete_path(prefix: &str, state: &ShellState) -> Vec<Completion> {
-    let mut completions = scan_completion_paths(prefix, state, false);
+    let mut completions = scan_completion_paths(prefix, state, false, Path::new(""));
     completions.sort_by(|a, b| a.text.cmp(&b.text));
     completions
 }
 
 fn complete_directories(prefix: &str, state: &ShellState) -> Vec<Completion> {
-    let mut completions = scan_completion_paths(prefix, state, true);
+    let mut completions = scan_completion_paths(prefix, state, true, Path::new(""));
     completions.sort_by(|a, b| a.text.cmp(&b.text));
     completions
 }
@@ -4608,6 +4642,7 @@ fn scan_completion_paths(
     prefix: &str,
     state: &ShellState,
     directories_only: bool,
+    base: &Path,
 ) -> Vec<Completion> {
     if prefix.len() > MAX_COMPLETION_TEXT_BYTES {
         return Vec::new();
@@ -4681,7 +4716,7 @@ fn scan_completion_paths(
     // scan open for the first eligible exact-case match.
     let mut exact_found = false;
 
-    if let Ok(entries) = fs::read_dir(dir) {
+    if let Ok(entries) = fs::read_dir(base.join(dir)) {
         for entry in entries.flatten().take(MAX_PATH_SCAN_ENTRIES) {
             let name = entry.file_name();
             let bytes = name.as_encoded_bytes();
