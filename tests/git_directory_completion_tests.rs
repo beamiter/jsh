@@ -41,12 +41,31 @@ fn git_directory_completion_uses_target_refs_and_relative_paths() {
     git(&["branch", "topic/it's$work;demo"]);
     git(&["tag", "topic/it's$work;demo"]);
     git(&["remote", "add", "team$west", "../unused.git"]);
+    git(&["remote", "add", "--", "--all", "../unused.git"]);
     git(&["config", "core.fsmonitor", "touch probe-ran; exit 1"]);
+    fs::create_dir(root.join("-repo")).unwrap();
+    fs::write(repo.join("--dry-run"), "").unwrap();
+    fs::write(repo.join("topicfile"), "").unwrap();
     fs::write(repo.join("target $file"), "").unwrap();
     fs::write(root.join("target-wrong-directory"), "").unwrap();
 
     for (line, expected) in [
         ("git -C projects -C wi", "with\\ spaces/"),
+        ("git -C -re", "-repo/"),
+        (
+            r"git -C projects/with\ spaces remote get-url ",
+            r"team\$west",
+        ),
+        (r"git -C projects/with\ spaces add -- -", "--dry-run"),
+        (r"git -C projects/with\ spaces checkout -- top", "topicfile"),
+        (
+            r"git -C projects/with\ spaces branch -d -- top",
+            r"topic/it\'s\$work\;demo",
+        ),
+        (
+            r"git -C projects/with\ spaces tag -d -- top",
+            r"topic/it\'s\$work\;demo",
+        ),
         (
             r#"git -C projects -C "with spaces" switch top"#,
             r"topic/it\'s\$work\;demo",
@@ -73,6 +92,25 @@ fn git_directory_completion_uses_target_refs_and_relative_paths() {
             output.lines().any(|s| s.trim_start().starts_with(expected)),
             "{output}"
         );
+    }
+    let output = run(
+        env!("CARGO_BIN_EXE_jsh"),
+        &[
+            "--norc",
+            "-c",
+            r"debug-completion 'git -C projects/with\ spaces add '",
+        ],
+    );
+    assert!(output.contains("  ./--dry-run  "), "{output}");
+    assert!(!output.contains("  --dry-run  "), "{output}");
+
+    for (setup, dir) in [
+        ("cd 'projects/with spaces'", "~+"),
+        ("cd 'projects/with spaces'; cd ../..", "~-"),
+    ] {
+        let script = format!("{setup}; debug-completion 'git -C {dir} switch top'");
+        let output = run(env!("CARGO_BIN_EXE_jsh"), &["--norc", "-c", &script]);
+        assert!(output.contains(r"topic/it\'s\$work\;demo"), "{output}");
     }
     assert!(!repo.join("probe-ran").exists());
 }

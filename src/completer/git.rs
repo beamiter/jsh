@@ -19,11 +19,17 @@ pub(super) fn globals(words: &mut Vec<&str>, prefix: &str, state: &ShellState) -
                     return Context::Menu(paths(&dir, prefix, state, true));
                 };
                 index += 1;
-                let decoded = unescape_shell_word(raw);
+                let mut decoded = unescape_shell_word(raw);
+                let expansion = leading_path_expansion(raw);
+                // A completed -C operand is a directory even when the user
+                // omitted the slash after ~+, ~- or a login name.
+                if expansion == Some('~') && !decoded.contains('/') {
+                    decoded.push('/');
+                }
                 // Git treats an empty -C as a no-op. Each subsequent relative
                 // directory starts at the previous one, including symlinks.
                 let expanded;
-                let path = if leading_path_expansion(raw).is_none() {
+                let path = if expansion.is_none() {
                     &decoded
                 } else if let Some(value) = path_variable(&decoded, state) {
                     value
@@ -91,29 +97,31 @@ pub(super) fn arguments(
     prefix: &str,
     state: &ShellState,
 ) -> Vec<Completion> {
-    if args.contains(&"--") {
-        return paths(dir, prefix, state, false);
-    }
+    // For branch and tag deletion, -- ends options but the remaining
+    // operands are still names. For checkout and diff they are paths.
+    let options = args.split(|arg| *arg == "--").next().unwrap_or_default();
     let revisions = match subcmd {
         "branch"
-            if args
+            if options
                 .iter()
                 .any(|arg| matches!(*arg, "-d" | "-D" | "--delete")) =>
         {
             return names(dir, "refs/heads", "branch", prefix);
         }
         "tag"
-            if args
+            if options
                 .iter()
                 .any(|arg| matches!(*arg, "-d" | "--delete" | "-v" | "--verify")) =>
         {
             return names(dir, "refs/tags", "tag", prefix);
         }
+        _ if options.len() < args.len() => false,
         "checkout" | "switch" | "merge" | "rebase" | "diff" | "log" | "show" | "reset"
         | "branch" => true,
         "restore" => matches!(args.last(), Some(&"-s" | &"--source")),
         "remote" if !args.is_empty() => {
-            let remotes = complete_git_remotes_at(Some(dir), &unescape_shell_word(prefix));
+            let mut remotes = complete_git_remotes_at(Some(dir), &unescape_shell_word(prefix));
+            remotes.retain(|item| valid_project_argument(&item.text));
             return rank_project_arguments(remotes, prefix);
         }
         _ => false,
@@ -122,7 +130,18 @@ pub(super) fn arguments(
         let refs = complete_git_refs_at(Some(dir), prefix, GitRefMode::Revision);
         rank_project_arguments(refs, prefix)
     } else {
-        paths(dir, prefix, state, false)
+        let mut items = paths(dir, prefix, state, false);
+        // Shell quoting alone cannot stop Git parsing a filename as a flag.
+        // After -- the literal spelling is already unambiguous.
+        if options.len() == args.len() {
+            for item in &mut items {
+                if item.display.starts_with('-') && unescape_shell_word(&item.text).starts_with('-')
+                {
+                    item.text.insert_str(0, "./");
+                }
+            }
+        }
+        items
     }
 }
 
