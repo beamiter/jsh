@@ -7,6 +7,8 @@
 - Read the first or last matches of a field comparison without building
   the full table. Validate the complete JSON document even when the first
   few records fill the result.
+- Resume batch validation after a single escape or digit-width change
+  in the remaining records of a JSON prefix query.
 - Use PageUp and PageDown in Emacs or Vi insert mode to revisit commands
   starting with the text before the cursor. Return to the draft with its
   cursor and undo history intact.

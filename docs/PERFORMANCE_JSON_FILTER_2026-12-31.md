@@ -7,7 +7,12 @@ Once a prefix fills, the document reader skips further comparisons and
 validates the remaining input. A tail keeps the last matching ranges in
 input order. Both paths still buffer the document, up to 64 MiB.
 
-## End-to-end results
+The [final comparison](#final-comparison-to-the-earlier-builds) includes
+a second change that resumes batch validation after an isolated escape
+or digit-width change. Against the previous master, filtering before
+`take 5` was 17.31× faster and filtering before `last 5` was 14.72× faster.
+
+## End-to-end results for the initial filter optimization
 
 With a numeric filter, the first five matches took about 7 ms and the
 last five about 8 ms, down from over 110 ms in both cases. Peak RSS fell from about 68 MiB to
@@ -153,7 +158,7 @@ python3 docs/performance/json-head-2026-12-30/paired.py \
 The [main measurements](performance/json-filter-2026-12-31/) use 20
 pairs per CPU for each filtered query and 48 for each control after two
 and four warmups respectively. The [repeat](performance/json-filter-2026-12-31/prefix/)
-uses 160 pairs per CPU against the previous release and 96 against the
+uses 160 pairs per CPU against the previous build and 96 against the
 earlier build. Each block of four pairs randomly balances which build
 runs first. The [analysis](performance/json-head-2026-12-30/paired.py)
 takes the median of the pooled baseline-to-candidate ratios across CPUs.
@@ -164,3 +169,75 @@ resampled within each CPU run. The intervals describe this experiment.
 |---|---|
 | `1124c2f` | `60bff173992fb7f0e66bf10d0e8a61795d32850f47a1dd7a3628f2d225d1c281` |
 | `200d615` | `1123af052f0f02182635d128b85e437cfe728d4e7a1190712090bff3c2880e81` |
+
+## Follow-up on the first discarded record
+
+The filtered build `200d615` could switch to individual validation for
+the rest of a JSON document if the first row after a full prefix contained
+an escape. A similar change occurred when a run started at the last
+integer of its width. For example, after `take 9` the next row has
+`n = 9`, while the row after it has `n = 10`.
+
+Build `8beb2f4` retries batch validation after 8 individually checked rows.
+Consecutive misses increase that interval to 64, then 512 and finally
+4,096 rows. A successful run resets the interval. Every byte still
+passes through a validator, including the delimiters at each transition.
+
+### Isolating the retry
+
+The following comparison uses `200d615` as the baseline and `8beb2f4`
+as the candidate. Each query reads 100,000 rows. Prefixes default to five
+records and the tail selects the last five. Each row of the table uses
+96 launch pairs across the two CPUs.
+
+| Workload | CPU 2, ms | CPU 3, ms | Wall speedup | Child CPU speedup |
+|---|---:|---:|---:|---:|
+| Escape in record 6 | 6.280 → 5.875 | 5.409 → 4.830 | 1.094× [1.045, 1.112] | 1.092× [1.045, 1.130] |
+| Escape in record 6 of each 4,096 | 7.112 → 6.592 | 5.098 → 4.683 | 1.058× [1.011, 1.130] | 1.061× [1.023, 1.122] |
+| Take 9 before a digit-width change | 7.549 → 7.289 | 5.538 → 5.032 | 1.091× [1.054, 1.163] | 1.089× [1.050, 1.152] |
+| Take 99 before a digit-width change | 7.323 → 6.534 | 5.582 → 5.306 | 1.100× [1.057, 1.161] | 1.111× [1.070, 1.175] |
+| Escape in every record | 16.230 → 15.899 | 14.317 → 14.749 | 0.989× [0.966, 1.021] | 0.982× [0.962, 1.009] |
+| Mixed scripts and string widths | 10.895 → 11.405 | 10.793 → 10.460 | 1.002× [0.971, 1.012] | 0.987× [0.971, 1.006] |
+| Compact prefix | 5.185 → 5.402 | 4.973 → 5.005 | 0.986× [0.961, 1.037] | 0.974× [0.951, 1.032] |
+| Compact tail | 5.990 → 5.947 | 6.257 → 6.510 | 1.009× [0.951, 1.031] | 1.011× [0.965, 1.027] |
+| Compact count | 5.816 → 5.804 | 5.981 → 6.143 | 1.001× [0.969, 1.044] | 1.008× [0.984, 1.031] |
+
+The retry helped all four cases in which a new run could form after
+an exceptional record or width change. In the dense and irregular cases,
+the wall and CPU intervals include one. The integration test damages
+delimiters, numbers and UTF-8 around multiple transitions. Another 1,215
+old/new CLI comparisons covered 45 valid inputs and 1,170 invalid ones
+with `take 5`, `take 9` and `take 99`. The builds agreed on output,
+diagnostics, exit code and per-stage status in every case.
+
+### Final comparison to the earlier builds
+
+We reran the two filtered queries against `1124c2f` with 32 pairs each.
+The compact first-five controls use 320 pairs against `1124c2f` and 192
+pairs against `64ab396`.
+
+| Workload | CPU 2, ms | CPU 3, ms | Wall speedup | Child CPU speedup |
+|---|---:|---:|---:|---:|
+| Filtered first five vs `1124c2f` | 103.262 → 6.261 | 99.168 → 5.622 | 17.312× [16.346, 18.197] | 18.994× [17.814, 19.561] |
+| Filtered last five vs `1124c2f` | 112.812 → 7.955 | 93.632 → 6.255 | 14.725× [13.983, 15.488] | 15.583× [14.857, 16.510] |
+| First five vs `1124c2f` | 4.638 → 4.636 | 4.409 → 4.637 | 1.001× [0.978, 1.016] | 1.001× [0.979, 1.014] |
+| First five vs `64ab396` | 6.905 → 4.475 | 7.905 → 5.048 | 1.554× [1.519, 1.585] | 1.596× [1.565, 1.646] |
+
+The compact prefix comparison with the previous version is close to
+parity. Its interval still allows small changes in either direction.
+The improvement over the original regression remains visible on both CPUs.
+
+On the same data, [median peak RSS](performance/json-filter-2026-12-31/retry/rss.json)
+changed from 67.46 to 12.48 MiB for the filtered
+prefix and from 67.52 to 12.63 MiB for the filtered
+tail. The plain prefix used 12.00 and 12.00 MiB respectively.
+These are separate measurements from the earlier jq and Nu comparisons.
+
+The [raw results](performance/json-filter-2026-12-31/retry/) use the
+same launch, digest and interval methods as above. The executable SHA-256
+for `8beb2f4` is `9f8d3b9c2a999cd9a2f374f0d431c7a229a35138df22dbf174eb67e160d66d6d`. Build it with the same Cargo command and run
+
+```sh
+bash docs/performance/json-filter-2026-12-31/retry.sh \
+    retry /path/1124c2f/jsh /path/200d615/jsh /path/8beb2f4/jsh /path/64ab396/jsh
+```
