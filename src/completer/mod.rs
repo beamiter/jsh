@@ -2055,23 +2055,23 @@ fn subcommand_completions(
         match subcmd {
             // Deleting a branch names a branch, never a tag or a remote ref,
             // and never the branch that is checked out — Git would refuse.
-            "branch" | "switch"
+            "branch"
                 if words
                     .iter()
                     .skip(2)
                     .any(|word| matches!(*word, "-d" | "-D" | "--delete")) =>
             {
                 let current = state.cached_git_branch.as_deref();
-                let branches: Vec<Completion> = complete_git_local_branches("")
-                    .into_iter()
-                    .filter(|completion| Some(completion.text.as_str()) != current)
-                    .collect();
+                let branches = complete_git_local_branches(prefix, current);
                 return Some(rank_project_arguments(branches, prefix));
             }
             "checkout" | "switch" | "merge" | "rebase" | "branch" | "diff" | "log" => {
                 // All refs, prefix matches first, fuzzy when nothing starts
                 // with the typed text (`git checkout rel21` → release-2.1).
-                return Some(rank_project_arguments(complete_git_refs(""), prefix));
+                return Some(rank_project_arguments(
+                    complete_git_refs(prefix, GitRefMode::Revision),
+                    prefix,
+                ));
             }
             "config" => {
                 // `--get`/`--unset` name a key that exists here; otherwise
@@ -2135,7 +2135,7 @@ fn subcommand_completions(
                     .skip(2)
                     .any(|word| matches!(*word, "-d" | "--delete" | "-v" | "--verify")) =>
             {
-                let results = rank_project_arguments(complete_git_tags(""), prefix);
+                let results = rank_project_arguments(complete_git_tags(prefix), prefix);
                 if !results.is_empty() {
                     return Some(results);
                 }
@@ -2148,7 +2148,10 @@ fn subcommand_completions(
             }
             "restore" => {
                 if matches!(words.last(), Some(&"--source" | &"-s")) {
-                    return Some(rank_project_arguments(complete_git_refs(""), prefix));
+                    return Some(rank_project_arguments(
+                        complete_git_refs(prefix, GitRefMode::Revision),
+                        prefix,
+                    ));
                 }
                 let context = if words
                     .iter()
@@ -2165,7 +2168,8 @@ fn subcommand_completions(
                 ));
             }
             "reset" => {
-                let mut results = rank_project_arguments(complete_git_refs(""), "");
+                let mut results =
+                    rank_project_arguments(complete_git_refs(prefix, GitRefMode::Revision), "");
                 results.extend(complete_git_dirty_files("", "reset"));
                 return Some(rank_prefix_then_fuzzy(results, prefix));
             }
@@ -3279,7 +3283,7 @@ fn git_transport_targets(
         )
     } else {
         (
-            complete_git_refs(&needle),
+            complete_git_refs(value, GitRefMode::Transfer),
             state.cached_git_branch.as_deref(),
             "current branch",
         )
@@ -3329,7 +3333,47 @@ fn promote_git_context(
     }
 }
 
-fn complete_git_refs(prefix: &str) -> Vec<Completion> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GitRefMode {
+    Revision,
+    // Keep short names and prefix-only matching for push, pull and fetch.
+    Transfer,
+}
+
+/// Search the bounded probe output before imposing the menu limit. Keep
+/// borrowed names in the set and allocate descriptions only for visible hits.
+/// A second pass for fuzzy matches reuses the same probe, even on a miss.
+fn git_name_matches<'a, D>(
+    names: impl Iterator<Item = (&'a str, D)> + Clone,
+    prefix: &str,
+    mode: GitRefMode,
+    describe: impl Fn(D) -> String,
+) -> Vec<Completion> {
+    let collect = |fuzzy: bool| {
+        let mut seen = HashSet::new();
+        names
+            .clone()
+            .filter(|(name, _)| {
+                if fuzzy {
+                    matches_subsequence(name, prefix)
+                } else {
+                    name.starts_with(prefix)
+                }
+            })
+            .filter(|(name, _)| valid_project_argument(name) && seen.insert(*name))
+            .take(MAX_COMPLETION_ITEMS)
+            .map(|(name, detail)| project_value_completion(name.into(), describe(detail)))
+            .collect::<Vec<_>>()
+    };
+    let hits = collect(false);
+    if hits.is_empty() && !prefix.is_empty() && mode == GitRefMode::Revision {
+        collect(true)
+    } else {
+        hits
+    }
+}
+
+fn complete_git_refs(prefix: &str, mode: GitRefMode) -> Vec<Completion> {
     if let Some(output) = probe_text_once("git:refs", || {
         crate::prompt::bounded_git_stdout(
             Path::new("."),
@@ -3344,21 +3388,23 @@ fn complete_git_refs(prefix: &str) -> Vec<Completion> {
         )
         .map(|output| String::from_utf8_lossy(&output).into_owned())
     }) {
-        return parse_git_refs(&output, prefix);
+        return parse_git_refs(&output, &unescape_shell_word(prefix), mode);
     }
     Vec::new()
 }
 
 /// Local branches only, most recently committed first, for the arguments
-/// that mean a branch rather than any ref.
-fn complete_git_local_branches(prefix: &str) -> Vec<Completion> {
+/// that mean a branch rather than any ref. Strip the namespace explicitly:
+/// `refname:short` can yield `heads/x` for a branch named `x` when a tag
+/// shares its name. Branch and tag subcommands need the literal name.
+fn complete_git_local_branches(prefix: &str, exclude: Option<&str>) -> Vec<Completion> {
     let Some(output) = probe_text_once("git:local-branches", || {
         crate::prompt::bounded_git_stdout(
             Path::new("."),
             &[
                 "for-each-ref",
                 "--sort=-committerdate",
-                "--format=%(refname:short)%09%(contents:subject)",
+                "--format=%(refname:strip=2)%09%(contents:subject)",
                 "refs/heads",
             ],
             MAX_GIT_COMPLETION_BYTES,
@@ -3367,23 +3413,23 @@ fn complete_git_local_branches(prefix: &str) -> Vec<Completion> {
     }) else {
         return Vec::new();
     };
-    output
-        .lines()
-        .filter_map(|line| {
-            let (branch, subject) = line.split_once('\t').unwrap_or((line, ""));
-            let branch = branch.trim();
-            if branch.is_empty() || !branch.starts_with(prefix) {
-                return None;
-            }
-            let completion = Completion::new(branch.to_string(), CompletionKind::Other);
-            Some(if subject.is_empty() {
-                completion.with_desc("branch")
+    let names = output.lines().filter_map(|line| {
+        let (branch, subject) = line.split_once('\t').unwrap_or((line, ""));
+        let branch = branch.trim();
+        (Some(branch) != exclude).then_some((branch, subject))
+    });
+    git_name_matches(
+        names,
+        &unescape_shell_word(prefix),
+        GitRefMode::Revision,
+        |subject| {
+            if subject.is_empty() {
+                "branch".into()
             } else {
-                completion.with_desc(subject)
-            })
-        })
-        .take(MAX_COMPLETION_ITEMS)
-        .collect()
+                subject.into()
+            }
+        },
+    )
 }
 
 fn complete_git_tags(prefix: &str) -> Vec<Completion> {
@@ -3393,7 +3439,7 @@ fn complete_git_tags(prefix: &str) -> Vec<Completion> {
             &[
                 "for-each-ref",
                 "--sort=-creatordate",
-                "--format=%(refname:short)",
+                "--format=%(refname:strip=2)",
                 "refs/tags",
             ],
             MAX_GIT_COMPLETION_BYTES,
@@ -3402,13 +3448,12 @@ fn complete_git_tags(prefix: &str) -> Vec<Completion> {
     }) else {
         return Vec::new();
     };
-    output
-        .lines()
-        .map(str::trim)
-        .filter(|tag| !tag.is_empty() && tag.starts_with(prefix))
-        .map(|tag| Completion::new(tag.to_string(), CompletionKind::Other).with_desc("tag"))
-        .take(MAX_COMPLETION_ITEMS)
-        .collect()
+    git_name_matches(
+        output.lines().map(|tag| (tag.trim(), ())),
+        &unescape_shell_word(prefix),
+        GitRefMode::Revision,
+        |()| "tag".into(),
+    )
 }
 
 /// Worktree paths as `git worktree list --porcelain` reports them.
@@ -3514,48 +3559,34 @@ fn complete_git_config_keys(prefix: &str) -> Vec<Completion> {
         .collect()
 }
 
-fn parse_git_refs(output: &str, prefix: &str) -> Vec<Completion> {
-    let mut completions = Vec::new();
-    for reference in output.lines().map(str::trim) {
-        if completions.len() >= MAX_COMPLETION_ITEMS {
-            break;
-        }
-        if let Some(branch) = reference.strip_prefix("refs/heads/") {
-            if branch.starts_with(prefix) {
-                completions.push(Completion {
-                    text: branch.to_string(),
-                    display: branch.to_string(),
-                    description: Some("branch".to_string()),
-                    kind: CompletionKind::Other,
-                    is_dir: false,
-                });
-            }
-        } else if let Some(tag) = reference.strip_prefix("refs/tags/") {
-            if tag.starts_with(prefix) && !completions.iter().any(|item| item.text == tag) {
-                completions.push(Completion {
-                    text: tag.to_string(),
-                    display: tag.to_string(),
-                    description: Some("tag".to_string()),
-                    kind: CompletionKind::Other,
-                    is_dir: false,
-                });
-            }
-        } else if let Some(branch) = reference.strip_prefix("refs/remotes/") {
-            let Some((remote, short)) = split_remote_branch(branch) else {
-                continue;
-            };
-            if short.starts_with(prefix) && !completions.iter().any(|item| item.text == short) {
-                completions.push(Completion {
-                    text: short.to_string(),
-                    display: short.to_string(),
-                    description: Some(format!("remote ({})", remote)),
-                    kind: CompletionKind::Other,
-                    is_dir: false,
-                });
-            }
-        }
+fn parse_git_refs(output: &str, prefix: &str, mode: GitRefMode) -> Vec<Completion> {
+    enum Kind<'a> {
+        Branch,
+        Tag,
+        Remote(&'a str),
     }
-    completions
+    let names = output.lines().map(str::trim).filter_map(|reference| {
+        if let Some(branch) = reference.strip_prefix("refs/heads/") {
+            return Some((branch, Kind::Branch));
+        }
+        if let Some(tag) = reference.strip_prefix("refs/tags/") {
+            return Some((tag, Kind::Tag));
+        }
+        let branch = reference.strip_prefix("refs/remotes/")?;
+        let (remote, short) = split_remote_branch(branch)?;
+        // Only expand the remote name when explicitly requested. A local
+        // main still wins the default menu, but origin/main remains reachable.
+        let qualified = mode == GitRefMode::Revision
+            && prefix
+                .strip_prefix(remote)
+                .is_some_and(|rest| rest.starts_with('/'));
+        Some((if qualified { branch } else { short }, Kind::Remote(remote)))
+    });
+    git_name_matches(names, prefix, mode, |kind| match kind {
+        Kind::Remote(remote) => format!("remote ({remote})"),
+        Kind::Branch => "branch".into(),
+        Kind::Tag => "tag".into(),
+    })
 }
 
 fn git_file_description(status: [u8; 2], context: &str) -> Option<&'static str> {
@@ -4125,9 +4156,9 @@ pub fn action_candidates(action: &str, prefix: &str, state: &mut ShellState) -> 
 /// something surprising.
 fn complete_from_generator(name: &str, prefix: &str, state: &ShellState) -> Vec<Completion> {
     let candidates = match name {
-        "git_refs" => complete_git_refs(""),
-        "git_branches" => complete_git_local_branches(""),
-        "git_tags" => complete_git_tags(""),
+        "git_refs" => complete_git_refs(prefix, GitRefMode::Revision),
+        "git_branches" => complete_git_local_branches(prefix, None),
+        "git_tags" => complete_git_tags(prefix),
         "git_remotes" => complete_git_remotes(""),
         "git_worktrees" => complete_git_worktrees(""),
         "git_config_keys" => complete_git_config_keys(""),
@@ -6032,7 +6063,7 @@ mod tests {
     #[test]
     fn git_ref_parser_combines_refs_and_deduplicates_remote_branches() {
         let refs = "refs/heads/main\nrefs/remotes/origin/HEAD\nrefs/remotes/origin/main\nrefs/remotes/upstream/feature/x\nrefs/tags/v1.0\n";
-        let completions = parse_git_refs(refs, "");
+        let completions = parse_git_refs(refs, "", GitRefMode::Revision);
         assert_eq!(
             completions
                 .iter()
@@ -6044,6 +6075,93 @@ mod tests {
             completions[1].description.as_deref(),
             Some("remote (upstream)")
         );
+    }
+
+    #[test]
+    fn git_ref_queries_search_past_the_menu_limit_before_ranking() {
+        let mut state = ShellState::new(false);
+        state.cached_git_branch = Some("release-current".into());
+        clear_cache();
+        // All earlier names also match "release-" fuzzily. A later prefix wins.
+        let early = (0..MAX_COMPLETION_ITEMS)
+            .map(|n| format!("early-release-{n}"))
+            .collect::<Vec<_>>();
+        probe_text_once("git:refs", || {
+            let mut refs = early
+                .iter()
+                .map(|name| format!("refs/heads/{name}\n"))
+                .collect::<String>();
+            refs.push_str("refs/tags/release-2.1\n");
+            Some(refs)
+        });
+        probe_text_once("git:local-branches", || {
+            Some(format!(
+                "{}\nrelease-current\nrelease-dev\tnew feature\n",
+                early.join("\n")
+            ))
+        });
+        probe_text_once("git:tags", || {
+            Some(format!("{}\nrelease-2.1\n", early.join("\n")))
+        });
+        for (line, text, desc) in [
+            ("git checkout release-", "release-2.1", "tag"),
+            ("git switch -d rel.1", "release-2.1", "tag"),
+            ("git restore --source rel.1", "release-2.1", "tag"),
+            ("git tag -d release-", "release-2.1", "tag"),
+            ("git branch -d release-", "release-dev", "new feature"),
+        ] {
+            let (_, items) = complete(line, line.len(), &mut state);
+            assert_eq!(items.len(), 1, "{line}");
+            assert_eq!(items[0].text, text, "{line}");
+            assert_eq!(items[0].description.as_deref(), Some(desc), "{line}");
+        }
+        for generator in ["git_refs", "git_tags", "git_branches"] {
+            let items = complete_from_generator(generator, "release-", &state);
+            assert!(!items.is_empty(), "{generator}");
+            assert!(items.iter().all(|item| item.text.starts_with("release-")));
+        }
+        assert_eq!(
+            complete_git_refs("", GitRefMode::Revision).len(),
+            MAX_COMPLETION_ITEMS
+        );
+        assert!(complete_git_refs("rel.1", GitRefMode::Transfer).is_empty());
+        clear_cache();
+    }
+
+    #[test]
+    fn git_explicit_remote_revisions_survive_short_name_collisions_and_quoting() {
+        let mut state = ShellState::new(false);
+        clear_cache();
+        probe_text_once("git:refs", || {
+            Some(
+                "refs/heads/main\nrefs/remotes/origin/HEAD\nrefs/remotes/origin/main\n\
+                 refs/remotes/origin/test/$it's;ok\nrefs/remotes/upstream/main\nrefs/tags/main\n"
+                    .into(),
+            )
+        });
+        for (line, text, desc) in [
+            ("git checkout ma", "main", "branch"),
+            ("git merge origin/m", "origin/main", "remote (origin)"),
+            ("git log upstream/m", "upstream/main", "remote (upstream)"),
+            (
+                r"git diff origin/test/\$i",
+                r"origin/test/\$it\'s\;ok",
+                "remote (origin)",
+            ),
+            (
+                "git checkout 'origin/test/",
+                r"'origin/test/$it'\''s;ok'",
+                "remote (origin)",
+            ),
+        ] {
+            let (_, items) = complete(line, line.len(), &mut state);
+            assert_eq!(items.len(), 1, "{line}: {items:?}");
+            assert_eq!(items[0].text, text, "{line}");
+            assert_eq!(items[0].description.as_deref(), Some(desc), "{line}");
+            assert_eq!(unescape_shell_word(&items[0].text), items[0].display);
+        }
+        assert!(complete_git_refs("origin/", GitRefMode::Transfer).is_empty());
+        clear_cache();
     }
 
     #[test]
