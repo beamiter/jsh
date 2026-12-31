@@ -255,6 +255,7 @@ def json_slice_case(directory: Path, n: int, layout: str, *, tail: bool = False)
     path = directory / f"head-{layout}.json"
     expected = []
     selected = range(n - 5, n) if tail else range(5)
+    rng = random.Random(9324)
     with path.open("wb") as out:
         out.write(b"[")
         for i in range(n):
@@ -263,11 +264,22 @@ def json_slice_case(directory: Path, n: int, layout: str, *, tail: bool = False)
                     i, b"false" if i % 2 else b"true", (i * 7919) % 10_000
                 )
             elif layout == "variable":
-                # More widths than the layout cache can retain.
+                # More widths than the two adjacent layouts can retain.
                 row = b'{"n":%d,"v":true,"tag":"%s"}' % (i, "行".encode() * (1 + i * 7 % 17))
+            elif layout == "labels":
+                # Both the bytes and the width change between records.
+                label = chr(0x4e00 + i % 5000).encode() * rng.randrange(1, 28)
+                row = b'{"n":%d,"v":true,"tag":"%s"}' % (i, label)
+            elif layout == "irregular":
+                label = rng.choice(["👍", "龍", "Ü", "b"]).encode() * rng.randrange(1, 24)
+                row = b'{"n":%d,"v":true,"tag":"%s"}' % (i, label)
             elif layout == "nonfirst":
                 row = b'{"v":true,"n":%d,"tag":"text"}' % i
-            elif layout == "escaped" and i == n - 2:
+            elif (
+                (layout == "escaped" and i == n - 2)
+                or (layout == "early" and i == 3)
+                or layout == "dense"
+            ):
                 row = br'{"n":%d,"v":true,"tag":"te\u0078t"}' % i
             elif layout == "exponent" and i == n // 2:
                 row = b'{"n":%d,"v":true,"tag":1.25e-2}' % i
@@ -1060,11 +1072,14 @@ def main() -> None:
         work = Path(root)
         workloads = fixtures(work, args.rows)
         if args.baseline:
-            for layout in ("mixed", "variable", "nonfirst", "nested", "escaped"):
+            for layout in (
+                "mixed", "variable", "nonfirst", "nested", "escaped", "exponent",
+                "early", "dense", "labels", "irregular",
+            ):
                 name = f"open_json_head_{layout}"
                 if args.case and name in args.case:
                     workloads[name] = json_slice_case(work, args.rows, layout)
-            for layout in ("escaped", "exponent"):
+            for layout in ("escaped", "exponent", "early", "dense", "labels"):
                 name = f"open_json_tail_{layout}"
                 if args.case and name in args.case:
                     workloads[name] = json_slice_case(work, args.rows, layout, tail=True)
